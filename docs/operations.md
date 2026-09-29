@@ -1,0 +1,147 @@
+# 运维与开发指南
+
+首次安装见 [README](../README.md)，飞书命令见[使用指南](usage.md)。本文说明可重复执行的操作；单次部署和验收证据见[历史归档](history/2026-09-readme-records.md)。
+
+## 本机服务
+
+macOS 的 `god install` 安装当前用户的 LaunchAgent，立即启动，并在用户登录后自动启动。`god` 与 `.god` 等价，可在任意目录使用；配置始终从安装所在项目的 `config.json` 和 `.env` 读取。
+
+| 命令 | 行为 |
+| --- | --- |
+| `god install` | 安装命令及登录自启，立即启动；重复安装不覆盖已有配置 |
+| `god start` | 启动已安装网关；复用可用的 Codex 共享后端，缺失时尝试启动 |
+| `god stop` | 停止网关，保留下次 start 或登录自启 |
+| `god restart` | 正常停止后重启 |
+| `god status [--json]` | 查看安装、进程、启动就绪状态、退出码和日志路径 |
+| `god logs [--lines N]` | 查看最近日志；N 为 1～1000，默认 100 |
+| `god check` | 检查配置及 Codex 协议连接，不连接飞书、不调用模型 |
+| `god uninstall` | 停止网关并移除自启和本安装的命令，保留配置、日志、会话及 Codex 后端 |
+
+网关停止或重启会停止它拥有的 Claude/pi 任务，独立进程组中的 Codex 共享后端及任务继续运行。正常退出超过 30 秒时，macOS 会回收网关进程组。异常退出后 launchd 会重启网关，恢复路由但不重发输入；状态未知的 Claude/pi 任务不会被自动重发或接管。
+
+启动时若发现 Codex 连接异常、前次启动进程仍活着或状态未知，不会重复创建后端或删除未知文件。Codex 不可用不会关闭其他后端；修复 Codex 后需重启网关重新连接。
+
+| 位置 | 内容 |
+| --- | --- |
+| 项目根目录 `config.json`、`.env` | 身份、项目、后端路径及凭据 |
+| `config.json` 的 `stateDir` | SQLite 绑定、去重、会话索引及运行状态 |
+| `stateDir/pi-sessions` | pi 对话历史 |
+| 项目根目录 `.state/gateway.log` | 网关日志 |
+| 项目根目录 `.state/codex-app-server.log` | 由服务启动的 Codex 后端日志 |
+| `~/Library/LaunchAgents/dev.god.gateway.plist` | 当前用户的自启配置，记录路径和运行环境，飞书密钥留在 `.env` |
+
+安装后不要直接移动项目或删除 Node；迁移安装位置应先 uninstall，再从新位置 install。已安装服务时，不要并行手工启动第二个网关。
+
+## 前台运行与 Codex 终端共享
+
+前台运行需要先启动 Codex 共享后端。以下命令均在项目根目录执行；示例使用项目内 `.state/codex.sock`，请将 `config.json` 的 `socketPath` 改为同一绝对路径。已有状态目录的配置变更须遵循下文迁移规则。
+
+```sh
+mkdir -p .state
+chmod 700 .state
+codex app-server --listen "unix://$PWD/.state/codex.sock"
+```
+
+保持后端运行，在另一个终端进入项目目录：
+
+```sh
+node --env-file=.env src/cli.mjs check --config config.json
+node --env-file=.env src/cli.mjs start --config config.json
+```
+
+`npm start` 也调用前台入口，但需自行提供环境变量。退出网关不会关闭共享 Codex 后端。使用 Codex 官方 standalone 安装时，也可通过 `codex app-server daemon start` 启动；daemon 使用自己的默认 socket，配置需相应调整。npm 安装版在已验证版本中不具备该命令要求的受管理 standalone 路径。
+
+终端必须连接与网关相同的后端，才能补充或停止同一活动任务：
+
+```sh
+codex --remote "unix://$PWD/.state/codex.sock"
+codex resume --remote "unix://$PWD/.state/codex.sock" <会话ID>
+```
+
+自定义 socket 时，后端 `--listen`、终端 `--remote` 与网关 `socketPath` 必须一致，父目录应为用户私有目录。设置 `CODEX_HOME` 后也要检查三者是否一致。
+
+普通独立启动的 `codex` 进程不会自动成为共享后端的活动任务，但保存过的 CLI 历史可以恢复。空会话在第一轮输入前可能尚未持久化；先发送一条任务，再从另一终端恢复。
+
+## 升级、配置迁移与回滚
+
+升级已安装的服务时：
+
+1. 使用 `god stop` 正常停止网关。
+2. 备份 `config.json`、`.env` 和整个 `stateDir`，保留备份的私有访问权限。
+3. 更新代码，在项目目录执行 `npm ci`。
+4. 使用 `god start` 启动，检查 `god status`、日志和 `god check`。
+5. 在飞书验证受影响的实际操作。进程就绪或协议检查通过，不代表消息、图片、卡片和免 @ 权限均已验收。
+
+状态库迁移会保留原 Codex ID、路由、只读来源和去重记录，并加入后端选择及 Claude/pi 索引。旧程序不能直接处理新版本的多后端或话题路由；回滚须停止新程序，恢复升级前数据库备份，再运行匹配的旧版本。
+
+身份、项目范围、后端路径或旧 `allowedGroupIds` 属于状态范围校验的一部分。修改这些配置时，应使用新的 `stateDir`，或按已批准的迁移方案保留原绑定；不要删除 SQLite 或绕过校验来启动。群内 `/bind` 写入 SQLite，不修改配置，也不要求更换 `stateDir`。
+
+从旧群级路由升级时，`allowedGroupIds` 保留原值供迁移和指纹检查；本人在对应群 `/bind` 后，用原会话 ID `/resume` 建立话题入口。不要为新增群修改旧允许列表。
+
+异常退出若残留 `instance.lock`，先确认其中 PID 对应的旧网关已经停止，再仅删除该锁目录，保留 SQLite。不能仅凭一条旧部署记录判断进程已退出。
+
+## 后端配置与权限
+
+### Codex
+
+已验证协议版本为 Codex CLI **0.155.1**。本网关 `/new` 创建的可写会话使用 `danger-full-access` 和 `never`，恢复时保留该权限。旧会话和外部历史保持原权限，不自动提权或批准挂起请求。只读会话依赖工具禁用与网关路径校验限制项目访问；升级后端后应重跑相关集成测试。
+
+### Claude
+
+依赖固定为 Claude Agent SDK **0.3.278**，配套 CLI **2.1.278**；默认使用 SDK 自带程序，也可配置 `claudeBin`。认证沿用本机登录或 `ANTHROPIC_API_KEY`，只传必要的运行和认证环境变量（包括 `USER`），不传飞书密钥。使用 `CLAUDE_CONFIG_DIR` 时须保持目录稳定；可执行路径或配置目录变化会使适配器不可用，需恢复原配置或使用新 `stateDir`。
+
+Claude 仅管理网关创建的独立私聊会话，不接管其他终端的活动任务，也不提供群问答。完整对话由官方 SDK 持久化，SQLite 只保存索引、状态和最近回复摘要。
+
+只开放 Read、Glob、Grep、Edit、Write、Bash、AskUserQuestion，不加载用户或项目 settings、磁盘 hooks、插件、MCP 或 CLAUDE.md。每轮使用 `bypassPermissions`，允许本机完整文件和命令访问，不启用执行沙箱或项目路径门禁；无需执行审批。澄清问题通过 `/answer` 回答，停止或完成后旧问题失效。升级 SDK 后应重跑真实 SDK 集成测试。
+
+### pi
+
+依赖固定为官方 SDK **0.87.1**，在独立 Node 子进程中运行 RPC，无需另装全局 CLI。仅管理网关创建的会话，不导入外部历史或接管活动终端。历史在 `stateDir/pi-sessions`，路由、索引、执行状态和最近回复保存在 SQLite。
+
+认证和模型配置来自 `~/.pi/agent` 或 `PI_CODING_AGENT_DIR`；可选的 `piProvider`、`piModel` 仅影响新会话，恢复会话保留原模型。设置在内存中覆盖，不写全局 `settings.json`，关闭自动重试和启动时包安装。第三方扩展、skills、模板及项目可执行设置不加载，保留上下文规范文件；不向子进程转发飞书凭据。
+
+可写会话开放原生 read/bash/edit/write/grep/find/ls。只读话题只开放 `project_query`、`flux_skill` 和 `flux`，沿用[使用指南](usage.md#共享问答的工具范围)中的项目路径、敏感文件、成员权限及 Flux 例外。
+
+### Flux 运行要求
+
+Flux 需在宿主机安装，沿用本机登录与配置，skill 位于 `~/.agents/skills/flux/SKILL.md`。它由网关执行，不受 Codex `sandbox=read-only` 约束。
+
+工具接收不含程序名的 `args` 数组、可选的 `stdin` 文本和 `timeout_ms`（默认 60 秒）。参数原样传入，不解释 shell，不提供交互终端。返回 stdout、stderr 和退出码，并保留凭据脱敏；不限制为固定端点、服务片段、日志 200 行或固定返回字段。
+
+最多并发 2 个进程，单进程输出上限 4 MiB，回复中 stdout/stderr 各最多 24,000 字符，超出时标记截断。超时或取消不代表远端操作回滚，应先查询原操作状态，不能盲目重发。
+
+旧 `flux_query` 话题的工具列表不能原地更新；需新建问答话题才能使用 `flux` 和 `flux_skill`，旧历史保留。
+
+## 开发与验证
+
+```sh
+npm test
+npm run check
+npm run test:integration
+```
+
+`npm test` 覆盖权限、路由、跨聊天隔离、审批、去重、排队、持久化、失败不重试及消息转换。`npm run check` 检查 JavaScript 语法和 TypeScript 类型。
+
+集成测试使用真实 Codex CLI、Claude/pi SDK，配合隔离的配置目录和本地模型服务模拟响应，不使用用户模型凭据。覆盖会话创建与恢复、图片、工具权限、交互、中断及活动任务补充；共享 Codex 测试还会驱动真实终端。终端驱动需要 Python 3，生产网关无需 Python、uv 或 Hermes 运行时。
+
+阶段通过数量、失败和未验收范围记录在对应[多后端实施记录](loopx/plans/2026-09-21-multi-agent.md)、[pi 实施记录](loopx/plans/2026-09-29-pi.md)及[历史归档](history/2026-09-readme-records.md)，不作为持续通过的保证。最近 pi 交付记录中，原有 Codex 共享历史恢复集成测试仍失败；升级后应以当前命令输出为准。
+
+### 代码入口
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/gateway.mjs` | 身份授权、路由、去重、每聊天队列、命令、审批 token 和展示 |
+| `src/agents/contract.ts` | 统一会话、输入、状态、事件、能力与交互合同 |
+| `src/agents/codex.mjs` | Codex RPC、历史分页、实时订阅补偿、只读能力及原生审批转换 |
+| `src/agents/claude.ts` | Claude SDK、子进程、工具权限和会话恢复 |
+| `src/agents/pi.mjs`、`src/agents/pi-worker.mjs` | pi 生命周期、SDK/RPC 子进程和受限工具桥 |
+| `src/store.mjs` | 路由、后端选择、去重和 Claude/pi 会话索引；完整历史由各后端保存 |
+| `src/feishu/` | TypeScript 消息处理与官方 Node SDK 传输 |
+
+新增后端时实现 Agent 合同及事件、审批转换，并在 `src/cli.mjs` 注册。非 Codex 会话内部使用 `backend:原生ID`，网关不依赖其 RPC 细节。适配器须声明执行中补充、只读等能力并提供合同测试；注册新后端不会自动扩大群可选范围，也不改变旧话题归属。详细约束见[技术设计](loopx/design/2026-09-20-feishu-codex/概要设计.md)。
+
+### Hermes 来源与旧实现
+
+飞书消息算法来自 Hermes 提交 `593aa74c6182ce2e5e23bc102daaaae71710c05d`，保留 [MIT 许可](../src/feishu/HERMES-LICENSE)和[来源说明](../src/feishu/SOURCE.md)。`messages.ts` 负责文字、富文本及图片引用规范化、Markdown 行构造、Unicode 分片和单次审批卡片；`transport.ts` 使用官方 Node SDK 处理长连接、请求、话题目标检查、受限图片下载及 sharp 完整解码。`src/feishu.mjs` 保留每目标发送队列和进度消息管理。
+
+`python/`、`test/python/` 和抽取脚本仅保留为旧版迁移对照，启动路径不加载它们，旧配置中的 `pythonBin` 不再使用。`test/fixtures/feishu-normalization.json` 来自迁移前 Python 实现，Node 测试用它核对内容、发送人和话题元数据。仅在核对旧版传输时才需要执行 `uv sync --frozen --python 3.13` 和 `npm run test:python`。
