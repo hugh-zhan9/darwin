@@ -10,7 +10,7 @@ import type { MessageEvent } from './messages.ts';
 const MAX_IMAGE = 5 * 1024 * 1024;
 const silentLogger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 type Config = { appId: string; appSecret: string; botOpenId: string };
-type Params = { chatId?: string; topicId?: string; rootMessageId?: string; messageId?: string; text?: string; token?: string; imageKeys?: string[] };
+type Params = { chatId?: string; topicId?: string; rootMessageId?: string; messageId?: string; text?: string; token?: string; imageKeys?: string[]; file?: { name: string; bytes: Buffer }; valid?: () => boolean };
 const required = (value: unknown): string => { if (typeof value !== 'string' || !value) throw new Error('Missing transport field'); return value; };
 
 export async function imageDataUrl(bytes: Buffer): Promise<string> {
@@ -108,6 +108,21 @@ export class Transport extends EventEmitter {
   execute(method: string, p: Params, signal: AbortSignal): Promise<unknown> {
     return this.signals.run(signal, async () => {
       signal.throwIfAborted(); this.shutdown.signal.throwIfAborted();
+      if (method === 'sendFile') {
+        const check = () => {
+          signal.throwIfAborted(); this.shutdown.signal.throwIfAborted();
+          if (!p.valid?.()) throw new Error('File delivery no longer authorized');
+          required(p.chatId);
+          if (Boolean(p.topicId) !== Boolean(p.rootMessageId)) throw new Error('Incomplete topic destination');
+        };
+        check();
+        const file = p.file;
+        if (!file || !Buffer.isBuffer(file.bytes) || !file.bytes.length || file.bytes.length > 30_000_000 || !file.name || /[/\\\x00-\x1f\x7f]/.test(file.name) || Buffer.byteLength(file.name) > 240) throw new Error('Invalid file');
+        const uploaded = await this.client.im.v1.file.create({ data: { file_type: 'stream', file_name: file.name, file: file.bytes } });
+        check();
+        const fileKey = required(uploaded?.file_key);
+        return { messageId: await this.rawSend(p, { msg_type: 'file', content: JSON.stringify({ file_key: fileKey }) }) };
+      }
       if (method === 'send') {
         const text = p.text || '(空消息)', preferPost = markdownHint.test(text);
         let messageId: string | undefined;

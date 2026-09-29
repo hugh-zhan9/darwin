@@ -27,13 +27,16 @@ export class Feishu extends EventEmitter {
     this.transport.on('disconnect', error => this.fail(error));
     await this.transport.start(receive, card);
   }
-  call(method, params) {
+  call(method, params, signal) {
     if (this.closed || !this.transport) return Promise.reject(new Error('飞书连接不可用。'));
+    if (signal?.aborted) return Promise.reject(new Error('文件交付已取消；已提交的发送结果可能未知。'));
     const id = this.nextId++;
     const controller = new AbortController();
     return new Promise((resolve, reject) => {
+      const abort = () => { this.pending.delete(id); clearTimeout(timer); signal?.removeEventListener('abort', abort); controller.abort(); reject(new Error('文件交付已取消；已提交的发送结果可能未知。')); };
+      signal?.addEventListener('abort', abort, { once: true });
       const timer = setTimeout(() => {
-        this.pending.delete(id); controller.abort();
+        this.pending.delete(id); signal?.removeEventListener('abort', abort); controller.abort();
         reject(new Error('飞书响应超时，未自动重发。'));
       }, this.config.transportTimeoutMs ?? 30000);
       this.pending.set(id, { reject, timer, controller });
@@ -42,7 +45,7 @@ export class Feishu extends EventEmitter {
           ? '图片读取失败：请检查资源权限、图片是否为有效静态图片、单张不超过 5 MiB / 2000 万像素；未提交给 Agent。'
           : method === 'acknowledge' ? '飞书表情回执失败；未自动重试。' : '飞书发送失败；未自动重试。';
         reject(new Error(message));
-      }).finally(() => { this.pending.delete(id); clearTimeout(timer); });
+      }).finally(() => { this.pending.delete(id); clearTimeout(timer); signal?.removeEventListener('abort', abort); });
     });
   }
   acknowledge(messageId) { return this.call('acknowledge', { messageId }); }
@@ -51,6 +54,7 @@ export class Feishu extends EventEmitter {
   }
   openTopic(chatId, rootMessageId, text) { return this.enqueue(chatId, () => this.call('openTopic', { chatId, rootMessageId, text })); }
   send(chatId, text) { return this.enqueue(chatId, () => this.call('send', { ...targetParams(chatId), text })); }
+  sendFile(target, file, valid, signal) { return this.enqueue(target, () => this.call('sendFile', { ...targetParams(target), file, valid }, signal)); }
   approval(chatId, token, text) { return this.enqueue(chatId, () => this.call('approval', { ...targetParams(chatId), token, text })); }
   progress(chatId, key, text) {
     key = JSON.stringify([keyOf(chatId), key]);

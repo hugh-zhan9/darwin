@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, realpathSync, rmSy
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Store } from '../../src/store.mjs';
+import { Gateway } from '../../src/gateway.mjs';
 import { PiAgent } from '../../src/agents/pi.mjs';
 import { Flux } from '../../src/flux.mjs';
 
@@ -34,9 +35,16 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
     if (mode === 'hold') return;
     if (mode === 'error') { res.writeHead(503, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'fixture rejected' } })); return; }
     let block = { type: 'text', text: 'pi fixture reply \u2028 intact' };
+    if (mode === 'export') {
+      const texts = []; const collect = value => { if (typeof value === 'string') texts.push(value); else if (value && typeof value === 'object') Object.values(value).forEach(collect); }; collect(body.messages);
+      const token = [...texts.join('\n').matchAll(/"token":"([a-f0-9]{32})"/g)].at(-1)?.[1];
+      assert.ok(token, 'Gateway delivery instructions must reach the real model request');
+      block = { type: 'text', text: '导出完成\n```god-file\n' + JSON.stringify({ token, path: 'export.csv' }) + '\n```' };
+    }
     if (!toolSent && mode !== 'text') {
       toolSent = true;
       const requests = {
+        export: ['write', { path: 'export.csv', content: 'approved content' }],
         write: ['write', { path: join(root, 'outside.txt'), content: 'full access' }],
         bash: ['bash', { command: `printf native-bash > '${join(root, 'bash.txt')}'` }],
         bashhold: ['bash', { command: `printf ready > '${join(root, 'bash-started')}'; sleep 2; printf late > '${join(root, 'bash-late')}'` }],
@@ -165,5 +173,21 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
   await agent.interruptAndWait(unreleased.id, (await agent.read(unreleased.id)).turns[0].id);
   await start(unreleased.id, 'text'); assert.equal(count, beforeRelease + 1);
 
+
+  const previousContext = agent.context, previousHandler = agent.eventHandler;
+  const delivered = [], shown = [];
+  const gateway = new Gateway({ config, store, agents: [agent], messenger: {
+    send: async (target, text) => shown.push(text), progress: async () => {}, finish: async () => {},
+    sendFile: async (target, file, valid) => { assert.equal(valid(), true); delivered.push({ target, file }); },
+  } });
+  store.select('dm-export', 'pi'); store.bind('dm-export', write.id);
+  await gateway.resume(write.id);
+  mode = 'export'; toolSent = false;
+  await gateway.dispatch('dm-export', '导出 CSV 并发给我');
+  await finished(write.id); await until(() => delivered.length === 1); await gateway.idle();
+  assert.equal(delivered[0].target, 'dm-export'); assert.equal(delivered[0].file.name, 'export.csv');
+  assert.equal(delivered[0].file.bytes.toString(), 'approved content');
+  assert.ok(shown.includes('导出完成')); assert.ok(!shown.some(text => text.includes('god-file')));
+  agent.context = previousContext; agent.eventHandler = previousHandler;
   await assert.rejects(agent.resume('pi:00000000-0000-4000-8000-000000000000'), /不接入外部/);
 });

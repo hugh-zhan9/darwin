@@ -4,6 +4,7 @@ import { backendOf, nativeId, sessionId, displayId } from './agents/identity.mjs
 import { randomBytes } from 'node:crypto';
 import { isAllowedCwd } from './config.mjs';
 import { chatOf, keyOf, sameTarget } from './target.mjs';
+import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } from './artifacts.mjs';
 
 function validImageDataUrl(url) {
   if (typeof url !== 'string' || url.length > 7 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(url)) return false;
@@ -96,6 +97,8 @@ export class Gateway {
     this.pending = new Map();
     this.outputs = new Map();
     this.submissions = new Map();
+    this.artifacts = new Map();
+    this.artifactQueue = Promise.resolve();
     this.switching = new Set();
     this.stopped = false;
     this.previousIncomplete = store.incomplete();
@@ -137,7 +140,7 @@ export class Gateway {
     await this.submissions.get(id);
     return this.isActive(id) && this.store.notifies(id, runId);
   }
-  async submitTurn(id, operation) {
+  async submitTurn(id, operation, publication) {
     let release;
     const settled = new Promise(resolve => { release = resolve; });
     this.submissions.set(id, settled);
@@ -146,7 +149,19 @@ export class Gateway {
       release();
     };
     try {
-      return await operation(runId => { this.store.trackTurn(id, runId); finish(); });
+      return await operation(runId => {
+        this.store.trackTurn(id, runId);
+        if (publication) {
+          const key = JSON.stringify([id, runId]);
+          let state = this.artifacts.get(key);
+          if (!state) {
+            state = { id, runId, target: publication.target, cwd: publication.cwd, tokens: new Set(), paths: new Set(), pending: new Set(), controller: new AbortController() };
+            this.artifacts.set(key, state);
+          }
+          state.tokens.add(publication.token);
+        }
+        finish();
+      });
     } finally { finish(); }
   }
   deliver(id, work) {
@@ -171,8 +186,8 @@ export class Gateway {
       throw error;
     }
   }
-  interruptAndWait(id, runId) { return this.agentFor(id).interruptAndWait(id, runId); }
-  async close() { clearInterval(this.readIdleTimer); this.stopped = true; await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
+  interruptAndWait(id, runId) { this.cancelArtifacts(id, runId); return this.agentFor(id).interruptAndWait(id, runId); }
+  async close() { clearInterval(this.readIdleTimer); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
 
   async restore() {
     const notify = async (target, text) => {
@@ -261,6 +276,7 @@ export class Gateway {
   }
 
   forget(threadId, turnId) {
+    this.cancelArtifacts(threadId, turnId);
     for (const [token, request] of this.pending) if (request.sessionId === threadId && (turnId === undefined || request.runId === turnId)) this.pending.delete(token);
     if (threadId) this.agentFor(threadId).forget(threadId, turnId);
   }
@@ -355,6 +371,7 @@ export class Gateway {
 
   async endSession(target) {
     const threadId = this.store.binding(target);
+    if (threadId) this.cancelArtifacts(threadId);
     if (threadId && !this.store.readWake(threadId)) {
       const thread = await this.read(threadId);
       const turn = this.activeTurn(thread);
@@ -553,12 +570,16 @@ ${INPUT_HELP}`);
       }
       const thread = await this.current(chatId, true);
       const turn = thread.turns?.at(-1);
-      const messages = (turn?.items ?? []).filter(item => item.type === 'agentMessage').map(item => item.text);
+      const messages = (turn?.items ?? []).filter(item => item.type === 'agentMessage').map(item => {
+        const { text, files } = extractFiles(item.text);
+        return text || (files.length ? '该回复声明了导出文件；/status 不重发附件。' : '');
+      });
       const pending = [...this.pending.entries()].filter(([, request]) => request.sessionId === thread.id).map(([token]) => token);
       return this.say(chatId, `当前 agent：${this.agentFor(thread.id).id}\n会话 ID：${displayId(thread.id)}\n会话状态：${sessionStatus(thread.status)}\n推送范围：${this.store.syncAll(thread.id) ? '全部会话输出' : '仅飞书发起或补充的任务'}\n最近一轮：${turn ? turnStatus(turn.status) : '尚未开始任务'}${pending.length ? `\n待处理请求码：${pending.join(', ')}` : ''}\n\n最近回复：\n${messages.at(-1) || '暂无回复。'}\n\n${nextAction(thread, this.agentFor(thread.id).capabilities.steer)}`);
     }
     if (command === '/stop') {
       const thread = await this.current(chatId);
+      this.cancelArtifacts(thread.id);
       const turn = this.activeTurn(thread);
       if (!turn) return this.say(chatId, '当前没有执行中的任务。');
       await this.agentFor(thread.id).interrupt(thread.id, turn.id);
@@ -615,27 +636,86 @@ ${INPUT_HELP}`);
       // A turn may have completed while the resource download was in flight.
       thread = await this.current(chatId);
     }
+    const publication = this.store.threadMode(thread.id) === 'write'
+      ? { token: randomBytes(16).toString('hex'), cwd: thread.cwd, target: typeof chatId === 'string' ? chatId : { ...chatId } } : null;
+    if (publication) input.push({ type: 'text', text: fileInstructions(publication.token) });
     const turn = this.activeTurn(thread);
     if (turn) {
       if (!this.agentFor(thread.id).capabilities.steer) throw new Error('当前 agent 不支持执行中追加；请等待完成或 /stop 后再发送。');
-      await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).steer(thread.id, turn.id, input, accepted));
+      await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).steer(thread.id, turn.id, input, accepted), publication);
       return this.say(chatId, `已向当前任务 ${turn.id} 补充要求。`);
     }
     if (thread.status.type !== 'idle') throw new Error('当前会话状态不允许开始新任务，请 /status 检查。');
-    await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).start(thread.id, input, accepted));
+    await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).start(thread.id, input, accepted), publication);
     if (context.messageId) {
       try { await this.messenger.acknowledge(context.messageId); }
       catch { this.log('任务已提交，但飞书 [了解] 表情回执失败；未重试，不影响任务执行。'); }
     }
   }
 
+  cancelArtifacts(id, runId) {
+    for (const [key, state] of this.artifacts) if ((id === undefined || state.id === id) && (runId === undefined || state.runId === runId)) {
+      state.controller.abort(); this.artifacts.delete(key);
+    }
+  }
+
+  artifactLive(state) {
+    if (state.controller.signal.aborted || this.artifacts.get(JSON.stringify([state.id, state.runId])) !== state || !this.isActive(state.id) || this.store.threadMode(state.id) !== 'write' || !sameTarget(this.store.route(state.id), state.target)) return false;
+    if (!isAllowedCwd(this.config, state.cwd)) return false;
+    if (typeof state.target !== 'string') {
+      try { this.checkGroupProject(state.target.chatId, { cwd: state.cwd }); } catch { return false; }
+    }
+    return true;
+  }
+
+  async publishMessage(event, target) {
+    const parsed = extractFiles(event.text);
+    const state = this.artifacts.get(JSON.stringify([event.sessionId, event.runId]));
+    const work = [];
+    for (const file of parsed.files) {
+      if (!state || !state.tokens.has(file.token) || !this.artifactLive(state)) {
+        if (!parsed.text.includes('附件声明已失效')) parsed.text += '\n附件声明已失效或不属于当前可写任务，未发送文件。请在原可写会话重新要求交付文件。';
+        continue;
+      }
+      if (state.paths.has(file.path)) continue;
+      if (state.paths.size >= MAX_FILES) {
+        if (!state.limitReported) { parsed.text += `\n本轮最多交付 ${MAX_FILES} 个文件，超额文件未发送。`; state.limitReported = true; }
+        continue;
+      }
+      state.paths.add(file.path);
+      // Serialize snapshots as well as uploads: at most one bounded file buffer
+      // is held for delivery, even when many topics export concurrently.
+      const delivery = this.artifactQueue.then(async () => {
+        if (!this.artifactLive(state)) return;
+        try {
+          const path = filePath(file.path);
+          const snapshot = snapshotFile(state.cwd, path);
+          if (!this.artifactLive(state)) return;
+          await this.messenger.sendFile(state.target, snapshot, () => this.artifactLive(state), state.controller.signal);
+        } catch {
+          if (this.artifactLive(state)) await this.say(state.target, `附件交付失败或发送结果未确认：${JSON.stringify(file.path).slice(0, 240)}。请检查文件是否为项目内非敏感普通文件、非空且不超过 30 MB，以及飞书资源权限和日志；未自动重发。`);
+          this.log('附件交付未完成；没有自动重试。');
+        }
+      });
+      state.pending.add(delivery);
+      void delivery.finally(() => state.pending.delete(delivery)).catch(() => {});
+      this.artifactQueue = delivery.catch(() => {});
+      work.push(delivery);
+    }
+    // Queue ordinary text before the file's first async upload reaches transport.
+    const message = parsed.text.trim() ? this.say(target, parsed.text.trim()) : Promise.resolve();
+    await Promise.all([message, ...work]);
+  }
+
   async onEvent(agent, event, target) {
     const { sessionId: id, runId } = event;
     if (event.type === 'requestResolved') {
       for (const [token, request] of this.pending) if (request.id === event.requestId && request.sessionId === id) this.pending.delete(token);
-    } else if (event.type === 'message') await this.say(target, event.text);
+    } else if (event.type === 'message') await this.publishMessage(event, target);
     else if (event.type === 'progress') { await this.messenger.progress(target, `${id}:${runId}`, event.text); this.touchReadTopic(target); }
     else if (event.type === 'completed') {
+      const state = this.artifacts.get(JSON.stringify([id, runId]));
+      if (state) await Promise.allSettled(state.pending);
       this.forget(id, runId);
       await this.messenger.finish(target, `${id}:${runId}`, `本轮任务：${turnStatus(event.status)}\n任务 ID：${runId}${event.error ? `\n错误说明：${this.safeError(event.error)}` : ''}`);
       this.touchReadTopic(target);

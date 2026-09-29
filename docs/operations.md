@@ -124,6 +124,8 @@ npm run test:integration
 
 集成测试使用真实 Codex CLI、Claude/pi SDK，配合隔离的配置目录和本地模型服务模拟响应，不使用用户模型凭据。覆盖会话创建与恢复、图片、工具权限、交互、中断及活动任务补充；共享 Codex 测试还会驱动真实终端。终端驱动需要 Python 3，生产网关无需 Python、uv 或 Hermes 运行时。
 
+附件交付通过飞书文件上传和文件消息接口完成，复用 `im:resource` 及消息发送权限；仅在网关收到有效的当前任务声明时上传。每次只读取和上传一个有界文件快照，避免多个话题同时导出时积累文件缓冲区。上传、发送或取消结果未知时不自动重试，重启不恢复旧交付队列。用户侧用法见[导出文件](usage.md#导出文件到飞书)。
+
 阶段通过数量、失败和未验收范围记录在对应[多后端实施记录](loopx/plans/2026-09-21-multi-agent.md)、[pi 实施记录](loopx/plans/2026-09-29-pi.md)及[历史归档](history/2026-09-readme-records.md)，不作为持续通过的保证。最近 pi 交付记录中，原有 Codex 共享历史恢复集成测试仍失败；升级后应以当前命令输出为准。
 
 ### 代码入口
@@ -136,6 +138,7 @@ npm run test:integration
 | `src/agents/claude.ts` | Claude SDK、子进程、工具权限和会话恢复 |
 | `src/agents/pi.mjs`、`src/agents/pi-worker.mjs` | pi 生命周期、SDK/RPC 子进程和受限工具桥 |
 | `src/store.mjs` | 路由、后端选择、去重和 Claude/pi 会话索引；完整历史由各后端保存 |
+| `src/artifacts.mjs` | 附件声明解析与项目文件快照校验；Gateway 管理交付生命周期 |
 | `src/feishu/` | TypeScript 消息处理与官方 Node SDK 传输 |
 
 新增后端时实现 Agent 合同及事件、审批转换，并在 `src/cli.mjs` 注册。非 Codex 会话内部使用 `backend:原生ID`，网关不依赖其 RPC 细节。适配器须声明执行中补充、只读等能力并提供合同测试；注册新后端不会自动扩大群可选范围，也不改变旧话题归属。详细约束见[技术设计](loopx/design/2026-09-20-feishu-codex/概要设计.md)。

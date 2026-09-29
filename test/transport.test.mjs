@@ -184,3 +184,75 @@ test('close and timeout reject waiting calls and prevent later chunks from being
   assert.equal(calls, 1);
   feishu.close(); await assert.rejects(feishu.send('oc_chat', 'next'), /不可用/);
 });
+
+test('files upload once then reply to exact topic; invalid target, failed upload or changed authorization never sends', async () => {
+  const { run, calls, client } = fixture();
+  const uploads = [];
+  client.im.v1.file = { create: async args => { uploads.push(args); return { file_key: 'file_export' }; } };
+  const file = { name: '报告.xlsx', bytes: Buffer.from([0, 255, 23]) };
+  assert.deepEqual(await run('sendFile', { ...target, file, valid: () => true }), { messageId: 'om_reply' });
+  assert.deepEqual(uploads[0], { data: { file_type: 'stream', file_name: '报告.xlsx', file: file.bytes } });
+  assert.equal(calls[0].data.msg_type, 'file'); assert.equal(calls[0].data.content, '{"file_key":"file_export"}');
+  assert.equal(calls[0].path.message_id, target.rootMessageId); assert.equal(calls[0].data.reply_in_thread, true);
+  for (const p of [{ chatId: 'oc_chat', topicId: 'omt_bad' }, { ...target, valid: () => false }, { ...target, file: { name: '../secret', bytes: file.bytes } }, { ...target, file: { name: 'empty', bytes: Buffer.alloc(0) } }]) await assert.rejects(run('sendFile', { file, valid: () => true, ...p }));
+  assert.equal(uploads.length, 1);
+  client.im.v1.file.create = async args => { uploads.push(args); return null; };
+  await assert.rejects(run('sendFile', { ...target, file, valid: () => true }));
+  assert.equal(calls.length, 1);
+  let valid = true;
+  client.im.v1.file.create = async args => { uploads.push(args); valid = false; return { file_key: 'late' }; };
+  await assert.rejects(run('sendFile', { ...target, file, valid: () => valid }));
+  assert.equal(calls.length, 1);
+  client.im.v1.file.create = async args => { uploads.push(args); return { file_key: 'file_export' }; };
+  client.im.v1.message.reply = async args => { calls.push(args); return { code: 999 }; };
+  await assert.rejects(run('sendFile', { ...target, file, valid: () => true }));
+  assert.equal(calls.length, 2); assert.equal(uploads.length, 4);
+});
+
+test('upload timeout and explicit cancellation prevent late file messages', async t => {
+  for (const explicit of [false, true]) {
+    let release, started;
+    const barrier = new Promise(resolve => { release = resolve; }), uploading = new Promise(resolve => { started = resolve; });
+    const sent = [];
+    const client = { im: { v1: { file: { create: async () => { started(); await barrier; return { file_key: 'late' }; } }, message: { create: async request => { sent.push(request); return { code: 0, data: { message_id: 'om_late' } }; } } } } };
+    const feishu = new Feishu({ ...config, transportTimeoutMs: 20 }, { client, wsFactory: () => ({ start: async () => {}, close() {} }) });
+    feishu.on('disconnect', () => {}); t.after(() => { release(); feishu.close(); });
+    await feishu.start(() => {}, () => {});
+    const controller = new AbortController();
+    const waiting = feishu.sendFile('oc_chat', { name: 'report.csv', bytes: Buffer.from('data') }, () => true, controller.signal);
+    const rejected = assert.rejects(waiting, explicit ? /取消/ : /超时/);
+    await uploading; if (explicit) controller.abort(); await rejected;
+    release(); await new Promise(resolve => setImmediate(resolve)); assert.deepEqual(sent, []);
+  }
+});
+
+test('real Feishu SDK uploads multipart bytes and sends downloadable file messages in private and topic', async t => {
+  const requests = [], binary = Buffer.from([0, 255, 30, 13, 10, 40]);
+  const server = createServer(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    requests.push({ url: req.url, headers: req.headers, bytes });
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(req.url.includes('tenant_access_token') ? { code: 0, tenant_access_token: 'file-fixture-token', expire: 3600 }
+      : req.url === '/open-apis/im/v1/files' ? { code: 0, data: { file_key: 'file_fixture' } }
+      : { code: 0, data: { message_id: 'om_file', thread_id: 'omt_topic' } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const client = new lark.Client({ ...config, appId: `file-fixture-${server.address().port}`, domain: `http://127.0.0.1:${server.address().port}`, logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} } });
+  const transport = new Transport(config, { client, wsFactory: () => ({ start: async () => {}, close() {} }) });
+  t.after(() => transport.close());
+  for (const destination of [{ chatId: 'oc_private' }, target]) await transport.execute('sendFile', { ...destination, file: { name: '报告 空格.xlsx', bytes: binary }, valid: () => true }, new AbortController().signal);
+  const uploads = requests.filter(r => r.url === '/open-apis/im/v1/files');
+  assert.equal(uploads.length, 2);
+  for (const upload of uploads) {
+    assert.match(upload.headers['content-type'], /^multipart\/form-data; boundary=/);
+    assert.equal(upload.headers.authorization, 'Bearer file-fixture-token');
+    assert.ok(upload.bytes.includes(binary)); assert.ok(upload.bytes.includes(Buffer.from('报告 空格.xlsx')));
+    assert.match(upload.bytes.toString(), /name="file_type"\r\n\r\nstream/);
+  }
+  const messages = requests.filter(r => r.url.includes('/messages')).map(r => ({ ...r, body: JSON.parse(r.bytes) }));
+  assert.equal(messages.length, 2); assert.equal(messages[0].body.receive_id, 'oc_private');
+  assert.equal(messages[1].url, '/open-apis/im/v1/messages/om_root/reply'); assert.equal(messages[1].body.reply_in_thread, true);
+  assert.ok(messages.every(r => r.body.msg_type === 'file' && r.body.content === '{"file_key":"file_fixture"}'));
+});

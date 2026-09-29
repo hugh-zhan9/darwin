@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeAgent } from '../../src/agents/claude.ts';
 import { Store } from '../../src/store.mjs';
+import { Gateway } from '../../src/gateway.mjs';
 
 async function until(check, timeout = 15000) {
   const end = Date.now() + timeout;
@@ -30,11 +31,17 @@ test('real Claude SDK: full access without execution approval, question, images,
     if (mode === 'hold') return;
     if (mode === 'error') { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'fixture rejected' } })); return; }
     let block = { type: 'text', text: 'local Claude fixture reply' };
-    if (!toolSent && ['write', 'deny', 'question', 'outside', 'bash'].includes(mode)) {
+    if (mode === 'export') {
+      const texts = []; const collect = value => { if (typeof value === 'string') texts.push(value); else if (value && typeof value === 'object') Object.values(value).forEach(collect); }; collect(body.messages);
+      const token = [...texts.join('\n').matchAll(/"token":"([a-f0-9]{32})"/g)].at(-1)?.[1];
+      assert.ok(token, 'Gateway delivery instructions must reach the real model request');
+      block = { type: 'text', text: '导出完成\n```god-file\n' + JSON.stringify({ token, path: 'export.csv' }) + '\n```' };
+    }
+    if (!toolSent && ['write', 'deny', 'question', 'outside', 'bash', 'export'].includes(mode)) {
       toolSent = true;
       if (mode === 'question') block = { type: 'tool_use', id: `tool_${count}`, name: 'AskUserQuestion', input: { questions: [{ question: 'Which option?', header: 'Option', options: [{ label: 'A', description: 'Choose A' }, { label: 'B', description: 'Choose B' }], multiSelect: false }] } };
       else if (mode === 'bash') block = { type: 'tool_use', id: `tool_${count}`, name: 'Bash', input: { command: `printf full-access-ok > bash-approved.txt; curl -fsS --max-time 3 http://127.0.0.1:${server.address().port}/health > ${root}/network.json`, description: 'write approved fixture' } };
-      else block = { type: 'tool_use', id: `tool_${count}`, name: 'Write', input: { file_path: mode === 'outside' ? join(root, 'outside.txt') : join(project, `${mode}.txt`), content: 'approved content' } };
+      else block = { type: 'tool_use', id: `tool_${count}`, name: 'Write', input: { file_path: mode === 'outside' ? join(root, 'outside.txt') : join(project, mode === 'export' ? 'export.csv' : `${mode}.txt`), content: 'approved content' } };
     }
     if (!body.stream) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: `msg_${count}`, type: 'message', role: 'assistant', model: body.model, content: [block], stop_reason: block.type === 'text' ? 'end_turn' : 'tool_use', usage: { input_tokens: 10, output_tokens: 10 } })); return; }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -98,4 +105,20 @@ test('real Claude SDK: full access without execution approval, question, images,
   await agent.interruptAndWait(second.id, active.turns.at(-1).id);
   assert.equal((await agent.read(second.id)).status.type, 'idle');
   assert.equal((await agent.read(first.id)).status.type, 'idle');
+
+  const previousContext = agent.context, previousHandler = agent.eventHandler;
+  const delivered = [], shown = [];
+  const gateway = new Gateway({ config, store, agents: [agent], messenger: {
+    send: async (target, text) => shown.push(text), progress: async () => {}, finish: async () => {},
+    sendFile: async (target, file, valid) => { assert.equal(valid(), true); delivered.push({ target, file }); },
+  } });
+  store.select('dm-export', 'claude'); store.bind('dm-export', first.id);
+  await gateway.resume(first.id);
+  mode = 'export'; toolSent = false;
+  await gateway.dispatch('dm-export', '导出 CSV 并发给我');
+  await finished(first.id); await until(() => delivered.length === 1); await gateway.idle();
+  assert.equal(delivered[0].target, 'dm-export'); assert.equal(delivered[0].file.name, 'export.csv');
+  assert.equal(delivered[0].file.bytes.toString(), 'approved content');
+  assert.ok(shown.includes('导出完成')); assert.ok(!shown.some(text => text.includes('god-file')));
+  agent.context = previousContext; agent.eventHandler = previousHandler;
 });

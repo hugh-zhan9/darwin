@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, rmSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -247,7 +247,9 @@ test('active terminal turn is steered and interrupted with its exact identity', 
   thread.turns = [{ id: 'terminal-turn', status: 'inProgress', items: [] }];
   await gateway.dispatch('dm', 'change the requirement');
   await gateway.dispatch('dm', '/stop');
-  assert.deepEqual(calls.find(call => call.method === 'turn/steer').params, { threadId: ID, expectedTurnId: 'terminal-turn', input: [{ type: 'text', text: 'change the requirement' }] });
+  const steered = calls.find(call => call.method === 'turn/steer').params;
+  assert.deepEqual({ ...steered, input: steered.input.slice(0, -1) }, { threadId: ID, expectedTurnId: 'terminal-turn', input: [{ type: 'text', text: 'change the requirement' }] });
+  assert.match(steered.input.at(-1).text, /附件交付约定/);
   assert.deepEqual(calls.find(call => call.method === 'turn/interrupt').params, { threadId: ID, turnId: 'terminal-turn' });
   assert.ok(!calls.some(call => call.method === 'turn/start'));
 });
@@ -468,11 +470,12 @@ test('images download after authorization/binding/dedup and enter start or steer
   gateway.receive(picture); gateway.receive(picture); await gateway.idle();
   assert.equal(downloads.length, 1);
   assert.deepEqual(downloads[0], { messageId: 'om_picture_bound', keys: ['img_a'] });
-  assert.deepEqual(calls.findLast(c => c.method === 'turn/start').params.input, [{ type: 'text', text: '请分析这些图片。' }, { type: 'image', url }]);
+  assert.deepEqual(calls.findLast(c => c.method === 'turn/start').params.input.slice(0, -1), [{ type: 'text', text: '请分析这些图片。' }, { type: 'image', url }]);
   await gateway.dispatch('dm', 'explain this screenshot', { messageId: 'om_more', imageKeys: ['img_b', 'img_c'] });
   const steer = calls.findLast(c => c.method === 'turn/steer').params;
   assert.equal(steer.threadId, ID); assert.equal(steer.expectedTurnId, 'turn1');
-  assert.deepEqual(steer.input, [{ type: 'text', text: 'explain this screenshot' }, { type: 'image', url }, { type: 'image', url }]);
+  assert.match(steer.input.at(-1).text, /附件交付约定/);
+  assert.deepEqual(steer.input.slice(0, -1), [{ type: 'text', text: 'explain this screenshot' }, { type: 'image', url }, { type: 'image', url }]);
   gateway.messenger.downloadImages = async () => { thread.status.type = 'idle'; thread.turns.at(-1).status = 'completed'; return [url]; };
   await gateway.dispatch('dm', 'after completion', { messageId: 'om_after', imageKeys: ['img_d'] });
   assert.equal(calls.at(-1).method, 'turn/start'); // State refreshed after download.
@@ -669,4 +672,99 @@ test('private help contains private command forms and no group management instru
   assert.doesNotMatch(help, /\/bind|\/ask|@机器人|群管理/);
   assert.equal(calls.length, 0);
   assert.equal(store.bindings().length, 0);
+});
+
+function attachmentToken(f) { return /"token":"([a-f0-9]{32})"/.exec(f.calls.findLast(c => ['turn/start', 'turn/steer'].includes(c.method)).params.input.at(-1).text)[1]; }
+function attachment(token, path) { return '```god-file\n' + JSON.stringify({ token, path }) + '\n```'; }
+const artifactEvent = (text, runId = 'turn1') => ({ type: 'message', sessionId: ID, runId, text });
+
+test('generated files go to exact private binding once; completion waits for pending delivery', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex'); f.store.bind('dm', ID);
+  writeFileSync(join(f.dir, 'report.xlsx'), Buffer.from([0, 255, 23]));
+  const sent = []; let release, started;
+  const barrier = new Promise(resolve => { release = resolve; }); const uploading = new Promise(resolve => { started = resolve; });
+  f.gateway.messenger.sendFile = async (target, file, valid) => { assert.equal(valid(), true); started(); await barrier; assert.equal(valid(), true); sent.push({ target, file }); };
+  await f.gateway.dispatch('dm', '导出 Excel'); const token = attachmentToken(f);
+  const message = agent.eventHandler(artifactEvent('这是报告\n' + attachment(token, 'report.xlsx')));
+  await uploading;
+  let completed = false;
+  const completion = agent.eventHandler({ type: 'completed', sessionId: ID, runId: 'turn1', status: 'completed' }).then(() => { completed = true; });
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(completed, false);
+  await agent.eventHandler(artifactEvent(attachment(token, 'report.xlsx')));
+  release(); await Promise.all([message, completion]);
+  assert.equal(sent.length, 1); assert.equal(sent[0].target, 'dm'); assert.equal(sent[0].file.name, 'report.xlsx'); assert.deepEqual(sent[0].file.bytes, Buffer.from([0, 255, 23]));
+  assert.deepEqual(f.output.map(m => m.text), ['这是报告']); assert.equal(f.gateway.artifacts.size, 0);
+});
+
+test('sibling topics, stale tokens, readonly and sync-all local turns cannot borrow file authorization', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex');
+  const target = { chatId: 'group', topicId: 'omt_report', rootMessageId: 'om_report' };
+  f.store.bindGroup('group', 'project'); f.store.createTopic(target); f.store.bind(target, ID);
+  const sent = []; f.gateway.messenger.sendFile = async (...args) => sent.push(args);
+  writeFileSync(join(f.dir, 'report.pdf'), 'pdf');
+  await f.gateway.submitInput(target, '导出报告'); const token = attachmentToken(f);
+  await agent.eventHandler(artifactEvent(attachment(token, 'report.pdf')));
+  assert.deepEqual(sent[0][0], target);
+  f.store.setSyncAll(ID, true);
+  await agent.eventHandler(artifactEvent(attachment(token, 'report.pdf'), 'local-other'));
+  await agent.eventHandler(artifactEvent(attachment('b'.repeat(32), 'report.pdf')));
+  assert.equal(sent.length, 1);
+  f.store.markReadThread(ID);
+  await agent.eventHandler(artifactEvent(attachment(token, 'report.pdf')));
+  assert.equal(sent.length, 1);
+  f.thread.status.type = 'idle'; f.thread.turns = [];
+  await f.gateway.submitInput(target, '只读问题');
+  assert.deepEqual(f.calls.findLast(c => c.method === 'turn/start').params.input, [{ type: 'text', text: '只读问题' }]);
+});
+
+test('file failure is bounded, partial success remains, duplicates and sixth file are not attempted', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex'); f.store.bind('dm', ID);
+  const sent = []; f.gateway.messenger.sendFile = async (target, file) => { sent.push(file.name); if (file.name === '2.txt') throw new Error('secret from SDK'); };
+  for (let n = 1; n <= 6; n++) writeFileSync(join(f.dir, `${n}.txt`), `file ${n}`);
+  await f.gateway.dispatch('dm', '导出'); const token = attachmentToken(f);
+  const text = Array.from({ length: 6 }, (_, i) => attachment(token, `${i + 1}.txt`)).join('\n');
+  await agent.eventHandler(artifactEvent(text)); await agent.eventHandler(artifactEvent(text));
+  assert.deepEqual(sent, ['1.txt', '2.txt', '3.txt', '4.txt', '5.txt']);
+  assert.equal(f.output.filter(m => m.text.includes('最多交付')).length, 1);
+  assert.equal(f.output.filter(m => m.text.includes('附件交付失败')).length, 1);
+  assert.ok(!JSON.stringify(f.output).includes('secret from SDK'));
+});
+
+test('stop invalidates uploads and queued files; route removal prevents late sends', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex'); f.store.bind('dm', ID);
+  writeFileSync(join(f.dir, 'a.txt'), 'a'); writeFileSync(join(f.dir, 'b.txt'), 'b');
+  let started, release; const uploading = new Promise(resolve => { started = resolve; }); const barrier = new Promise(resolve => { release = resolve; });
+  const sent = [];
+  f.gateway.messenger.sendFile = async (target, file, valid, signal) => { started(); await barrier; if (!valid() || signal.aborted) throw new Error('cancelled'); sent.push(file.name); };
+  await f.gateway.dispatch('dm', '导出'); const token = attachmentToken(f);
+  const message = agent.eventHandler(artifactEvent(attachment(token, 'a.txt') + '\n' + attachment(token, 'b.txt')));
+  await uploading; await f.gateway.dispatch('dm', '/stop'); release(); await message;
+  assert.deepEqual(sent, []); assert.equal(f.gateway.artifacts.size, 0);
+  await agent.eventHandler(artifactEvent(attachment(token, 'a.txt'))); assert.deepEqual(sent, []);
+});
+
+test('route removal or rebind during upload prevents final send even with sync all', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex'); f.store.bind('dm', ID); f.store.setSyncAll(ID, true);
+  writeFileSync(join(f.dir, 'report.pdf'), 'report');
+  let started, release; const uploading = new Promise(resolve => { started = resolve; }), barrier = new Promise(resolve => { release = resolve; });
+  const sent = [];
+  f.gateway.messenger.sendFile = async (target, file, valid) => { started(); await barrier; if (valid()) sent.push(target); };
+  await f.gateway.dispatch('dm', '导出'); const token = attachmentToken(f);
+  const message = agent.eventHandler(artifactEvent(attachment(token, 'report.pdf')));
+  await uploading; f.store.detach('dm'); f.store.bind('other-dm', ID); release(); await message;
+  assert.deepEqual(sent, []);
+});
+
+test('fresh gateway refuses old attachment declarations and status never replays them', async t => {
+  const f = fixture(t); f.store.bind('dm', ID); f.store.setSyncAll(ID, true);
+  writeFileSync(join(f.dir, 'report.pdf'), 'report');
+  await f.gateway.dispatch('dm', '导出'); const token = attachmentToken(f);
+  const text = attachment(token, 'report.pdf');
+  const next = new Gateway({ config: f.config, rpc: new EventEmitter(), store: f.store, messenger: f.gateway.messenger, log() {} });
+  const sent = []; next.messenger.sendFile = async (...args) => sent.push(args);
+  await next.agents.get('codex').eventHandler(artifactEvent(text));
+  assert.deepEqual(sent, []); assert.match(f.output.at(-1).text, /声明已失效/);
+  f.thread.turns = [{ id: 'turn1', status: 'completed', items: [{ type: 'agentMessage', text }] }];
+  await f.gateway.dispatch('dm', '/status'); assert.deepEqual(sent, []);
+  assert.ok(!f.output.at(-1).text.includes(token)); assert.match(f.output.at(-1).text, /不重发附件/);
 });
