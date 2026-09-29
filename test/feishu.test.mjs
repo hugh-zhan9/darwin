@@ -1,0 +1,83 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Feishu } from '../src/feishu.mjs';
+
+ test('SDK lifecycle forwards events, rejects pending on fatal/close, and suppresses SDK errors', async t => {
+  let options, dispatcher, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const calls = [];
+  const client = { im: { v1: { message: {
+    create: async request => { calls.push(request); if (JSON.parse(request.data.content).text === 'hold') await pending; return { code: 0, data: { message_id: 'om_sent' } }; },
+    update: async () => { throw new Error('secret-token'); },
+  } } } };
+  const feishu = new Feishu({ appId: 'cli_0123456789abcdef', appSecret: 'fake', botOpenId: 'bot' }, {
+    client, wsFactory: config => { options = config; return { start: async args => { dispatcher = args.eventDispatcher; }, close() {} }; },
+  });
+  const messages = [], cards = []; feishu.on('disconnect', () => {});
+  t.after(() => { release(); feishu.close(); });
+  await feishu.start(data => messages.push(data), data => cards.push(data));
+  const invoke = (type, event) => dispatcher.invoke({ schema: '2.0', header: { event_type: type, event_id: 'fixture' }, event }, { needCheck: false });
+  await invoke('im.message.receive_v1', { sender: { sender_type: 'user' }, message: { message_type: 'text', content: JSON.stringify({ text: 'hello' }), thread_id: 'omt_topic', root_id: 'om_root' } });
+  assert.equal(messages[0].message.thread_id, 'omt_topic');
+  assert.equal(JSON.parse(messages[0].message.content).text, 'hello');
+  const card = { operator: { open_id: 'owner' }, context: { open_chat_id: 'oc_chat', open_message_id: 'om_card' }, action: { value: { god_action: 'approve', token: 't' } } };
+  const toast = await invoke('card.action.trigger', card);
+  assert.equal(cards[0].operator.open_id, 'owner');
+  assert.equal(cards[0].context.open_message_id, 'om_card');
+  assert.equal(toast.toast.type, 'info');
+  assert.deepEqual(options.extraUaTags, ['channel']);
+  assert.deepEqual(await feishu.send('oc_chat', 'hello'), { messageId: 'om_sent' });
+  await assert.rejects(feishu.call('edit', { messageId: 'om_sent', text: 'x' }), /飞书发送失败/);
+  const waiting = feishu.send('oc_chat', 'hold');
+  await new Promise(resolve => setImmediate(resolve));
+  options.onError(new Error('secret-token'));
+  await assert.rejects(waiting, /飞书长连接失败/);
+  await assert.rejects(feishu.send('oc_chat', 'later'), /不可用/);
+  await invoke('im.message.receive_v1', { message: { message_type: 'text', content: '{"text":"late"}' } });
+  assert.equal(messages.length, 1);
+});
+
+test('topic destination reaches transport for text, cards and progress; sibling output queues are independent', async () => {
+  const feishu = new Feishu({});
+  const calls = [];
+  const a = { chatId: 'group', topicId: 'omt_a', rootMessageId: 'root_a' };
+  const b = { chatId: 'group', topicId: 'omt_b', rootMessageId: 'root_b' };
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  feishu.call = async (method, params) => {
+    calls.push({ method, params });
+    if (params.text === 'hold') await barrier;
+    if (method === 'openTopic') return { chatId: params.chatId, topicId: 'omt_new', rootMessageId: params.rootMessageId };
+    return { messageId: `${params.topicId}-message` };
+  };
+  const pending = feishu.send(a, 'hold');
+  await feishu.send(b, 'sibling');
+  assert.equal(calls.at(-1).params.topicId, b.topicId);
+  release(); await pending;
+  await feishu.approval(a, 'token', 'details');
+  assert.deepEqual(calls.at(-1), { method: 'approval', params: { ...a, token: 'token', text: 'details' } });
+  await feishu.progress(a, 'same-turn', 'progress a');
+  await feishu.progress(b, 'same-turn', 'progress b');
+  await feishu.finish(a, 'same-turn', 'done a');
+  assert.equal(calls.at(-1).params.messageId, 'omt_a-message');
+  await feishu.finish(b, 'same-turn', 'done b');
+  assert.equal(calls.at(-1).params.messageId, 'omt_b-message');
+  await feishu.finish(a, 'no-progress-yet', 'done');
+  assert.deepEqual(calls.at(-1), { method: 'send', params: { ...a, text: 'done' } });
+  assert.deepEqual(await feishu.openTopic('group', 'root_new', 'welcome'), { chatId: 'group', topicId: 'omt_new', rootMessageId: 'root_new' });
+});
+
+
+test('image download transport carries message references without writing local paths', async () => {
+  const feishu = new Feishu({}); let call;
+  feishu.call = async (method, params) => { call = { method, params }; return { images: ['data:image/png;base64,iVBORw0KGgo='] }; };
+  assert.deepEqual(await feishu.downloadImages('om_original', ['img_a']), ['data:image/png;base64,iVBORw0KGgo=']);
+  assert.deepEqual(call, { method: 'downloadImages', params: { messageId: 'om_original', imageKeys: ['img_a'] } });
+});
+
+test('acknowledgement transport preserves the original incoming message', async () => {
+  const feishu = new Feishu({}); const calls = [];
+  feishu.call = async (method, params) => { calls.push({ method, params }); return {}; };
+  await feishu.acknowledge('om_incoming');
+  assert.deepEqual(calls, [{ method: 'acknowledge', params: { messageId: 'om_incoming' } }]);
+});

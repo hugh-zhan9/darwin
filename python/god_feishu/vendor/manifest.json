@@ -1,0 +1,545 @@
+{
+  "repository": "https://github.com/NousResearch/hermes-agent",
+  "revision": "593aa74c6182ce2e5e23bc102daaaae71710c05d",
+  "symbols": [
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "logger",
+      "start": 162,
+      "end": 162,
+      "sha256": "4b43fd9334cdd8a904b300934840195aff4b51ba19f9c2e54142499498b2f4a2"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_MARKDOWN_HINT_RE",
+      "start": 168,
+      "end": 185,
+      "sha256": "decf50d07ff9ee109b9b56a399864e4713e2f2a1c6329b8f1549b9a3ea369f09"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_MARKDOWN_FENCE_OPEN_RE",
+      "start": 189,
+      "end": 189,
+      "sha256": "53fbb66347a3d33aa17de77590e4a6847e7abd1d22152525c8d751721999878a"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_MARKDOWN_FENCE_CLOSE_RE",
+      "start": 190,
+      "end": 190,
+      "sha256": "7e3093b0ac671bfd8e7e3db75be7e29eff1cffd483f4b86b95bed50256b86c66"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_MULTISPACE_RE",
+      "start": 192,
+      "end": 192,
+      "sha256": "38550b4fc436d632e9a1c7eeb585f0a7a30e7d18e198c23c878091e93c32aec9"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FALLBACK_POST_TEXT",
+      "start": 302,
+      "end": 302,
+      "sha256": "1405a9c01687a869b1309d8f112f3fb92773baa16b967b3da271fa62d1c2f038"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FALLBACK_FORWARD_TEXT",
+      "start": 303,
+      "end": 303,
+      "sha256": "64ed15f4d213b5d0fda67c22877e819073eab30f90d98000b5b202e72cd2d10d"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FALLBACK_SHARE_CHAT_TEXT",
+      "start": 304,
+      "end": 304,
+      "sha256": "151081a008dad1de5594423f7bda3c29b2e33a386feb5afd12b25fa6a5618c87"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FALLBACK_INTERACTIVE_TEXT",
+      "start": 305,
+      "end": 305,
+      "sha256": "614f2c674d05aca8d27afcd1a004be3a8c3f45f06a710adbe951415e67813624"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FALLBACK_IMAGE_TEXT",
+      "start": 306,
+      "end": 306,
+      "sha256": "3f7b5becbb8fcf1af4696601c77a6ca5c98c65ddddd671be53c5588cab6c1cd3"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FALLBACK_ATTACHMENT_TEXT",
+      "start": 307,
+      "end": 307,
+      "sha256": "f15dda000425359b1a8c60606241f8bcb4cdc8bd3dd945139d5479c39068a0ba"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_PREFERRED_LOCALES",
+      "start": 312,
+      "end": 312,
+      "sha256": "7332763d602f79bda91d78b0d7b98e160b521b17d21b7ea8ae473b4d6c6e1bdf"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_MARKDOWN_SPECIAL_CHARS_RE",
+      "start": 313,
+      "end": 313,
+      "sha256": "d00d9c281aab37c3f1c87af9b64e03aa80e4d8a830f8a14a0f7cfc9470c433c9"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_MENTION_PLACEHOLDER_RE",
+      "start": 314,
+      "end": 314,
+      "sha256": "e9be5f9c89ff4515e41bafd32b5ec9c71e15bf2e134b3347e2034ced17df2036"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_MENTION_BOUNDARY_CHARS",
+      "start": 315,
+      "end": 315,
+      "sha256": "da9a021d9db3e5465bc94d51a71736d1d4f912e9049a2dcaf0e9a9c031ecccc1"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_TRAILING_TERMINAL_PUNCT",
+      "start": 316,
+      "end": 316,
+      "sha256": "e0d9fb1ba9c6a61baa158813501b314e0f582aecc555ecc5335bd534876d339b"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_WHITESPACE_RE",
+      "start": 317,
+      "end": 317,
+      "sha256": "da4965d509fc599a04b7cac5c7e1609846de0220ba3da6449dd44ad64a92330b"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_SUPPORTED_CARD_TEXT_KEYS",
+      "start": 318,
+      "end": 330,
+      "sha256": "658071bdcef9f3fcc238ebbf26e1a0c0910151bbc9b7d1fc83e9b0332c49ddb8"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_SKIP_TEXT_KEYS",
+      "start": 331,
+      "end": 350,
+      "sha256": "fe0a41967be2f6babe4ab0df576f9308b6385cff3100033c7bba974cef9f3252"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuPostMediaRef",
+      "start": 353,
+      "end": 357,
+      "sha256": "dd3cff4134754cfbe2241e3099e4cde888d87225299f05edcb7e30079954f5d9"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuMentionRef",
+      "start": 360,
+      "end": 365,
+      "sha256": "96df3c6a74adbc65d542f8cc07b3d9ae93c971d4e876fe846fd1c3dc33cff8ef"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_FeishuBotIdentity",
+      "start": 368,
+      "end": 382,
+      "sha256": "1486d4b836fda495d8659fd9c57bb2b0b902f882e0caaeadeab71d7c5cd47be5"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuPostParseResult",
+      "start": 385,
+      "end": 389,
+      "sha256": "2e27a1abf7f67cfade2d9097e5ffb5dec57c13c84cfa237165a02e493d056c59"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuNormalizedMessage",
+      "start": 392,
+      "end": 401,
+      "sha256": "d1c74e3a266cc5c0af30df2ce2781a5b07722a73d1110bafbbc9f36e8abdae63"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_escape_markdown_text",
+      "start": 500,
+      "end": 501,
+      "sha256": "8828ea52295ce7f9b6920418212da236054ec1c4c5e96e1c7e4821353dcf6b21"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_to_boolean",
+      "start": 504,
+      "end": 505,
+      "sha256": "c0820fb1412f9c26809515a918aea0edf4983fad15b499e3aa056ce86b6792a8"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_is_style_enabled",
+      "start": 508,
+      "end": 511,
+      "sha256": "58f488d24db66ebe63f28bc85f04e026fee53734c178bd44c31eb7b0e66577c9"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_wrap_inline_code",
+      "start": 514,
+      "end": 518,
+      "sha256": "743a785e35ca83112c998f5c9e8bc7ef70141dffd4a2440da4fe73134c1e3d3d"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_sanitize_fence_language",
+      "start": 521,
+      "end": 522,
+      "sha256": "1f1c715803934d621cc8922c99242ba0d26ce28ec115ba2c2cfba562d3c588cf"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_render_text_element",
+      "start": 525,
+      "end": 544,
+      "sha256": "6f93d1d2f603765561f89bc59c2f1773305cda4a5815090dd40da77700507323"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_render_code_block_element",
+      "start": 547,
+      "end": 555,
+      "sha256": "41b1b5e7c39708dd825e92a0993ca5cbd882564190af0146f735136ac06faaa3"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_build_markdown_post_payload",
+      "start": 595,
+      "end": 604,
+      "sha256": "cfe6d8b4ccc1a242deaaaae65b7fee5006ff8b91413ce2baac0501edd22b1cd4"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_build_markdown_post_rows",
+      "start": 607,
+      "end": 653,
+      "sha256": "2045d1ea40977de0daab83ab646ac43f5830b9cbe9a3273ff6d828152aff45d4"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "parse_feishu_post_payload",
+      "start": 656,
+      "end": 689,
+      "sha256": "f5864106e44a3602302a0c48b2b031c6eec0c52f13a9ff5f0a2086e6f134e6df"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_resolve_post_payload",
+      "start": 692,
+      "end": 703,
+      "sha256": "67e374c5378058d2bd04667ba41900948dc0eb7c76a48e4990dcaed9a799a934"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_resolve_locale_payload",
+      "start": 706,
+      "end": 721,
+      "sha256": "4c8100fbbc7e097aa9f8ca0c48b63029f339a448922f0ae5a609accf098cb4ff"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_to_post_payload",
+      "start": 724,
+      "end": 733,
+      "sha256": "345c9bac08bfe85351e20085256ac6a8d48af57e09fe243fc232c68f3c61adad"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_render_post_element",
+      "start": 736,
+      "end": 813,
+      "sha256": "e8ebcb922f79ff4fbe51b40391e83125fca38a4d6b9a1948e2de10d8bc86b636"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_render_nested_post",
+      "start": 816,
+      "end": 841,
+      "sha256": "a779d983e3ff0491392065767d0f75e8792ffca6d3d077d1517a25932222e329"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "normalize_feishu_message",
+      "start": 849,
+      "end": 919,
+      "sha256": "7aad53ff72f797554b5f38feeba188b08d1a08c985859996150ec62bd84499a2"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_load_feishu_payload",
+      "start": 922,
+      "end": 927,
+      "sha256": "1964639fd8ab967d7adfcbf1acf717a276069c94f99a0054f28d6ccc4fd6edce"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_normalize_merge_forward_message",
+      "start": 930,
+      "end": 948,
+      "sha256": "b312f1880f1996457c7e0fa5e72b7dec4bfe479df20605288d8195b1135832f9"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_normalize_share_chat_message",
+      "start": 951,
+      "end": 976,
+      "sha256": "64303c7eb780b9993ce4b6f66934b8cafe640864a5f244adfe77aa0787f3c13b"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_normalize_interactive_message",
+      "start": 979,
+      "end": 1004,
+      "sha256": "4fc17c0474170bd5c65cac233a42772d0fb4849c3a99b769eee8e5f4f29cec7b"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_collect_forward_entries",
+      "start": 1012,
+      "end": 1047,
+      "sha256": "cfdf5dd4f823e673629344cc0affc3df2b66ea78365860db4ffddda2205e7f0d"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_collect_card_lines",
+      "start": 1050,
+      "end": 1053,
+      "sha256": "9603e9646cafb9a260987480010aea77306532ee9885a16bba7cd19e79bd26ac"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_collect_action_labels",
+      "start": 1056,
+      "end": 1072,
+      "sha256": "30282d6b9dfe814acdebf7aeaba75f176aea3234927ba5b65e029ddafdb719f6"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_collect_text_segments",
+      "start": 1075,
+      "end": 1113,
+      "sha256": "bd9165371de3f786b679ac499a9aaed1547d9e0497d8a03145cab5779a4af44c"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_build_media_ref_from_payload",
+      "start": 1116,
+      "end": 1124,
+      "sha256": "86e5e3c3af35b4818d880c7b1cf852bed25e53578f0a3ccf2511d62ae87b6a5e"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_attachment_placeholder",
+      "start": 1127,
+      "end": 1129,
+      "sha256": "0833928cc7d52d98577e971b92cfadc487e7d5040699b2aa6eb3d5227274332e"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_find_header_title",
+      "start": 1132,
+      "end": 1141,
+      "sha256": "675010409798a122b2b50e67de1534cc63bd34d132f0d99922cc16232f5e90c2"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_find_first_text",
+      "start": 1144,
+      "end": 1154,
+      "sha256": "85e02e62d8bfbd410526fd20525530fbe7f9cc9b3b203947d347110b7d1c73bd"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_walk_nodes",
+      "start": 1157,
+      "end": 1164,
+      "sha256": "f9f306653d74c9d99a0eb056bca08575ed3421eb7d02e3461567bd1166443d10"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_first_non_empty_text",
+      "start": 1167,
+      "end": 1177,
+      "sha256": "23adec2454e363593e8ff8fa4e2567fb0cfe95144ef8827d5a775aae09e54c82"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_normalize_feishu_text",
+      "start": 1185,
+      "end": 1203,
+      "sha256": "a55aed61f8b551a56cb54a7509a3867eb881357d16f571c6d2b360efa2b42f1f"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_unique_lines",
+      "start": 1206,
+      "end": 1214,
+      "sha256": "40425fe30fcd2cddd15ba5c9e5269043a09412fd28264dac76d5deeec0020256"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_extract_mention_ids",
+      "start": 1222,
+      "end": 1239,
+      "sha256": "3bf32745987f8d55df7b8698cb354f2b79b514be6497d84afd05974b02518546"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_build_mentions_map",
+      "start": 1242,
+      "end": 1261,
+      "sha256": "d23e17d0e94af0f9290e9b7a562efe86bd9ddf9d92c504e9deaddd509c775e07"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_strip_edge_self_mentions",
+      "start": 1283,
+      "end": 1325,
+      "sha256": "b1c0b470e9843481a6c20284d304f008cdecc54157bd9773ca0dad486e85adaf"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_WS_ISOLATION_LOCK",
+      "start": 1356,
+      "end": 1356,
+      "sha256": "93d45300b12e5eb389d788c388f97f7a6e05269196fbc9161717fd269e168128"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_WS_ISOLATION_INSTALLED",
+      "start": 1357,
+      "end": 1357,
+      "sha256": "0a8af2656dd788039d76c3a827fd68425c50f23b75795925c15742f2b4ed8e6d"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_ws_isolation_state",
+      "start": 1360,
+      "end": 1360,
+      "sha256": "dacd8bf8bbf981ae97afeea4ef3bbe28de67054db8134c82379fb4c03a7a7129"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_ThreadLocalLoopProxy",
+      "start": 1363,
+      "end": 1376,
+      "sha256": "a6e316e175b16560de9fe6e6aeadea5b9b1b8127a80fdd4c3802a8e68ea5ce17"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_install_lark_ws_isolation",
+      "start": 1379,
+      "end": 1402,
+      "sha256": "c524a81ddf6df43bc85c81dc0d536e2343d4a3426dad2a843c07c1368fa02121"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "_run_official_feishu_ws_client",
+      "start": 1405,
+      "end": 1471,
+      "sha256": "849694ab80c1c5a4ca0f926e7c52a9f3f7b71581bffd13d2ab0adcf286131bf5"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_outbound_payload",
+      "start": 4787,
+      "end": 4804,
+      "sha256": "1adbef8632602ffdb47debcdf902605d15993d216a7493dce856a81fe7162353"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._send_raw_message",
+      "start": 4961,
+      "end": 5012,
+      "sha256": "373caed2ab17719f208bfb48cea08ed618c294ec1e6472fef820e4ea87aa8b0b"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._response_succeeded",
+      "start": 5014,
+      "end": 5016,
+      "sha256": "1dcba03e4a9c34d1f22c462c45c5a5c407c06fa8858e0812cf00d96776a4e098"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_lark_client",
+      "start": 5173,
+      "end": 5181,
+      "sha256": "367f94c8210d40eed84989b56baea70de5756d8622ee413558960abe4f832027"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_reply_message_body",
+      "start": 5300,
+      "end": 5316,
+      "sha256": "6630f1db885be785e81f804e4f43173375ca9a396699bf77838e6672bd62d956"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_reply_message_request",
+      "start": 5318,
+      "end": 5327,
+      "sha256": "768fce7bb89d2ba90cfdd7970a50d1fabb01f190db80ec4ab466e1847b935e4a"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_update_message_body",
+      "start": 5329,
+      "end": 5338,
+      "sha256": "573479eaacc7e18c424a07ea3da97894b324666b7d25d8b60a5ce581161ba180"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_update_message_request",
+      "start": 5340,
+      "end": 5349,
+      "sha256": "5d796ea0a956278399431a555c9ab2390019a1c2bc6763ddcaf1274705431586"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_create_message_body",
+      "start": 5351,
+      "end": 5367,
+      "sha256": "0b03b098db5e694d0c89a7d9286396daa8fe65acf0fb0e5555ec1fea40075e16"
+    },
+    {
+      "source": "plugins/platforms/feishu/adapter.py",
+      "symbol": "FeishuAdapter._build_create_message_request",
+      "start": 5369,
+      "end": 5378,
+      "sha256": "f5b890ad67318dcc157dee1c599db5a9200967f6bf79fa52d3bdb6bd14d93cb5"
+    },
+    {
+      "source": "gateway/platforms/base.py",
+      "symbol": "_custom_unit_to_cp",
+      "start": 304,
+      "end": 320,
+      "sha256": "113f33ff7599f18e7212ffec998c35679551f07b9025b8956fe1b9fdf63743f8"
+    },
+    {
+      "source": "gateway/platforms/base.py",
+      "symbol": "BasePlatformAdapter.truncate_message",
+      "start": 7614,
+      "end": 7783,
+      "sha256": "4308835096d06c3f44b2ebfd3220a620a1784300f6ef5266fbad99b89dd5c9cb"
+    }
+  ]
+}

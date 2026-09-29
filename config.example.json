@@ -1,0 +1,9 @@
+{
+  "appId": "cli_replace_me",
+  "ownerOpenId": "ou_replace_owner",
+  "botOpenId": "ou_replace_bot",
+  "allowedGroupIds": [],
+  "projects": { "god": "/Users/zhangyukun/project/god" },
+  "socketPath": "~/.codex/app-server-control/app-server-control.sock",
+  "stateDir": "~/.local/state/feishu-codex-gateway"
+}

@@ -1,0 +1,53 @@
+#!/usr/bin/env node
+import { dirname, resolve, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readFileSync, realpathSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { Service } from '../src/service.mjs';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const help = `god — 飞书 Agent 网关（.god 为同义命令）
+用法：god <命令> [选项]
+  install      安装到 ~/.local/bin，启用 macOS 登录自启并立即启动
+  start        启动已安装的网关；复用或启动 Codex 后端
+  stop         停止网关，保留下次登录自启和 Codex 后端
+  restart      正常停止并重启网关；Codex 任务不受影响
+  status       查看安装、运行及启动就绪状态；支持 --json
+  logs         查看最近日志；--lines N（1～1000，默认100）
+  check        校验项目配置和 Codex 连接，不调用模型
+  uninstall    取消自启并移除命令；保留配置、会话、日志及 Codex 后端
+  --help       显示帮助
+  --version    显示版本
+配置：安装所在项目的 config.json 和 .env；可在任意目录执行。
+自动启动指当前 macOS 用户登录后启动；不要求 sudo。
+重启/停止会终止网关拥有的 Claude 任务；Codex 共享后端保持运行。`;
+
+export function parse(args) {
+  if (!args.length || (args.length === 1 && ['--help', 'help'].includes(args[0]))) return { command: 'help' };
+  if (args.length === 1 && args[0] === '--version') return { command: 'version' };
+  const [command, ...options] = args;
+  if (!['install', 'start', 'stop', 'restart', 'status', 'logs', 'check', 'uninstall'].includes(command)) throw new Error('未知命令；使用 god --help 查看用法。');
+  if (!options.length) return { command, lines: 100 };
+  if (command === 'status' && options.length === 1 && options[0] === '--json') return { command, json: true };
+  if (command === 'logs' && options.length === 2 && options[0] === '--lines' && /^\d+$/.test(options[1]) && Number(options[1]) >= 1 && Number(options[1]) <= 1000) return { command, lines: Number(options[1]) };
+  throw new Error('参数无效；使用 god --help 查看用法。');
+}
+
+export async function main(args = process.argv.slice(2), service = new Service({ root })) {
+  const options = parse(args);
+  if (options.command === 'help') return console.log(help);
+  if (options.command === 'version') return console.log(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
+  if (options.command === 'logs') return process.stdout.write(service.logs(options.lines));
+  if (options.command === 'check') {
+    const result = spawnSync(process.execPath, [`--env-file=${join(root, '.env')}`, join(root, 'src/cli.mjs'), 'check', '--config', join(root, 'config.json')], { stdio: 'inherit', timeout: 30000 });
+    process.exitCode = result.status ?? 1; return;
+  }
+  const status = options.command === 'status' ? service.status() : await service.mutate(options.command);
+  if (options.json) return console.log(JSON.stringify(status));
+  console.log(`安装：${status.installed ? '已安装，登录后自动启动' : '未安装'}\n网关：${status.ready ? '运行中' : status.state}${status.pid ? `（PID ${status.pid}）` : ''}\n日志：${status.log}`);
+  if (options.command === 'install') console.log('命令：god / .god；若 shell 尚未包含 ~/.local/bin，请将它加入 PATH。');
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+  try { await main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
+}

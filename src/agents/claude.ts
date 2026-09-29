@@ -1,0 +1,204 @@
+import { query, type Query, type Options, type SDKUserMessage, type PermissionResult } from '@anthropic-ai/claude-agent-sdk';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { Agent, AgentInput, AgentSession, AgentEvent, Interaction, Answer } from './contract.ts';
+
+type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; error: string | null; updated_at: number };
+type SessionStore = { configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
+type Run = { sessionId: string; runId: string; query?: Query; child?: ChildProcess; exited?: Promise<void>; done?: Promise<void>; interrupting?: Promise<void>; interrupted: boolean };
+const joinHome = (home: string | undefined) => resolve(home ?? '.', '.claude');
+const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
+const deny = (message = '会话已失效或请求不受支持。'): PermissionResult => ({ behavior: 'deny', message });
+
+// Only explicit runtime/auth variables cross into the subprocess; bot credentials never do.
+export function claudeEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const keys = ['PATH', 'HOME', 'USER', 'TMPDIR', 'LANG', 'LC_ALL', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS'];
+  return { ...Object.fromEntries(keys.filter(key => env[key] !== undefined).map(key => [key, env[key]])),
+    CLAUDE_AGENT_SDK_CLIENT_APP: 'feishu-agent-gateway/0.1.0', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_MAX_RETRIES: '0' };
+}
+
+export class ClaudeAgent implements Agent {
+  id = 'claude';
+  label = 'Claude';
+  capabilities = { steer: false, readOnly: false, sharedTerminal: false, images: true };
+  available = true;
+  context: Agent['context'] = () => ({ mode: 'write', active: false });
+  eventHandler: Agent['eventHandler'] = async () => {};
+  interactionHandler: Agent['interactionHandler'] = async () => {};
+  runs = new Map<string, Run>();
+  requests = new Map<string, { sessionId: string; runId: string; resolve: (answer: Answer | null) => void }>();
+  config: { projects: Record<string, string>; claudeBin?: string };
+  store: SessionStore;
+  env: NodeJS.ProcessEnv;
+  queryFn: typeof query;
+  timeoutMs: number;
+  constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000 }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number }) {
+    this.config = config; this.store = store; this.env = env; this.queryFn = queryFn; this.timeoutMs = timeoutMs;
+    this.available = store.configureClaude({ executable: config.claudeBin ?? 'sdk-bundled', configDir: resolve(env.CLAUDE_CONFIG_DIR ?? joinHome(env.HOME)) });
+  }
+  checkCwd(cwd: string) {
+    if (!this.available) throw new Error('Claude 不可用：适配器已关闭或执行路径/配置目录变化，请检查配置并使用匹配的 stateDir。');
+    const actual = realpathSync(cwd);
+    if (!Object.values(this.config.projects).includes(actual)) throw new Error('该会话不属于配置允许的项目目录。');
+    return actual;
+  }
+  row(id: string): Row {
+    if (!/^claude:[a-f0-9-]{36}$/i.test(id)) throw new Error('无效 Claude 会话 ID。');
+    let row = this.store.claudeSession(id.slice(7));
+    if (!row) throw new Error('未找到网关创建的 Claude 会话；不支持接入外部活动终端。');
+    this.checkCwd(row.cwd);
+    if (row.state !== 'idle' && !this.runs.has(id)) {
+      let gone = false;
+      if (row.pid) { try { process.kill(row.pid, 0); } catch (error) { gone = (error as NodeJS.ErrnoException).code === 'ESRCH'; } }
+      row = this.store.saveClaude({ id: row.id, state: gone ? 'idle' : 'unknown', run_status: gone ? 'interrupted' : 'unknown', error: gone ? '上次执行中断；未重发任务。' : '上次执行的进程状态未确认；不会重发或切换。' });
+    }
+    return row;
+  }
+  snapshot(row: Row, includeTurns = true, includeItems = false): AgentSession {
+    return { id: `claude:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text,
+      ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status: this.runs.has(`claude:${row.id}`) ? 'inProgress' : row.run_status, items: includeItems && row.last_text ? [{ type: 'agentMessage' as const, text: row.last_text }] : [] }] : [] } : {}) };
+  }
+  async create(cwd: string, mode = 'write') {
+    if (mode !== 'write') throw new Error('Claude 暂不提供只读问答。');
+    return this.snapshot(this.store.saveClaude({ id: randomUUID(), cwd: this.checkCwd(cwd) }));
+  }
+  async list(cwd: string, cursor?: string) {
+    if (cursor && !/^\d+$/.test(cursor)) throw new Error('无效历史游标。');
+    const rows = this.store.claudeSessions(this.checkCwd(cwd));
+    const offset = Number(cursor ?? 0);
+    if (!Number.isSafeInteger(offset)) throw new Error('无效历史游标。');
+    return { data: rows.slice(offset, offset + 10).map(row => this.snapshot(this.row(`claude:${row.id}`), false)), nextCursor: rows.length > offset + 10 ? String(offset + 10) : null };
+  }
+  async read(id: string, includeTurns = true, includeItems = false) { return this.snapshot(this.row(id), includeTurns, includeItems); }
+  async resume(id: string) { return this.read(id, true, true); }
+  async unsubscribe(_id: string) {}
+  async steer(_id: string, _runId: string, _input: AgentInput[]) { throw new Error('Claude 不支持执行中追加，请等待完成或 /stop。'); }
+  forget(id: string, runId?: string) {
+    for (const [key, request] of this.requests) if (request.sessionId === id && (!runId || request.runId === runId)) { request.resolve(null); this.requests.delete(key); }
+  }
+  async emit(event: AgentEvent) { try { await this.eventHandler(event); } catch { /* Delivery failure must not stop consuming the agent or resubmit work. */ } }
+  respond(id: string | number, answer: Answer) {
+    const request = this.requests.get(String(id));
+    if (!request || !this.context(request.sessionId).active || this.runs.get(request.sessionId)?.runId !== request.runId) throw new Error('请求已过期。');
+    this.requests.delete(String(id)); request.resolve(answer);
+  }
+  allowedInput(name: string, input: Record<string, unknown>) {
+    return TOOLS.includes(name) && !!input && typeof input === 'object' && !Array.isArray(input);
+  }
+  async permission(run: Run, name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionResult> {
+    if (!this.allowedInput(name, input) || !this.context(run.sessionId).active || this.runs.get(run.sessionId) !== run || signal.aborted) return deny();
+    if (name !== 'AskUserQuestion') return { behavior: 'allow', updatedInput: input };
+    const questions = Array.isArray(input.questions) ? input.questions as { question: string }[] : [];
+    if (!questions.length || questions.some(q => typeof q.question !== 'string' || !q.question) || new Set(questions.map(q => q.question)).size !== questions.length) return deny('问题格式无法完整展示。');
+    const id = randomUUID();
+    let resolveAnswer!: (answer: Answer | null) => void;
+    const answer = new Promise<Answer | null>(resolve => { resolveAnswer = resolve; });
+    const abort = () => { this.requests.delete(id); resolveAnswer(null); void this.emit({ type: 'requestResolved', sessionId: run.sessionId, requestId: id }); };
+    this.requests.set(id, { sessionId: run.sessionId, runId: run.runId, resolve: resolveAnswer });
+    signal.addEventListener('abort', abort, { once: true });
+    const request: Interaction = { id, sessionId: run.sessionId, runId: run.runId, kind: 'question', details: { tool: name, input }, questions: questions.map(q => ({ id: q.question, question: q.question })), canApprove: false };
+    try {
+      await this.interactionHandler(request);
+      const response = await answer;
+      if (!response || signal.aborted || !this.context(run.sessionId).active) return deny();
+      if (response.decision !== 'answer' || !response.answers) return deny();
+      return { behavior: 'allow', updatedInput: { ...input, answers: Object.fromEntries(questions.map(q => [q.question, response.answers![q.question]?.join(', ') ?? ''])) } };
+    } catch { return deny('问题发送失败，未获得回答。'); }
+    finally { signal.removeEventListener('abort', abort); this.requests.delete(id); }
+  }
+  async start(id: string, input: AgentInput[], onAccepted: (runId: string) => void = () => {}) {
+    if (!this.available) throw new Error('Claude 适配器已关闭。');
+    const row = this.row(id);
+    if (!input.length || input.some(part => part.type !== 'text' && (part.type !== 'image' || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(part.url)))) throw new Error('无效 Claude 输入。');
+    if (row.state !== 'idle' || this.runs.has(id)) throw new Error('Claude 会话仍在执行或状态未知。');
+    const run: Run = { sessionId: id, runId: randomUUID(), interrupted: false };
+    onAccepted(run.runId);
+    this.store.saveClaude({ id: row.id, state: 'active', run_id: run.runId, run_status: 'inProgress', pid: null, last_text: '', error: null });
+    this.runs.set(id, run);
+    let accept!: () => void, reject!: (error: Error) => void;
+    const accepted = new Promise<void>((resolve, fail) => { accept = resolve; reject = fail; });
+    const timer = setTimeout(() => { this.store.saveClaude({ id: row.id, state: 'unknown', run_status: 'unknown' }); reject(new Error('Claude 启动结果未确认；不要重发，请 /status 查询。')); }, this.timeoutMs);
+    const content = input.map(part => {
+      if (part.type === 'text') return { type: 'text' as const, text: part.text };
+      const match = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]+=*)$/.exec(part.url);
+      if (!match) throw new Error('无效图片输入。');
+      return { type: 'image' as const, source: { type: 'base64' as const, media_type: `image/${match[1]}` as 'image/png', data: match[2]! } };
+    });
+    const prompt = async function* (): AsyncGenerator<SDKUserMessage> { yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: row.id }; };
+    const options: Options = {
+      cwd: row.cwd, env: this.env, pathToClaudeCodeExecutable: this.config.claudeBin,
+      ...(row.materialized ? { resume: row.id } : { sessionId: row.id }), persistSession: true,
+      settingSources: [], tools: TOOLS, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [], mcpServers: {},
+      extraArgs: { 'strict-mcp-config': null },
+      sandbox: { enabled: false },
+      // AskUserQuestion needs the SDK callback even in bypass mode; the hook explicitly asks only for questions.
+      canUseTool: (name, args, context) => this.permission(run, name, args, context.signal),
+      hooks: { PreToolUse: [{ hooks: [async event => {
+        if (event.hook_event_name !== 'PreToolUse') return {};
+        const allowed = this.allowedInput(event.tool_name, event.tool_input as Record<string, unknown>) && this.context(id).active && this.runs.get(id) === run;
+        return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: !allowed ? 'deny' : event.tool_name === 'AskUserQuestion' ? 'ask' : 'allow', permissionDecisionReason: allowed ? '本人 /new 会话使用 full access；澄清问题仍交给用户。' : '会话已失效或工具不受支持。' } };
+      }] }] },
+      spawnClaudeCodeProcess: options => {
+        const child = spawn(options.command, options.args, { cwd: options.cwd, env: options.env, signal: options.signal, stdio: ['pipe', 'pipe', 'pipe'] });
+        run.child = child;
+        run.exited = new Promise(resolve => { child.once('close', () => resolve()); });
+        this.store.saveClaude({ id: row.id, pid: child.pid ?? null });
+        return child;
+      },
+    };
+    run.done = (async () => {
+      let failure: string | null = null;
+      let completed = false;
+      try {
+        run.query = this.queryFn({ prompt: prompt(), options });
+        for await (const message of run.query) {
+          if (message.type === 'system' && message.subtype === 'init') { clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress' }); accept(); }
+          else if (message.type === 'assistant') {
+            const text = message.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+            if (text) { this.store.saveClaude({ id: row.id, last_text: text }); await this.emit({ type: 'message', sessionId: id, runId: run.runId, text }); }
+          } else if (message.type === 'tool_progress') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 正在执行：${message.tool_name}` });
+          else if (message.type === 'result') {
+            completed = true;
+            if (message.subtype !== 'success' || message.is_error) failure = 'Claude 执行失败，请检查本机认证、模型或工具错误。';
+            break;
+          }
+        }
+        if (!completed && !run.interrupted) failure = 'Claude 在返回最终结果前退出；未重发任务。';
+      } catch { failure = 'Claude 执行连接失败；未重发任务，请检查本机环境。'; }
+      finally {
+        clearTimeout(timer);
+        reject(new Error(failure ?? 'Claude 未确认接收任务。'));
+        await run.interrupting?.catch(() => {});
+        this.forget(id, run.runId);
+        run.query?.close();
+        if (run.exited) await run.exited;
+        this.store.saveClaude({ id: row.id, state: 'idle', run_status: run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed', error: run.interrupted ? '任务已中断。' : failure, pid: null });
+        this.runs.delete(id);
+        await this.emit({ type: 'completed', sessionId: id, runId: run.runId, status: run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed', ...(failure ? { error: { message: failure } } : {}) });
+      }
+    })();
+    await accepted;
+    return { id: run.runId, status: 'inProgress', items: [] };
+  }
+  async interrupt(id: string, runId: string) {
+    const run = this.runs.get(id);
+    if (!run || run.runId !== runId || !run.query) throw new Error('无法确认本进程拥有该 Claude 任务；保留绑定。');
+    if (run.interrupting) return run.interrupting;
+    const attempt = (async () => { await run.query!.interrupt(); run.interrupted = true; })();
+    run.interrupting = attempt;
+    try { await attempt; } finally { if (run.interrupting === attempt) run.interrupting = undefined; }
+  }
+  async interruptAndWait(id: string, runId: string) {
+    const run = this.runs.get(id);
+    let timer: NodeJS.Timeout | undefined;
+    try { await Promise.race([(async () => { await this.interrupt(id, runId); await run?.done; })(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('等待 Claude 停止超时；保留绑定。')), this.timeoutMs); })]); }
+    finally { clearTimeout(timer); }
+  }
+  async close() {
+    this.available = false;
+    for (const run of this.runs.values()) { run.interrupted = true; this.forget(run.sessionId); run.query?.close(); }
+    await Promise.allSettled([...this.runs.values()].map(run => run.done));
+  }
+}

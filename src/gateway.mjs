@@ -1,0 +1,676 @@
+import { sessionStatus, turnStatus, sessionEntry, nextAction } from './presentation.mjs';
+import { CodexAgent } from './agents/codex.mjs';
+import { backendOf, nativeId, sessionId, displayId } from './agents/identity.mjs';
+import { randomBytes } from 'node:crypto';
+import { isAllowedCwd } from './config.mjs';
+import { chatOf, keyOf, sameTarget } from './target.mjs';
+
+function validImageDataUrl(url) {
+  if (typeof url !== 'string' || url.length > 7 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(url)) return false;
+  const payload = url.slice(url.indexOf(',') + 1);
+  return payload.length % 4 === 0 && Buffer.byteLength(payload, 'base64') <= 5 * 1024 * 1024;
+}
+
+const INPUT_HELP = `支持文字、图片和图文，每条最多 5 图，单张不超过 5 MiB。
+空闲时发送会开始新一轮，执行中发送会补充当前要求。[了解] 表示已提交，不代表已完成。`;
+const TOPIC_MENTION_HELP = '话题内建议 @机器人发送；能否免 @ 取决于飞书是否向机器人推送该消息。';
+const APPROVAL_HELP = `/approve 请求码 — 允许本次请求
+/deny 请求码 — 拒绝本次请求
+/answer 请求码 {"问题ID":["回答"]} — 按提示回答 Codex 问题`;
+const PRIVATE_HELP = `私聊 · 仅配置的本人可操作
+
+开始任务
+/projects — 查看可用项目名（区分大小写）
+/new 项目名 — 新建 full access 会话，无需执行审批，例如 /new god
+/sessions 项目名 [游标] — 查看项目历史；游标用于翻页，可省略
+/resume 会话ID — 继续历史会话，也可接入活动任务；原只读会话仍只读
+
+当前会话
+/cc — 查看当前 agent 和可选列表
+/cc codex、/cc claude 或 /cc pi — 切换 agent，分别保留各自会话
+/status — 查看当前 agent、任务状态与最近回复（未绑定也可查询）
+/sync [on|off] — 查询/开启全部同步/仅推送飞书任务（默认）
+/stop — 停止当前一轮，保留会话绑定
+/death — 停止任务并解除绑定，保留历史，可用 /resume 恢复
+
+收到审批或问题时
+${APPROVAL_HELP}
+
+${INPUT_HELP}
+Codex/pi 支持执行中补充；Claude 请等待完成或 /stop 后再发。
+切换不复制上下文；执行中或状态未确认时不能切换。
+会话ID请从当前 agent 的 /sessions 复制完整 UUID。/help 再次查看帮助。`;
+const GROUP_HELP = `项目群 · 在群主消息流中 @机器人提问或发送命令
+
+首次使用（仅配置的本人）
+/projects — 查看可用项目名（区分大小写）
+/bind 项目名 — 绑定本群，例如 /bind corporate-action
+/cc [codex|pi] — 查看或设置新话题默认 agent；旧话题不变，仅本人操作
+一个项目对应一个群，已有绑定不能覆盖。
+
+创建话题（先绑定项目）
+/new — 新建 full access 任务，无需执行审批，仅配置的本人可创建和操作
+@机器人 问题 — 默认新建只读问答；仅 @ 可先创建空话题
+/ask [问题] — 同样创建只读问答；群成员均可创建和参与
+创建后进入对应话题发送任务或问题。问答话题的项目文件查询保持只读；Flux CLI 和 skill 完整可用，Flux 操作不限制为只读。
+
+管理会话（仅配置的本人）
+/sessions [游标] — 查看本项目会话；游标用于翻页，可省略
+/resume 会话ID — 继续原会话；已解绑的会话会创建新的话题入口
+/status 会话ID — 查看 agent、状态与最近回复
+/stop 会话ID — 停止当前一轮，保留话题绑定
+/death 会话ID — 停止任务并解绑，保留历史，可用 /resume 恢复
+会话ID请从 /sessions 复制；pi 会话保留 pi: 前缀。
+
+群主消息流 @普通文字默认只读；可写任务用 /new，任务和审批请进入对应话题。
+默认仅推送飞书任务；本人可在话题内 /sync on 开启全部会话输出，/sync off 恢复默认。
+${TOPIC_MENTION_HELP}
+多个会话共用项目目录，不自动隔离。/help 再次查看帮助（仅本人）。`;
+
+export function normalizeMessage(data, config) {
+  const message = data?.message;
+  if (data?.sender?.sender_type !== 'user' || !data.sender.sender_id?.open_id || !message?.message_id || !message.chat_id) return null;
+  if (!['p2p', 'group'].includes(message.chat_type)) return null;
+  const metadata = { senderId: data.sender.sender_id.open_id, chatId: message.chat_id, messageId: message.message_id, chatType: message.chat_type,
+    topicId: message.thread_id, rootMessageId: message.root_id,
+    mentioned: message.mentions?.some(mention => mention.id?.open_id === config.botOpenId) ?? false };
+  if (message.message_type !== 'text') return { ...metadata, text: '/unsupported' };
+  let content;
+  try { content = JSON.parse(message.content); } catch { return null; }
+  if (typeof content.text !== 'string') return null;
+  const imageKeys = content.image_keys ?? [];
+  if (!Array.isArray(imageKeys) || imageKeys.some(key => typeof key !== 'string')) return null;
+  let text = content.text;
+  for (const mention of message.mentions ?? []) {
+    if (mention.id?.open_id === config.botOpenId && typeof mention.key === 'string') text = text.replaceAll(mention.key, '');
+  }
+  return { ...metadata, text: text.trim(), imageKeys: [...new Set(imageKeys)] };
+}
+
+export class Gateway {
+  constructor({ config, rpc, agents, store, messenger, log = console.error, now = () => performance.now() }) {
+    Object.assign(this, { config, store, messenger, log, now });
+    this.readTopics = new Map();
+    this.agents = new Map((agents ?? [new CodexAgent({ rpc, config, log })]).map(agent => [agent.id, agent]));
+    this.queues = new Map();
+    this.pending = new Map();
+    this.outputs = new Map();
+    this.submissions = new Map();
+    this.switching = new Set();
+    this.stopped = false;
+    this.previousIncomplete = store.incomplete();
+    this.ready = Promise.resolve();
+    for (const agent of this.agents.values()) {
+      agent.context = id => {
+        const target = store.route(id);
+        return { mode: store.threadMode(id), active: this.isActive(id), acceptsRun: runId => this.acceptsRun(id, runId),
+          validate: thread => { if (target && typeof target !== 'string') this.checkGroupProject(target.chatId, thread); } };
+      };
+      agent.markRead = id => store.markReadThread(id);
+      agent.eventHandler = event => {
+        if (event.type === 'disconnected') {
+          for (const [token, request] of this.pending) if (backendOf(request.sessionId) === agent.id) this.pending.delete(token);
+          return Promise.resolve();
+        }
+        return this.deliver(event.sessionId, async target => {
+          if (event.type === 'requestResolved') return this.onEvent(agent, event, target);
+          const allowed = await this.acceptsRun(event.sessionId, event.runId);
+          try {
+            if (allowed && sameTarget(this.store.route(event.sessionId), target)) await this.onEvent(agent, event, target);
+          } finally {
+            if (event.type === 'completed') {
+              this.forget(event.sessionId, event.runId);
+              this.store.finishTurn(event.sessionId, event.runId);
+            }
+          }
+        });
+      };
+      agent.interactionHandler = request => this.deliver(request.sessionId, async target => {
+        if (await this.acceptsRun(request.sessionId, request.runId) && sameTarget(this.store.route(request.sessionId), target)) return this.onInteraction(agent, request, target);
+      });
+    }
+  }
+  agentFor(id) { return this.agents.get(backendOf(id)); }
+  selected(target) { return this.agents.get(this.store.selected(target)); }
+  isActive(id) { const target = this.store.route(id); return !this.stopped && this.store.readWake(id) === 0 && !['sleeping', 'suspending'].includes(this.readTopics.get(id)?.state) && target != null && !this.switching.has(keyOf(target)) && this.store.binding(target) === id; }
+  async acceptsRun(id, runId) {
+    await this.submissions.get(id);
+    return this.isActive(id) && this.store.notifies(id, runId);
+  }
+  async submitTurn(id, operation) {
+    let release;
+    const settled = new Promise(resolve => { release = resolve; });
+    this.submissions.set(id, settled);
+    const finish = () => {
+      if (this.submissions.get(id) === settled) this.submissions.delete(id);
+      release();
+    };
+    try {
+      return await operation(runId => { this.store.trackTurn(id, runId); finish(); });
+    } finally { finish(); }
+  }
+  deliver(id, work) {
+    if (!id || !this.isActive(id)) return Promise.resolve();
+    const output = Promise.resolve().then(() => this.isActive(id) && work(this.store.route(id)));
+    this.outputs.set(output, keyOf(this.store.route(id)));
+    void output.finally(() => this.outputs.delete(output)).catch(() => {});
+    return output;
+  }
+  read(id, ...args) { return this.agentFor(id).read(id, ...args); }
+  async resume(id, ...args) {
+    if (this.store.readWake(id)) throw new Error('原空白会话已关闭，请在原话题发问以新建只读会话。');
+    const entry = this.readTopics.get(id);
+    if (entry) entry.state = 'waking';
+    try {
+      const result = await this.agentFor(id).resume(id, ...args);
+      if (entry) entry.state = 'awake';
+      this.touchReadTopic(this.store.route(id));
+      return result;
+    } catch (error) {
+      if (entry) entry.state = 'sleeping';
+      throw error;
+    }
+  }
+  interruptAndWait(id, runId) { return this.agentFor(id).interruptAndWait(id, runId); }
+  async close() { clearInterval(this.readIdleTimer); this.stopped = true; await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
+
+  async restore() {
+    const notify = async (target, text) => {
+      try { await this.say(target, text); }
+      catch { this.log('恢复提示发送失败；保留原路由，继续恢复其他会话。'); }
+    };
+    for (const { target, thread_id } of this.store.bindings()) {
+      if (thread_id && this.store.binding(target) !== thread_id) continue;
+      if (!thread_id) { await notify(target, '话题创建未完成或结果未确认，不会自动重发。请在群内 @机器人 /sessions 查询，再用 /resume 会话ID 接入。'); continue; }
+      if (this.store.readWake(thread_id)) {
+        this.readTopics.set(thread_id, { target, state: 'sleeping', lastActivity: this.now(), revision: 0 });
+        continue;
+      }
+      try { await this.resume(thread_id); }
+      catch { await notify(target, `会话 ${thread_id} 恢复失败；绑定仍保留，请检查共享后端。`); }
+    }
+    for (const row of this.previousIncomplete) {
+      const target = this.store.messageTarget(row.message_id);
+      if (row.target_json || !this.config.allowedGroupIds?.includes(row.chat_id)) await notify(target, '网关上次退出时有未确认结果的指令；不会重发。请查询原会话状态。');
+      this.store.finish(row.message_id, 'unknown');
+    }
+  }
+
+  // Called synchronously by the SDK callback; no model/network work blocks its ACK.
+  receive(data) {
+    if (this.stopped) return;
+    const message = normalizeMessage(data, this.config);
+    if (!message || (!message.text && !message.imageKeys?.length && !(message.chatType === 'group' && !message.topicId && message.mentioned))) return;
+    let target = message.chatId;
+    if (message.chatType === 'group') {
+      if (message.topicId) {
+        if (!this.store.group(message.chatId)) return;
+        target = this.store.topic(message.chatId, message.topicId);
+        if (!target || (message.rootMessageId && message.rootMessageId !== target.rootMessageId)) return;
+      } else if (!message.mentioned) return;
+    }
+    if (message.senderId !== this.config.ownerOpenId) {
+      if (message.chatType !== 'group' || !this.store.group(message.chatId)) return;
+      if (message.topicId) {
+        if (this.store.mode(target) !== 'read' || (message.text.startsWith('/') && message.text !== '/status')) return;
+      } else if (message.text.startsWith('/') && !/^\/ask(?:\s|$)/.test(message.text)) return;
+    }
+    if (!this.store.claim(message.messageId, target)) return;
+    this.touchReadTopic(target);
+    this.enqueue(target, async () => {
+      if (this.stopped) return;
+      await this.dispatch(target, message.text, message);
+    }, message.messageId);
+  }
+
+  serialize(target, work) {
+    const key = keyOf(target);
+    const prior = this.queues.get(key) ?? Promise.resolve();
+    const next = prior.catch(() => {}).then(work);
+    this.queues.set(key, next);
+    void next.finally(() => { if (this.queues.get(key) === next) this.queues.delete(key); }).catch(() => {});
+    return next;
+  }
+
+  enqueue(target, work, messageId) {
+    return this.serialize(target, async () => {
+      try {
+        await this.ready;
+        if (this.stopped) return;
+        await work();
+        if (messageId) this.store.finish(messageId, 'handled');
+      } catch (error) {
+        if (messageId) this.store.finish(messageId, 'unknown');
+        // RPC payload errors are local user-facing failures; scrub the bot secret.
+        await this.say((messageId && this.store.messageTarget(messageId)) || target, `未完成：${this.safeError(error)}\n不要盲目重发执行指令；请查询原会话状态。`);
+      }
+    }).catch(() => this.log('飞书回复失败；输入已记录，未自动重试。'));
+  }
+
+  receiveCard(event) {
+    if (this.stopped || event?.operator?.open_id !== this.config.ownerOpenId) return;
+    const chatId = event.context?.open_chat_id;
+    const messageId = event.context?.open_message_id;
+    const { token, god_action: action } = event.action?.value ?? {};
+    if (!['approve', 'deny'].includes(action) || typeof token !== 'string') return;
+    const request = this.pending.get(token);
+    if (!request?.card || request.card.chatId !== chatId || request.card.messageId !== messageId) return;
+    const target = request.card.target;
+    if (!sameTarget(this.store.route(request.sessionId), target)) return;
+    this.enqueue(target, () => this.answer(target, `/${action}`, [token]));
+  }
+
+  forget(threadId, turnId) {
+    for (const [token, request] of this.pending) if (request.sessionId === threadId && (turnId === undefined || request.runId === turnId)) this.pending.delete(token);
+    if (threadId) this.agentFor(threadId).forget(threadId, turnId);
+  }
+
+  safeError(error) {
+    let text = String(error?.message ?? '操作失败');
+    if (this.config.appSecret) text = text.replaceAll(this.config.appSecret, '[redacted]');
+    return text.slice(0, 1800);
+  }
+  async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); }
+  async say(chatId, text) { await this.messenger.send(chatId, text); this.touchReadTopic(chatId); }
+  touchReadTopic(target) {
+    if (!target || typeof target === 'string' || this.store.mode(target) !== 'read') return;
+    const id = this.store.binding(target);
+    if (!id) return;
+    const entry = this.readTopics.get(id) ?? { target, state: 'awake', revision: 0 };
+    entry.lastActivity = this.now(); entry.revision++; entry.blocked = false;
+    this.readTopics.set(id, entry);
+  }
+  startReadTopicIdleTimer() {
+    if (this.readIdleTimer || this.stopped) return;
+    this.readIdleTimer = setInterval(() => { void this.sleepIdleReadTopics(); }, 30000);
+    this.readIdleTimer.unref();
+  }
+  async sleepIdleReadTopics() {
+    if (this.stopped || this.readIdleCheck) return;
+    this.readIdleCheck = true;
+    try {
+      await Promise.allSettled([...this.readTopics].map(([id, entry]) => {
+        if (entry.state !== 'awake' || entry.blocked || this.now() - entry.lastActivity < 300000) return;
+        return this.serialize(entry.target, async () => {
+          const eligible = () => !this.stopped && this.readTopics.get(id) === entry && this.store.binding(entry.target) === id && this.store.mode(entry.target) === 'read' && entry.state === 'awake' && !entry.blocked && this.now() - entry.lastActivity >= 300000;
+          if (!eligible()) return;
+          const revision = entry.revision;
+          try {
+            await Promise.allSettled([...this.outputs].filter(([, key]) => key === keyOf(entry.target)).map(([promise]) => promise));
+            if (!eligible() || entry.revision !== revision) return;
+            const thread = await this.read(id);
+            if (!eligible() || entry.revision !== revision || [...this.outputs.values()].includes(keyOf(entry.target)) || thread.status?.type !== 'idle' || this.activeTurn(thread)) return;
+            this.checkGroupProject(entry.target.chatId, thread);
+            if (!thread.turns?.length) this.store.parkEmptyReadThread(id);
+            entry.state = 'suspending';
+            await this.agentFor(id).unsubscribe(id);
+            entry.state = 'sleeping';
+            this.forget(id);
+          } catch {
+            if (entry.state === 'suspending') entry.state = 'sleeping';
+            entry.blocked = true;
+            this.log('只读话题休眠未确认；保留绑定，下次消息会检查或恢复，不自动重试。');
+          }
+        });
+      }));
+    } finally { this.readIdleCheck = false; }
+  }
+  async wakeReadTopic(target) {
+    if (!target || typeof target === 'string' || this.store.mode(target) !== 'read') return;
+    const id = this.store.binding(target), entry = this.readTopics.get(id);
+    const pending = this.store.readWake(id);
+    if (pending === 2) throw new Error('空白话题新建结果未确认，不会重复创建；请本人 /sessions 查询，并在群内 /death 原会话ID 解除占位后处理。');
+    if (pending === 1) {
+      this.store.beginReadWake(id);
+      try {
+        const thread = await this.agentFor(id).create(this.project(this.store.group(target.chatId)), 'read');
+        this.checkGroupProject(target.chatId, thread);
+        this.store.completeReadWake(id, thread.id);
+        this.readTopics.delete(id); this.forget(id);
+        this.touchReadTopic(target);
+        await this.say(target, `原空白会话已关闭，已新建只读会话 ${displayId(thread.id)}。`);
+        return;
+      } catch { throw new Error('空白话题新建未完成，当前消息未提交；不会自动重试，请本人查询 /sessions 后处理。'); }
+    }
+    if (entry?.state === 'sleeping') {
+      try { await this.resume(id); }
+      catch { throw new Error('只读话题恢复失败，原会话和绑定已保留；本条消息未提交，请检查后重试。'); }
+    }
+  }
+  project(name) {
+    if (!Object.hasOwn(this.config.projects, name)) throw new Error('未知项目；请先 /projects。');
+    return this.config.projects[name];
+  }
+  async current(chatId, includeItems = false) {
+    const threadId = this.store.binding(chatId);
+    if (!threadId) throw new Error('尚未绑定会话或创建结果未确认。请在群里 /sessions 查询后 /resume，私聊可 /new 项目名。');
+    return await this.read(threadId, true, includeItems);
+  }
+  activeTurn(thread) { return [...(thread.turns ?? [])].reverse().find(turn => turn.status === 'inProgress'); }
+  async requireIdle(chatId) {
+    if (!this.store.binding(chatId)) return;
+    const thread = await this.read(this.store.binding(chatId), false);
+    if (thread.status?.type !== 'idle' || this.activeTurn(thread)) throw new Error('当前任务仍在执行，请先等待完成或 /stop，再切换绑定。');
+  }
+
+  async endSession(target) {
+    const threadId = this.store.binding(target);
+    if (threadId && !this.store.readWake(threadId)) {
+      const thread = await this.read(threadId);
+      const turn = this.activeTurn(thread);
+      if (turn) await this.interruptAndWait(threadId, turn.id);
+      // A terminal may start a new turn while the previous one is stopping.
+      // Never interrupt that new turn implicitly or drop its route as a result.
+      const confirmed = await this.read(threadId, false);
+      if (confirmed.status.type !== 'idle') throw new Error('会话仍在执行或状态未确认，保留绑定；请查询原会话状态。');
+      if (this.stopped) throw new Error('网关正在退出，保留绑定；请查询原会话状态。');
+      await this.agentFor(threadId).unsubscribe(threadId);
+    }
+    this.forget(threadId);
+    this.store.detach(target);
+    this.readTopics.delete(threadId);
+  }
+
+  checkGroupProject(chatId, thread) {
+    const project = this.store.group(chatId);
+    if (!project || !isAllowedCwd({ projects: { [project]: this.project(project) } }, thread.cwd)) throw new Error('该会话不属于此群绑定的项目。');
+  }
+
+  async createGroupTopic(chatId, context, project, existing, mode = 'write', question = '') {
+    if (!context.messageId) throw new Error('缺少创建话题的根消息。');
+    const agent = existing ? this.agentFor(existing.id) : this.agents.get(this.store.groupAgent(chatId));
+    if (!agent?.available || (mode === 'read' && !agent.capabilities.readOnly)) throw new Error('目标 agent 不可用或不支持只读问答。');
+    const target = await this.messenger.openTopic(chatId, context.messageId, `项目：${project}\n正在${existing ? '接入' : '创建'} ${agent.label} 会话，请稍候。`);
+    if (target?.chatId !== chatId || !target.topicId || target.rootMessageId !== context.messageId) throw new Error('飞书未返回有效话题，未创建 agent 会话。');
+    if (existing) mode = this.store.threadMode(existing.id);
+    this.store.createTopic(target, mode, agent.id);
+    this.store.retarget(context.messageId, target);
+    return this.serialize(target, async () => {
+      let thread = existing;
+      if (!thread) {
+        thread = await agent.create(this.project(project), mode);
+        this.checkGroupProject(chatId, thread);
+      }
+      this.store.bind(target, thread.id);
+      // Bind before resume: the backend may replay outstanding approvals immediately.
+      if (existing) await this.resume(thread.id);
+      if (mode === 'read') {
+        await this.say(target, `已创建只读问答 ${displayId(thread.id)}\n项目：${project}\n群成员可在本话题提问。${TOPIC_MENTION_HELP}项目文件查询只读；Flux CLI 和 skill 完整可用（含写操作）；空闲5分钟自动休眠，下次消息恢复（空白会话重新创建）；/status 查看状态。`);
+        if (question) await this.submitInput(target, question, context);
+        return;
+      }
+      await this.say(target, `已${existing ? '接入' : '创建'}会话 ${displayId(thread.id)}\n项目：${project}\n在本话题直接发文字即可继续，无需 @。/status 查看状态，/stop 中断任务。`);
+    });
+  }
+
+  async dispatchGroup(chatId, text, context) {
+    const [command, ...args] = text.split(/\s+/);
+    if (command === '/help') return this.say(chatId, GROUP_HELP);
+    if (command === '/projects') return this.say(chatId, Object.keys(this.config.projects).join('\n'));
+    if (command === '/bind') {
+      if (args.length !== 1) throw new Error('用法：@机器人 /bind 项目名');
+      this.project(args[0]);
+      this.store.bindGroup(chatId, args[0]);
+      return this.say(chatId, `此群已绑定项目 ${args[0]}。\n@机器人提问创建只读话题；/new 创建可写话题；/sessions 查看历史。`);
+    }
+    const project = this.store.group(chatId);
+    if (!project) throw new Error('此群尚未绑定项目。请 @机器人 /bind 项目名。');
+    if (command === '/cc') {
+      if (context.senderId !== this.config.ownerOpenId) throw new Error('/cc 仅配置的本人可操作。');
+      if (args.length > 1 || (args.length && !['codex', 'pi'].includes(args[0]))) throw new Error('群默认仅支持 /cc codex 或 /cc pi。');
+      if (!args.length) return this.say(chatId, `新话题默认 agent：${this.store.groupAgent(chatId)}\n/cc codex 或 /cc pi 设置默认；已有话题保持原 agent。`);
+      if (!this.agents.get(args[0])?.available) throw new Error('目标 agent 不可用，未切换。');
+      this.store.selectGroup(chatId, args[0]);
+      return this.say(chatId, `新话题默认 agent 已设为 ${args[0]}；仅影响之后的 /new、/ask 和普通 @ 提问。已有话题保持原 agent。`);
+    }
+    if (!text.startsWith('/')) {
+      if (context.imageKeys?.length) return this.say(chatId, '群主消息流请先 @机器人发送文字问题，或 /ask 创建只读话题，再进入话题发送图片。');
+      return this.createGroupTopic(chatId, context, project, undefined, 'read', text);
+    }
+    if (command === '/ask') {
+      return this.createGroupTopic(chatId, context, project, undefined, 'read', text.slice(command.length).trim());
+    }
+    if (command === '/new') {
+      if (args.length) throw new Error('用法：@机器人 /new（使用此群绑定的项目）');
+      return this.createGroupTopic(chatId, context, project);
+    }
+    if (command === '/sessions') {
+      if (args.length > 1) throw new Error('用法：@机器人 /sessions [游标]');
+      const result = await this.agents.get(this.store.groupAgent(chatId)).list(this.project(project), args[0]);
+      const lines = result.data.map(sessionEntry);
+      // Empty app-server sessions need not yet appear in persisted history.
+      const listed = new Set(result.data.map(thread => thread.id));
+      for (const row of this.store.bindings().filter(row => row.chat_id === chatId)) {
+        if (row.thread_id && !listed.has(row.thread_id)) lines.push(`会话 ID：${displayId(row.thread_id)}\n话题：已绑定\n会话状态：本次列表未返回，请在话题内 /status 查询。`);
+        else if (!row.thread_id) lines.push('有一个话题的创建结果未确认；不会自动重发，可查询历史后 /resume 会话ID 接入。');
+      }
+      return this.say(chatId, (lines.length ? `项目：${project}\n\n${lines.join('\n\n')}\n\n继续指定会话：/resume 会话ID` : '这个项目还没有会话。') + (result.nextCursor ? `\n\n下一页：/sessions ${result.nextCursor}` : ''));
+    }
+    if (!['/resume', '/status', '/stop', '/death'].includes(command)) throw new Error('群主消息流仅处理管理命令；任务和审批请进入对应话题。');
+    if (args.length !== 1 || !/^(?:pi:)?[a-f0-9-]{36}$/i.test(args[0])) throw new Error(`用法：@机器人 ${command} 完整会话UUID（pi 保留 pi: 前缀）`);
+    const id = args[0];
+    const target = this.store.route(id);
+    const existing = this.store.readWake(id) && command === '/death' && typeof target !== 'string' && target?.chatId === chatId
+      ? null : await this.read(id, false);
+    if (existing) this.checkGroupProject(chatId, existing);
+    if (command === '/resume' && !target) return this.createGroupTopic(chatId, context, project, existing);
+    if (!target || typeof target === 'string' || target.chatId !== chatId) throw new Error('该会话未绑定本群话题，或已绑定另一个聊天。请先在原入口 /death。');
+    return this.serialize(target, async () => {
+      if (this.store.binding(target) !== id) throw new Error('会话绑定已变更，请重新查询。');
+      if (command === '/resume') {
+        await this.resume(id);
+        await this.say(target, `已接入原会话 ${id}，可在本话题继续。`);
+      } else if (command === '/death') {
+        await this.endSession(target);
+        await this.say(target, '已解除绑定，原 agent 历史保留。此话题不再接收任务。');
+      } else {
+        await this.dispatch(target, command);
+      }
+      await this.say(chatId, `会话 ${id}：${command === '/death' ? '已解除绑定' : '已在原话题回复'}。`);
+    });
+  }
+
+  async dispatch(chatId, text, context = {}) {
+    if (/^\/cc(?:\s|$)/.test(text) && typeof chatId !== 'string') throw new Error('群话题固定使用创建时的 agent；请在群主消息流 /cc 设置新话题默认。');
+    if (context.imageKeys?.length && text.startsWith('/')) throw new Error('图片消息不能执行管理命令，请将命令单独以文字发送。');
+    if (context.chatType === 'group' && !context.topicId) return this.dispatchGroup(chatId, text, context);
+    if (typeof chatId !== 'string' && /^\/(new|ask|resume|death|bind|sessions|projects)(?:\s|$)/.test(text)) throw new Error('会话管理请回到群主消息流 @机器人操作。');
+    await this.wakeReadTopic(chatId);
+    this.touchReadTopic(chatId);
+    if (text === '/help') {
+      if (typeof chatId === 'string') return this.say(chatId, PRIVATE_HELP);
+      const readOnly = this.store.mode(chatId) === 'read';
+      return this.say(chatId, `${readOnly ? '只读问答话题 · 群成员可参与' : '可写任务话题 · 仅配置的本人可操作'}
+
+${readOnly ? '直接发送问题。项目文件查询只读，Flux CLI 和 skill 完整可用（含写操作）。旧话题需新建问答使用原生 Flux。空闲且5分钟无收发后自动休眠；已有历史恢复原会话，空白会话下次来消息时新建。群成员共享本话题上下文。' : '直接发送任务或补充要求，可修改本项目文件。其他群成员不能介入任务。'}
+/status — 查看当前 agent、任务与最近回复
+/sync [on|off] — 查询/开启全部同步/仅推送飞书任务（仅本人）
+/stop — 停止当前一轮，保留绑定${readOnly ? '（仅本人）' : ''}
+${readOnly ? '' : `\n收到审批或问题时\n${APPROVAL_HELP}\n`}
+创建、查询历史、恢复或解绑会话，请回群主消息流 @机器人操作；那里发送 /help 可查看群管理命令。
+
+${TOPIC_MENTION_HELP}
+${INPUT_HELP}`);
+    }
+    if (text === '/unsupported') return this.say(chatId, '支持文字、图片和图文消息；暂不支持文件、音频或视频。');
+    if (text === '/projects') return this.say(chatId, Object.entries(this.config.projects).map(([name, cwd]) => `${name}  ${cwd}`).join('\n'));
+    const [command, ...args] = text.split(/\s+/);
+    if (command === '/sync') {
+      if (args.length > 1 || (args.length && !['on', 'off'].includes(args[0]))) throw new Error('用法：/sync [on|off]；on 同步全部输出，off 仅推送飞书任务。');
+      const id = this.store.binding(chatId);
+      if (!id) throw new Error('尚未绑定会话，请先新建或接入会话。');
+      if (args.length) {
+        this.store.setSyncAll(id, args[0] === 'on');
+        for (const [token, request] of this.pending) if (request.sessionId === id && !this.store.notifies(id, request.runId)) this.pending.delete(token);
+      }
+      return this.say(chatId, `推送范围：${this.store.syncAll(id) ? '全部会话输出（包括本地发起的任务）' : '仅飞书发起或补充的任务（默认）'}。\n/sync on 开启全部同步；/sync off 恢复默认。不补发历史消息；/status 可主动查询。`);
+    }
+    if (command === '/cc') {
+      if (context.senderId !== this.config.ownerOpenId || context.chatType !== 'p2p') throw new Error('/cc 仅配置的本人可在机器人私聊中使用。');
+      return this.switchAgent(chatId, args);
+    }
+    if (command === '/new') {
+      if (args.length !== 1) throw new Error('用法：/new 项目名');
+      const cwd = this.project(args[0]);
+      await this.requireIdle(chatId);
+      const thread = await this.selected(chatId).create(cwd);
+      const previous = this.store.binding(chatId);
+      this.store.bind(chatId, thread.id);
+      if (previous) this.forget(previous);
+      if (previous) await this.agentFor(previous).unsubscribe(previous);
+      return this.say(chatId, `已新建并绑定 ${displayId(thread.id)}\n项目：${args[0]}\n发文字即可开始任务。`);
+    }
+    if (command === '/sessions') {
+      if (args.length < 1 || args.length > 2) throw new Error('用法：/sessions 项目名 [上一页返回的游标]');
+      const cwd = this.project(args[0]);
+      const result = await this.selected(chatId).list(cwd, args[1]);
+      const lines = result.data.map(sessionEntry);
+      return this.say(chatId, (lines.length ? `项目：${args[0]}\n\n${lines.join('\n\n')}\n\n继续指定会话：/resume 会话ID` : '这个项目还没有会话。') + (result.nextCursor ? `\n\n下一页：/sessions ${args[0]} ${result.nextCursor}` : ''));
+    }
+    if (command === '/resume') {
+      if (args.length !== 1 || !/^(?:(?:codex|claude|pi):)?[a-f0-9-]{36}$/i.test(args[0])) throw new Error('用法：/resume 完整会话ID');
+      if (args[0].includes(':') && backendOf(args[0]) !== this.store.selected(chatId)) throw new Error('会话与当前 agent 不一致。');
+      await this.requireIdle(chatId);
+      const id = sessionId(this.store.selected(chatId), nativeId(args[0]));
+      const other = this.store.route(id);
+      if (other && !sameTarget(other, chatId)) throw new Error('会话已绑定另一个聊天或话题，请先在那里 /death。');
+      const previous = this.store.binding(chatId);
+      await this.read(id, false);
+      // Persist the destination before resume can replay pending server requests.
+      this.store.bind(chatId, id);
+      const thread = await this.resume(id);
+      if (previous && previous !== thread.id) this.forget(previous);
+      if (previous && previous !== thread.id) await this.agentFor(previous).unsubscribe(previous);
+      return this.say(chatId, `已接入会话\n会话 ID：${displayId(thread.id)}\n会话状态：${sessionStatus(thread.status)}\n${nextAction(thread, this.agentFor(thread.id).capabilities.steer)}`);
+    }
+    if (command === '/death') {
+      await this.endSession(chatId);
+      return this.say(chatId, '已解除绑定；当前 agent 的会话历史保留。');
+    }
+    if (command === '/status') {
+      if (typeof chatId === 'string' && !this.store.binding(chatId)) {
+        return this.say(chatId, `当前 agent：${this.selected(chatId).id}\n会话状态：尚未绑定会话\n\n/new 项目名 — 新建会话\n/resume 会话ID — 接入当前 agent 的历史会话`);
+      }
+      const thread = await this.current(chatId, true);
+      const turn = thread.turns?.at(-1);
+      const messages = (turn?.items ?? []).filter(item => item.type === 'agentMessage').map(item => item.text);
+      const pending = [...this.pending.entries()].filter(([, request]) => request.sessionId === thread.id).map(([token]) => token);
+      return this.say(chatId, `当前 agent：${this.agentFor(thread.id).id}\n会话 ID：${displayId(thread.id)}\n会话状态：${sessionStatus(thread.status)}\n推送范围：${this.store.syncAll(thread.id) ? '全部会话输出' : '仅飞书发起或补充的任务'}\n最近一轮：${turn ? turnStatus(turn.status) : '尚未开始任务'}${pending.length ? `\n待处理请求码：${pending.join(', ')}` : ''}\n\n最近回复：\n${messages.at(-1) || '暂无回复。'}\n\n${nextAction(thread, this.agentFor(thread.id).capabilities.steer)}`);
+    }
+    if (command === '/stop') {
+      const thread = await this.current(chatId);
+      const turn = this.activeTurn(thread);
+      if (!turn) return this.say(chatId, '当前没有执行中的任务。');
+      await this.agentFor(thread.id).interrupt(thread.id, turn.id);
+      return this.say(chatId, `已请求中断 ${turn.id}，等待 agent 确认。`);
+    }
+    if (['/approve', '/deny', '/answer'].includes(command)) return this.answer(chatId, command, args);
+    if (text.startsWith('/')) throw new Error('未知命令。使用 /help 查看支持的命令。');
+    return this.submitInput(chatId, text, context);
+  }
+
+  async switchAgent(target, args) {
+    if (args.length > 1) throw new Error('用法：/cc [codex|claude|pi]');
+    const current = this.store.selected(target);
+    if (!args.length) return this.say(target, `当前 agent：${current}\n${[...this.agents.values()].map(agent => `${agent.id} — ${agent.available ? '可用' : '不可用'}`).join('\n')}\n/cc agent名 切换；每个 agent 保留独立会话。`);
+    const next = this.agents.get(args[0]);
+    if (!next) throw new Error('未知 agent；请用 /cc 查看列表。');
+    if (next.id === current) return this.say(target, `当前已经是 ${next.label}，会话保持不变。`);
+    if (!next.available) throw new Error('目标 agent 不可用，未切换。');
+    const previous = this.store.binding(target);
+    const destination = this.store.binding(target, next.id);
+    if (previous && this.store.threadMode(previous) === 'read') throw new Error('当前是只读会话，请先 /death 解除绑定，再切换 agent。');
+    const key = keyOf(target);
+    this.switching.add(key);
+    try {
+      // Finish replies already accepted by the transport before committing the selection.
+      await Promise.all([...this.outputs].filter(([, route]) => route === key).map(([output]) => output));
+      for (const id of [previous, destination]) {
+        if (!id) continue;
+        const state = (await this.read(id, false)).status.type;
+        // Codex 未加载的历史会话没有活动任务，切回时恢复原会话即可。
+        if (state !== 'idle' && !(this.agentFor(id).id === 'codex' && state === 'notLoaded')) {
+          const location = id === previous ? '当前' : '目标';
+          throw new Error(`${location} ${this.agentFor(id).label} 会话 ${displayId(id)} 仍在执行或状态未确认（${state}）。${id === previous ? '请用 /status 查询或 /stop 停止当前任务。' : '请在该 agent 的原会话查询并停止任务；当前 /stop 不会操作目标会话。'}`);
+        }
+      }
+      if (destination) {
+        const restored = await next.resume(destination);
+        if (restored.status.type !== 'idle' || this.activeTurn(restored)) throw new Error(`目标 ${next.label} 会话 ${displayId(destination)} 恢复后仍在执行或状态未确认；未切换。`);
+      }
+      this.store.select(target, next.id);
+      if (previous) this.forget(previous);
+    } finally { this.switching.delete(key); }
+    await this.say(target, `已切换到 ${next.label}。${destination ? `\n已恢复独立会话 ${displayId(destination)}。` : '\n尚无绑定会话，请 /new 项目名 或 /resume 会话ID。'}\n上下文不会从其他 agent 复制。`);
+  }
+
+  async submitInput(chatId, text, context = {}) {
+    let thread = await this.current(chatId);
+    const input = [{ type: 'text', text: text || '请分析这些图片。' }];
+    if (context.imageKeys?.length) {
+      if (context.imageKeys.length > 5 || context.imageKeys.some(key => !/^img_[A-Za-z0-9_-]{1,256}$/.test(key))) throw new Error('每条消息最多支持 5 张图片，图片资源标识须有效。');
+      const images = await this.messenger.downloadImages(context.messageId, context.imageKeys);
+      if (!Array.isArray(images) || images.length !== context.imageKeys.length || images.some(url => !validImageDataUrl(url))) throw new Error('图片下载结果无效或超过大小限制，未提交给 Codex。');
+      input.push(...images.map(url => ({ type: 'image', url })));
+      // A turn may have completed while the resource download was in flight.
+      thread = await this.current(chatId);
+    }
+    const turn = this.activeTurn(thread);
+    if (turn) {
+      if (!this.agentFor(thread.id).capabilities.steer) throw new Error('当前 agent 不支持执行中追加；请等待完成或 /stop 后再发送。');
+      await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).steer(thread.id, turn.id, input, accepted));
+      return this.say(chatId, `已向当前任务 ${turn.id} 补充要求。`);
+    }
+    if (thread.status.type !== 'idle') throw new Error('当前会话状态不允许开始新任务，请 /status 检查。');
+    await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).start(thread.id, input, accepted));
+    if (context.messageId) {
+      try { await this.messenger.acknowledge(context.messageId); }
+      catch { this.log('任务已提交，但飞书 [了解] 表情回执失败；未重试，不影响任务执行。'); }
+    }
+  }
+
+  async onEvent(agent, event, target) {
+    const { sessionId: id, runId } = event;
+    if (event.type === 'requestResolved') {
+      for (const [token, request] of this.pending) if (request.id === event.requestId && request.sessionId === id) this.pending.delete(token);
+    } else if (event.type === 'message') await this.say(target, event.text);
+    else if (event.type === 'progress') { await this.messenger.progress(target, `${id}:${runId}`, event.text); this.touchReadTopic(target); }
+    else if (event.type === 'completed') {
+      this.forget(id, runId);
+      await this.messenger.finish(target, `${id}:${runId}`, `本轮任务：${turnStatus(event.status)}\n任务 ID：${runId}${event.error ? `\n错误说明：${this.safeError(event.error)}` : ''}`);
+      this.touchReadTopic(target);
+    }
+  }
+
+  async onInteraction(agent, request, target) {
+    const token = randomBytes(8).toString('hex');
+    this.pending.set(token, request);
+    request.approvable = false;
+    const question = request.kind === 'question';
+    await this.say(target, `${agent.label} ${question ? '需要你的回答' : (request.canApprove ? '请求单次批准' : '请求审批（飞书仅允许拒绝）')}：${token}\n${JSON.stringify(request.details, null, 2)}\n${question ? `/answer ${token} {"问题ID":["回答"]}` : `${request.canApprove ? `/approve ${token}\n` : ''}/deny ${token}`}`);
+    if (!this.pending.has(token) || !this.isActive(request.sessionId)) return;
+    request.approvable = request.canApprove;
+    if (!question && request.approvable) {
+      const { messageId } = await this.messenger.approval(target, token, `请求：${token}\n会话：${nativeId(request.sessionId)}\n轮次：${request.runId}\n请阅读上方完整请求内容后决定。`);
+      if (this.pending.has(token) && this.isActive(request.sessionId)) request.card = { chatId: chatOf(target), messageId, target };
+    }
+  }
+
+  async answer(chatId, command, args) {
+    const [token, ...rest] = args;
+    const request = this.pending.get(token);
+    if (!request || !this.isActive(request.sessionId) || !this.store.notifies(request.sessionId, request.runId) || this.store.binding(chatId) !== request.sessionId) throw new Error('请求已过期或不属于当前聊天。');
+    if (command === '/approve' && !request.approvable) throw new Error('该请求缺少完整审批内容或涉及会话级授权，请在终端处理。');
+    let answers;
+    if (request.kind === 'question') {
+      if (command !== '/answer') throw new Error('请用 /answer 回答该问题。');
+      answers = JSON.parse(rest.join(' '));
+      if (!answers || Array.isArray(answers) || typeof answers !== 'object') throw new Error('回答必须是问题 ID 到字符串数组的 JSON 对象。');
+      const ids = new Set(request.questions.map(question => question.id));
+      if (Object.keys(answers).length !== ids.size || Object.entries(answers).some(([id, values]) => !ids.has(id) || !Array.isArray(values) || !values.length || values.some(value => typeof value !== 'string'))) throw new Error('需要为每个问题 ID 提供非空字符串数组。');
+    } else if (!['/approve', '/deny'].includes(command) || rest.length) throw new Error('用法：/approve 请求码 或 /deny 请求码');
+    await this.agentFor(request.sessionId).respond(request.id, { decision: command.slice(1), answers });
+    this.pending.delete(token);
+    await this.say(chatId, '已提交回答；以 agent 最终状态为准。');
+  }
+}

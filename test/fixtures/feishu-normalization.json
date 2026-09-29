@@ -1,0 +1,1192 @@
+[
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"@_user_1 /new god\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"/new god\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"/help @_user_1!\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"/help!\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"do not @Bot again\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"do not @Bot again\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"@_user_2 hello\\r\\n world\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"@Alice hello\\nworld\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"@_all test\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"@all test\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"  spaced   text\\n\\nnew line\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"spaced text\\nnew line\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "image",
+        "content": "{\"image_key\": \"img_a\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"\", \"image_keys\": [\"img_a\"]}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "image",
+        "content": "{}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "unsupported",
+        "content": "{}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "image",
+        "content": "{\"image_key\": \"img_a\", \"alt\": \"diagram\"}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"diagram\", \"image_keys\": [\"img_a\"]}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "post",
+        "content": "{\"zh_cn\": {\"title\": \"Title\", \"content\": [[{\"tag\": \"text\", \"text\": \"hello\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"Title\\nhello\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "post",
+        "content": "{\"zh_cn\": {\"content\": [[{\"tag\": \"at\", \"user_id\": \"@_user_1\"}, {\"tag\": \"text\", \"text\": \" /ask why?\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"/ask why?\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "post",
+        "content": "{\"zh_cn\": {\"content\": [[{\"tag\": \"text\", \"text\": \"a_b*\", \"style\": {\"bold\": true}}, {\"tag\": \"a\", \"href\": \"https://example.test\", \"text\": \"link\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"**a\\\\_b\\\\***[link](https://example.test)\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "post",
+        "content": "{\"zh_cn\": {\"content\": [[{\"tag\": \"img\", \"image_key\": \"img_a\"}], [{\"tag\": \"img\", \"image_key\": \"img_a\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"[Image]\\n[Image]\", \"image_keys\": [\"img_a\"]}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "post",
+        "content": "{\"zh_cn\": {\"content\": [[{\"tag\": \"code_block\", \"language\": \"js\", \"text\": \"let x = 1;\"}], [{\"tag\": \"text\", \"text\": \"after\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \"```js\\nlet x = 1;\\n```\\nafter\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "post",
+        "content": "{\"zh_cn\": {\"content\": [[{\"tag\": \"media\", \"file_key\": \"file_video\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "unsupported",
+        "content": "{\"zh_cn\": {\"content\": [[{\"tag\": \"media\", \"file_key\": \"file_video\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "input": {
+      "sender": {
+        "sender_type": "user",
+        "sender_id": {
+          "open_id": "owner"
+        }
+      },
+      "message": {
+        "message_id": "om_original",
+        "chat_id": "oc_chat",
+        "chat_type": "group",
+        "message_type": "post",
+        "content": "{\"zh_cn\": {\"content\": [[{\"tag\": \"emotion\", \"emoji_type\": \"smile\"}, {\"tag\": \"br\"}, {\"tag\": \"code\", \"text\": \"`x`\"}]]}}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "name": "Bot",
+            "id": {
+              "open_id": "bot"
+            }
+          },
+          {
+            "key": "@_user_2",
+            "name": "Alice",
+            "id": {
+              "open_id": "alice"
+            }
+          }
+        ],
+        "thread_id": "omt_topic",
+        "root_id": "om_root",
+        "parent_id": "om_parent"
+      }
+    },
+    "expected": {
+      "sender": {
+        "sender_id": {
+          "open_id": "owner"
+        },
+        "sender_type": "user"
+      },
+      "message": {
+        "message_id": "om_original",
+        "root_id": "om_root",
+        "parent_id": "om_parent",
+        "chat_id": "oc_chat",
+        "thread_id": "omt_topic",
+        "chat_type": "group",
+        "message_type": "text",
+        "content": "{\"text\": \":smile:\\n`` `x` ``\", \"image_keys\": []}",
+        "mentions": [
+          {
+            "key": "@_user_1",
+            "id": {
+              "open_id": "bot"
+            },
+            "name": "Bot"
+          },
+          {
+            "key": "@_user_2",
+            "id": {
+              "open_id": "alice"
+            },
+            "name": "Alice"
+          }
+        ]
+      }
+    }
+  }
+]

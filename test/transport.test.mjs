@@ -1,0 +1,186 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { Readable } from 'node:stream';
+import { crc32 } from 'node:zlib';
+import { createServer } from 'node:http';
+import * as lark from '@larksuiteoapi/node-sdk';
+import { normalizeEvent, markdownRows, splitMessage, approvalCard } from '../src/feishu/messages.ts';
+import { imageDataUrl, Transport } from '../src/feishu/transport.ts';
+import { Feishu } from '../src/feishu.mjs';
+
+const pictures = JSON.parse(readFileSync(new URL('./fixtures/images.json', import.meta.url)));
+const image = name => Buffer.from(pictures[name], 'base64');
+const config = { appId: 'cli_0123456789abcdef', appSecret: 'fixture', botOpenId: 'bot' };
+const target = { chatId: 'oc_chat', topicId: 'omt_topic', rootMessageId: 'om_root' };
+function fixture() {
+  const calls = [];
+  const ok = async args => { calls.push(args); return { code: 0, data: { message_id: 'om_reply', thread_id: 'omt_topic', root_id: 'om_root', chat_id: 'oc_chat' } }; };
+  const client = { im: { v1: { message: { create: ok, reply: ok, update: ok }, messageReaction: { create: ok }, messageResource: {
+    get: async args => { calls.push(args); return { getReadableStream: () => Readable.from([image('png')]) }; },
+  } } } };
+  const transport = new Transport(config, { client, wsFactory: () => ({ start: async () => {}, close() {} }) });
+  return { client, transport, calls, run: (method, params) => transport.execute(method, params, new AbortController().signal) };
+}
+
+test('TypeScript normalization matches frozen Python/Hermes fixtures including sender and routing', () => {
+  const cases = JSON.parse(readFileSync(new URL('./fixtures/feishu-normalization.json', import.meta.url)));
+  for (const { input, expected } of cases) {
+    const actual = normalizeEvent(input, 'bot');
+    assert.equal(actual.message.message_type, expected.message.message_type);
+    assert.deepEqual(JSON.parse(actual.message.content), JSON.parse(expected.message.content));
+    for (const key of ['thread_id', 'root_id', 'parent_id', 'chat_id', 'mentions']) assert.deepEqual(actual.message[key], expected.message[key]);
+    assert.deepEqual(actual.sender, expected.sender);
+  }
+});
+test('Markdown fences and Unicode chunks preserve readable content at boundaries', () => {
+  assert.deepEqual(markdownRows('before\n```python\nprint(1)\n```\nafter').map(row => row[0].text), ['before', '```python\nprint(1)\n```', 'after']);
+  assert.deepEqual(splitMessage(''), ['']);
+  assert.deepEqual(splitMessage('😀'.repeat(3000)), ['😀'.repeat(3000)]);
+  const unicode = splitMessage('😀'.repeat(6001));
+  assert.ok(unicode.every(chunk => [...chunk].length <= 3000));
+  assert.equal(unicode.join('').match(/😀/gu).length, 6001);
+  const code = splitMessage('```python\n' + 'print(1)\n'.repeat(1000) + '```\nend');
+  assert.ok(code.every(chunk => [...chunk].length <= 3000 && chunk.split('```').length % 2 === 1));
+  assert.ok(code.at(-1).includes('end'));
+  assert.equal(code.join('').match(/print\(1\)/g).length, 1000);
+  const inline = splitMessage('a'.repeat(2800) + ' `' + 'hello '.repeat(50) + '` tail');
+  assert.deepEqual(inline.map(chunk => chunk.split('`').length - 1), [0, 2]);
+});
+
+test('invalid appId fails explicitly instead of silently leaving the real SDK idle', async t => {
+  const transport = new Transport({ ...config, appId: 'typo-app-id' });
+  t.after(() => transport.close());
+  await assert.rejects(transport.start(() => {}, () => {}), /appId 格式无效/);
+  assert.equal(transport.ws.getConnectionStatus().state, 'idle');
+});
+
+test('production HTTP wrapper applies timeout and cancellation to token and message requests', async t => {
+  const original = lark.defaultHttpInstance.defaults.adapter;
+  const calls = []; let started;
+  const requestStarted = new Promise(resolve => { started = resolve; });
+  lark.defaultHttpInstance.defaults.adapter = async request => {
+    calls.push(request);
+    if (request.url.includes('tenant_access_token')) return { status: 200, statusText: 'OK', headers: {}, config: request, data: { code: 0, tenant_access_token: 'production-fixture', expire: 3600 } };
+    started();
+    return new Promise((resolve, reject) => {
+      if (request.signal.aborted) reject(new Error('cancelled'));
+      else request.signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+    });
+  };
+  const transport = new Transport({ ...config, appId: 'cli_fedcba9876543210' }, { wsFactory: () => ({ start: async () => {}, close() {} }) });
+  t.after(() => { transport.close(); lark.defaultHttpInstance.defaults.adapter = original; });
+  const controller = new AbortController();
+  const pending = transport.execute('send', { chatId: 'oc_chat', text: 'wait' }, controller.signal);
+  const rejected = assert.rejects(pending);
+  await requestStarted; controller.abort(); await rejected;
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(call => call.timeout === 15000 && call.signal.aborted));
+});
+test('static image decoding preserves all supported formats and rejects corrupt, oversized and animated images', async () => {
+  for (const name of ['png', 'jpeg', 'webp', 'gif']) assert.equal(await imageDataUrl(image(name)), `data:image/${name};base64,${pictures[name]}`);
+  const damaged = image('png'); damaged[29] ^= 1;
+  const big = image('png'); big.writeUInt32BE(5000, 16); big.writeUInt32BE(5000, 20); big.writeUInt32BE(crc32(big.subarray(12, 29)), 29);
+  for (const bytes of [Buffer.alloc(0), Buffer.from('<svg/>'), Buffer.from('not an image'), Buffer.alloc(5 * 1024 * 1024 + 1), damaged, image('png').subarray(0, 45), big,
+    image('animated_gif'), image('animated_png'), image('animated_webp'), image('jpeg').subarray(0, 100), image('webp').subarray(0, 20)]) await assert.rejects(imageDataUrl(bytes));
+});
+test('topic creation, chunking, cards and updates retain their exact destination', async () => {
+  const { run, calls } = fixture();
+  assert.deepEqual(await run('openTopic', { chatId: 'oc_chat', rootMessageId: 'om_root', text: 'new' }), target);
+  await run('send', { ...target, text: '中文 '.repeat(2500) });
+  await run('approval', { ...target, token: 't', text: 'details' });
+  assert.ok(calls.length > 3);
+  for (const request of calls) {
+    assert.equal(request.path.message_id, 'om_root');
+    assert.equal(request.data.reply_in_thread, true);
+    assert.ok(request.data.uuid);
+  }
+  assert.equal(calls.at(-1).data.msg_type, 'interactive');
+  await run('edit', { messageId: 'om_progress', text: 'done' });
+  assert.equal(calls.at(-1).path.message_id, 'om_progress');
+  const actions = approvalCard('opaque', 'details').elements[1].actions;
+  assert.deepEqual(actions.map(a => a.value), [{ god_action: 'approve', token: 'opaque' }, { god_action: 'deny', token: 'opaque' }]);
+});
+test('failed or misrouted replies are not retried or sent to the main chat', async () => {
+  const { run, client, calls } = fixture();
+  client.im.v1.message.reply = async args => { calls.push(args); return { code: 230019 }; };
+  await assert.rejects(run('send', { ...target, text: 'private response' }));
+  assert.equal(calls.length, 1);
+  await assert.rejects(run('send', { chatId: 'oc_chat', topicId: 'omt_topic', text: 'missing root' }));
+  assert.equal(calls.length, 1);
+  client.im.v1.message.reply = async () => ({ code: 0, data: { message_id: 'om_wrong', thread_id: 'omt_wrong' } });
+  await assert.rejects(run('send', { ...target, text: 'private response' }), /destination/);
+  await assert.rejects(run('openTopic', { ...target, text: 'new' }), /identity/);
+});
+test('image requests use incoming IDs, reject invalid refs, serialize batches and fail atomically', async () => {
+  const { run, calls, client } = fixture();
+  const p = { messageId: 'om_original', imageKeys: ['img_a', 'img_b'] };
+  const result = await run('downloadImages', p);
+  assert.equal(result.images.length, 2);
+  assert.deepEqual(calls.map(c => c.path), [{ message_id: 'om_original', file_key: 'img_a' }, { message_id: 'om_original', file_key: 'img_b' }]);
+  assert.ok(calls.every(c => c.params.type === 'image'));
+  for (const keys of [[], ['img_a', 'img_a'], Array.from({ length: 6 }, (_, i) => `img_${i}`), ['https://example.test'], ['../../secret']]) await assert.rejects(run('downloadImages', { ...p, imageKeys: keys }));
+  assert.equal(calls.length, 2);
+  client.im.v1.messageResource.get = async args => { calls.push(args); return { getReadableStream: () => Readable.from([args.path.file_key === 'img_a' ? image('png') : Buffer.from('error json')]) }; };
+  await assert.rejects(run('downloadImages', p));
+  assert.equal(calls.length, 4);
+  let active = 0, max = 0;
+  client.im.v1.messageResource.get = async () => ({ getReadableStream: () => Readable.from((async function* () { active++; max = Math.max(max, active); await new Promise(r => setImmediate(r)); yield image('png'); active--; })()) });
+  await Promise.all([run('downloadImages', p), run('downloadImages', p)]);
+  assert.equal(max, 1);
+});
+test('Get acknowledgement validates original message ID and does not retry', async () => {
+  const { run, calls, client } = fixture();
+  assert.deepEqual(await run('acknowledge', { messageId: 'om_original' }), {});
+  assert.deepEqual(calls[0], { path: { message_id: 'om_original' }, data: { reaction_type: { emoji_type: 'Get' } } });
+  for (const messageId of ['', 'omt_topic', '../../messages', null]) await assert.rejects(run('acknowledge', { messageId }));
+  assert.equal(calls.length, 1);
+  client.im.v1.messageReaction.create = async args => { calls.push(args); return { code: 999 }; };
+  await assert.rejects(run('acknowledge', { messageId: 'om_original' }));
+  assert.equal(calls.length, 2);
+});
+test('real Node SDK emits HTTP contracts with channel UA, token, topic, update, resource and no retry', async t => {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    requests.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : {}, headers: req.headers });
+    if (req.url.includes('/resources/')) { res.end(image('png')); return; }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(req.url.includes('tenant_access_token') ? { code: 0, tenant_access_token: 'fixture-token', expire: 3600 }
+      : req.url.includes('/reactions') ? { code: 0, data: { reaction_id: 'reaction' } }
+      : req.url.includes('/reply') ? { code: 0, data: { message_id: 'om_reply', thread_id: 'omt_topic', root_id: 'om_root', chat_id: 'oc_chat' } }
+      : req.method === 'PUT' ? { code: 0, data: { message_id: 'om_progress' } } : { code: 999, msg: 'fixture error' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const client = new lark.Client({ ...config, appId: `fixture-${server.address().port}`, domain: `http://127.0.0.1:${server.address().port}`, extraUaTags: ['channel'], logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} } });
+  const transport = new Transport(config, { client, wsFactory: () => ({ start: async () => {}, close() {} }) });
+  t.after(() => transport.close());
+  const run = (method, p) => transport.execute(method, p, new AbortController().signal);
+  await run('openTopic', { ...target, text: 'new' });
+  await run('send', { ...target, text: '# heading\n```js\nhello\n```\nafter' });
+  await run('edit', { messageId: 'om_progress', text: 'done' });
+  await run('acknowledge', { messageId: 'om_original' });
+  await run('downloadImages', { messageId: 'om_original', imageKeys: ['img_a'] });
+  await assert.rejects(run('send', { chatId: 'oc_chat', text: 'fail once' }));
+  const replies = requests.filter(r => r.url.includes('/reply'));
+  assert.ok(replies.every(r => r.url === '/open-apis/im/v1/messages/om_root/reply' && r.body.reply_in_thread && r.body.uuid));
+  assert.ok(replies.every(r => r.headers.authorization === 'Bearer fixture-token' && r.headers['user-agent'].includes('channel')));
+  assert.ok(requests.some(r => r.method === 'PUT' && r.url === '/open-apis/im/v1/messages/om_progress'));
+  assert.ok(requests.some(r => r.url === '/open-apis/im/v1/messages/om_original/reactions' && r.body.reaction_type.emoji_type === 'Get'));
+  assert.ok(requests.some(r => r.url === '/open-apis/im/v1/messages/om_original/resources/img_a?type=image'));
+  assert.equal(requests.filter(r => r.url.startsWith('/open-apis/im/v1/messages?')).length, 1);
+});
+test('close and timeout reject waiting calls and prevent later chunks from being sent', async t => {
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const client = { im: { v1: { message: { create: async () => { calls++; await barrier; return { code: 0, data: { message_id: 'om_sent' } }; } } } } };
+  const feishu = new Feishu({ ...config, transportTimeoutMs: 20 }, { client, wsFactory: () => ({ start: async () => {}, close() {} }) });
+  feishu.on('disconnect', () => {}); t.after(() => { release(); feishu.close(); });
+  await feishu.start(() => {}, () => {});
+  await assert.rejects(feishu.send('oc_chat', 'x'.repeat(7000)), /超时/);
+  release(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  feishu.close(); await assert.rejects(feishu.send('oc_chat', 'next'), /不可用/);
+});

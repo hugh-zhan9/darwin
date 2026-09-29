@@ -1,0 +1,285 @@
+import { EventEmitter } from 'node:events';
+import { FLUX_TOOL, FLUX_SKILL_TOOL, Flux, FluxError } from '../flux.mjs';
+import { isAllowedCwd } from '../config.mjs';
+import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQuery } from '../readonly.mjs';
+
+export class CodexAgent extends EventEmitter {
+  id = 'codex';
+  label = 'Codex';
+  capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true };
+  requests = new Map();
+  fileChanges = new Map();
+  pendingSubscriptions = new Set();
+  catchups = new Map();
+  context = () => ({ mode: 'write', active: false });
+  markRead = () => {};
+  eventHandler = async () => {};
+  interactionHandler = async () => {};
+  constructor({ rpc, config, log = console.error, flux = new Flux() }) {
+    super(); Object.assign(this, { rpc, config, log, flux });
+    this.available = !rpc.closed;
+    rpc.on('notification', event => this.notification(event).catch(() => log('Codex 事件转发失败；可用 /status 查询任务。')));
+    rpc.on('request', request => this.handleRequest(request).catch(() => log('Codex 交互转发失败；请在终端处理。')));
+    rpc.on('disconnect', () => { this.available = false; this.flux.close(); this.requests.clear(); void this.eventHandler({ type: 'disconnected' }).catch(() => {}); });
+  }
+  async initialize({ strict = false } = {}) {
+    try { await this.rpc.initialize(); this.available = true; }
+    catch (error) { this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
+  }
+  async create(cwd, mode = 'write') {
+    const options = mode === 'read'
+      ? { ...await readOnlyOptions(this.rpc, cwd), dynamicTools: [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
+      : { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never' };
+    const response = await this.rpc.request('thread/start', options);
+    const thread = this.validateThread(response.thread);
+    if (mode === 'read') { this.markRead(thread.id); verifyReadOnly(response); }
+    return thread;
+  }
+  list(cwd, cursor) { return this.rpc.request('thread/list', { cwd, limit: 10, cursor: cursor ?? null, sourceKinds: ['cli', 'appServer', 'exec', 'vscode'], modelProviders: [] }); }
+  async start(id, input, onAccepted = () => {}) {
+    if (this.pendingSubscriptions.has(id)) this.catchups.set(id, { turnId: null, items: new Set(), completed: new Set() });
+    const result = await this.rpc.request('turn/start', { threadId: id, input, ...(this.context(id).mode === 'read' ? READ_TURN : {}) });
+    onAccepted(result.turn.id);
+    if (this.pendingSubscriptions.has(id)) await this.attachStarted(id, result.turn.id);
+    return result.turn;
+  }
+  async steer(id, runId, input, onAccepted = () => {}) {
+    if (this.pendingSubscriptions.has(id)) this.catchups.set(id, { turnId: runId, items: new Set(), completed: new Set() });
+    const result = await this.rpc.request('turn/steer', { threadId: id, expectedTurnId: runId, input });
+    onAccepted(runId);
+    if (this.pendingSubscriptions.has(id)) await this.attachStarted(id, runId);
+    return result;
+  }
+  interrupt(id, runId) { return this.rpc.request('turn/interrupt', { threadId: id, turnId: runId }); }
+  unsubscribe(id) { return this.rpc.request('thread/unsubscribe', { threadId: id }); }
+  close() { this.flux.close(); this.rpc.close(); }
+  forget(id, runId) {
+    this.flux.cancel(id, runId);
+    for (const [key, entry] of this.fileChanges) if (entry.threadId === id && (runId === undefined || entry.turnId === runId)) this.fileChanges.delete(key);
+    for (const [key, entry] of this.requests) if (entry.params.threadId === id && (runId === undefined || entry.params.turnId === runId)) this.requests.delete(key);
+    if (runId === undefined) { this.pendingSubscriptions.delete(id); this.catchups.delete(id); }
+  }
+  validateThread(thread) {
+    if (!thread?.id || !isAllowedCwd(this.config, thread.cwd)) throw new Error('该会话不属于配置允许的项目目录。');
+    if (!['cli', 'appServer', 'exec', 'vscode'].includes(thread.source)) throw new Error('只接受 Codex 主会话，不接入子代理或未知来源会话。');
+    return thread;
+  }
+  async recentTurn(thread, includeItems = false, turnId) {
+    let page;
+    try {
+      let cursor;
+      do {
+        page = await this.rpc.request('thread/turns/list', { threadId: thread.id, limit: turnId ? 32 : 1, sortDirection: 'desc', itemsView: 'notLoaded', ...(cursor ? { cursor } : {}) });
+        if (!turnId) break;
+        const found = page.data.find(turn => turn.id === turnId);
+        cursor = page.nextCursor;
+        page.data = found ? [found] : [];
+        if (found) break;
+      } while (cursor);
+    } catch (error) {
+      // Loaded empty threads have no persisted turns in Codex 0.155.1.
+      if (error.cause?.code === -32600 && error.cause.message === `thread ${thread.id} is not materialized yet; thread/turns/list is unavailable before first user message` && thread.status.type === 'idle' && thread.preview === '') return { ...thread, turns: [] };
+      throw error;
+    }
+    const turns = page.data;
+    if (includeItems && turns.length) turns[0] = { ...turns[0], items: await this.turnDetails(thread.id, turns[0].id) };
+    return { ...thread, turns };
+  }
+  async turnDetails(threadId, turnId) {
+    const items = [];
+    let cursor;
+    do {
+      // Summary views also retain image data URLs. Page by one item so neither
+      // multiple turns nor repeated steers accumulate image bytes in one frame.
+      const page = await this.rpc.request('thread/items/list', { threadId, turnId, limit: 1, sortDirection: 'asc', ...(cursor ? { cursor } : {}) });
+      for (const { item } of page.data) if (['agentMessage', 'fileChange'].includes(item.type)) items.push(item);
+      cursor = page.nextCursor;
+    } while (cursor);
+    return items;
+  }
+  async read(threadId, includeTurns = true, includeItems = false) {
+    const thread = this.validateThread((await this.rpc.request('thread/read', { threadId, includeTurns: false })).thread);
+    return includeTurns ? this.recentTurn(thread, includeItems) : thread;
+  }
+  async resume(threadId, turnId) {
+    const summary = await this.read(threadId, false); // Validate before loading or subscribing.
+    try {
+      const options = this.context(threadId).mode === 'read' ? await readOnlyOptions(this.rpc, summary.cwd) : {};
+      const response = await this.rpc.request('thread/resume', { threadId, ...options, excludeTurns: true });
+      if (this.context(threadId).mode === 'read') verifyReadOnly(response);
+      const thread = this.validateThread(response.thread);
+      this.pendingSubscriptions.delete(threadId);
+      return await this.recentTurn(thread, true, turnId);
+    }
+    catch (error) {
+      // An empty loaded thread is addressable but cannot be subscribed until its
+      // first turn is persisted. Remember to attach after that single submission.
+      if (error.cause?.code === -32600 && error.cause.message === `no rollout found for thread id ${threadId}` && summary.status.type === 'idle' && summary.preview === '') {
+        this.pendingSubscriptions.add(threadId);
+        return summary;
+      }
+      throw error;
+    }
+  }
+
+  async attachStarted(threadId, turnId) {
+    const tracking = this.catchups.get(threadId) ?? { turnId: turnId ?? null, items: new Set(), completed: new Set() };
+    if (turnId) tracking.turnId = turnId;
+    this.catchups.set(threadId, tracking);
+    const thread = await this.resume(threadId, turnId);
+    if (this.pendingSubscriptions.has(threadId)) throw new Error('任务已提交，但结果订阅尚未建立。请用 /status 查看，不要重发任务。');
+    // A fast first turn can finish before resume subscribes. Reconcile the last
+    // snapshot with live notifications using item/turn identities, without replaying inputs.
+    const turn = turnId ? thread.turns?.find(turn => turn.id === turnId) : thread.turns?.at(-1);
+    if (turn) {
+      tracking.turnId = turn.id;
+      for (const item of turn.items ?? []) if (item.type === 'agentMessage') await this.notification({ method: 'item/completed', params: { threadId, turnId: turn.id, item } });
+      if (turn.status !== 'inProgress') await this.notification({ method: 'turn/completed', params: { threadId, turn } });
+    }
+  }
+  async interruptAndWait(threadId, turnId) {
+    let resolveCompleted, rejectCompleted, rejectAborted, abortError;
+    const completed = new Promise((resolve, reject) => { resolveCompleted = resolve; rejectCompleted = reject; });
+    const aborted = new Promise((_, reject) => { rejectAborted = reject; });
+    const abort = error => {
+      abortError = error;
+      rejectCompleted(error);
+      rejectAborted(error);
+    };
+    const onCompleted = ({ method, params }) => {
+      if (method === 'turn/completed' && params?.threadId === threadId && params.turn?.id === turnId) resolveCompleted();
+    };
+    const onDisconnect = () => abort(new Error('停止期间连接断开，结果未确认；保留绑定。'));
+    this.rpc.on('notification', onCompleted);
+    this.rpc.on('disconnect', onDisconnect);
+    const timer = setTimeout(() => abort(new Error('等待停止确认超时；保留绑定，请查询原会话状态。')), this.rpc.timeoutMs ?? 15000);
+    // Completion/disconnect may arrive while the interrupt RPC is still pending.
+    void completed.catch(() => {});
+    try {
+      await Promise.race([aborted, (async () => {
+        await this.rpc.request('turn/interrupt', { threadId, turnId });
+        if (abortError) throw abortError;
+        const thread = await this.read(threadId, false);
+        if (thread.status.type !== 'idle') await completed;
+      })()]);
+    } finally {
+      clearTimeout(timer);
+      this.rpc.off('notification', onCompleted);
+      this.rpc.off('disconnect', onDisconnect);
+    }
+  }
+
+  async notification({ method, params: p }) {
+    if (method === 'serverRequest/resolved') {
+      this.requests.delete(p.requestId);
+      this.flux.cancelRequest(p.requestId);
+      await this.eventHandler({ type: 'requestResolved', sessionId: p.threadId, requestId: p.requestId });
+      return;
+    }
+    if (!p?.threadId) return;
+    if (!this.context(p.threadId).active) return;
+    if (method === 'item/started' && p.item?.type === 'fileChange') {
+      this.fileChanges.set(JSON.stringify([p.threadId, p.turnId, p.item.id]), { threadId: p.threadId, turnId: p.turnId, changes: p.item.changes });
+    }
+    if (method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.text) {
+      const candidate = this.catchups.get(p.threadId);
+      const tracking = candidate && (candidate.turnId === null || candidate.turnId === p.turnId) ? candidate : undefined;
+      const key = JSON.stringify([p.turnId, p.item.id]);
+      if (tracking?.items.has(key)) return;
+      tracking?.items.add(key);
+      await this.eventHandler({ type: 'message', sessionId: p.threadId, runId: p.turnId, text: p.item.text });
+    } else if (method === 'item/started' && ['commandExecution', 'fileChange', 'mcpToolCall'].includes(p.item?.type)) {
+      await this.eventHandler({ type: 'progress', sessionId: p.threadId, runId: p.turnId, text: `正在处理：${p.item.type}\n${String(p.item.command ?? p.item.tool ?? '').slice(0, 1000)}` });
+    } else if (method === 'turn/completed') {
+      const candidate = this.catchups.get(p.threadId);
+      const tracking = candidate && (candidate.turnId === null || candidate.turnId === p.turn.id) ? candidate : undefined;
+      if (tracking?.completed.has(p.turn.id)) return;
+      tracking?.completed.add(p.turn.id);
+      this.forget(p.threadId, p.turn.id);
+      await this.eventHandler({ type: 'completed', sessionId: p.threadId, runId: p.turn.id, status: p.turn.status, error: p.turn.error });
+    }
+  }
+
+  async handleRequest(request) {
+    if (!request.params?.threadId) return;
+    const context = this.context(request.params.threadId);
+    if (!context.active) return; // Other clients own their unbound sessions and approvals.
+    if (context.mode === 'read') {
+      if (request.method === 'item/tool/call' && request.params.tool === 'flux_query') return this.rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: '旧 flux_query 已停用；请新建 /ask 话题使用原生 Flux CLI 和 skill，原会话历史保留。' }], success: false });
+      if (request.method !== 'item/tool/call' || ![QUERY_TOOL.name, FLUX_SKILL_TOOL.name, FLUX_TOOL.name].includes(request.params.tool)) return this.rpc.reject(request.id, '只读问答不支持此工具或审批。请直接用文字交流。');
+      this.requests.set(request.id, request);
+      const live = () => {
+        if (this.requests.get(request.id) !== request) return false;
+        const current = this.context(request.params.threadId);
+        if (current.active && current.mode === 'read') return true;
+        this.requests.delete(request.id); this.rpc.reject(request.id, '会话已解除绑定。'); return false;
+      };
+      try {
+        const thread = await this.read(request.params.threadId, false);
+        if (!live()) return;
+        context.validate?.(thread);
+        const result = request.params.tool === FLUX_TOOL.name
+          ? await this.flux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id)
+          : request.params.tool === FLUX_SKILL_TOOL.name ? this.flux.skill(request.params.arguments) : projectQuery(thread.cwd, request.params.arguments);
+        if (!live()) return;
+        const current = this.context(thread.id);
+        current.validate?.(thread);
+        return this.rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: JSON.stringify(result) }], success: result.exitCode === undefined || (result.exitCode === 0 && !result.signal) });
+      } catch (error) { if (!live()) return; return this.rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: [FLUX_TOOL.name, FLUX_SKILL_TOOL.name].includes(request.params.tool) ? 'Flux 未完成：' + (error instanceof FluxError ? error.message : '执行结果未确认，请查询原操作状态，不要盲目重发。') : '查询被拒绝：仅允许项目内非敏感普通文本文件，检查路径、操作及大小限制。' }], success: false }); }
+      finally { if (this.requests.get(request.id) === request) this.requests.delete(request.id); }
+    }
+    // Keep resolution/completion effective while a submission is awaiting its ID.
+    this.requests.set(request.id, request);
+    if (context.acceptsRun && !await context.acceptsRun(request.params.turnId)) {
+      this.requests.delete(request.id);
+      return;
+    }
+    if (!this.requests.has(request.id) || !this.context(request.params.threadId).active) return;
+    const methods = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval', 'item/tool/requestUserInput'];
+    if (!methods.includes(request.method)) {
+      this.requests.delete(request.id);
+      this.rpc.reject(request.id);
+      await this.eventHandler({ type: 'message', sessionId: request.params.threadId, runId: request.params.turnId, text: `Codex 请求了暂不支持的交互：${request.method}，已拒绝该请求。` });
+      return;
+    }
+    const p = request.params;
+    const isQuestion = request.method === 'item/tool/requestUserInput';
+    // Display the full protocol request, including writeStdin/network context.
+    let details = isQuestion ? p.questions : { ...p };
+    request.approvable = false; // Enable only after full details were delivered.
+    let canApprove = true;
+    if (request.method === 'item/fileChange/requestApproval') {
+      let changes = this.fileChanges.get(JSON.stringify([p.threadId, p.turnId, p.itemId]))?.changes;
+      if (!changes) {
+        // Pending approvals may be replayed on resume without item/started.
+        try {
+          await this.read(p.threadId, false);
+          changes = (await this.turnDetails(p.threadId, p.turnId)).find(item => item.id === p.itemId && item.type === 'fileChange')?.changes;
+        } catch { /* Missing details must never permit approval. */ }
+      }
+      canApprove = !p.grantRoot && Array.isArray(changes) && changes.length > 0 && changes.every(change => typeof change.path === 'string' && change.path && typeof change.diff === 'string' && change.kind);
+      details = { ...p, changes, approvalRestriction: canApprove ? undefined : '无法确认完整文件变更或请求涉及会话级授权；飞书仅允许拒绝，请在终端查看并处理批准。' };
+    }
+    if (!this.requests.has(request.id) || !this.context(p.threadId).active) return;
+    await this.interactionHandler({ id: request.id, sessionId: p.threadId, runId: p.turnId,
+      kind: isQuestion ? 'question' : 'approval', details, questions: p.questions, canApprove });
+  }
+
+  respond(id, response) {
+    const request = this.requests.get(id);
+    if (!request || !this.context(request.params.threadId).active) throw new Error('请求已过期。');
+    const p = request.params;
+    let result;
+    if (request.method === 'item/tool/requestUserInput') {
+      result = { answers: Object.fromEntries(Object.entries(response.answers).map(([id, values]) => [id, { answers: values }])) };
+    } else if (request.method === 'item/permissions/requestApproval') {
+      result = { permissions: response.decision === 'approve' ? p.permissions : {}, scope: 'turn' };
+    } else {
+      const decision = response.decision === 'approve' ? 'accept' : 'decline';
+      if (p.availableDecisions && !p.availableDecisions.includes(decision)) throw new Error('Codex 没有提供该决定，请在终端回答。');
+      result = { decision };
+    }
+    this.rpc.respond(id, result);
+    this.requests.delete(id);
+  }
+}

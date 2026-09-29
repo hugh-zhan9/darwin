@@ -1,0 +1,39 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { projectQuery } from '../src/readonly.mjs';
+
+test('project queries allow bounded text only and deny traversal, hidden data, symlinks and command arguments', t => {
+  const root = mkdtempSync('/tmp/god-query-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = root + '/project'; mkdirSync(cwd);
+  writeFileSync(cwd + '/app.js', 'line 1\nfind this\n');
+  writeFileSync(root + '/private.txt', 'PRIVATE');
+  writeFileSync(cwd + '/.env', 'SECRET');
+  writeFileSync(cwd + '/config.json', 'CREDENTIAL');
+  symlinkSync(root + '/private.txt', cwd + '/link');
+  symlinkSync(root, cwd + '/outside');
+  assert.deepEqual(projectQuery(cwd, { operation: 'list' }), { results: ['app.js'], truncated: false });
+  assert.equal(projectQuery(cwd, { operation: 'read', path: 'app.js' }).text, 'line 1\nfind this\n');
+  assert.equal(projectQuery(cwd, { operation: 'search', query: 'find' }).results[0].line, 2);
+  for (const path of ['../private.txt', root + '/private.txt', '.env', 'config.json', 'link', 'outside/private.txt']) {
+    for (const operation of ['list', 'read', 'search']) assert.throws(() => projectQuery(cwd, { operation, path, query: 'PRIVATE' }));
+  }
+  assert.throws(() => projectQuery(cwd, { operation: 'read', path: 'app.js', cmd: 'touch pwned' }));
+  assert.throws(() => projectQuery(cwd, { operation: 'exec', path: 'app.js' }));
+  assert.throws(() => projectQuery(cwd, { operation: 'search', query: '' }));
+  assert.throws(() => projectQuery(cwd, { operation: 'read', path: '.', offset: -1 }));
+  writeFileSync(cwd + '/large.txt', 'a'.repeat(1024 * 1024 + 1));
+  assert.throws(() => projectQuery(cwd, { operation: 'read', path: 'large.txt' }));
+  writeFileSync(cwd + '/binary', Buffer.from([0, 1, 2]));
+  assert.throws(() => projectQuery(cwd, { operation: 'read', path: 'binary' }));
+  writeFileSync(cwd + '/long.txt', 'a'.repeat(30000));
+  const chunk = projectQuery(cwd, { operation: 'read', path: 'long.txt' });
+  assert.equal(chunk.text.length, 24000); assert.equal(chunk.truncated, true);
+  assert.equal(projectQuery(cwd, { operation: 'read', path: 'long.txt', offset: chunk.nextOffset }).text.length, 6000);
+  mkdirSync(cwd + '/empty');
+  assert.deepEqual(projectQuery(cwd, { operation: 'list', path: 'empty' }), { results: [], truncated: false });
+  for (let i = 0; i < 101; i++) writeFileSync(cwd + `/empty/file${i}`, 'match');
+  assert.equal(projectQuery(cwd, { operation: 'list', path: 'empty' }).results.length, 100);
+  assert.equal(projectQuery(cwd, { operation: 'list', path: 'empty' }).truncated, true);
+});

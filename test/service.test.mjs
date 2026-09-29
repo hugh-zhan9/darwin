@@ -1,0 +1,186 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readlinkSync, symlinkSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Service, plist, parseStatus, LABEL } from '../src/service.mjs';
+import { acquireInstance, mutex } from '../src/instance.mjs';
+import { parse } from '../bin/god.mjs';
+import { socketAvailable } from '../src/service-runner.mjs';
+import { createServer } from 'node:net';
+
+function fixture(t) {
+  const dir = realpathSync(mkdtempSync('/tmp/god-service-'));
+  const root = join(dir, 'project & space'), home = join(dir, 'home');
+  mkdirSync(join(root, 'bin'), { recursive: true }); mkdirSync(home);
+  writeFileSync(join(root, 'bin/god.mjs'), '// fixture');
+  writeFileSync(join(root, '.env'), 'FEISHU_APP_SECRET=fixture-secret\n');
+  const stateDir = join(dir, 'state');
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ appId: 'cli_1234567890abcdef', ownerOpenId: 'owner', botOpenId: 'bot', projects: { test: root }, stateDir, socketPath: join(dir, 'codex.sock') }));
+  let loaded = false, failing = false, ready = true, owner = root;
+  const calls = [];
+  const run = (bin, args, options) => {
+    if (bin === '/usr/bin/plutil') return spawnSync(bin, args, options);
+    if (bin !== '/bin/launchctl') throw new Error('Unexpected process command');
+    calls.push(args);
+    if (args[0] === 'print') return loaded ? { status: 0, stdout: `state = running\npid = ${process.pid}\nGOD_PROJECT_ROOT => ${owner}\n`, stderr: '' } : { status: 113, stdout: '', stderr: 'Could not find service' };
+    if (args[0] === 'bootstrap') {
+      if (failing) return { status: 5, stdout: '', stderr: 'fixture launch failed' };
+      loaded = true;
+      if (ready) { mkdirSync(join(stateDir, 'instance.lock'), { recursive: true }); writeFileSync(join(stateDir, 'instance.lock/ready.json'), JSON.stringify({ pid: process.pid })); }
+    }
+    if (args[0] === 'bootout') loaded = false;
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const service = new Service({ root, home, uid: 501, platform: 'darwin', run, timeoutMs: 150, env: { HOME: home, PATH: '/opt/homebrew/bin:/usr/bin', FEISHU_APP_SECRET: 'never-in-plist', ANTHROPIC_API_KEY: 'never-in-plist' } });
+  // Unit fake PID is this test process; wait-for-exit is separately exercised with real child processes.
+  service.stopLoaded = async () => { if (service.loaded()) service.launch(['bootout', service.target]); };
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { dir, root, home, stateDir, service, calls, fail: () => { failing = true; }, noReady: () => { ready = false; }, foreign: () => { loaded = true; owner = '/another/project'; } };
+}
+
+test('god parser rejects unknown options without work; help/version work from arbitrary cwd', () => {
+  assert.deepEqual(parse(['status', '--json']), { command: 'status', json: true });
+  assert.equal(parse(['logs', '--lines', '1000']).lines, 1000);
+  for (const args of [['restart', '--force'], ['logs', '--lines', '0'], ['logs', '--lines', '1001'], ['restart', 'other'], ['invalid'], ['status', '--json', '--json']]) assert.throws(() => parse(args), /无效|未知/);
+  for (const arg of ['--help', '--version']) {
+    const result = spawnSync(process.execPath, [join(process.cwd(), 'bin/god.mjs'), arg], { cwd: '/tmp', encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr); assert.ok(result.stdout);
+  }
+  const bad = spawnSync(process.execPath, ['bin/god.mjs', 'restart', '--force'], { encoding: 'utf8' });
+  assert.equal(bad.status, 1); assert.equal(bad.stdout, '');
+});
+
+test('plist preserves literal paths and explicitly bounds lifecycle without leaking credentials', { skip: process.platform !== 'darwin' }, t => {
+  const f = fixture(t);
+  const file = join(f.dir, 'test.plist');
+  writeFileSync(file, plist({ root: f.root, nodeBin: process.execPath, codexBin: '/path/with space/codex', env: f.service.env }));
+  const result = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const parsed = JSON.parse(result.stdout);
+  assert.equal(parsed.WorkingDirectory, f.root); assert.equal(parsed.RunAtLoad, true); assert.equal(parsed.KeepAlive, true);
+  assert.equal(parsed.ProgramArguments[4], '/path/with space/codex');
+  assert.equal(parsed.EnvironmentVariables.FEISHU_APP_SECRET, undefined); assert.equal(parsed.EnvironmentVariables.ANTHROPIC_API_KEY, undefined);
+  assert.equal(parsed.AbandonProcessGroup, undefined);
+});
+
+test('install is idempotent, links both commands, enables launchd, and never modifies app state or env', { skip: process.platform !== 'darwin' }, async t => {
+  const f = fixture(t); const env = readFileSync(join(f.root, '.env'));
+  const status = await f.service.mutate('install');
+  assert.equal(status.ready, true); assert.equal(readlinkSync(f.service.links[1]), f.service.entry);
+  await f.service.mutate('install');
+  assert.equal(f.calls.filter(args => args[0] === 'bootstrap').length, 1);
+  assert.deepEqual(readFileSync(join(f.root, '.env')), env);
+  await f.service.mutate('restart'); assert.equal(f.calls.filter(args => args[0] === 'bootstrap').length, 2);
+  await f.service.mutate('stop'); assert.equal(f.service.status().state, 'stopped');
+  assert.equal(f.service.status().autoStart, true);
+  await f.service.mutate('uninstall'); assert.equal(existsSync(f.service.path), false);
+  assert.equal(existsSync(f.service.links[0]), false); assert.equal(existsSync(join(f.root, 'config.json')), true);
+  await f.service.mutate('uninstall');
+});
+
+test('installation cannot replace another file, another checkout or foreign running job', { skip: process.platform !== 'darwin' }, async t => {
+  const f = fixture(t); mkdirSync(join(f.home, '.local/bin'), { recursive: true });
+  writeFileSync(f.service.links[0], 'user executable');
+  await assert.rejects(f.service.mutate('install'), /占用/);
+  assert.equal(existsSync(f.service.path), false);
+  rmSync(f.service.links[0]);
+  mkdirSync(join(f.home, 'Library/LaunchAgents'), { recursive: true });
+  writeFileSync(f.service.path, plist({ root: '/another', nodeBin: process.execPath, codexBin: '/codex', env: {} }));
+  await assert.rejects(f.service.mutate('install'), /其他安装/);
+  rmSync(f.service.path); f.foreign();
+  await assert.rejects(f.service.mutate('stop'), /不属于本项目/);
+  assert.equal(f.calls.filter(args => args[0] === 'bootout').length, 0);
+});
+
+test('bootstrap failures and missing readiness are errors, never false running success', { skip: process.platform !== 'darwin' }, async t => {
+  const f = fixture(t); f.fail();
+  await assert.rejects(f.service.mutate('install'), /launchctl bootstrap 失败/);
+  assert.equal(f.service.status().ready, false);
+  const other = fixture(t); other.noReady();
+  await assert.rejects(other.service.mutate('install'), /启动未确认/);
+  assert.equal(other.service.status().ready, false);
+});
+
+test('status parsing distinguishes exit status and logs return bounded tail', t => {
+  const f = fixture(t);
+  assert.deepEqual(parseStatus('state = exited\nlast exit code = 1\n'), { state: 'exited', pid: null, lastExitCode: '1' });
+  assert.match(f.service.logs(), /暂无/);
+  mkdirSync(join(f.root, '.state')); writeFileSync(f.service.log, 'one\ntwo\nthree\n');
+  assert.equal(f.service.logs(2), 'two\nthree\n');
+});
+
+test('OS mutex prevents concurrent owners and stale PID recovery preserves unknown/live owners', t => {
+  const dir = realpathSync(mkdtempSync('/tmp/god-lock-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const one = acquireInstance(dir); one.ready();
+  assert.throws(() => acquireInstance(dir), /另一个/);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'instance.lock/ready.json'))).pid, process.pid);
+  one.release();
+  mkdirSync(join(dir, 'instance.lock')); writeFileSync(join(dir, 'instance.lock/pid'), String(process.pid));
+  assert.throws(() => acquireInstance(dir), /占用/);
+  writeFileSync(join(dir, 'instance.lock/pid'), '2147483647');
+  const recovered = acquireInstance(dir); recovered.release();
+  const release = mutex(join(dir, 'control.sqlite')); assert.throws(() => mutex(join(dir, 'control.sqlite')), /另一个/); release();
+});
+
+test('process crash releases actual SQLite lock; a new process can recover without deleting app data', async t => {
+  const dir = realpathSync(mkdtempSync('/tmp/god-crash-lock-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'application-data'), 'keep');
+  const script = `import {acquireInstance} from ${JSON.stringify(new URL('../src/instance.mjs', import.meta.url).href)}; acquireInstance(${JSON.stringify(dir)}); console.log('ready'); setInterval(()=>{},1000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('error', reject); });
+  const exit = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await exit;
+  const recovered = acquireInstance(dir); assert.equal(readFileSync(join(dir, 'application-data'), 'utf8'), 'keep'); recovered.release();
+});
+
+test('socket probe reuses live sockets and distinguishes absent/refused from unknown failure', async t => {
+  const dir = realpathSync(mkdtempSync('/tmp/god-sock-')); const path = join(dir, 's');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(await socketAvailable(path), false);
+  const server = createServer(socket => socket.end()); await new Promise(resolve => server.listen(path, resolve));
+  assert.equal(await socketAvailable(path), true);
+  await new Promise(resolve => server.close(resolve));
+  assert.equal(await socketAvailable(path), false);
+});
+
+test('legacy takeover never signals an unrelated process with a misleading command-line substring', async t => {
+  const f = fixture(t);
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)', 'src/cli.mjs', 'start'], { cwd: f.root, stdio: 'ignore' });
+  await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  t.after(async () => { if (child.exitCode === null && !child.signalCode) { const exited = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGTERM'); await exited; } });
+  mkdirSync(join(f.stateDir, 'instance.lock'), { recursive: true }); writeFileSync(join(f.stateDir, 'instance.lock/pid'), String(child.pid));
+  f.service.run = spawnSync;
+  await assert.rejects(f.service.stopLegacy(), /不属于本项目/);
+  assert.equal(child.exitCode, null); assert.equal(child.signalCode, null);
+});
+
+test('uncertain live backend startup cannot spawn a duplicate on restart', async t => {
+  const { ensureBackend } = await import('../src/service-runner.mjs');
+  const f = fixture(t);
+  mkdirSync(join(f.root, '.state'));
+  const executable = join(f.dir, 'fake-codex');
+  writeFileSync(executable, '#!/usr/bin/env node\nsetInterval(()=>{},1000);\n', { mode: 0o755 });
+  const config = f.service.config();
+  await assert.rejects(ensureBackend(config, { root: f.root, codexBin: executable, startupTimeoutMs: 20 }), /启动未确认/);
+  const pid = Number(readFileSync(join(f.root, '.state/codex-app-server.pid'), 'utf8'));
+  t.after(() => { try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; } });
+  await assert.rejects(ensureBackend(config, { root: f.root, codexBin: executable, startupTimeoutMs: 20 }), /未重复启动/);
+  assert.equal(Number(readFileSync(join(f.root, '.state/codex-app-server.pid'), 'utf8')), pid);
+  writeFileSync(join(f.root, '.state/codex-app-server.pid'), 'starting');
+  await assert.rejects(ensureBackend(config, { root: f.root, codexBin: executable, startupTimeoutMs: 20 }), /未重复启动/);
+});
+
+test('stale instance cleanup refuses symlinked directories or marker files and keeps external files intact', t => {
+  const f = fixture(t), outside = join(f.dir, 'outside');
+  mkdirSync(f.stateDir); mkdirSync(outside);
+  writeFileSync(join(outside, 'pid'), '2147483647'); writeFileSync(join(outside, 'ready.json'), '{}');
+  symlinkSync(outside, join(f.stateDir, 'instance.lock'));
+  assert.throws(() => acquireInstance(f.stateDir), /不是普通目录/);
+  assert.equal(readFileSync(join(outside, 'pid'), 'utf8'), '2147483647');
+  assert.equal(readFileSync(join(outside, 'ready.json'), 'utf8'), '{}');
+  rmSync(join(f.stateDir, 'instance.lock')); mkdirSync(join(f.stateDir, 'instance.lock'));
+  symlinkSync(join(outside, 'pid'), join(f.stateDir, 'instance.lock/pid'));
+  assert.throws(() => acquireInstance(f.stateDir), /结构不符合/);
+  assert.equal(readFileSync(join(outside, 'pid'), 'utf8'), '2147483647');
+});
