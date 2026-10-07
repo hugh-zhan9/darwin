@@ -63,6 +63,13 @@ test('validateTask 校验任务定义', () => {
   assert.throws(() => validateTask({ ...base, prompt: null }, config), /prompt/);
   assert.throws(() => validateTask({ ...base, timeoutMinutes: 0 }, config), /timeoutMinutes/);
   assert.throws(() => validateTask({ ...base, mcpServers: [] }, config), /mcpServers/);
+  const pi = { ...base, agent: 'pi', mcpServers: { yayarun: { type: 'http', url: 'https://example.com/mcp' } }, tools: ['mcp__yayarun'], requireMcpResult: true };
+  assert.equal(validateTask(pi, config).agent, 'pi');
+  assert.throws(() => validateTask({ ...pi, tools: [] }, config), /显式允许/);
+  assert.throws(() => validateTask({ ...pi, mcpServers: { local: { command: 'anything' } } }, config), /仅支持/);
+  assert.throws(() => validateTask({ ...pi, mcpServers: {} }, config), /requireMcpResult/);
+  assert.equal(validateTask({ ...pi, enabled: false, mcpServers: {} }, config).enabled, false);
+  assert.throws(() => validateTask({ ...pi, piModel: '' }, config), /piModel/);
 });
 
 test('toolMatches 支持 server 前缀与通配符', () => {

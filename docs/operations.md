@@ -94,6 +94,8 @@ Claude 仅管理网关创建的独立私聊会话，不接管其他终端的活�
 
 若本机 Claude 通过 `~/.claude/settings.json` 的 `env` 使用自定义接口，需将连接配置单独放进项目 `.env`：`ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`，以及需要的 `ANTHROPIC_DEFAULT_*_MODEL`。网关不会读取全局 settings；修改 `.env` 后执行 `god restart`。认证失败会明确提示检查这些字段。
 
+Claude 对临时模型接口错误默认最多重试 2 次，可在 `.env` 中用 `CLAUDE_CODE_MAX_RETRIES=0`～`3` 调整。这是同一轮内部的 API 请求重试，不会重新提交任务或重放已执行的工具；认证错误仍直接失败。接口服务错误会显示分类及接口域名。
+
 只开放 Read、Glob、Grep、Edit、Write、Bash、AskUserQuestion，不加载用户或项目 settings、磁盘 hooks、插件、MCP 或 CLAUDE.md。每轮使用 `bypassPermissions`，允许本机完整文件和命令访问，不启用执行沙箱或项目路径门禁；无需执行审批。澄清问题通过 `/answer` 回答，停止或完成后旧问题失效。升级 SDK 后应重跑真实 SDK 集成测试。
 
 ### pi
@@ -162,8 +164,11 @@ export default {
   schedule: '0 7 * * *',    // 必填，5 字段 cron，本机时区
   enabled: true,             // 可选，默认 true
   timeoutMinutes: 30,        // 可选，默认 30，1-360
-  mcpServers: {},            // 可选，仅 claude：注入 MCP 服务器（无头会话不读取全局 MCP 配置）
-  tools: ['mcp__server'],    // 可选，仅 claude：额外允许的 MCP 工具（支持 server 前缀和 * 后缀）
+  mcpServers: {},            // 可选，claude / pi：显式注入 MCP 服务器
+  tools: ['mcp__server'],    // 可选，claude / pi：允许的 MCP 工具（支持 server 前缀和 * 后缀）
+  // piProvider: 'codex',   // 可选，仅 pi：覆盖此任务的供应商，不修改聊天默认值
+  // piModel: 'gpt-6-astra', // 可选，仅 pi：覆盖此任务的模型
+  // requireMcpResult: true,// 可选，仅已配置 MCP 的 pi：至少一次成功调用才算任务完成
   async prompt(context) {    // 必填；context: { now, lastRunAt, state, config }
     return '要发给 agent 的完整指令';
   },
@@ -174,6 +179,10 @@ export default {
 ```
 
 任务以可写会话在 `project` 目录运行，拥有该项目完整文件权限，请仅添加自己编写的任务。凭证类信息写在项目 `.env` 并在任务模块中读取环境变量，不要提交到 Git。cron 无匹配时间（如 2 月 30 日）会在 `/tasks` 中显示无法计算，不会执行。
+
+pi 任务的 MCP 当前支持 Streamable HTTP：`{ type: 'http', url: 'https://example.com/mcp', headers: { Authorization: process.env.MCP_TOKEN } }`。必须显式配置 `tools`；连接和凭证保留在 god 进程，pi 子进程只收到工具定义和调用结果。普通聊天和只读会话不会获得这些任务专用工具；pi 的全局扩展仍不会加载。工具错误、没有成功读取 MCP 数据（启用 `requireMcpResult` 时）或模型失败都会生成失败卡片，避免把“准备调用工具”当作报告。HTTP 工具调用不自动重发。
+
+`yayarun-daily` 使用 **pi / codex / gpt-6-astra**，每天本机时间 07:00 执行，凭证仍取自 `.env` 的 `YAYARUN_AUTHORIZATION`。只开放 `runyay_get_*` 查询工具，生成报告后由 god 推送飞书；不会通过 MCP 修改跑鸭训练计划。此模型覆盖仅限这个任务，pi 和 Hermes 的全局默认仍可独立配置。
 
 ### Hermes 来源与旧实现
 

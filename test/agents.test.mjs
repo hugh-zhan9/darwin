@@ -18,6 +18,9 @@ test('Claude environment preserves login identity without forwarding bot secrets
   assert.equal(env.ANTHROPIC_MODEL, 'relay-model');
   assert.equal(env.FEISHU_APP_SECRET, undefined);
   assert.equal(env.UNKNOWN_SECRET, undefined);
+  assert.equal(env.CLAUDE_CODE_MAX_RETRIES, '2');
+  assert.equal(claudeEnvironment({ CLAUDE_CODE_MAX_RETRIES: '0' }).CLAUDE_CODE_MAX_RETRIES, '0');
+  assert.equal(claudeEnvironment({ CLAUDE_CODE_MAX_RETRIES: '999' }).CLAUDE_CODE_MAX_RETRIES, '2');
 });
 
 test('death then switching to unloaded parked Codex resumes existing session without a new task', async t => {
@@ -328,6 +331,26 @@ test('Claude authentication failure survives the generic failed result', async t
   assert.equal((await agent.read(session.id)).turns.at(-1).status, 'failed');
   assert.match(f.store.claudeSession(session.id.slice(7)).error, /Claude 认证失败/);
   assert.match(events.find(event => event.type === 'completed').error.message, /ANTHROPIC_AUTH_TOKEN/);
+  await agent.close();
+});
+
+test('Claude API failure reaches the completion event without exposing raw diagnostics or URL credentials', async t => {
+  const f = fixture(t), events = [];
+  const queryFn = () => Object.assign((async function* () {
+    yield { type: 'system', subtype: 'init' };
+    yield { type: 'assistant', error: 'server_error', message: { content: [{ type: 'text', text: 'API Error: raw-provider-diagnostic' }] } };
+    yield { type: 'result', subtype: 'error_during_execution', is_error: true };
+  })(), { close() {} });
+  const agent = new ClaudeAgent({ config: f.config, store: f.store, queryFn, env: { ANTHROPIC_BASE_URL: 'https://user:password@relay.example/v1?key=private-key' } });
+  agent.eventHandler = async event => events.push(event);
+  const session = await agent.create(f.dir);
+  await agent.start(session.id, [{ type: 'text', text: 'hello' }]);
+  await Promise.all([...agent.runs.values()].map(run => run.done));
+  const failure = events.find(event => event.type === 'completed');
+  assert.equal(failure.status, 'failed');
+  assert.match(failure.error.message, /server_error.*relay\.example/);
+  assert.doesNotMatch(failure.error.message, /raw-provider-diagnostic|password|private-key/);
+  assert.equal(f.store.claudeSession(session.id.slice(7)).error, failure.error.message);
   await agent.close();
 });
 

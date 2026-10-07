@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PiRpc } from './pi-rpc.mjs';
+import { PiMcp } from './pi-mcp.mjs';
 import { Flux, FluxError } from '../flux.mjs';
 import { projectQuery } from '../readonly.mjs';
 import { isAllowedCwd } from '../config.mjs';
@@ -22,8 +23,10 @@ export class PiAgent {
   eventHandler = async () => {};
   interactionHandler = async () => {};
   clients = new Map();
-  constructor({ config, store, env = piEnvironment(), flux = new Flux(), timeoutMs = 15000, rpcFactory = (args, options) => new PiRpc(process.execPath, args, options) }) {
+  constructor({ config, store, env = piEnvironment(), flux = new Flux(), mcpServers = {}, extraTools = [], requireMcpResult = false, timeoutMs = 15000, rpcFactory = (args, options) => new PiRpc(process.execPath, args, options) }) {
     Object.assign(this, { config, store, env, flux, timeoutMs, rpcFactory });
+    this.mcp = new PiMcp(mcpServers, extraTools);
+    this.requireMcpResult = requireMcpResult;
     this.agentDir = resolve(env.PI_CODING_AGENT_DIR ?? join(env.HOME ?? homedir(), '.pi', 'agent'));
     this.sessionDir = resolve(store.dir, 'pi-sessions');
     mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
@@ -75,6 +78,9 @@ export class PiAgent {
   }
   emit(event) { void this.eventHandler(event).catch(() => {}); }
   async client(id) {
+    // Read sessions never connect to task-configured MCP servers.
+    const initial = this.row(id);
+    if (initial.mode !== 'read') await this.mcp.open();
     const prior = this.clients.get(id);
     if (prior) { await prior.ready; return prior; }
     const row = this.row(id);
@@ -84,6 +90,7 @@ export class PiAgent {
     const entry = { run: null, tools: new Map(), closing: false };
     this.clients.set(id, entry);
     const options = { cwd: row.cwd, agentDir: this.agentDir, sessionDir: this.sessionDir, id: row.id, mode: row.mode,
+      mcpTools: row.mode === 'read' ? [] : this.mcp.definitions,
       ...(row.session_file && existsSync(row.session_file) ? { file: row.session_file } : {}),
       // Restoring an existing session preserves its saved model.
       ...(!row.materialized ? { provider: this.config.piProvider, model: this.config.piModel } : {}),
@@ -96,7 +103,7 @@ export class PiAgent {
       event: event => this.event(id, entry, event),
       ipc: message => {
         if (message?.type === 'god_ready') {
-          const expected = row.mode === 'read' ? ['project_query', 'flux_skill', 'flux'] : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'];
+          const expected = row.mode === 'read' ? ['project_query', 'flux_skill', 'flux'] : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', ...options.mcpTools.map(t => t.name)];
           if (!Array.isArray(message.tools) || message.tools.length !== expected.length || expected.some(name => !message.tools.includes(name))) readyReject(new Error('pi 工具权限未生效；未提交任务。'));
           else readyResolve();
         } else void this.tool(id, entry, message).catch(() => entry.rpc.fail());
@@ -140,6 +147,7 @@ export class PiAgent {
   complete(id, entry, status, error) {
     const run = entry.run;
     if (!run) return;
+    if (status === 'completed' && this.requireMcpResult && !run.mcpSucceeded) { status = 'failed'; error = 'pi 未成功读取 MCP 数据，未将本次输出视为完整报告。'; }
     entry.run = null; this.forget(id, run.id);
     const row = this.store.piSession(id.slice(3));
     this.store.savePi({ id: row.id, state: 'idle', run_status: status, materialized: row.session_file && existsSync(row.session_file) ? 1 : row.materialized, error: error ?? (status === 'failed' ? 'pi 模型执行失败；请检查本机模型配置。' : null) });
@@ -186,6 +194,7 @@ export class PiAgent {
     const entry = this.clients.get(id);
     if (!entry || (entry.run && entry.run.id !== runId)) throw new Error('pi 任务不属于当前网关或状态未确认。');
     if (!entry.run) return;
+    entry.run.status = 'interrupted';
     this.forget(id, runId);
     await entry.rpc.request('clear_queue');
     await entry.rpc.request('abort');
@@ -202,6 +211,7 @@ export class PiAgent {
     const row = this.row(id), entry = this.clients.get(id);
     if (row.state !== 'idle') throw new Error('pi 任务仍在执行或状态未确认，未解除连接。');
     if (entry) { entry.closing = true; this.forget(id); await entry.rpc.close(); }
+    if (!this.clients.size) await this.mcp.close();
   }
   respond() { throw new Error('pi 当前没有可处理的审批；请直接发送文字。'); }
   forget(id, runId) {
@@ -209,25 +219,30 @@ export class PiAgent {
     const entry = this.clients.get(id);
     if (entry) for (const [key, request] of entry.tools) if (!runId || request.runId === runId) {
       entry.tools.delete(key); entry.rpc.send({ type: 'god_tool_result', id: key, runId: request.runId, error: '会话或任务已失效。' });
+      request.controller?.abort();
     }
   }
   async tool(id, entry, message) {
     if (!message || this.clients.get(id) !== entry) return;
-    if (message.type === 'god_tool_cancel') { const task = entry.tools.get(message.id); if (task?.runId === message.runId) { this.flux.cancelRequest(task.key); entry.tools.delete(message.id); } return; }
+    if (message.type === 'god_tool_cancel') { const task = entry.tools.get(message.id); if (task?.runId === message.runId) { this.flux.cancelRequest(task.key); task.controller?.abort(); entry.tools.delete(message.id); } return; }
     if (message.type !== 'god_tool' || typeof message.id !== 'string') return;
     const row = this.store.piSession(id.slice(3)), runId = message.runId;
-    const valid = () => this.clients.get(id) === entry && !!runId && entry.run?.id === runId && this.context(id).active && this.context(id).mode === 'read' && row.mode === 'read' && !entry.closing;
-    if (!valid() || !['project_query', 'flux_skill', 'flux'].includes(message.name) || entry.tools.has(message.id)) {
+    const mcp = this.mcp.routes.has(message.name);
+    const mode = mcp ? 'write' : 'read';
+    const valid = () => this.clients.get(id) === entry && !!runId && entry.run?.id === runId && this.context(id).active && this.context(id).mode === mode && row.mode === mode && !entry.closing;
+    if (!valid() || (!mcp && !['project_query', 'flux_skill', 'flux'].includes(message.name)) || entry.tools.has(message.id)) {
       entry.rpc.send({ type: 'god_tool_result', id: message.id, runId, error: '工具调用已失效或不受支持。' }); return;
     }
-    const request = { runId, key: `${id}:${runId}:${message.id}` }; entry.tools.set(message.id, request);
+    const request = { runId, key: `${id}:${runId}:${message.id}`, controller: new AbortController() }; entry.tools.set(message.id, request);
     try {
       this.checkCwd(row.cwd); this.context(id).validate?.(this.snapshot(row));
-      const result = message.name === 'project_query' ? projectQuery(row.cwd, message.args)
+      const result = mcp ? await this.mcp.call(message.name, message.args, request.controller.signal)
+        : message.name === 'project_query' ? projectQuery(row.cwd, message.args)
         : message.name === 'flux_skill' ? this.flux.skill(message.args)
           : await this.flux.execute(row.cwd, message.args, id, runId, request.key);
       if (!valid() || entry.tools.get(message.id) !== request) return;
       this.context(id).validate?.(this.snapshot(row));
+      if (mcp && !result.isError) entry.run.mcpSucceeded = true;
       entry.rpc.send({ type: 'god_tool_result', id: message.id, runId, result });
     } catch (error) {
       if (valid() && entry.tools.get(message.id) === request) entry.rpc.send({ type: 'god_tool_result', id: message.id, runId, error: error instanceof FluxError ? error.message : '项目查询被拒绝或工具执行未确认；请检查参数，不要盲目重发。' });
@@ -236,5 +251,6 @@ export class PiAgent {
   async close() {
     this.available = false; this.flux.close();
     await Promise.allSettled([...this.clients].map(async ([id, entry]) => { entry.closing = true; this.forget(id); await entry.rpc.close(); }));
+    await this.mcp.close();
   }
 }

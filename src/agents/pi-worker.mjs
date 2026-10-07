@@ -12,7 +12,7 @@ process.env.PI_OFFLINE = '1';
 let settings = {};
 try { settings = JSON.parse(readFileSync(join(options.agentDir, 'settings.json'), 'utf8')); }
 catch (error) { if (error.code !== 'ENOENT') throw new Error('pi settings.json 无法读取。'); }
-const allowed = options.mode === 'read' ? ['project_query', 'flux_skill', 'flux'] : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'];
+const allowed = options.mode === 'read' ? ['project_query', 'flux_skill', 'flux'] : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', ...(options.mcpTools ?? []).map(t => t.name)];
 const sessionManager = options.file ? SessionManager.open(options.file, options.sessionDir) : SessionManager.create(options.cwd, options.sessionDir, { id: options.id });
 if (sessionManager.getSessionId() !== options.id || sessionManager.getCwd() !== options.cwd) throw new Error('pi 会话身份不匹配。');
 const factory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
@@ -24,7 +24,7 @@ const factory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => 
   }, { projectTrusted: false });
   const services = await createAgentSessionServices({ cwd, agentDir, settingsManager,
     resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
-      extensionFactories: options.mode === 'read' ? [toolsExtension(() => currentRun)] : [],
+      extensionFactories: options.mode === 'read' ? [toolsExtension(() => currentRun)] : [toolsExtension(() => currentRun, options.mcpTools ?? [])],
       appendSystemPrompt: options.mode === 'read' ? [INSTRUCTIONS] : [],
     },
   });

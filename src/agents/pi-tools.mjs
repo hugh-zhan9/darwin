@@ -2,7 +2,7 @@ import { QUERY_TOOL } from '../readonly.mjs';
 import { FLUX_TOOL, FLUX_SKILL_TOOL } from '../flux.mjs';
 
 // Explicit extension in the owned child. Tool execution stays in the host.
-export default function toolsExtension(currentRun) { return function (pi) {
+export default function toolsExtension(currentRun, tools = [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL]) { return function (pi) {
   const pending = new Map();
   const cancelAll = () => { for (const request of pending.values()) request.reject(new Error('网关工具连接已关闭。')); pending.clear(); };
   process.on('disconnect', cancelAll);
@@ -14,7 +14,7 @@ export default function toolsExtension(currentRun) { return function (pi) {
     if (message.error) request.reject(new Error(message.error));
     else request.resolve({ content: [{ type: 'text', text: JSON.stringify(message.result) }], details: {} });
   });
-  for (const tool of [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL]) pi.registerTool({
+  for (const tool of tools) pi.registerTool({
     name: tool.name, label: tool.name, description: tool.description, parameters: tool.inputSchema,
     async execute(id, args, signal) {
       const runId = currentRun();

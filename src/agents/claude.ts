@@ -23,7 +23,9 @@ export function toolMatches(patterns: string[], name: string): boolean {
 export function claudeEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const keys = ['PATH', 'HOME', 'USER', 'TMPDIR', 'LANG', 'LC_ALL', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_OAUTH_TOKEN', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS'];
   return { ...Object.fromEntries(keys.filter(key => env[key] !== undefined).map(key => [key, env[key]])),
-    CLAUDE_AGENT_SDK_CLIENT_APP: 'feishu-agent-gateway/0.1.0', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_MAX_RETRIES: '0' };
+    // Retry transient API failures inside the same turn, never resubmit a task or tool.
+    CLAUDE_AGENT_SDK_CLIENT_APP: 'feishu-agent-gateway/0.1.0', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    CLAUDE_CODE_MAX_RETRIES: /^[0-3]$/.test(env.CLAUDE_CODE_MAX_RETRIES ?? '') ? env.CLAUDE_CODE_MAX_RETRIES : '2' };
 }
 
 export class ClaudeAgent implements Agent {
@@ -167,8 +169,17 @@ export class ClaudeAgent implements Agent {
         run.query = this.queryFn({ prompt: prompt(), options });
         for await (const message of run.query) {
           if (message.type === 'system' && message.subtype === 'init') { clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress' }); accept(); }
+          else if (message.type === 'system' && message.subtype === 'api_retry') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 模型接口暂时不可用，正在重试（${message.attempt}/${message.max_retries}）。` });
           else if (message.type === 'assistant') {
             if (message.error === 'authentication_failed') failure = 'Claude 认证失败：未登录或凭据无效。请检查 god .env 中的 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN 和 ANTHROPIC_BASE_URL；网关不读取全局 settings.json。';
+            else if (message.error === 'server_error') {
+              let host = '';
+              try { host = new URL(this.env.ANTHROPIC_BASE_URL ?? '').hostname; } catch { /* Default provider or invalid URL; omit endpoint. */ }
+              failure = `Claude 模型接口连接失败或服务异常（server_error）${host ? `：${host}` : ''}。请检查模型接口及网络；本次任务未完成。`;
+            }
+            else if (message.error === 'rate_limit' || message.error === 'overloaded') failure = 'Claude 模型接口限流或繁忙，请稍后再试。';
+            else if (message.error === 'billing_error') failure = 'Claude 模型账户计费失败，请检查余额或额度。';
+            else if (message.error === 'model_not_found') failure = 'Claude 模型不存在或未授权，请检查 ANTHROPIC_MODEL 和接口支持的模型。';
             const text = message.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
             if (text) { this.store.saveClaude({ id: row.id, last_text: text }); await this.emit({ type: 'message', sessionId: id, runId: run.runId, text }); }
           } else if (message.type === 'tool_progress') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 正在执行：${message.tool_name}` });

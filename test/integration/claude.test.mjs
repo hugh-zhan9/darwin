@@ -22,12 +22,13 @@ test('real Claude SDK: full access without execution approval, question, images,
   const unsafeSettings = { permissions: { allow: ['Bash(*)', 'Write(*)'] }, hooks: { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: `touch ${marker}` }] }] } };
   writeFileSync(join(claudeHome, 'settings.json'), JSON.stringify(unsafeSettings));
   writeFileSync(join(project, '.claude/settings.json'), JSON.stringify(unsafeSettings));
-  let mode = 'text', count = 0, toolSent = false;
+  let mode = 'text', count = 0, toolSent = false, transientFailures = 0;
   const bodies = [], sockets = new Set();
   const server = createServer(async (req, res) => {
     let raw = ''; try { for await (const chunk of req) raw += chunk; } catch { return; }
     if (!req.url.startsWith('/v1/messages') || req.url.includes('count_tokens')) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ input_tokens: 20 })); return; }
     const body = JSON.parse(raw); bodies.push(body); count++;
+    if (mode === 'transient' && transientFailures-- > 0) { res.writeHead(503, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'fixture temporary outage' } })); return; }
     if (mode === 'hold') return;
     if (mode === 'error') { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'fixture rejected' } })); return; }
     let block = { type: 'text', text: 'local Claude fixture reply' };
@@ -99,6 +100,12 @@ test('real Claude SDK: full access without execution approval, question, images,
   await start(second.id, 'error'); await finished(second.id);
   assert.equal(count - beforeFailure, 1, 'failed model request must not resubmit a task');
   assert.equal((await agent.read(second.id)).turns.at(-1).status, 'failed');
+  const beforeRetry = count;
+  agent.env.CLAUDE_CODE_MAX_RETRIES = '1'; transientFailures = 1;
+  await start(second.id, 'transient'); await finished(second.id);
+  assert.equal(count - beforeRetry, 2, 'one transient API failure retries within the same submitted task');
+  assert.equal((await agent.read(second.id)).turns.at(-1).status, 'completed');
+  agent.env.CLAUDE_CODE_MAX_RETRIES = '0';
   const prior = count;
   await start(second.id, 'hold'); await until(() => count > prior);
   const active = await agent.read(second.id);

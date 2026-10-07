@@ -4,6 +4,7 @@
 import { existsSync, readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { validatePiMcp } from './agents/pi-mcp.mjs';
 
 const CRON_FIELD_RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
 const TASK_ID = /^[\w-]{1,64}$/;
@@ -108,8 +109,11 @@ export function validateTask(definition, config) {
   task.timeoutMinutes = task.timeoutMinutes === undefined ? 30 : task.timeoutMinutes;
   if (!Number.isSafeInteger(task.timeoutMinutes) || task.timeoutMinutes < 1 || task.timeoutMinutes > 360) throw new Error(`任务 ${task.id} 的 timeoutMinutes 必须是 1-360 的整数分钟。`);
   if (task.mcpServers !== undefined && (typeof task.mcpServers !== 'object' || task.mcpServers === null || Array.isArray(task.mcpServers)
-    || Object.values(task.mcpServers).some(value => !value || typeof value !== 'object' || Array.isArray(value)))) throw new Error(`任务 ${task.id} 的 mcpServers 必须是服务器名到配置对象的映射（仅 Claude 任务使用）。`);
-  if (task.tools !== undefined && (!Array.isArray(task.tools) || task.tools.some(name => typeof name !== 'string' || !name))) throw new Error(`任务 ${task.id} 的 tools 必须是非空字符串数组（仅 Claude 任务使用）。`);
+    || Object.values(task.mcpServers).some(value => !value || typeof value !== 'object' || Array.isArray(value)))) throw new Error(`任务 ${task.id} 的 mcpServers 必须是服务器名到配置对象的映射（Claude / pi 任务使用）。`);
+  if (task.tools !== undefined && (!Array.isArray(task.tools) || task.tools.some(name => typeof name !== 'string' || !name))) throw new Error(`任务 ${task.id} 的 tools 必须是非空字符串数组（Claude / pi 任务使用）。`);
+  if (task.agent === 'pi') validatePiMcp(task.mcpServers, task.tools);
+  for (const key of ['piProvider', 'piModel']) if (task[key] !== undefined && (typeof task[key] !== 'string' || !task[key].trim())) throw new Error(`任务 ${task.id} 的 ${key} 必须是非空字符串。`);
+  if (task.requireMcpResult !== undefined && (typeof task.requireMcpResult !== 'boolean' || task.agent !== 'pi' || (task.enabled && task.requireMcpResult && !Object.keys(task.mcpServers ?? {}).length))) throw new Error('requireMcpResult 仅用于已配置 MCP 的 pi 任务。');
   return task;
 }
 
@@ -143,7 +147,7 @@ export class Scheduler {
       return new ClaudeAgent({ config: this.config, store: this.store, mcpServers: task.mcpServers ?? {}, extraTools: task.tools ?? [] });
     }
     const { PiAgent } = await import('./agents/pi.mjs');
-    return new PiAgent({ config: this.config, store: this.store });
+    return new PiAgent({ config: { ...this.config, piProvider: task.piProvider ?? this.config.piProvider, piModel: task.piModel ?? this.config.piModel }, store: this.store, mcpServers: task.mcpServers, extraTools: task.tools, requireMcpResult: task.requireMcpResult });
   }
 
   async agentFor(task) {
@@ -272,13 +276,13 @@ export class Scheduler {
         throw new Error(`任务超过 ${task.timeoutMinutes} 分钟未完成，已中断。`);
       }
       if (run.error || ['failed', 'interrupted'].includes(run.status)) throw new Error(run.error ?? `agent 执行结束，状态为 ${run.status}。`);
-      try { await agent.unsubscribe(session.id); } catch { /* Optional cleanup. */ }
       return { status: run.status ?? 'completed', error: null, text: run.text };
     } finally {
       this.current.delete(task.id);
       this.active.delete(session.id);
       this.owners.delete(session.id);
       try { agent.forget(session.id, run.turnId ?? undefined); } catch { /* Cleanup only. */ }
+      try { await agent.unsubscribe(session.id); } catch { /* Active or uncertain sessions cannot be detached. */ }
     }
   }
 
@@ -340,5 +344,7 @@ export class Scheduler {
     }
     const deadline = new Promise(resolve => { const timer = setTimeout(resolve, 10000); timer.unref(); });
     await Promise.race([this.idle(), deadline]);
+    // Task-owned pi clients hold MCP transports as well as child processes.
+    await Promise.allSettled([...this.agents.values()].filter(({ agent }) => agent.id === 'pi').map(({ agent }) => agent.close()));
   }
 }
