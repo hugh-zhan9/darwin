@@ -11,8 +11,11 @@ const UUID = '01950000-0000-7000-8000-000000000001';
 const owner = { chatType: 'p2p', senderId: 'owner' };
 
 test('Claude environment preserves login identity without forwarding bot secrets', () => {
-  const env = claudeEnvironment({ USER: 'local-user', HOME: '/home/local-user', FEISHU_APP_SECRET: 'bot-secret', UNKNOWN_SECRET: 'unrelated' });
+  const env = claudeEnvironment({ USER: 'local-user', HOME: '/home/local-user', ANTHROPIC_AUTH_TOKEN: 'relay-token', ANTHROPIC_BASE_URL: 'https://relay.example', ANTHROPIC_MODEL: 'relay-model', FEISHU_APP_SECRET: 'bot-secret', UNKNOWN_SECRET: 'unrelated' });
   assert.equal(env.USER, 'local-user');
+  assert.equal(env.ANTHROPIC_AUTH_TOKEN, 'relay-token');
+  assert.equal(env.ANTHROPIC_BASE_URL, 'https://relay.example');
+  assert.equal(env.ANTHROPIC_MODEL, 'relay-model');
   assert.equal(env.FEISHU_APP_SECRET, undefined);
   assert.equal(env.UNKNOWN_SECRET, undefined);
 });
@@ -307,6 +310,24 @@ test('failed Claude interrupt cannot overwrite a naturally completed task as int
   assert.equal((await agent.read(session.id)).status.type, 'active');
   finish(); await run.done;
   assert.equal((await agent.read(session.id)).turns.at(-1).status, 'completed');
+  await agent.close();
+});
+
+test('Claude authentication failure survives the generic failed result', async t => {
+  const f = fixture(t), events = [];
+  const queryFn = () => Object.assign((async function* () {
+    yield { type: 'system', subtype: 'init' };
+    yield { type: 'assistant', error: 'authentication_failed', message: { content: [{ type: 'text', text: 'Not logged in · Please run /login' }] } };
+    yield { type: 'result', subtype: 'error_during_execution', is_error: true };
+  })(), { close() {} });
+  const agent = new ClaudeAgent({ config: f.config, store: f.store, queryFn });
+  agent.eventHandler = async event => events.push(event);
+  const session = await agent.create(f.dir);
+  await agent.start(session.id, [{ type: 'text', text: 'hello' }]);
+  await Promise.all([...agent.runs.values()].map(run => run.done));
+  assert.equal((await agent.read(session.id)).turns.at(-1).status, 'failed');
+  assert.match(f.store.claudeSession(session.id.slice(7)).error, /Claude 认证失败/);
+  assert.match(events.find(event => event.type === 'completed').error.message, /ANTHROPIC_AUTH_TOKEN/);
   await agent.close();
 });
 

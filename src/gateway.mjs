@@ -31,6 +31,7 @@ const PRIVATE_HELP = `私聊 · 仅配置的本人可操作
 /cc codex、/cc claude 或 /cc pi — 切换 agent，分别保留各自会话
 /status — 查看当前 agent、任务状态与最近回复（未绑定也可查询）
 /sync [on|off] — 查询/开启全部同步/仅推送飞书任务（默认）
+/tasks — 查看定时任务；/tasks run 任务ID 立即执行
 /stop — 停止当前一轮，保留会话绑定
 /death — 停止任务并解除绑定，保留历史，可用 /resume 恢复
 
@@ -89,8 +90,8 @@ export function normalizeMessage(data, config) {
 }
 
 export class Gateway {
-  constructor({ config, rpc, agents, store, messenger, log = console.error, now = () => performance.now() }) {
-    Object.assign(this, { config, store, messenger, log, now });
+  constructor({ config, rpc, agents, store, messenger, log = console.error, now = () => performance.now(), scheduler }) {
+    Object.assign(this, { config, store, messenger, log, now, scheduler });
     this.readTopics = new Map();
     this.agents = new Map((agents ?? [new CodexAgent({ rpc, config, log })]).map(agent => [agent.id, agent]));
     this.queues = new Map();
@@ -512,6 +513,18 @@ ${INPUT_HELP}`);
     if (text === '/unsupported') return this.say(chatId, '支持文字、图片和图文消息；暂不支持文件、音频或视频。');
     if (text === '/projects') return this.say(chatId, Object.entries(this.config.projects).map(([name, cwd]) => `${name}  ${cwd}`).join('\n'));
     const [command, ...args] = text.split(/\s+/);
+    if (command === '/tasks') {
+      if (typeof chatId !== 'string') throw new Error('定时任务请在机器人私聊中管理。');
+      if (context.senderId !== this.config.ownerOpenId) throw new Error('/tasks 仅配置的本人可操作。');
+      if (!this.scheduler) throw new Error('定时任务未启用。');
+      if (!args.length) return this.say(chatId, this.scheduler.describe());
+      if (args[0] === 'run' && args.length === 2) {
+        await this.say(chatId, `已请求立即执行定时任务 ${args[1]}，完成后将推送结果卡片。`);
+        void this.scheduler.runNow(args[1]).catch(error => this.say(chatId, `定时任务 ${args[1]} 未执行：${this.safeError(error)}`).catch(() => this.log(`定时任务结果未送达：${this.safeError(error)}`)));
+        return;
+      }
+      throw new Error('用法：/tasks 查看任务；/tasks run 任务ID 立即执行。');
+    }
     if (command === '/sync') {
       if (args.length > 1 || (args.length && !['on', 'off'].includes(args[0]))) throw new Error('用法：/sync [on|off]；on 同步全部输出，off 仅推送飞书任务。');
       const id = this.store.binding(chatId);

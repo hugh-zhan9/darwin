@@ -10,7 +10,7 @@ import type { MessageEvent } from './messages.ts';
 const MAX_IMAGE = 5 * 1024 * 1024;
 const silentLogger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 type Config = { appId: string; appSecret: string; botOpenId: string };
-type Params = { chatId?: string; topicId?: string; rootMessageId?: string; messageId?: string; text?: string; token?: string; imageKeys?: string[]; file?: { name: string; bytes: Buffer }; valid?: () => boolean };
+type Params = { chatId?: string; topicId?: string; rootMessageId?: string; messageId?: string; text?: string; token?: string; imageKeys?: string[]; file?: { name: string; bytes: Buffer }; valid?: () => boolean; card?: Record<string, unknown> };
 const required = (value: unknown): string => { if (typeof value !== 'string' || !value) throw new Error('Missing transport field'); return value; };
 
 export async function imageDataUrl(bytes: Buffer): Promise<string> {
@@ -130,6 +130,22 @@ export class Transport extends EventEmitter {
         return { messageId };
       }
       if (method === 'approval') return { messageId: await this.rawSend(p, { msg_type: 'interactive', content: JSON.stringify(approvalCard(required(p.token), p.text ?? '')) }) };
+      if (method === 'card') {
+        const card = p.card;
+        if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('Invalid card');
+        const content = JSON.stringify(card);
+        if (content.length > 30_000) throw new Error('Card too large');
+        if (Boolean(p.topicId) !== Boolean(p.rootMessageId)) throw new Error('Incomplete topic destination');
+        const chatId = required(p.chatId);
+        // Scheduled tasks address the owner by open_id; chats carry chat_id (oc_).
+        const send = p.topicId
+          ? () => this.rawSend(p, { msg_type: 'interactive', content })
+          : async () => {
+              const response = this.checked(await this.client.im.v1.message.create({ params: { receive_id_type: chatId.startsWith('ou_') ? 'open_id' : 'chat_id' }, data: { msg_type: 'interactive', content, uuid: randomUUID(), receive_id: chatId } }));
+              return required(response.message_id);
+            };
+        return { messageId: await send() };
+      }
       if (method === 'edit') {
         this.checked(await this.client.im.v1.message.update({ path: { message_id: required(p.messageId) }, data: outbound(p.text ?? '') }));
         return {};

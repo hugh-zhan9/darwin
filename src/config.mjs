@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 export function expandPath(value) {
   return value.startsWith('~/') ? resolve(homedir(), value.slice(2)) : value;
@@ -32,6 +32,9 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
     config[key] = expandPath(config[key] ?? fallback);
     if (!isAbsolute(config[key])) throw new Error(`${key} 必须是绝对路径。`);
   }
+  if (config.tasksDir !== undefined && (typeof config.tasksDir !== 'string' || !config.tasksDir.trim() || config.tasksDir.includes('replace'))) throw new Error('tasksDir 必须是非空目录路径。');
+  config.tasksDir = config.tasksDir === undefined ? join(dirname(path), 'tasks') : resolve(dirname(path), expandPath(config.tasksDir));
+  if (!isAbsolute(config.tasksDir)) throw new Error('tasksDir 必须是绝对路径。');
   if (config.claudeBin !== undefined) {
     if (typeof config.claudeBin !== 'string' || !isAbsolute(expandPath(config.claudeBin))) throw new Error('claudeBin 必须是 Claude 可执行程序的绝对路径。');
     config.claudeBin = realpathSync(expandPath(config.claudeBin));

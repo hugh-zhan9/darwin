@@ -15,6 +15,8 @@ god 把飞书私聊和群话题连接到本机的编程 agent。你可以创建�
 
 群问答限制项目文件写入，但开放完整的 Flux 命令，**包括部署等写操作**。具体权限见[使用指南](docs/usage.md)。
 
+网关支持定时任务：在 `tasks/` 目录添加 cron 调度的任务定义（可选 codex、claude 或 pi），到点无头执行并把结果作为飞书卡片推送到本人私聊；私聊 `/tasks` 查看状态，`/tasks run 任务ID` 立即执行。接口与示例见[运维与开发指南](docs/operations.md)的「定时任务」一节。
+
 ## 安装
 
 需要 Node.js 24+、已配置模型的 Codex 命令行工具（CLI），以及一个飞书企业自建机器人应用。Claude 使用本机登录或 `ANTHROPIC_API_KEY`；pi 使用本机 `~/.pi/agent` 的认证和模型配置，也可通过 `PI_CODING_AGENT_DIR` 指定目录。Claude 和 pi 的开发工具包（SDK）随依赖安装，pi 无需另装全局 CLI。

@@ -92,6 +92,8 @@ codex resume --remote "unix://$PWD/.state/codex.sock" <会话ID>
 
 Claude 仅管理网关创建的独立私聊会话，不接管其他终端的活动任务，也不提供群问答。完整对话由官方 SDK 持久化，SQLite 只保存索引、状态和最近回复摘要。
 
+若本机 Claude 通过 `~/.claude/settings.json` 的 `env` 使用自定义接口，需将连接配置单独放进项目 `.env`：`ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`，以及需要的 `ANTHROPIC_DEFAULT_*_MODEL`。网关不会读取全局 settings；修改 `.env` 后执行 `god restart`。认证失败会明确提示检查这些字段。
+
 只开放 Read、Glob、Grep、Edit、Write、Bash、AskUserQuestion，不加载用户或项目 settings、磁盘 hooks、插件、MCP 或 CLAUDE.md。每轮使用 `bypassPermissions`，允许本机完整文件和命令访问，不启用执行沙箱或项目路径门禁；无需执行审批。澄清问题通过 `/answer` 回答，停止或完成后旧问题失效。升级 SDK 后应重跑真实 SDK 集成测试。
 
 ### pi
@@ -99,6 +101,8 @@ Claude 仅管理网关创建的独立私聊会话，不接管其他终端的活�
 依赖固定为官方 SDK **0.87.1**，在独立 Node 子进程中运行 RPC，无需另装全局 CLI。仅管理网关创建的会话，不导入外部历史或接管活动终端。历史在 `stateDir/pi-sessions`，路由、索引、执行状态和最近回复保存在 SQLite。
 
 认证和模型配置来自 `~/.pi/agent` 或 `PI_CODING_AGENT_DIR`；可选的 `piProvider`、`piModel` 仅影响新会话，恢复会话保留原模型。设置在内存中覆盖，不写全局 `settings.json`，关闭自动重试和启动时包安装。第三方扩展、skills、模板及项目可执行设置不加载，保留上下文规范文件；不向子进程转发飞书凭据。
+
+网关将 pi 单次模型请求超时限制为最多 120 秒（本机配置更短时沿用），同时关闭 agent 层和接口层自动重试；接口超时会结束本轮并给出错误提示。
 
 可写会话开放原生 read/bash/edit/write/grep/find/ls。只读话题只开放 `project_query`、`flux_skill` 和 `flux`，沿用[使用指南](usage.md#共享问答的工具范围)中的项目路径、敏感文件、成员权限及 Flux 例外。
 
@@ -139,9 +143,37 @@ npm run test:integration
 | `src/agents/pi.mjs`、`src/agents/pi-worker.mjs` | pi 生命周期、SDK/RPC 子进程和受限工具桥 |
 | `src/store.mjs` | 路由、后端选择、去重和 Claude/pi 会话索引；完整历史由各后端保存 |
 | `src/artifacts.mjs` | 附件声明解析与项目文件快照校验；Gateway 管理交付生命周期 |
+| `src/scheduler.mjs` | cron 定时任务：加载 tasks/ 目录、无头执行 agent 会话、状态持久化和卡片推送 |
 | `src/feishu/` | TypeScript 消息处理与官方 Node SDK 传输 |
 
 新增后端时实现 Agent 合同及事件、审批转换，并在 `src/cli.mjs` 注册。非 Codex 会话内部使用 `backend:原生ID`，网关不依赖其 RPC 细节。适配器须声明执行中补充、只读等能力并提供合同测试；注册新后端不会自动扩大群可选范围，也不改变旧话题归属。详细约束见[技术设计](loopx/design/2026-09-20-feishu-codex/概要设计.md)。
+
+## 定时任务
+
+网关启动时加载 `tasksDir`（默认项目根目录的 `tasks/`）下全部 `*.mjs` 任务定义，按 5 字段 cron（分 时 日 月 周，本机时区）调度无头 agent 会话；完成后把结果组装成飞书互动卡片推送到本人私聊。人工请求（审批、提问）在无头模式自动拒绝，模型自行继续；超过 `timeoutMinutes`（默认 30，上限 360）会中断并推送失败卡片。运行状态持久化在 `stateDir/scheduled-tasks.json`，重启后不会重发已跑过的排程（错过且未过下次时间的排程会在启动后补跑一次）。
+
+在机器人私聊中使用：`/tasks` 查看全部任务及下次执行时间；`/tasks run 任务ID` 立即执行一次。任务定义由使用者实现，接口如下（完整示例见 `tasks/yayarun-daily.mjs`）：
+
+```js
+export default {
+  id: 'my-task',            // 必填，唯一；字母数字下划线横线
+  agent: 'codex',            // 必填：codex / claude / pi
+  project: 'god',            // 必填，config.json projects 中的项目名（即工作目录）
+  schedule: '0 7 * * *',    // 必填，5 字段 cron，本机时区
+  enabled: true,             // 可选，默认 true
+  timeoutMinutes: 30,        // 可选，默认 30，1-360
+  mcpServers: {},            // 可选，仅 claude：注入 MCP 服务器（无头会话不读取全局 MCP 配置）
+  tools: ['mcp__server'],    // 可选，仅 claude：额外允许的 MCP 工具（支持 server 前缀和 * 后缀）
+  async prompt(context) {    // 必填；context: { now, lastRunAt, state, config }
+    return '要发给 agent 的完整指令';
+  },
+  async card(result) {       // 可选；自定义飞书卡片对象，缺省用 Markdown 卡片
+    return { /* 飞书卡片 JSON */ };
+  },
+};
+```
+
+任务以可写会话在 `project` 目录运行，拥有该项目完整文件权限，请仅添加自己编写的任务。凭证类信息写在项目 `.env` 并在任务模块中读取环境变量，不要提交到 Git。cron 无匹配时间（如 2 月 30 日）会在 `/tasks` 中显示无法计算，不会执行。
 
 ### Hermes 来源与旧实现
 

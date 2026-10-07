@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpa
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ClaudeAgent } from '../../src/agents/claude.ts';
+import { ClaudeAgent, claudeEnvironment } from '../../src/agents/claude.ts';
 import { Store } from '../../src/store.mjs';
 import { Gateway } from '../../src/gateway.mjs';
 
@@ -58,7 +58,7 @@ test('real Claude SDK: full access without execution approval, question, images,
   const config = { projects: { test: project } };
   const store = new Store(join(root, 'state'), config);
   const env = { PATH: process.env.PATH, HOME: home, TMPDIR: root, CLAUDE_CONFIG_DIR: claudeHome, ANTHROPIC_API_KEY: 'fixture-not-secret', ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_MAX_RETRIES: '0', API_TIMEOUT_MS: '15000' };
-  let agent = new ClaudeAgent({ config, store, env });
+  let agent = new ClaudeAgent({ config, store, env: { ...claudeEnvironment(env), API_TIMEOUT_MS: '15000' } });
   const events = [], interactions = [];
   const attach = () => { agent.context = () => ({ active: true, mode: 'write' }); agent.eventHandler = async event => events.push(event); agent.interactionHandler = async request => interactions.push(request); };
   attach();

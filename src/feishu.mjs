@@ -54,6 +54,7 @@ export class Feishu extends EventEmitter {
   }
   openTopic(chatId, rootMessageId, text) { return this.enqueue(chatId, () => this.call('openTopic', { chatId, rootMessageId, text })); }
   send(chatId, text) { return this.enqueue(chatId, () => this.call('send', { ...targetParams(chatId), text })); }
+  card(target, content) { return this.enqueue(target, () => this.call('card', { ...targetParams(target), card: content })); }
   sendFile(target, file, valid, signal) { return this.enqueue(target, () => this.call('sendFile', { ...targetParams(target), file, valid }, signal)); }
   approval(chatId, token, text) { return this.enqueue(chatId, () => this.call('approval', { ...targetParams(chatId), token, text })); }
   progress(chatId, key, text) {

@@ -43,6 +43,18 @@ test('pi environment excludes bot secrets, node injection and arbitrary variable
   assert.deepEqual(env, { HOME: '/home', USER: 'user', OPENAI_API_KEY: 'key', PI_OFFLINE: '1' });
 });
 
+test('pi timeout becomes a completed failure with an actionable, credential-free explanation', async t => {
+  const f = fixture(t), session = await f.agent.create(f.dir);
+  await f.agent.start(session.id, [{ type: 'text', text: 'hello' }]);
+  f.clients[0].handlers.event({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Request timed out: secret-provider-detail' } });
+  f.clients[0].handlers.event({ type: 'agent_settled' });
+  assert.equal((await f.agent.read(session.id)).status.type, 'idle');
+  assert.equal((await f.agent.read(session.id)).turns[0].status, 'failed');
+  assert.match(f.store.piSession(session.id.slice(3)).error, /接口响应超时/);
+  assert.doesNotMatch(f.events.at(-1).error.message, /secret-provider-detail/);
+  assert.equal(f.calls.filter(call => call.type === 'prompt').length, 1);
+});
+
 test('pi list boundaries, namespace, persisted read mode and missing history rejection', async t => {
   const f = fixture(t);
   assert.deepEqual((await f.agent.list(f.dir)).data, []);

@@ -12,9 +12,16 @@ const joinHome = (home: string | undefined) => resolve(home ?? '.', '.claude');
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
 const deny = (message = '会话已失效或请求不受支持。'): PermissionResult => ({ behavior: 'deny', message });
 
+/** True when `name` matches a pattern: exact, `prefix*`, or all tools of an MCP server (`mcp__server`). */
+export function toolMatches(patterns: string[], name: string): boolean {
+  return patterns.some(pattern => pattern.endsWith('*')
+    ? name.startsWith(pattern.slice(0, -1))
+    : name === pattern || name.startsWith(`${pattern}__`));
+}
+
 // Only explicit runtime/auth variables cross into the subprocess; bot credentials never do.
 export function claudeEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const keys = ['PATH', 'HOME', 'USER', 'TMPDIR', 'LANG', 'LC_ALL', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS'];
+  const keys = ['PATH', 'HOME', 'USER', 'TMPDIR', 'LANG', 'LC_ALL', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_OAUTH_TOKEN', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS'];
   return { ...Object.fromEntries(keys.filter(key => env[key] !== undefined).map(key => [key, env[key]])),
     CLAUDE_AGENT_SDK_CLIENT_APP: 'feishu-agent-gateway/0.1.0', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_MAX_RETRIES: '0' };
 }
@@ -27,6 +34,8 @@ export class ClaudeAgent implements Agent {
   context: Agent['context'] = () => ({ mode: 'write', active: false });
   eventHandler: Agent['eventHandler'] = async () => {};
   interactionHandler: Agent['interactionHandler'] = async () => {};
+  mcpServers: Record<string, unknown> = {};
+  extraTools: string[] = [];
   runs = new Map<string, Run>();
   requests = new Map<string, { sessionId: string; runId: string; resolve: (answer: Answer | null) => void }>();
   config: { projects: Record<string, string>; claudeBin?: string };
@@ -34,8 +43,11 @@ export class ClaudeAgent implements Agent {
   env: NodeJS.ProcessEnv;
   queryFn: typeof query;
   timeoutMs: number;
-  constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000 }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number }) {
+  constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000, mcpServers = {}, extraTools = [] }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number; mcpServers?: Record<string, unknown>; extraTools?: string[] }) {
     this.config = config; this.store = store; this.env = env; this.queryFn = queryFn; this.timeoutMs = timeoutMs;
+    // Scheduled tasks may declare their own MCP servers and tool patterns; interactive sessions pass none.
+    this.mcpServers = mcpServers && typeof mcpServers === 'object' && !Array.isArray(mcpServers) ? mcpServers : {};
+    this.extraTools = (extraTools ?? []).filter(name => typeof name === 'string' && /^mcp__[\w.*:-]+$/.test(name));
     this.available = store.configureClaude({ executable: config.claudeBin ?? 'sdk-bundled', configDir: resolve(env.CLAUDE_CONFIG_DIR ?? joinHome(env.HOME)) });
   }
   checkCwd(cwd: string) {
@@ -85,7 +97,7 @@ export class ClaudeAgent implements Agent {
     this.requests.delete(String(id)); request.resolve(answer);
   }
   allowedInput(name: string, input: Record<string, unknown>) {
-    return TOOLS.includes(name) && !!input && typeof input === 'object' && !Array.isArray(input);
+    return (TOOLS.includes(name) || toolMatches(this.extraTools, name)) && !!input && typeof input === 'object' && !Array.isArray(input);
   }
   async permission(run: Run, name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionResult> {
     if (!this.allowedInput(name, input) || !this.context(run.sessionId).active || this.runs.get(run.sessionId) !== run || signal.aborted) return deny();
@@ -130,8 +142,8 @@ export class ClaudeAgent implements Agent {
     const options: Options = {
       cwd: row.cwd, env: this.env, pathToClaudeCodeExecutable: this.config.claudeBin,
       ...(row.materialized ? { resume: row.id } : { sessionId: row.id }), persistSession: true,
-      settingSources: [], tools: TOOLS, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [], mcpServers: {},
-      extraArgs: { 'strict-mcp-config': null },
+      settingSources: [], tools: [...TOOLS, ...this.extraTools], permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [],
+      mcpServers: this.mcpServers as Options['mcpServers'], extraArgs: { 'strict-mcp-config': null },
       sandbox: { enabled: false },
       // AskUserQuestion needs the SDK callback even in bypass mode; the hook explicitly asks only for questions.
       canUseTool: (name, args, context) => this.permission(run, name, args, context.signal),
@@ -156,12 +168,13 @@ export class ClaudeAgent implements Agent {
         for await (const message of run.query) {
           if (message.type === 'system' && message.subtype === 'init') { clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress' }); accept(); }
           else if (message.type === 'assistant') {
+            if (message.error === 'authentication_failed') failure = 'Claude 认证失败：未登录或凭据无效。请检查 god .env 中的 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN 和 ANTHROPIC_BASE_URL；网关不读取全局 settings.json。';
             const text = message.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
             if (text) { this.store.saveClaude({ id: row.id, last_text: text }); await this.emit({ type: 'message', sessionId: id, runId: run.runId, text }); }
           } else if (message.type === 'tool_progress') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 正在执行：${message.tool_name}` });
           else if (message.type === 'result') {
             completed = true;
-            if (message.subtype !== 'success' || message.is_error) failure = 'Claude 执行失败，请检查本机认证、模型或工具错误。';
+            if (message.subtype !== 'success' || message.is_error) failure ??= 'Claude 执行失败，请检查本机认证、模型或工具错误。';
             break;
           }
         }

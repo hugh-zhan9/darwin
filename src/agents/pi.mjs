@@ -129,10 +129,13 @@ export class PiAgent {
     const run = entry.run;
     if (event.type === 'message_end' && event.message?.role === 'assistant') {
       const text = (event.message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
-      if (['error', 'aborted'].includes(event.message.stopReason)) run.status = event.message.stopReason === 'aborted' ? 'interrupted' : 'failed';
+      if (['error', 'aborted'].includes(event.message.stopReason)) {
+        run.status = event.message.stopReason === 'aborted' ? 'interrupted' : 'failed';
+        if (run.status === 'failed' && /timeout|timed out|超时/i.test(event.message.errorMessage ?? '')) run.error = 'pi 模型接口响应超时；未自动重试。请检查接口可用性，或切换后端。';
+      }
       if (text) { this.store.savePi({ id: id.slice(3), last_text: text }); this.emit({ type: 'message', sessionId: id, runId: run.id, text }); }
     } else if (event.type === 'tool_execution_start') this.emit({ type: 'progress', sessionId: id, runId: run.id, text: `pi 正在执行：${event.toolName}` });
-    else if (event.type === 'agent_settled') this.complete(id, entry, run.status ?? 'completed');
+    else if (event.type === 'agent_settled') this.complete(id, entry, run.status ?? 'completed', run.error);
   }
   complete(id, entry, status, error) {
     const run = entry.run;

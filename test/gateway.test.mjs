@@ -768,3 +768,23 @@ test('fresh gateway refuses old attachment declarations and status never replays
   await f.gateway.dispatch('dm', '/status'); assert.deepEqual(sent, []);
   assert.ok(!f.output.at(-1).text.includes(token)); assert.match(f.output.at(-1).text, /不重发附件/);
 });
+
+test('/tasks 命令仅本人在机器人私聊可用', async t => {
+  const f = fixture(t);
+  const cards = [];
+  f.gateway.scheduler = {
+    describe: () => '任务清单：demo · claude · 0 7 * * *',
+    runNow: async id => { if (id === 'busy') throw new Error('任务正在执行。'); cards.push(id); },
+  };
+  await f.gateway.dispatch('dm', '/tasks', { senderId: 'owner', chatType: 'p2p' });
+  assert.match(f.output.at(-1).text, /任务清单：demo/);
+  await f.gateway.dispatch('dm', '/tasks run demo', { senderId: 'owner', chatType: 'p2p' });
+  assert.match(f.output.at(-1).text, /已请求立即执行/);
+  assert.deepEqual(cards, ['demo']);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await f.gateway.dispatch('dm', '/tasks run busy', { senderId: 'owner', chatType: 'p2p' });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(f.output.at(-1).text, /未执行：任务正在执行/);
+  assert.rejects(f.gateway.dispatch('dm', '/tasks', { senderId: 'other', chatType: 'p2p' }), /仅配置的本人/);
+  assert.rejects(f.gateway.dispatch('dm', '/tasks run', { senderId: 'owner', chatType: 'p2p' }), /用法/);
+});

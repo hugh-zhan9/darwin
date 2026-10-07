@@ -16,7 +16,12 @@ const allowed = options.mode === 'read' ? ['project_query', 'flux_skill', 'flux'
 const sessionManager = options.file ? SessionManager.open(options.file, options.sessionDir) : SessionManager.create(options.cwd, options.sessionDir, { id: options.id });
 if (sessionManager.getSessionId() !== options.id || sessionManager.getCwd() !== options.cwd) throw new Error('pi 会话身份不匹配。');
 const factory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
-  const settingsManager = SettingsManager.inMemory({ ...settings, packages: [], extensions: [], skills: [], prompts: [], retry: { enabled: false } }, { projectTrusted: false });
+  // Bound silent network waits in chat, and disable retries at both SDK layers.
+  const configuredTimeout = settings.retry?.provider?.timeoutMs ?? settings.httpIdleTimeoutMs;
+  const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? Math.min(configuredTimeout, 120000) : 120000;
+  const settingsManager = SettingsManager.inMemory({ ...settings, packages: [], extensions: [], skills: [], prompts: [], httpIdleTimeoutMs: timeoutMs,
+    retry: { ...settings.retry, enabled: false, provider: { ...settings.retry?.provider, timeoutMs, maxRetries: 0 } },
+  }, { projectTrusted: false });
   const services = await createAgentSessionServices({ cwd, agentDir, settingsManager,
     resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
       extensionFactories: options.mode === 'read' ? [toolsExtension(() => currentRun)] : [],
