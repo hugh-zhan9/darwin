@@ -88,6 +88,7 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
       acknowledge: async messageId => acknowledgements.push(messageId),
       downloadImages: async () => [imageUrl],
       openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: 'topic' }),
+      card: async (target, card) => replies.push({ target, text: card.body.elements.map(element => element.content).join('\n') }),
       send: async (target, text) => replies.push({ target, text }), progress: async () => {}, finish: async () => {},
     } });
     gateway.agents.get('codex').flux = new Flux({ bin: fluxBin, skillPath: fluxSkill });

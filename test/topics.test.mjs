@@ -20,7 +20,8 @@ function event(text, { chat = 'group', owner = 'owner', mention = false, topic, 
 function fixture(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'god-topics-')));
   const second = join(dir, 'second'); mkdirSync(second);
-  const config = { ownerOpenId: 'owner', botOpenId: 'bot', allowedGroupIds: [], projects: { p: dir, q: second } };
+  // Routing tests deliberately allow concurrent topics; bounded scheduling is covered in runs/gateway tests.
+  const config = { maxConcurrentRuns: 20, maxConcurrentPerAgent: 20, ownerOpenId: 'owner', botOpenId: 'bot', allowedGroupIds: [], projects: { p: dir, q: second } };
   const calls = [], output = [], replies = [], acknowledgements = [], threads = new Map();
   let nextThread = 0, nextTopic = 0, nextMessage = 0;
   const rpc = new EventEmitter();
@@ -67,6 +68,7 @@ function fixture(t) {
     progress: async (target, key, text) => output.push({ kind: 'progress', target, key, text }),
     finish: async (target, key, text) => output.push({ kind: 'finish', target, key, text }),
   };
+  messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   let store, gateway;
   const restart = () => {
     store?.close(); rpc.removeAllListeners();
@@ -611,7 +613,7 @@ test('ask question preserves empty creation, exact command boundaries and ingres
   f.gateway.receive(dm); await f.gateway.idle();
   assert.equal(f.calls.length, before);
   await f.input('/ask question', { owner: 'member', mention: true, images: ['img_test'] });
-  assert.match(f.output.at(-1).text, /图片消息不能执行管理命令/); assert.equal(f.calls.length, before);
+  assert.match(f.output.at(-1).text, /图片或附件消息不能执行管理命令/); assert.equal(f.calls.length, before);
   await f.input('/ask  \n\t', { owner: 'member', mention: true });
   const row = f.store.bindings().at(-1); assert.equal(row.mode, 'read');
   assert.equal(f.calls.filter(c => c.method === 'turn/start').length, 0);

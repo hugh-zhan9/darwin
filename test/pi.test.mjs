@@ -131,6 +131,7 @@ test('pi RPC correlates out-of-order responses and preserves Unicode line separa
 
 function gatewayFixture(t) {
   const f = fixture(t), sessions = new Map(), output = [], starts = [];
+  Object.assign(f.config, { maxConcurrentRuns: 20, maxConcurrentPerAgent: 20 }); // Routing isolation, independent of admission limits.
   const agents = ['codex', 'pi'].map(id => ({ id, label: id, available: true, capabilities: { readOnly: true, steer: true, images: true },
     create: async (cwd, mode = 'write') => { const row = { id: (id === 'pi' ? 'pi:' : '') + randomUUID(), cwd, status: { type: 'idle' }, turns: [] }; sessions.set(row.id, row); if (mode === 'read') f.store.markReadThread(row.id); return row; },
     read: async key => { if (!sessions.has(key)) throw new Error('missing'); return sessions.get(key); },
@@ -142,6 +143,7 @@ function gatewayFixture(t) {
     unsubscribe: async () => {}, close() {}, forget() {},
   }));
   const messenger = { openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: rootMessageId }), send: async (target, text) => output.push({ target, text }), progress: async () => {}, finish: async () => {}, acknowledge: async () => {} };
+  messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   const gateway = new Gateway({ config: f.config, store: f.store, agents, messenger });
   const incoming = (text, { owner = 'owner', topic, group = 'group', mention = true } = {}) => ({ sender: { sender_type: 'user', sender_id: { open_id: owner } }, message: { message_id: randomUUID(), chat_id: group, chat_type: 'group', thread_id: topic, message_type: 'text', content: JSON.stringify({ text }), mentions: mention ? [{ id: { open_id: 'bot' }, key: '@bot' }] : [] } });
   const input = async (text, options) => { gateway.receive(incoming(text, options)); await gateway.idle(); };

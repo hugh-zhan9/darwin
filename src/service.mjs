@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadConfig } from './config.mjs';
 import { alive, mutex } from './instance.mjs';
+import { readHealth } from './health.mjs';
 
 export const LABEL = 'dev.god.gateway';
 const xml = text => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
@@ -77,7 +78,9 @@ export class Service {
     if (state?.pid) {
       try { const marker = JSON.parse(readFileSync(join(this.config().stateDir, 'instance.lock/ready.json'), 'utf8')); ready = marker.pid === state.pid && alive(state.pid); } catch { /* Not ready yet; never report startup solely from bootstrap. */ }
     }
-    return { installed, autoStart: installed, state: state?.state ?? 'stopped', pid: state?.pid ?? null, ready, lastExitCode: state?.lastExitCode ?? null, log: this.log };
+    let health = { state: 'unknown' };
+    if (state?.pid) health = readHealth(this.config().stateDir, { pid: state.pid });
+    return { installed, autoStart: installed, state: state?.state ?? 'stopped', pid: state?.pid ?? null, ready, health, lastExitCode: state?.lastExitCode ?? null, log: this.log };
   }
   assertLinks() {
     for (const link of this.links) {

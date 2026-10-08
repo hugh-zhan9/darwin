@@ -10,7 +10,8 @@ import type { MessageEvent } from './messages.ts';
 const MAX_IMAGE = 5 * 1024 * 1024;
 const silentLogger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 type Config = { appId: string; appSecret: string; botOpenId: string };
-type Params = { chatId?: string; topicId?: string; rootMessageId?: string; messageId?: string; text?: string; token?: string; imageKeys?: string[]; file?: { name: string; bytes: Buffer }; valid?: () => boolean; card?: Record<string, unknown> };
+type Socket = Pick<lark.WSClient, 'start' | 'close'> & Partial<Pick<lark.WSClient, 'getConnectionStatus'>>;
+type Params = { chatId?: string; topicId?: string; rootMessageId?: string; messageId?: string; text?: string; token?: string; imageKeys?: string[]; files?: { key: string; name: string }[]; file?: { name: string; bytes: Buffer }; valid?: () => boolean; card?: Record<string, unknown> };
 const required = (value: unknown): string => { if (typeof value !== 'string' || !value) throw new Error('Missing transport field'); return value; };
 
 export async function imageDataUrl(bytes: Buffer): Promise<string> {
@@ -40,11 +41,11 @@ export async function imageDataUrl(bytes: Buffer): Promise<string> {
 export class Transport extends EventEmitter {
   readonly config: Config;
   readonly client: lark.Client;
-  readonly ws: Pick<lark.WSClient, 'start' | 'close'>;
+  readonly ws: Socket;
   readonly signals = new AsyncLocalStorage<AbortSignal>();
   readonly shutdown = new AbortController();
   private imageQueue: Promise<unknown> = Promise.resolve();
-  constructor(config: Config, dependencies: { client?: lark.Client; wsFactory?: (options: ConstructorParameters<typeof lark.WSClient>[0]) => Pick<lark.WSClient, 'start' | 'close'> } = {}) {
+  constructor(config: Config, dependencies: { client?: lark.Client; wsFactory?: (options: ConstructorParameters<typeof lark.WSClient>[0]) => Socket } = {}) {
     super(); this.config = config;
     const signals = this.signals, shutdown = this.shutdown.signal;
     // Keep the SDK's token/stream response handling. No global axios mutation or retry interceptor.
@@ -90,17 +91,19 @@ export class Transport extends EventEmitter {
     this.close(); this.emit('disconnect', new Error('飞书长连接失败；请检查应用配置与网络后重启。'));
   }
   close(): void { this.shutdown.abort(); this.ws.close({ force: true }); }
+  connectionStatus() { return this.shutdown.signal.aborted ? 'closed' : this.ws.getConnectionStatus?.().state ?? 'unknown'; }
   private checked<T extends object>(result: { code?: number; data?: T }): Partial<T> {
     if (result?.code !== 0) throw new Error('Feishu request failed');
     return result.data ?? {};
   }
   private async rawSend(p: Params, payload: { msg_type: string; content: string }): Promise<string> {
     this.signals.getStore()?.throwIfAborted(); this.shutdown.signal.throwIfAborted();
+    if (p.valid && !p.valid()) throw new Error('Destination authorization changed');
     if (Boolean(p.topicId) !== Boolean(p.rootMessageId)) throw new Error('Incomplete topic destination');
     const data = { ...payload, uuid: randomUUID() };
     const result = p.topicId
       ? await this.client.im.v1.message.reply({ path: { message_id: required(p.rootMessageId) }, data: { ...data, reply_in_thread: true } })
-      : await this.client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { ...data, receive_id: required(p.chatId) } });
+      : await this.client.im.v1.message.create({ params: { receive_id_type: required(p.chatId).startsWith('ou_') ? 'open_id' : 'chat_id' }, data: { ...data, receive_id: required(p.chatId) } });
     const response = this.checked(result);
     if (p.topicId && response.thread_id !== p.topicId) throw new Error('Unexpected topic destination');
     return required(response.message_id);
@@ -108,6 +111,11 @@ export class Transport extends EventEmitter {
   execute(method: string, p: Params, signal: AbortSignal): Promise<unknown> {
     return this.signals.run(signal, async () => {
       signal.throwIfAborted(); this.shutdown.signal.throwIfAborted();
+      if (p.valid && !p.valid()) throw new Error('Destination authorization changed');
+      if (method === 'health') {
+        const result = await this.client.auth.tenantAccessToken.internal({ data: { app_id: this.config.appId, app_secret: this.config.appSecret } });
+        this.checked(result); return { authenticated: true };
+      }
       if (method === 'sendFile') {
         const check = () => {
           signal.throwIfAborted(); this.shutdown.signal.throwIfAborted();
@@ -134,17 +142,9 @@ export class Transport extends EventEmitter {
         const card = p.card;
         if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('Invalid card');
         const content = JSON.stringify(card);
-        if (content.length > 30_000) throw new Error('Card too large');
+        if (Buffer.byteLength(content, 'utf8') > 30_000) throw new Error('Card too large');
         if (Boolean(p.topicId) !== Boolean(p.rootMessageId)) throw new Error('Incomplete topic destination');
-        const chatId = required(p.chatId);
-        // Scheduled tasks address the owner by open_id; chats carry chat_id (oc_).
-        const send = p.topicId
-          ? () => this.rawSend(p, { msg_type: 'interactive', content })
-          : async () => {
-              const response = this.checked(await this.client.im.v1.message.create({ params: { receive_id_type: chatId.startsWith('ou_') ? 'open_id' : 'chat_id' }, data: { msg_type: 'interactive', content, uuid: randomUUID(), receive_id: chatId } }));
-              return required(response.message_id);
-            };
-        return { messageId: await send() };
+        return { messageId: await this.rawSend(p, { msg_type: 'interactive', content }) };
       }
       if (method === 'edit') {
         this.checked(await this.client.im.v1.message.update({ path: { message_id: required(p.messageId) }, data: outbound(p.text ?? '') }));
@@ -159,6 +159,29 @@ export class Transport extends EventEmitter {
       if (method === 'acknowledge') {
         this.checked(await this.client.im.v1.messageReaction.create({ path: { message_id: p.messageId! }, data: { reaction_type: { emoji_type: 'Get' } } }));
         return {};
+      }
+      if (method === 'downloadFiles') {
+        const refs = p.files;
+        if (!Array.isArray(refs) || refs.length < 1 || refs.length > 5 || new Set(refs.map(file => file.key)).size !== refs.length || refs.some(file => !/^file_[A-Za-z0-9_-]{1,256}$/.test(file.key) || !file.name || /[/\\\x00-\x1f\x7f]/.test(file.name) || Buffer.byteLength(file.name) > 240)) throw new Error('Invalid file references');
+        const work = this.imageQueue.catch(() => {}).then(async () => {
+          const files: { name: string; bytes: Buffer }[] = [];
+          for (const ref of refs) {
+            signal.throwIfAborted(); this.shutdown.signal.throwIfAborted();
+            const response = await this.client.im.v1.messageResource.get({ path: { message_id: required(p.messageId), file_key: ref.key }, params: { type: 'file' } });
+            const stream = response.getReadableStream(), chunks: Buffer[] = []; let size = 0;
+            const combined = AbortSignal.any([signal, this.shutdown.signal]);
+            const abort = () => stream.destroy(new Error('File download stopped'));
+            combined.addEventListener('abort', abort, { once: true });
+            try {
+              combined.throwIfAborted();
+              for await (const value of stream) { const chunk = Buffer.from(value); size += chunk.length; if (size > 10 * 1024 * 1024) throw new Error('File size limit'); chunks.push(chunk); }
+              combined.throwIfAborted(); if (!size) throw new Error('Empty file');
+              files.push({ name: ref.name, bytes: Buffer.concat(chunks) });
+            } finally { combined.removeEventListener('abort', abort); stream.destroy(); }
+          }
+          return { files };
+        });
+        this.imageQueue = work; return work;
       }
       if (method === 'downloadImages') {
         const keys = p.imageKeys;

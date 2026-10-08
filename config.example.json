@@ -3,8 +3,16 @@
   "ownerOpenId": "ou_replace_owner",
   "botOpenId": "ou_replace_bot",
   "allowedGroupIds": [],
-  "projects": { "god": "/Users/zhangyukun/project/god" },
+  "projects": {
+    "god": "/Users/zhangyukun/project/god"
+  },
   "socketPath": "~/.codex/app-server-control/app-server-control.sock",
   "stateDir": "~/.local/state/feishu-codex-gateway",
-  "tasksDir": "tasks"
+  "tasksDir": "tasks",
+  "retentionDays": 7,
+  "cacheMaxBytes": 1073741824,
+  "maxConcurrentRuns": 2,
+  "maxConcurrentPerAgent": 1,
+  "maxQueuedRuns": 20,
+  "taskMissedPolicy": "skip"
 }

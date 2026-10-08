@@ -43,6 +43,7 @@ export class Feishu extends EventEmitter {
       this.transport.execute(method, params, controller.signal).then(resolve, () => {
         const message = method === 'downloadImages'
           ? '图片读取失败：请检查资源权限、图片是否为有效静态图片、单张不超过 5 MiB / 2000 万像素；未提交给 Agent。'
+          : method === 'downloadFiles' ? '附件读取失败：请检查资源权限、文件标识、非空且单个不超过 10 MiB；未提交 Agent。'
           : method === 'acknowledge' ? '飞书表情回执失败；未自动重试。' : '飞书发送失败；未自动重试。';
         reject(new Error(message));
       }).finally(() => { this.pending.delete(id); clearTimeout(timer); signal?.removeEventListener('abort', abort); });
@@ -52,9 +53,11 @@ export class Feishu extends EventEmitter {
   async downloadImages(messageId, imageKeys) {
     return (await this.call('downloadImages', { messageId, imageKeys })).images;
   }
+  async downloadFiles(messageId, files) { return (await this.call('downloadFiles', { messageId, files })).files; }
   openTopic(chatId, rootMessageId, text) { return this.enqueue(chatId, () => this.call('openTopic', { chatId, rootMessageId, text })); }
-  send(chatId, text) { return this.enqueue(chatId, () => this.call('send', { ...targetParams(chatId), text })); }
-  card(target, content) { return this.enqueue(target, () => this.call('card', { ...targetParams(target), card: content })); }
+  send(chatId, text, valid, signal) { return this.enqueue(chatId, () => this.call('send', { ...targetParams(chatId), text, valid }, signal)); }
+  card(target, content, valid, signal) { return this.enqueue(target, () => this.call('card', { ...targetParams(target), card: content, valid }, signal)); }
+  connectionStatus() { return this.transport?.connectionStatus() ?? 'not_started'; }
   sendFile(target, file, valid, signal) { return this.enqueue(target, () => this.call('sendFile', { ...targetParams(target), file, valid }, signal)); }
   approval(chatId, token, text) { return this.enqueue(chatId, () => this.call('approval', { ...targetParams(chatId), token, text })); }
   progress(chatId, key, text) {

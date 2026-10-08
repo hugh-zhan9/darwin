@@ -18,6 +18,7 @@ function fixture(t) {
   const calls = [], replies = [], output = [], acknowledgements = [];
   const thread = { id: ID, source: 'cli', cwd: dir, status: { type: 'idle' }, turns: [] };
   const rpc = new EventEmitter();
+  let nextTurn = 0;
   rpc.request = async (method, params) => {
     calls.push({ method, params });
     if (method === 'thread/list') return { data: [], nextCursor: null };
@@ -31,13 +32,14 @@ function fixture(t) {
       const offset = Number(params.cursor ?? 0);
       return { data: items.slice(offset, offset + 1).map(item => ({ turnId: params.turnId, item })), nextCursor: offset + 1 < items.length ? String(offset + 1) : null };
     }
-    if (method === 'turn/start') { thread.status = { type: 'active' }; thread.turns.push({ id: 'turn1', status: 'inProgress', items: [] }); return { turn: thread.turns.at(-1) }; }
+    if (method === 'turn/start') { thread.status = { type: 'active' }; thread.turns.push({ id: `turn${++nextTurn}`, status: 'inProgress', items: [] }); return { turn: thread.turns.at(-1) }; }
     return { thread, turnId: 'turn1' };
   };
   rpc.respond = (id, result) => replies.push({ id, result });
   rpc.reject = id => replies.push({ id, error: true });
   const messenger = { acknowledge: async messageId => acknowledgements.push(messageId), approval: async () => ({ messageId: 'card1' }), send: async (chat, text) => output.push({ chat, text }), progress: async () => {}, finish: async () => {} };
   const store = new Store(dir, config);
+  messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   const gateway = new Gateway({ config, rpc, store, messenger, log() {} });
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   return { gateway, store, config, thread, calls, replies, output, rpc, dir, acknowledgements };
@@ -495,6 +497,45 @@ test('image limits, invalid download and partial failure never submit a text-onl
   }
   assert.equal(calls.filter(c => c.method.startsWith('turn/')).length, 0);
 });
+test('member attachments enter only the bound readonly topic as data, without cache paths or new tools', async t => {
+  const f = fixture(t), target = { chatId: 'group', topicId: 'omt_files', rootMessageId: 'om_files' };
+  f.store.bindGroup('group', 'project'); f.store.createTopic(target, 'read'); f.store.markReadThread(ID); f.store.bind(target, ID);
+  const downloads = [];
+  f.messenger = f.gateway.messenger;
+  f.messenger.downloadFiles = async (...args) => { downloads.push(args); return [{ name: 'data.csv', bytes: Buffer.from('private uploaded data') }]; };
+  const message = event('', { chat_id: 'group', chat_type: 'group', thread_id: target.topicId, root_id: target.rootMessageId, content: JSON.stringify({ text: '', files: [{ key: 'file_data', name: 'data.csv' }] }) });
+  message.sender.sender_id.open_id = 'member'; f.gateway.receive(message); await f.gateway.idle();
+  assert.equal(downloads.length, 1);
+  const input = f.calls.findLast(call => call.method === 'turn/start').params.input;
+  assert.match(JSON.stringify(input), /private uploaded data/);
+  assert.doesNotMatch(JSON.stringify(input), /\.god-cache|god-file/);
+  assert.equal(f.store.threadMode(ID), 'read');
+});
+test('attachment parsing failure and binding changes never submit a model task', async t => {
+  const f = fixture(t); f.store.bind('dm', ID);
+  const context = { messageId: 'om_file', files: [{ key: 'file_a', name: 'bad.pdf' }] };
+  f.gateway.messenger.downloadFiles = async () => [{ name: 'bad.pdf', bytes: Buffer.from('bad') }];
+  await assert.rejects(f.gateway.submitInput('dm', '', context), /解析/);
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 0);
+  f.gateway.messenger.downloadFiles = async () => { f.store.detach('dm'); return [{ name: 'a.txt', bytes: Buffer.from('private') }]; };
+  await assert.rejects(f.gateway.submitInput('dm', '', context), /绑定/);
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 0);
+});
+test('control messages bypass pending conversation work; queue administration remains owner-private', async t => {
+  const f = fixture(t); f.store.bind('dm', ID);
+  let release;
+  const pending = f.gateway.serialize('dm', () => new Promise(resolve => { release = resolve; }));
+  await new Promise(resolve => setImmediate(resolve));
+  f.gateway.receive(event('/status'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(f.output.some(message => /codex/i.test(message.text)));
+  release(); await pending; await f.gateway.idle();
+  await assert.rejects(f.gateway.dispatch('dm', '/queue', { senderId: 'member' }), /本人/);
+  await f.gateway.dispatch('dm', '/runs', { senderId: 'owner' });
+  assert.match(f.output.at(-1).text, /暂无运行/);
+  await assert.rejects(f.gateway.dispatch('group', '/runs', { senderId: 'owner', chatType: 'group' }), /私聊/);
+  await assert.rejects(f.gateway.dispatch('dm', '/resend anything', { senderId: 'member' }), /本人/);
+});
 
 test('large image history is paged per item during restore/status and skipped for live controls', async t => {
   const { gateway, store, rpc, thread, calls, output } = fixture(t);
@@ -787,4 +828,86 @@ test('/tasks 命令仅本人在机器人私聊可用', async t => {
   assert.match(f.output.at(-1).text, /未执行：任务正在执行/);
   assert.rejects(f.gateway.dispatch('dm', '/tasks', { senderId: 'other', chatType: 'p2p' }), /仅配置的本人/);
   assert.rejects(f.gateway.dispatch('dm', '/tasks run', { senderId: 'owner', chatType: 'p2p' }), /用法/);
+});
+
+test('unknown start without turn ID releases capacity only after backend confirms idle', async t => {
+  const f = fixture(t); await f.gateway.dispatch('dm', `/resume ${ID}`);
+  const original = f.rpc.request;
+  f.rpc.request = async (method, params) => { if (method === 'turn/start') throw new Error('start rejected'); return original(method, params); };
+  await assert.rejects(f.gateway.submitInput('dm', 'first'));
+  const row = f.store.runRecords()[0]; assert.equal(row.state, 'unknown'); assert.equal(f.gateway.runs.slots.size, 1);
+  await f.gateway.read(ID, true);
+  assert.equal(f.gateway.runs.slots.size, 0); assert.equal(f.store.runRecord(row.id).executionEnded, true);
+  assert.equal(f.store.runRecord(row.id).state, 'unknown');
+  f.rpc.request = original; await f.gateway.submitInput('dm', 'second');
+  assert.equal(f.thread.turns.length, 1);
+});
+test('steering a terminal turn registers exportable results without reserving gateway capacity', async t => {
+  const f = fixture(t); await f.gateway.dispatch('dm', `/resume ${ID}`);
+  f.thread.status.type = 'active'; f.thread.turns = [{ id: 'turn1', status: 'inProgress', items: [] }];
+  await f.gateway.submitInput('dm', '补充要求');
+  const row = f.store.runForTurn(ID, 'turn1'); assert.ok(row.external); assert.equal(f.gateway.runs.slots.size, 0);
+  await f.gateway.agents.get('codex').notification({ method: 'item/completed', params: { threadId: ID, turnId: 'turn1', item: { type: 'agentMessage', text: '终端轮次的结果' } } });
+  await f.gateway.agents.get('codex').notification({ method: 'turn/completed', params: { threadId: ID, turn: { id: 'turn1', status: 'completed' } } });
+  await f.gateway.idle(); assert.match(f.gateway.runs.describe(row.id), /终端轮次的结果/);
+  await f.gateway.runs.resend(row.id); assert.ok(f.output.filter(item => item.text === '终端轮次的结果').length >= 2);
+});
+
+test('attachments use the shared text input contract across agents and associate snapshots with queued and steered runs', async t => {
+  for (const backend of ['codex', 'claude', 'pi']) await t.test(backend, async t => {
+    const f = fixture(t), id = backend === 'codex' ? ID : `${backend}:${ID}`, inputs = [];
+    const thread = { id, cwd: f.dir, status: { type: 'idle' }, turns: [] };
+    const agent = { id: backend, capabilities: { steer: true }, read: async () => thread,
+      start: async (id, input, accepted) => { inputs.push(input); thread.status.type = 'active'; thread.turns = [{ id: 'run', status: 'inProgress' }]; accepted('run'); return thread.turns[0]; },
+      steer: async (id, turn, input, accepted) => { inputs.push(input); accepted(turn); },
+    };
+    f.gateway.agents.set(backend, agent); f.store.select('dm', backend); f.store.bind('dm', id);
+    f.gateway.messenger.downloadFiles = async () => [{ name: 'a.csv', bytes: Buffer.from('name,value\none,1') }];
+    const blocker = f.gateway.runs.create({ backend, source: 'task' });
+    await f.gateway.runs.schedule(blocker, async () => {}).done;
+    const context = { messageId: 'om_attachment', files: [{ key: 'file_a', name: 'a.csv' }] };
+    await f.gateway.submitInput('dm', '', context);
+    const queued = f.gateway.runs.queue[0].row;
+    assert.equal(f.store.cachedFiles()[0].runId, queued.id); assert.equal(inputs.length, 0);
+    f.gateway.runs.finish(blocker.id, 'completed');
+    for (let n = 0; n < 20 && !inputs.length; n++) await new Promise(resolve => setImmediate(resolve));
+    assert.match(inputs[0][1].text, /name,value/); assert.match(inputs[0][1].text, /原附件本机路径/);
+    await f.gateway.submitInput('dm', '补充附件', context);
+    assert.equal(inputs.length, 2); assert.ok(f.store.cachedFiles().every(file => file.runId === queued.id));
+  });
+});
+
+test('help and bounded system notices use JSON 2.0 cards with exact destinations; results retain complete text', async t => {
+  const f = fixture(t), cards = [];
+  f.gateway.messenger.card = async (target, card) => { cards.push({ target, card }); };
+  f.gateway.receive(event('/help')); await f.gateway.idle();
+  assert.equal(cards[0].target, 'dm'); assert.equal(cards[0].card.schema, '2.0');
+  assert.equal(cards[0].card.header.title.content, '私聊使用帮助');
+  assert.match(cards[0].card.body.elements[0].content, /\/resend/); assert.equal(f.output.length, 0);
+  await f.gateway.dispatch('group', '/help', { chatType: 'group', senderId: 'owner' });
+  assert.equal(cards.at(-1).card.header.title.content, '群聊使用帮助');
+  assert.match(cards.at(-1).card.body.elements[0].content, /同一项目可绑定多个群/);
+  f.store.bind('dm', ID);
+  const target = { chatId: 'group', topicId: 'topic-help', rootMessageId: 'root-help' };
+  f.store.bind(target, ID2);
+  await f.gateway.dispatch(target, '/help');
+  assert.deepEqual(cards.at(-1).target, target); assert.equal(cards.at(-1).card.header.title.content, '话题使用帮助');
+  f.store.markReadThread(ID2); f.store.bind(target, ID2); await f.gateway.dispatch(target, '/help');
+  assert.match(cards.at(-1).card.body.elements[0].content, /只读问答话题/);
+  f.gateway.receive(event('/invalid')); await f.gateway.idle();
+  assert.equal(cards.at(-1).card.header.template, 'red'); assert.match(cards.at(-1).card.body.elements[0].content, /未知命令/);
+  await f.gateway.dispatch('dm', '/stop'); assert.match(cards.at(-1).card.body.elements[0].content, /没有执行中的任务/);
+  const count = cards.length;
+  const record = f.gateway.runs.create({ source: 'chat', target: 'dm', sessionId: ID, project: 'project', backend: 'codex' });
+  f.gateway.runs.add(record.id, 'text', '完整结果'.repeat(5000)); f.gateway.runs.finish(record.id, 'completed');
+  await f.gateway.dispatch('dm', `/runs ${record.id}`, { senderId: 'owner' });
+  assert.equal(cards.length, count); assert.ok(f.output.at(-1).text.includes('完整结果'.repeat(5000)));
+  const foreign = event('/help'); foreign.sender.sender_id.open_id = 'other'; f.gateway.receive(foreign); await f.gateway.idle();
+  assert.equal(cards.length, count);
+});
+test('failed help card is not retried or downgraded to text', async t => {
+  const f = fixture(t); let attempts = 0;
+  f.gateway.messenger.card = async () => { attempts++; throw new Error('card failed'); };
+  await assert.rejects(f.gateway.dispatch('dm', '/help'), /card failed/);
+  assert.equal(attempts, 1); assert.equal(f.output.length, 0);
 });

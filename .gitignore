@@ -11,3 +11,6 @@ __pycache__/
 .DS_Store
 .env.*
 !.env.example
+
+# Task implementations belong to each installation; share examples separately.
+/tasks/

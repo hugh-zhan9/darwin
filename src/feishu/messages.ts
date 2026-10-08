@@ -53,12 +53,13 @@ function postPayload(value: unknown): ObjectValue {
 export function normalizeEvent(data: MessageEvent, botId: string): MessageEvent {
   const raw = structuredClone(data);
   const message = raw.message;
-  if (!message || !['text', 'post', 'image'].includes(message.message_type ?? '')) return raw;
+  if (!message || !['text', 'post', 'image', 'file'].includes(message.message_type ?? '')) return raw;
   let payload: ObjectValue;
   try { payload = object(JSON.parse(message.content ?? '{}')); } catch { payload = {}; }
   const mentions = message.mentions ?? [];
   const refs = new Map(mentions.filter(m => m.key).map(m => [m.key!, m]));
   const images: string[] = [];
+  const files: { key: string; name: string }[] = [];
   let unsupported = false;
   function render(value: unknown): string {
     if (typeof value === 'string') return value;
@@ -83,7 +84,8 @@ export function normalizeEvent(data: MessageEvent, botId: string): MessageEvent 
       const key = string(e.image_key).trim(); if (key && !images.includes(key)) images.push(key);
       const alt = (text || string(e.alt)).trim(); return alt ? `[Image: ${alt}]` : '[Image]';
     }
-    if (['media', 'file', 'audio', 'video'].includes(tag)) { unsupported = true; return ''; }
+    if (tag === 'file') { files.push({ key: string(e.file_key), name: string(e.file_name) }); return ''; }
+    if (['media', 'audio', 'video'].includes(tag)) { unsupported = true; return ''; }
     if (['emotion', 'emoji'].includes(tag)) { const label = (text || string(e.emoji_type)).trim(); return label ? `:${escapeMarkdown(label)}:` : '[Emoji]'; }
     if (tag === 'br') return '\n';
     if (['hr', 'divider'].includes(tag)) return '\n\n---\n\n';
@@ -103,7 +105,9 @@ export function normalizeEvent(data: MessageEvent, botId: string): MessageEvent 
   }
   let text = '';
   if (message.message_type === 'text') text = cleanText(string(payload.text), refs);
-  else if (message.message_type === 'image') {
+  else if (message.message_type === 'file') {
+    files.push({ key: string(payload.file_key), name: string(payload.file_name) });
+  } else if (message.message_type === 'image') {
     const key = string(payload.image_key).trim(); if (key) images.push(key); else unsupported = true;
     text = cleanText(string(payload.text) || string(payload.alt), refs);
   } else {
@@ -113,7 +117,7 @@ export function normalizeEvent(data: MessageEvent, botId: string): MessageEvent 
     text = parts.filter(Boolean).join('\n').trim() || '[Rich text message]';
   }
   message.message_type = unsupported ? 'unsupported' : 'text';
-  if (!unsupported) message.content = JSON.stringify({ text: stripSelf(text, mentions, botId), image_keys: images });
+  if (!unsupported) message.content = JSON.stringify({ text: stripSelf(text, mentions, botId), image_keys: images, ...(files.length ? { files } : {}) });
   return raw;
 }
 

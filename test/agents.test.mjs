@@ -73,6 +73,7 @@ function fixture(t) {
     };
   });
   const messenger = { send: async (chat, text) => output.push({ chat, text }), approval: async () => ({ messageId: 'card' }), progress: async () => {}, finish: async () => {}, acknowledge: async () => {} };
+  messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   const gateway = new Gateway({ config, agents, store, messenger });
   t.after(() => { store.close(); rmSync(dir, { force: true, recursive: true }); });
   return { dir, config, store, gateway, agents, calls, output, messenger };

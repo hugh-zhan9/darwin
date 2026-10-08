@@ -43,6 +43,12 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
   for (const key of ['piProvider', 'piModel']) {
     if (config[key] !== undefined && (typeof config[key] !== 'string' || !config[key].trim())) throw new Error(`${key} 必须是非空字符串。`);
   }
+  for (const [key, fallback] of Object.entries({ retentionDays: 7, cacheMaxBytes: 1073741824, maxConcurrentRuns: 2, maxConcurrentPerAgent: 1, maxQueuedRuns: 20 })) {
+    config[key] ??= fallback;
+    if (!Number.isSafeInteger(config[key]) || config[key] < (key === 'maxQueuedRuns' ? 0 : 1)) throw new Error(`${key} 必须是有效整数。`);
+  }
+  config.taskMissedPolicy ??= 'skip';
+  if (!['skip', 'once'].includes(config.taskMissedPolicy)) throw new Error('taskMissedPolicy 必须为 skip 或 once。');
   return config;
 }
 

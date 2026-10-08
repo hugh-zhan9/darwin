@@ -1,0 +1,153 @@
+import { randomUUID, createHash } from 'node:crypto';
+import { FileCache } from './cache.mjs';
+import { sameTarget } from './target.mjs';
+
+const hash = text => createHash('sha256').update(text).digest('hex');
+export class Runs {
+  constructor({ store, config, messenger, now = Date.now, log = console.error }) {
+    Object.assign(this, { store, config, messenger, now, log });
+    this.cache = new FileCache({ store, config, now });
+    this.sending = new Set();
+    this.slots = new Set(store.runRecords().filter(row => !row.external && !row.executionEnded && ['running', 'starting', 'waiting', 'unknown'].includes(row.state)).map(row => row.id));
+    this.queue = [];
+    this.lastSource = 'task';
+    this.closed = false;
+  }
+  recover() {
+    for (const row of this.store.runRecords()) {
+      if (['queued', 'starting', 'running', 'waiting'].includes(row.state)) this.finish(row.id, row.state === 'queued' ? 'cancelled' : 'unknown');
+      for (const item of this.store.deliveries(row.id)) if (item.state === 'sending') this.store.saveDelivery({ ...item, state: 'unknown' });
+    }
+    this.prune();
+  }
+  create(data) {
+    return this.store.createRun({ id: randomUUID(), state: 'starting', startedAt: this.now(), endedAt: null, model: null, ...data });
+  }
+  accepted(id, sessionId, turnId) { const row = this.store.runRecord(id); return this.store.updateRun(id, { sessionId, turnId, state: row.endedAt ? row.state : 'running' }); }
+  finish(id, state) {
+    const endedAt = this.now(), expiresAt = endedAt + (this.config.retentionDays ?? 7) * 86400000;
+    const row = this.store.updateRun(id, { state, endedAt, expiresAt });
+    this.cache.extend(id, expiresAt);
+    this.log(`运行 ${id}：${state}`);
+    if (state !== 'unknown') { this.slots.delete(id); this.drain(); }
+    return row;
+  }
+  capacity(row) {
+    const active = [...this.slots].map(id => this.store.runRecord(id)).filter(Boolean);
+    return active.length < (this.config.maxConcurrentRuns ?? 2) && active.filter(item => item.backend === row.backend).length < (this.config.maxConcurrentPerAgent ?? 1);
+  }
+  schedule(row, work, valid = () => true) {
+    if (this.closed) throw new Error('网关正在关闭。');
+    if (row.sessionId && this.queue.some(job => job.row.sessionId === row.sessionId)) { this.finish(row.id, 'cancelled'); throw new Error('当前会话已有排队任务。'); }
+    let resolve, reject;
+    const done = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+    const job = { row, work, valid, resolve, reject };
+    const queued = !this.capacity(row) || this.queue.some(item => this.capacity(item.row));
+    if (queued) {
+      if (this.queue.length >= (this.config.maxQueuedRuns ?? 20)) { this.finish(row.id, 'cancelled'); throw new Error('任务队列已满，请稍后再试。'); }
+      this.store.updateRun(row.id, { state: 'queued' }); this.queue.push(job); this.drain();
+    } else this.launch(job);
+    return { queued, done };
+  }
+  launch(job) {
+    this.slots.add(job.row.id); this.lastSource = job.row.source;
+    this.store.updateRun(job.row.id, { state: 'starting' });
+    void (async () => {
+      if (!job.valid()) { const error = new Error('排队期间会话或任务已变化，未执行。'); error.status = 'cancelled'; throw error; }
+      return await job.work();
+    })().then(job.resolve, error => {
+      const row = this.store.runRecord(job.row.id);
+      if (!row.endedAt) this.finish(row.id, error.status ?? 'unknown');
+      job.reject(error);
+    });
+  }
+  drain() {
+    if (this.closed) return;
+    while (true) {
+      let index = this.queue.findIndex(job => job.row.source !== this.lastSource && this.capacity(job.row));
+      if (index < 0) index = this.queue.findIndex(job => this.capacity(job.row));
+      if (index < 0) return;
+      this.launch(this.queue.splice(index, 1)[0]);
+    }
+  }
+  cancel(id) {
+    const index = this.queue.findIndex(job => job.row.id === id);
+    if (index < 0) throw new Error('此运行未在排队；执行中的任务请用 /stop 或 /tasks stop。');
+    const [job] = this.queue.splice(index, 1);
+    const error = new Error('排队任务已取消。'); error.status = 'cancelled';
+    this.finish(id, 'cancelled'); job.reject(error);
+  }
+  queued() { return this.queue.map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
+  close() { this.closed = true; for (const job of [...this.queue]) this.cancel(job.row.id); }
+  validTarget(row) {
+    if (row.source === 'task') return row.target === this.config.ownerOpenId && !!this.config.projects[row.project];
+    const route = this.store.route(row.sessionId);
+    return sameTarget(route, row.target) && (typeof route === 'string' || route.rootMessageId === row.target.rootMessageId) && this.store.binding(row.target) === row.sessionId &&
+      (typeof row.target === 'string' || this.store.group(row.target.chatId) === row.project);
+  }
+  live(row) { return !!row && (!row.expiresAt || row.expiresAt > this.now()); }
+  add(runId, kind, payload, key = JSON.stringify(payload)) {
+    const id = hash(`${runId}:${kind}:${key}`), old = this.store.delivery(id);
+    if (old) return old;
+    return this.store.saveDelivery({ id, runId, kind, payload, state: 'pending', createdAt: this.now() });
+  }
+  fileFailure(runId, name, key = name) {
+    const item = this.add(runId, 'file', { name }, key);
+    return item.payload?.fileId ? item : this.store.saveDelivery({ ...item, state: 'failed' });
+  }
+  async send(item, valid = () => true, signal, explicitResend = false) {
+    if (!explicitResend && this.store.delivery(item.id)?.state !== 'pending') return;
+    if (this.sending.has(item.id)) throw new Error('该结果正在交付。');
+    const row = this.store.runRecord(item.runId);
+    const check = () => !signal?.aborted && valid() && this.live(this.store.runRecord(item.runId)) && this.validTarget(row) &&
+      (item.kind !== 'file' || row.source === 'task' || this.store.threadMode(row.sessionId) === 'write');
+    if (!check()) throw new Error('结果已过期或原会话绑定已变化，未发送。');
+    this.sending.add(item.id);
+    try {
+      const file = item.kind === 'file' ? this.cache.read(item.payload.fileId, row.target) : null;
+      this.store.saveDelivery({ ...item, state: 'sending' });
+      if (file) await this.messenger.sendFile(row.target, file, check, signal);
+      else if (item.kind === 'report') {
+        if (item.payload.card) await this.messenger.card(row.target, item.payload.card, check, signal);
+        else await this.messenger.send(row.target, item.payload.text, check, signal);
+      }
+      else if (item.kind === 'card') await this.messenger.card(row.target, item.payload, check, signal);
+      else await this.messenger.send(row.target, item.payload, check, signal);
+      this.store.saveDelivery({ ...item, state: 'delivered' });
+    } catch (error) { this.store.saveDelivery({ ...item, state: this.store.delivery(item.id)?.state === 'sending' ? 'unknown' : 'failed' }); throw error; }
+    finally { this.sending.delete(item.id); }
+  }
+  async resend(id) {
+    const row = this.store.runRecord(id);
+    if (!this.live(row) || !row.endedAt || !this.validTarget(row)) throw new Error('运行未结束、已过期或原会话绑定已变化，不能补发。');
+    const items = this.store.deliveries(id);
+    if (!items.length || items.some(item => !Object.hasOwn(item, 'payload'))) throw new Error('没有可补发的结果。');
+    let failed = 0;
+    for (const item of items) try { await this.send(item, undefined, undefined, true); } catch { failed++; }
+    return `已向原会话补发 ${items.length - failed} 项，失败或未确认 ${failed} 项；未重新执行 Agent。此前未确认的消息可能重复。`;
+  }
+  describe(id) {
+    this.prune();
+    const rows = id ? [this.store.runRecord(id)].filter(Boolean) : this.store.runRecords().slice(0, 20);
+    if (!rows.length) return '暂无运行记录。';
+    return rows.map(row => {
+      const items = this.store.deliveries(row.id);
+      const summary = `${row.id}\n${row.source === 'task' ? `定时任务 ${row.taskId}` : '聊天'} · ${row.project} · ${row.backend} · 模型 ${row.model ?? '未知'}\n${row.state} · ${Math.max(0, Math.round(((row.endedAt ?? this.now()) - row.startedAt) / 1000))} 秒 · 交付 ${items.map(item => item.state).join(', ') || '暂无'}`;
+      if (!id) return summary;
+      if (!this.live(row)) return summary + '\n结果已过期。';
+      return summary + '\n\n' + items.map(item => item.kind === 'file' ? `附件：${this.store.cachedFile(item.payload?.fileId)?.name ?? item.payload?.name ?? '已过期'}` : item.kind === 'report' ? item.payload?.text : typeof item.payload === 'string' ? item.payload : JSON.stringify(item.payload)).join('\n\n');
+    }).join('\n\n');
+  }
+  prune() {
+    for (const row of this.store.runRecords()) if (!this.live(row)) {
+      for (const item of this.store.deliveries(row.id)) if (!this.sending.has(item.id)) {
+        const { payload, ...metadata } = item; this.store.saveDelivery({ ...metadata, state: 'expired' });
+      }
+    }
+    for (const [id, state] of Object.entries(this.store.taskRecords())) {
+      const row = state.activeRunId && this.store.runRecord(state.activeRunId);
+      if (row && !this.live(row) && (state.lastError || state.lastPreview)) this.store.saveTask(id, { ...state, lastError: null, lastPreview: null });
+    }
+    this.cache.prune();
+  }
+}

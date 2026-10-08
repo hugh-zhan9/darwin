@@ -116,6 +116,7 @@ test('real Claude SDK: full access without execution approval, question, images,
   const previousContext = agent.context, previousHandler = agent.eventHandler;
   const delivered = [], shown = [];
   const gateway = new Gateway({ config, store, agents: [agent], messenger: {
+    card: async (target, card) => shown.push(card.body.elements.map(element => element.content).join('\n')),
     send: async (target, text) => shown.push(text), progress: async () => {}, finish: async () => {},
     sendFile: async (target, file, valid) => { assert.equal(valid(), true); delivered.push({ target, file }); },
   } });

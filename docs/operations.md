@@ -24,7 +24,9 @@ macOS 的 `god install` 安装当前用户的 LaunchAgent，立即启动，并�
 | 位置 | 内容 |
 | --- | --- |
 | 项目根目录 `config.json`、`.env` | 身份、项目、后端路径及凭据 |
-| `config.json` 的 `stateDir` | SQLite 绑定、去重、会话索引及运行状态 |
+| `config.json` 的 `stateDir` | SQLite 绑定、去重、会话索引、运行/交付及定时任务状态 |
+| `stateDir/.god-cache` | 输入附件与导出快照（默认保留 7 天、上限 1 GiB） |
+| `stateDir/.health.json` | 带 PID 和时间戳的运行快照，不含正文或凭据 |
 | `stateDir/pi-sessions` | pi 对话历史 |
 | 项目根目录 `.state/gateway.log` | 网关日志 |
 | 项目根目录 `.state/codex-app-server.log` | 由服务启动的 Codex 后端日志 |
@@ -118,6 +120,23 @@ Flux 需在宿主机安装，沿用本机登录与配置，skill 位于 `~/.agen
 
 旧 `flux_query` 话题的工具列表不能原地更新；需新建问答话题才能使用 `flux` 和 `flux_skill`，旧历史保留。
 
+## 运行诊断与容量配置
+
+`god status` 区分进程状态与最近的飞书连接状态。`god doctor`（或 `god doctor --json`）检查配置、目录权限、依赖、Codex 协议连接及飞书应用认证，不发送消息、不调用付费模型。Claude/pi 凭据是否真正可用、飞书资源权限是否生效仍标为“未验证”，须由实际请求确认。运行快照每 15 秒更新，超过 45 秒或 PID 不匹配即视为未知。
+
+`config.json` 可调整以下限制，修改后重启生效：
+
+| 配置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `retentionDays` | `7` | 结果正文、卡片及附件快照保留天数 |
+| `cacheMaxBytes` | `1073741824` | 附件缓存总量；满时拒绝新快照，不淘汰未过期文件 |
+| `maxConcurrentRuns` | `2` | 网关聊天与定时任务共享的全局执行容量 |
+| `maxConcurrentPerAgent` | `1` | 每个 Agent 的执行容量 |
+| `maxQueuedRuns` | `20` | 等待队列上限，`0` 表示不排队 |
+| `taskMissedPolicy` | `"skip"` | 错过排程默认跳过；`"once"` 仅补一次 |
+
+缓存目录不得作为项目根或包含项目根。只读项目查询无法访问隐藏缓存；文档解析使用无凭据环境的 worker，最长 15 秒、V8 堆上限 128 MiB，DOCX/XLSX 的 ZIP 解压总量上限 32 MiB。这是有界解析，不是操作系统沙箱。原生 Agent 历史和项目导出文件不受缓存保留期影响。
+
 ## 开发与验证
 
 ```sh
@@ -130,7 +149,7 @@ npm run test:integration
 
 集成测试使用真实 Codex CLI、Claude/pi SDK，配合隔离的配置目录和本地模型服务模拟响应，不使用用户模型凭据。覆盖会话创建与恢复、图片、工具权限、交互、中断及活动任务补充；共享 Codex 测试还会驱动真实终端。终端驱动需要 Python 3，生产网关无需 Python、uv 或 Hermes 运行时。
 
-附件交付通过飞书文件上传和文件消息接口完成，复用 `im:resource` 及消息发送权限；仅在网关收到有效的当前任务声明时上传。每次只读取和上传一个有界文件快照，避免多个话题同时导出时积累文件缓冲区。上传、发送或取消结果未知时不自动重试，重启不恢复旧交付队列。用户侧用法见[导出文件](usage.md#导出文件到飞书)。
+附件交付通过飞书文件上传和文件消息接口完成，复用 `im:resource` 及消息发送权限；仅在网关收到有效的当前任务声明时上传。每次只读取和上传一个有界文件快照，避免多个话题同时导出时积累文件缓冲区。上传、发送或取消结果未知时不自动重试，重启不自动恢复旧交付队列；本人可按运行编号显式补发尚未过期的保存结果。用户侧用法见[导出文件](usage.md#导出文件到飞书)。
 
 阶段通过数量、失败和未验收范围记录在对应[多后端实施记录](loopx/plans/2026-09-21-multi-agent.md)、[pi 实施记录](loopx/plans/2026-09-29-pi.md)及[历史归档](history/2026-09-readme-records.md)，不作为持续通过的保证。最近 pi 交付记录中，原有 Codex 共享历史恢复集成测试仍失败；升级后应以当前命令输出为准。
 
@@ -144,6 +163,10 @@ npm run test:integration
 | `src/agents/claude.ts` | Claude SDK、子进程、工具权限和会话恢复 |
 | `src/agents/pi.mjs`、`src/agents/pi-worker.mjs` | pi 生命周期、SDK/RPC 子进程和受限工具桥 |
 | `src/store.mjs` | 路由、后端选择、去重和 Claude/pi 会话索引；完整历史由各后端保存 |
+| `src/feishu/cards.mjs` | 帮助、系统通知与定时报告共用的有界 Markdown 卡片构造 |
+| `src/runs.mjs`、`src/cache.mjs` | 共享执行容量、运行/交付记录、显式补发及有界快照缓存 |
+| `src/attachments.mjs`、`src/attachment-worker.mjs` | 有界附件解析；只读会话仅获得提取文本 |
+| `src/health.mjs` | 无模型调用的 doctor 与运行快照 |
 | `src/artifacts.mjs` | 附件声明解析与项目文件快照校验；Gateway 管理交付生命周期 |
 | `src/scheduler.mjs` | cron 定时任务：加载 tasks/ 目录、无头执行 agent 会话、状态持久化和卡片推送 |
 | `src/feishu/` | TypeScript 消息处理与官方 Node SDK 传输 |
@@ -152,9 +175,13 @@ npm run test:integration
 
 ## 定时任务
 
-网关启动时加载 `tasksDir`（默认项目根目录的 `tasks/`）下全部 `*.mjs` 任务定义，按 5 字段 cron（分 时 日 月 周，本机时区）调度无头 agent 会话；完成后把结果组装成飞书互动卡片推送到本人私聊。人工请求（审批、提问）在无头模式自动拒绝，模型自行继续；超过 `timeoutMinutes`（默认 30，上限 360）会中断并推送失败卡片。运行状态持久化在 `stateDir/scheduled-tasks.json`，重启后不会重发已跑过的排程（错过且未过下次时间的排程会在启动后补跑一次）。
+项目只提供通用调度和推送能力，具体任务由每位使用者自行实现、安装和维护。默认不安装任何任务。本机 `tasks/` 已被 Git 忽略；公共示例放在 `examples/tasks/`，不会自动加载，也不会因为设置了某个凭证就启用。
 
-在机器人私聊中使用：`/tasks` 查看全部任务及下次执行时间；`/tasks run 任务ID` 立即执行一次。任务定义由使用者实现，接口如下（完整示例见 `tasks/yayarun-daily.mjs`）：
+网关启动时加载 `tasksDir`（默认项目根目录的 `tasks/`）下全部 `*.mjs` 任务定义，按 5 字段 cron（分 时 日 月 周，本机时区）调度无头 agent 会话；完成后把结果组装成飞书互动卡片推送到本人私聊。人工请求（审批、提问）在无头模式自动拒绝，模型自行继续；超时从准备会话开始计时，覆盖 prompt、启动与执行阶段，`timeoutMinutes` 默认 30、上限 360。超时请求中断；未确认停止则保留 `unknown`，不自动重跑。状态持久化在原 SQLite；升级时一次性导入旧 `scheduled-tasks.json`，原文件保留用于备份，但不再更新。首次启用等待下一计划时间，重启默认跳过错过的排程。全局 `taskMissedPolicy: "once"` 或任务级 `missedPolicy: "once"` 可补最近一次，任务级设置优先；默认均为 `skip`。
+
+先创建 `tasks/` 并添加自己的 `*.mjs`，或按需复制[跑鸭示例](../examples/tasks/yayarun-daily.mjs)，修改项目、模型、调度和提示词后在私聊执行 `/tasks validate`、`/tasks reload`。`tasksDir` 也可指向仓库外的个人任务目录；若使用仓库内其他目录，请自行将其加入 Git 忽略规则。升级前备份自己的任务实现，任务状态文件不包含源码。
+
+在机器人私聊中使用：`/tasks` 查看全部任务及下次执行时间；`/tasks run 任务ID` 立即执行一次。还可用 `/tasks pause|resume|stop|history 任务ID` 管理，详见[使用指南](usage.md#管理定时任务)。任务接口如下：
 
 ```js
 export default {
@@ -166,6 +193,7 @@ export default {
   timeoutMinutes: 30,        // 可选，默认 30，1-360
   mcpServers: {},            // 可选，claude / pi：显式注入 MCP 服务器
   tools: ['mcp__server'],    // 可选，claude / pi：允许的 MCP 工具（支持 server 前缀和 * 后缀）
+  missedPolicy: 'skip',      // 可选：skip 跳过错过排程；once 仅补一次
   // piProvider: 'codex',   // 可选，仅 pi：覆盖此任务的供应商，不修改聊天默认值
   // piModel: 'gpt-6-astra', // 可选，仅 pi：覆盖此任务的模型
   // requireMcpResult: true,// 可选，仅已配置 MCP 的 pi：至少一次成功调用才算任务完成
@@ -178,11 +206,11 @@ export default {
 };
 ```
 
-任务以可写会话在 `project` 目录运行，拥有该项目完整文件权限，请仅添加自己编写的任务。凭证类信息写在项目 `.env` 并在任务模块中读取环境变量，不要提交到 Git。cron 无匹配时间（如 2 月 30 日）会在 `/tasks` 中显示无法计算，不会执行。
+任务模块和 prompt 函数在网关进程中执行，只应加载可信代码；超时能停止异步等待，无法抢占死循环等同步 JavaScript。重载不改变本轮定义，后续运行使用新定义。任务以可写会话在 `project` 目录运行，拥有该项目完整文件权限，请仅添加自己编写的任务。凭证类信息写在项目 `.env` 并在任务模块中读取环境变量，不要提交到 Git。cron 无匹配时间（如 2 月 30 日）会在 `/tasks` 中显示无法计算，不会执行。
 
 pi 任务的 MCP 当前支持 Streamable HTTP：`{ type: 'http', url: 'https://example.com/mcp', headers: { Authorization: process.env.MCP_TOKEN } }`。必须显式配置 `tools`；连接和凭证保留在 god 进程，pi 子进程只收到工具定义和调用结果。普通聊天和只读会话不会获得这些任务专用工具；pi 的全局扩展仍不会加载。工具错误、没有成功读取 MCP 数据（启用 `requireMcpResult` 时）或模型失败都会生成失败卡片，避免把“准备调用工具”当作报告。HTTP 工具调用不自动重发。
 
-`yayarun-daily` 使用 **pi / codex / gpt-6-astra**，每天本机时间 07:00 执行，凭证仍取自 `.env` 的 `YAYARUN_AUTHORIZATION`。只开放 `runyay_get_*` 查询工具，生成报告后由 god 推送飞书；不会通过 MCP 修改跑鸭训练计划。此模型覆盖仅限这个任务，pi 和 Hermes 的全局默认仍可独立配置。
+跑鸭示例 `examples/tasks/yayarun-daily.mjs` 展示 **pi / codex / gpt-6-astra**、每天本机时间 07:00 的配置。只有使用者将它复制到自己的任务目录，并在 `.env` 配置 `YAYARUN_AUTHORIZATION` 后才会启用。示例只开放 `runyay_get_*` 查询工具，不修改跑鸭训练计划；项目、模型和执行时间均可按个人需要修改，不是网关的默认任务或全局默认值。
 
 ### Hermes 来源与旧实现
 

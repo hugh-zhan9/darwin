@@ -1,10 +1,15 @@
 // Scheduled tasks: cron-driven headless agent runs with Feishu card delivery.
 // Users implement task definitions as *.mjs modules in the tasks directory;
-// see tasks/yayarun-daily.mjs for a complete example.
-import { existsSync, readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync } from 'node:fs';
-import { join, resolve, dirname } from 'node:path';
+// see examples/tasks/yayarun-daily.mjs for an opt-in example.
+import { existsSync, readFileSync, readdirSync, lstatSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { validatePiMcp } from './agents/pi-mcp.mjs';
+import { Runs } from './runs.mjs';
+import { markdownCard } from './feishu/cards.mjs';
+export { markdownCard } from './feishu/cards.mjs';
+import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } from './artifacts.mjs';
 
 const CRON_FIELD_RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
 const TASK_ID = /^[\w-]{1,64}$/;
@@ -79,20 +84,6 @@ export function nextCronDate(parsed, after) {
   return null;
 }
 
-/** Build a Feishu interactive card carrying `body` as markdown elements. */
-export function markdownCard({ title, body, template = 'blue', footer }) {
-  const text = String(body ?? '').trim() || '（无输出）';
-  // Feishu rejects card payloads over 30 KB; CJK text costs 3 bytes per character.
-  const chunks = [];
-  for (let offset = 0; offset < text.length && chunks.length < 10; offset += 900) chunks.push(text.slice(offset, offset + 900));
-  if (chunks.length === 10 && text.length > 10 * 900) chunks.push('……内容过长，已截断。');
-  return {
-    config: { wide_screen_mode: true },
-    header: { title: { content: String(title ?? '定时任务').slice(0, 50), tag: 'plain_text' }, template },
-    elements: [...chunks.map(content => ({ tag: 'markdown', content })), ...(footer ? [{ tag: 'note', content: String(footer).slice(0, 200) }] : [])],
-  };
-}
-
 /** Validate and normalize a user task definition against the gateway config. */
 export function validateTask(definition, config) {
   if (!definition || typeof definition !== 'object' || Array.isArray(definition)) throw new Error('任务定义必须是对象。');
@@ -106,6 +97,8 @@ export function validateTask(definition, config) {
   if (task.card !== undefined && typeof task.card !== 'function') throw new Error(`任务 ${task.id} 的 card 必须是函数。`);
   if (task.enabled !== undefined && typeof task.enabled !== 'boolean') throw new Error(`任务 ${task.id} 的 enabled 必须是布尔值。`);
   task.enabled ??= true;
+  task.missedPolicy ??= config.taskMissedPolicy ?? 'skip';
+  if (!['skip', 'once'].includes(task.missedPolicy)) throw new Error('missedPolicy 必须为 skip 或 once。');
   task.timeoutMinutes = task.timeoutMinutes === undefined ? 30 : task.timeoutMinutes;
   if (!Number.isSafeInteger(task.timeoutMinutes) || task.timeoutMinutes < 1 || task.timeoutMinutes > 360) throw new Error(`任务 ${task.id} 的 timeoutMinutes 必须是 1-360 的整数分钟。`);
   if (task.mcpServers !== undefined && (typeof task.mcpServers !== 'object' || task.mcpServers === null || Array.isArray(task.mcpServers)
@@ -118,7 +111,7 @@ export function validateTask(definition, config) {
 }
 
 export class Scheduler {
-  constructor({ config, rpc, store, messenger, tasksDir, statePath, log = console.error, now = () => Date.now(), createAgent }) {
+  constructor({ config, rpc, store, messenger, tasksDir, statePath, log = console.error, now = () => Date.now(), createAgent, runs }) {
     Object.assign(this, { config, rpc, store, messenger, tasksDir, log, now });
     this.createAgent = createAgent ?? (async task => this.defaultCreateAgent(task));
     this.statePath = statePath ?? join(config.stateDir, 'scheduled-tasks.json');
@@ -131,11 +124,26 @@ export class Scheduler {
     this.inflight = new Set();
     this.timer = null;
     this.stopped = false;
-    try {
-      const state = JSON.parse(readFileSync(this.statePath, 'utf8'));
-      this.state = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
-    } catch { this.state = {}; }
+    this.runs = runs ?? new Runs({ store, config, messenger, now, log });
+    if (!store.taskRecord('__migrated__')) {
+      let legacy = {};
+      if (existsSync(this.statePath)) {
+        legacy = JSON.parse(readFileSync(this.statePath, 'utf8'));
+        if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) throw new Error('旧定时任务状态无效，未覆盖。');
+      }
+      store.db.exec('BEGIN');
+      try {
+        for (const [id, state] of Object.entries(legacy)) if (TASK_ID.test(id) && state && typeof state === 'object' && !store.taskRecord(id)) store.saveTask(id, state);
+        store.saveTask('__migrated__', { done: true }); store.db.exec('COMMIT');
+      } catch (error) { store.db.exec('ROLLBACK'); throw error; }
+    }
+    for (const [id, state] of Object.entries(this.state)) if (state.activeRunId) {
+      const record = store.runRecord(state.activeRunId);
+      if (record) this.saveState(id, { ...state, lastStatus: ['completed', 'failed', 'interrupted', 'cancelled'].includes(record.state) ? record.state : 'unknown' });
+    }
   }
+  get state() { return this.store.taskRecords(); }
+  saveState(id, state) { this.store.saveTask(id, state); }
 
   async defaultCreateAgent(task) {
     if (task.agent === 'codex') {
@@ -152,6 +160,10 @@ export class Scheduler {
 
   async agentFor(task) {
     let entry = this.agents.get(task.id);
+    if (entry?.stale) {
+      if (entry.agent.id !== 'codex') await entry.agent.close?.();
+      this.agents.delete(task.id); entry = undefined;
+    }
     if (!entry) {
       const agent = await this.createAgent(task);
       agent.context = id => ({ mode: 'write', active: this.active.has(id) });
@@ -164,7 +176,7 @@ export class Scheduler {
       };
       // Headless runs have nobody to answer; requests and questions are denied, the model proceeds.
       agent.interactionHandler = async request => {
-        this.log(`定时任务 ${task.id} 的人工请求已自动拒绝：${JSON.stringify(request?.details ?? request?.id ?? '').slice(0, 200)}`);
+        this.log(`定时任务 ${task.id} 的人工请求已自动拒绝。`);
         try { agent.respond(request.id, { decision: 'deny' }); }
         catch { try { agent.rpc?.reject?.(request.id); } catch { /* The backend request expires on its own. */ } }
       };
@@ -175,33 +187,48 @@ export class Scheduler {
     return entry.agent;
   }
 
-  async load() {
+  async definitions() {
     let entries;
     try { entries = readdirSync(this.tasksDir); }
     catch (error) {
-      if (error.code === 'ENOENT') { this.log(`定时任务目录不存在，未加载任务：${this.tasksDir}`); return; }
+      if (error.code === 'ENOENT') return new Map();
       throw error;
     }
+    const definitions = new Map();
     for (const name of entries.sort()) {
       if (!name.endsWith('.mjs') || name.startsWith('.') || name.startsWith('_')) continue;
       const file = resolve(this.tasksDir, name);
       try {
         if (!lstatSync(file).isFile()) continue;
-        const module = await import(`${pathToFileURL(file).href}?t=${Date.now()}`);
+        const module = await import(`${pathToFileURL(file).href}?t=${randomBytes(8).toString('hex')}`);
         let definition = module.default ?? module;
         if (typeof definition === 'function') definition = await definition(this.config);
         const task = validateTask(definition, this.config);
-        if (this.tasks.has(task.id)) throw new Error(`任务 ID 重复：${task.id}`);
-        this.tasks.set(task.id, task);
-      } catch (error) { this.log(`定时任务 ${name} 加载失败：${messageOf(error)}`); }
+        if (definitions.has(task.id)) throw new Error(`任务 ID 重复：${task.id}`);
+        definitions.set(task.id, task);
+      } catch { throw new Error(`定时任务 ${name} 校验失败，原任务集合保持。`); }
     }
+    return definitions;
+  }
+  async load() {
+    const definitions = await this.definitions();
+    this.tasks = definitions;
+    for (const entry of this.agents.values()) entry.stale = true;
+    for (const task of definitions.values()) {
+      const state = this.state[task.id] ?? {};
+      let next = state.nextRunAt;
+      if (!next && state.lastRunAt && task.missedPolicy === 'once') next = nextCronDate(task.cron, new Date(state.lastRunAt))?.toISOString();
+      if (!next || (task.missedPolicy === 'skip' && Date.parse(next) < this.now()) || (state.schedule && state.schedule !== task.schedule)) next = nextCronDate(task.cron, new Date(this.now()))?.toISOString();
+      this.saveState(task.id, { ...state, nextRunAt: next ?? null, schedule: task.schedule });
+    }
+    for (const [id, entry] of this.agents) if (!this.running.has(id) && !this.current.has(id)) { if (entry.agent.id !== 'codex') await entry.agent.close?.(); this.agents.delete(id); }
     this.log(`已加载定时任务 ${this.tasks.size} 个（目录：${this.tasksDir}）。`);
+    return definitions.size;
   }
 
   nextDue(task) {
-    const last = this.state[task.id]?.lastRunAt;
-    const from = typeof last === 'string' && !Number.isNaN(Date.parse(last)) ? new Date(last) : new Date(0);
-    return nextCronDate(task.cron, from);
+    const state = this.state[task.id] ?? {};
+    return state.nextRunAt ? new Date(state.nextRunAt) : nextCronDate(task.cron, new Date(this.now()));
   }
 
   start() {
@@ -216,7 +243,7 @@ export class Scheduler {
     if (this.stopped) return;
     const now = this.now();
     for (const task of [...this.tasks.values()]) {
-      if (!task.enabled || this.running.has(task.id)) continue;
+      if (!task.enabled || this.state[task.id]?.paused || this.state[task.id]?.lastStatus === 'unknown' || this.running.has(task.id) || this.current.has(task.id)) continue;
       const due = this.nextDue(task);
       if (due && due.getTime() <= now) this.launch(task);
     }
@@ -232,9 +259,37 @@ export class Scheduler {
     const task = this.tasks.get(id);
     if (!task) throw new Error(`未知定时任务：${JSON.stringify(id)}`);
     if (this.stopped) throw new Error('定时任务已停止。');
-    if (this.running.has(id)) throw new Error(`任务 ${id} 正在执行，请在完成后重试。`);
+    if (this.running.has(id) || this.current.has(id) || this.state[id]?.lastStatus === 'unknown') throw new Error(`任务 ${id} 正在执行或状态待核实，请先停止/查询。`);
     if (!task.enabled) throw new Error(`任务 ${id} 已停用（enabled: false）。`);
-    return await this.run(task);
+    const work = this.run(task);
+    this.inflight.add(work);
+    try { return await work; } finally { this.inflight.delete(work); }
+  }
+  pause(id, paused) {
+    const task = this.tasks.get(id); if (!task) throw new Error('未知定时任务。');
+    this.saveState(id, { ...this.state[id], paused, nextRunAt: nextCronDate(task.cron, new Date(this.now()))?.toISOString() ?? null });
+  }
+  async stop(id) {
+    const queued = this.state[id]?.activeRunId;
+    if (queued && this.store.runRecord(queued)?.state === 'queued') { this.runs.cancel(queued); return '排队任务已取消。'; }
+    const run = this.current.get(id);
+    if (run) { run.cancel('已请求停止'); return '已请求停止；结果以运行状态为准。'; }
+    const state = this.state[id];
+    if (state?.lastStatus === 'unknown') {
+      const row = this.store.runRecord(state.activeRunId), task = this.tasks.get(id);
+      if (!task || !row?.sessionId) throw new Error('上次启动结果未确认，请在对应 Agent 核实，不能自动重跑。');
+      const agent = this.agents.get(id)?.agent ?? await this.agentFor(task); this.active.add(row.sessionId);
+      try {
+        const session = await agent.read(row.sessionId, true);
+        const turn = session.turns?.findLast(turn => turn.status === 'inProgress');
+        if (turn) await agent.interruptAndWait(row.sessionId, turn.id);
+        else if (session.status?.type !== 'idle') throw new Error('原会话状态仍未确认。');
+        this.runs.finish(row.id, 'interrupted'); this.saveState(id, { ...state, lastStatus: 'interrupted' });
+      }
+      finally { this.active.delete(row.sessionId); }
+      return '已确认停止。';
+    }
+    return '任务当前未运行。';
   }
 
   async run(task) {
@@ -243,80 +298,130 @@ export class Scheduler {
     try {
       const startedAt = new Date(this.now());
       const previous = this.state[task.id] ?? {};
+      const record = this.runs.create({ source: 'task', taskId: task.id, target: this.config.ownerOpenId, project: task.project, backend: task.agent, model: task.piModel ?? (task.agent === 'pi' ? this.config.piModel ?? null : null) });
+      this.saveState(task.id, { ...previous, activeRunId: record.id, lastStatus: 'starting', lastRunAt: startedAt.toISOString(), nextRunAt: nextCronDate(task.cron, startedAt)?.toISOString() ?? null });
       let outcome;
-      try { outcome = await this.execute(task, previous, startedAt); }
-      catch (error) { outcome = { status: 'failed', error: messageOf(error), text: '' }; }
+      try { outcome = await this.runs.schedule(record, () => this.execute(task, previous, startedAt, record), () => !this.stopped && this.tasks.has(task.id)).done; }
+      catch (error) { outcome = { status: error.status ?? 'failed', error: messageOf(error), text: '' }; }
+      this.runs.finish(record.id, outcome.status);
       this.remember(task, startedAt, outcome);
-      try { await this.deliver(task, startedAt, outcome); }
-      catch (error) { this.log(`定时任务 ${task.id} 结果推送失败：${messageOf(error)}`); }
+      try { await this.deliver(task, startedAt, outcome, record); }
+      catch { this.log(`运行 ${record.id}：结果推送失败或未确认，可查询历史并手动补发。`); }
     } finally { this.running.delete(task.id); }
   }
 
-  async execute(task, previous, startedAt) {
-    const agent = await this.agentFor(task);
-    const cwd = this.config.projects[task.project];
-    const session = await agent.create(cwd);
-    this.active.add(session.id);
-    this.owners.set(session.id, task.id);
-    const run = { sessionId: session.id, turnId: null, text: '', status: null, error: null, settled: false, timedOut: false, settle: null };
-    run.finished = new Promise(resolve => { run.settle = resolve; });
+  async execute(task, previous, startedAt, record) {
+    const run = { sessionId: null, turnId: null, text: '', status: null, error: null, settled: false, submitted: false, cancelled: null, token: randomBytes(16).toString('hex') };
+    let settle, cancel;
+    run.finished = new Promise(resolve => { settle = resolve; }); run.settle = settle;
+    const cancelled = new Promise(resolve => { cancel = resolve; });
+    run.cancel = reason => { if (!run.cancelled) { run.cancelled = reason; cancel(); } };
     this.current.set(task.id, run);
-    try {
+    let agent;
+    const interrupt = async () => {
+      if (run.interruption) return run.interruption;
+      if (!run.turnId) return !run.submitted;
+      run.interruption = (async () => {
+        let timer;
+        try { return await Promise.race([agent.interruptAndWait(run.sessionId, run.turnId).then(() => true, () => false), new Promise(resolve => { timer = setTimeout(() => resolve(false), 3000); })]); }
+        finally { clearTimeout(timer); }
+      })();
+      return run.interruption;
+    };
+    const check = () => { if (run.cancelled) { const error = new Error(run.cancelled); error.status = run.cancelStatus ?? (run.submitted ? 'unknown' : 'interrupted'); throw error; } };
+    const work = (async () => {
+      agent = await this.agentFor(task); check();
+      const session = await agent.create(this.config.projects[task.project]);
+      run.sessionId = session.id; this.active.add(session.id); this.owners.set(session.id, task.id);
+      this.store.updateRun(record.id, { sessionId: session.id, phase: 'preparing' }); check();
       const prompt = String(await task.prompt({ now: new Date(this.now()), lastRunAt: previous.lastRunAt ? new Date(previous.lastRunAt) : null, state: previous, config: this.config }) ?? '');
-      if (!prompt.trim()) throw new Error('任务 prompt() 返回空内容。');
-      const turn = await agent.start(session.id, [{ type: 'text', text: prompt }]);
-      run.turnId = turn.id;
-      const timer = setTimeout(() => { if (!run.settled) { run.timedOut = true; run.settle(); } }, task.timeoutMinutes * 60000);
-      timer.unref?.();
-      await run.finished;
-      clearTimeout(timer);
-      if (run.timedOut) {
-        try { await agent.interruptAndWait(session.id, turn.id); }
-        catch { this.log(`定时任务 ${task.id} 中断未确认；请检查对应 agent 会话状态。`); }
-        throw new Error(`任务超过 ${task.timeoutMinutes} 分钟未完成，已中断。`);
+      check(); if (!prompt.trim()) throw new Error('任务 prompt() 返回空内容。');
+      run.submitted = true;
+      this.store.updateRun(record.id, { phase: 'starting' });
+      const accepted = id => { run.turnId = id; this.runs.accepted(record.id, session.id, id); };
+      const turn = await agent.start(session.id, [{ type: 'text', text: prompt }, { type: 'text', text: fileInstructions(run.token) }], accepted);
+      if (!run.turnId) accepted(turn.id);
+      if (run.cancelled) { await interrupt(); check(); }
+      await run.finished; check();
+      if (run.error || ['failed', 'interrupted'].includes(run.status)) { const error = new Error(run.error ?? `agent 执行结束，状态为 ${run.status}。`); error.status = run.status === 'interrupted' ? 'interrupted' : 'failed'; throw error; }
+      return { status: run.status ?? 'completed', error: null, text: run.text, token: run.token };
+    })();
+    const cleanup = async () => {
+      if (run.cancelled && run.turnId) {
+        const confirmed = await interrupt();
+        if (confirmed && this.store.runRecord(record.id)?.state === 'unknown') {
+          this.runs.finish(record.id, 'interrupted');
+          if (this.state[task.id]?.activeRunId === record.id) this.saveState(task.id, { ...this.state[task.id], lastStatus: 'interrupted' });
+        }
       }
-      if (run.error || ['failed', 'interrupted'].includes(run.status)) throw new Error(run.error ?? `agent 执行结束，状态为 ${run.status}。`);
-      return { status: run.status ?? 'completed', error: null, text: run.text };
+      if (this.current.get(task.id) === run) this.current.delete(task.id);
+      if (run.sessionId) {
+        this.active.delete(run.sessionId); this.owners.delete(run.sessionId);
+        try { agent.forget(run.sessionId, run.turnId ?? undefined); } catch {}
+        try { await agent.unsubscribe(run.sessionId); } catch {}
+      }
+    };
+    const timer = setTimeout(() => run.cancel(`任务超过 ${task.timeoutMinutes} 分钟`), task.timeoutMinutes * 60000);
+    try {
+      return await Promise.race([work.catch(error => { if (run.submitted && !run.settled && !error.status) error.status = 'unknown'; throw error; }), cancelled.then(async () => {
+        const confirmed = await interrupt();
+        run.cancelStatus = confirmed ? 'interrupted' : 'unknown';
+        if (confirmed) run.settle();
+        const error = new Error(`${run.cancelled}；${confirmed ? '已停止，未继续提交任务' : '停止未确认，请核实原会话'}。`);
+        error.status = run.cancelStatus; throw error;
+      })]);
     } finally {
-      this.current.delete(task.id);
-      this.active.delete(session.id);
-      this.owners.delete(session.id);
-      try { agent.forget(session.id, run.turnId ?? undefined); } catch { /* Cleanup only. */ }
-      try { await agent.unsubscribe(session.id); } catch { /* Active or uncertain sessions cannot be detached. */ }
+      clearTimeout(timer);
+      await cleanup();
+      if (run.cancelled) void work.catch(() => {}).then(cleanup).catch(() => {});
     }
   }
 
   remember(task, startedAt, outcome) {
-    this.state[task.id] = {
-      lastRunAt: startedAt.toISOString(), lastStatus: outcome.status,
-      lastError: outcome.error, lastPreview: (outcome.text || outcome.error || '').slice(0, 500),
-    };
-    try {
-      mkdirSync(dirname(this.statePath), { recursive: true, mode: 0o700 });
-      writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), { mode: 0o600 });
-    } catch (error) { this.log(`定时任务状态保存失败：${messageOf(error)}`); }
+    this.saveState(task.id, { ...this.state[task.id], lastRunAt: startedAt.toISOString(), lastStatus: outcome.status,
+      lastError: outcome.error, lastPreview: null });
   }
 
-  async deliver(task, startedAt, outcome) {
+  async deliver(task, startedAt, outcome, record) {
+    const parsed = extractFiles(outcome.text);
+    outcome = { ...outcome, text: parsed.text };
     const ok = outcome.status === 'completed' && !outcome.error;
     const footer = `god 定时任务 · ${task.agent} · ${startedAt.toLocaleString('zh-CN')}`;
-    let card;
-    if (task.card) {
-      card = await task.card({ ok, text: outcome.text, error: outcome.error, status: outcome.status, startedAt, state: this.state[task.id] });
-      if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('card() 必须返回飞书卡片对象。');
-    } else {
-      card = ok
-        ? markdownCard({ title: `${task.id} · ${startedAt.toISOString().slice(0, 10)}`, body: outcome.text, footer })
-        : markdownCard({ title: `${task.id} 执行失败`, body: `错误：${outcome.error ?? outcome.status}`, template: 'red', footer });
+    // Persist the complete result and every valid snapshot before rendering or sending.
+    let report = this.runs.add(record.id, 'report', { card: null, text: outcome.text || outcome.error }, 'result');
+    const items = [], paths = new Set();
+    for (const file of parsed.files) {
+      if (file.token !== outcome.token || paths.has(file.path)) continue;
+      if (paths.size >= MAX_FILES) break;
+      paths.add(file.path);
+      try {
+        const snapshot = snapshotFile(this.config.projects[task.project], filePath(file.path));
+        const cached = this.runs.cache.put(snapshot, this.config.ownerOpenId, record.id);
+        items.push(this.runs.add(record.id, 'file', { fileId: cached.id }, file.path));
+      } catch { this.runs.fileFailure(record.id, file.path); this.log(`运行 ${record.id}：附件快照保存失败。`); }
     }
-    await this.messenger.card(this.config.ownerOpenId, card);
+    try {
+      const card = task.card
+        ? await task.card({ ok, text: outcome.text, error: outcome.error, status: outcome.status, startedAt, state: this.state[task.id] })
+        : ok ? markdownCard({ title: `${task.id} · ${startedAt.toISOString().slice(0, 10)}`, body: outcome.text, footer })
+          : markdownCard({ title: `${task.id} 执行失败`, body: `错误：${outcome.error ?? outcome.status}`, template: 'red', footer });
+      if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('card() 必须返回飞书卡片对象。');
+      report = this.store.saveDelivery({ ...report, payload: { ...report.payload, card } });
+      await this.runs.send(report);
+    } catch {
+      if (this.store.delivery(report.id).state === 'pending') this.store.saveDelivery({ ...report, state: 'failed' });
+      this.log(`运行 ${record.id}：卡片交付失败或未确认，正文已保存，可手动补发。`);
+    }
+    for (const item of items) try { await this.runs.send(item); }
+    catch { this.log(`运行 ${record.id}：附件交付失败或结果未确认。`); }
   }
 
   status() {
+    this.runs.prune();
     return [...this.tasks.values()].map(task => {
       const state = this.state[task.id] ?? {};
       return {
-        id: task.id, agent: task.agent, project: task.project, schedule: task.schedule, enabled: task.enabled,
+        id: task.id, agent: task.agent, project: task.project, schedule: task.schedule, enabled: task.enabled && !state.paused,
         running: this.running.has(task.id), lastRunAt: state.lastRunAt ?? null, lastStatus: state.lastStatus ?? null,
         lastError: state.lastError ?? null, nextRunAt: this.nextDue(task)?.toISOString() ?? null,
       };
@@ -325,7 +430,7 @@ export class Scheduler {
 
   describe() {
     const rows = this.status();
-    if (!rows.length) return `没有定时任务。在 ${this.tasksDir} 目录添加 *.mjs 任务定义（参考 tasks/yayarun-daily.mjs），重启网关后生效。`;
+    if (!rows.length) return `没有定时任务。在 ${this.tasksDir} 目录添加自己的 *.mjs 任务定义（可参考 examples/tasks/yayarun-daily.mjs），使用 /tasks reload 加载。`;
     return ['定时任务 · /tasks run 任务ID 可立即执行', ...rows.map(row =>
       `${row.running ? '⏳ ' : ''}${row.id} · ${row.agent} · ${row.project} · ${row.schedule}${row.enabled ? '' : '（已停用）'}\n上次：${row.lastRunAt ? `${row.lastRunAt} ${row.lastStatus ?? ''}${row.lastError ? ` · ${row.lastError.slice(0, 120)}` : ''}` : '尚未运行'}\n下次：${row.nextRunAt ?? '无法计算（cron 无匹配时间）'}`)].join('\n\n');
   }
@@ -335,16 +440,10 @@ export class Scheduler {
   async close() {
     this.stopped = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
-    for (const [taskId, run] of [...this.current]) {
-      const agent = this.agents.get(taskId)?.agent;
-      if (agent && run.turnId) {
-        try { await agent.interruptAndWait(run.sessionId, run.turnId); }
-        catch { try { await agent.interrupt(run.sessionId, run.turnId); } catch { /* State persists in the store. */ } }
-      }
-    }
+    for (const run of this.current.values()) run.cancel('网关正在停止');
     const deadline = new Promise(resolve => { const timer = setTimeout(resolve, 10000); timer.unref(); });
     await Promise.race([this.idle(), deadline]);
-    // Task-owned pi clients hold MCP transports as well as child processes.
-    await Promise.allSettled([...this.agents.values()].filter(({ agent }) => agent.id === 'pi').map(({ agent }) => agent.close()));
+    // Codex borrows the shared RPC; other task agents own their processes and transports.
+    await Promise.allSettled([...this.agents.values()].filter(({ agent }) => agent.id !== 'codex').map(({ agent }) => agent.close?.()));
   }
 }

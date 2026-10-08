@@ -33,6 +33,15 @@ export class Store {
       );
     `);
     this.db.exec("CREATE TABLE IF NOT EXISTS thread_modes (thread_id TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode='read'));");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS run_records (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS run_turn ON run_records(json_extract(data,'$.sessionId'),json_extract(data,'$.turnId'))
+        WHERE json_extract(data,'$.turnId') IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS delivery_run ON deliveries(run_id);
+      CREATE TABLE IF NOT EXISTS cached_files (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS task_records (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    `);
     this.db.exec('BEGIN');
     try {
       if (!this.db.prepare("SELECT 1 FROM metadata WHERE key='multi_group_projects'").get()) {
@@ -178,5 +187,25 @@ export class Store {
     return next;
   }
   piSessions(cwd) { return this.db.prepare('SELECT * FROM pi_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd); }
+  runRecord(id) { const row = this.db.prepare('SELECT data FROM run_records WHERE id=?').get(id); return row && JSON.parse(row.data); }
+  runForTurn(sessionId, turnId) { if (!sessionId || !turnId) return undefined; const row = this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? AND json_extract(data,'$.turnId')=?").get(sessionId, turnId); return row && JSON.parse(row.data); }
+  runRecords() { return this.db.prepare('SELECT data FROM run_records ORDER BY rowid DESC').all().map(row => JSON.parse(row.data)); }
+  createRun(row) { this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }
+  updateRun(id, patch, states) {
+    const row = this.runRecord(id);
+    if (!row || (states && !states.includes(row.state))) return null;
+    const next = { ...row, ...patch, id };
+    return this.db.prepare('UPDATE run_records SET data=? WHERE id=? AND data=?').run(JSON.stringify(next), id, JSON.stringify(row)).changes ? next : null;
+  }
+  delivery(id) { const row = this.db.prepare('SELECT data FROM deliveries WHERE id=?').get(id); return row && JSON.parse(row.data); }
+  deliveries(runId) { return this.db.prepare('SELECT data FROM deliveries WHERE run_id=? ORDER BY rowid').all(runId).map(row => JSON.parse(row.data)); }
+  saveDelivery(row) { this.db.prepare('INSERT INTO deliveries VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(row.id, row.runId, JSON.stringify(row)); return row; }
+  cachedFiles() { return this.db.prepare('SELECT data FROM cached_files').all().map(row => JSON.parse(row.data)); }
+  cachedFile(id) { const row = this.db.prepare('SELECT data FROM cached_files WHERE id=?').get(id); return row && JSON.parse(row.data); }
+  saveCachedFile(row) { this.db.prepare('INSERT INTO cached_files VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(row.id, JSON.stringify(row)); return row; }
+  deleteCachedFile(id) { this.db.prepare('DELETE FROM cached_files WHERE id=?').run(id); }
+  taskRecord(id) { const row = this.db.prepare('SELECT data FROM task_records WHERE id=?').get(id); return row && JSON.parse(row.data); }
+  taskRecords() { return Object.fromEntries(this.db.prepare('SELECT id,data FROM task_records').all().map(row => [row.id, JSON.parse(row.data)])); }
+  saveTask(id, row) { this.db.prepare('INSERT INTO task_records VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(id, JSON.stringify(row)); }
   close() { this.db.close(); }
 }

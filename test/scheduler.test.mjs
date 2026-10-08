@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { parseCron, nextCronDate, markdownCard, validateTask, Scheduler } from '../src/scheduler.mjs';
 import { toolMatches } from '../src/agents/claude.ts';
+import { Store } from '../src/store.mjs';
 
 test('parseCron 接受标准表达式并映射周日', () => {
   const parsed = parseCron('0 7 * * *');
@@ -37,17 +38,27 @@ test('nextCronDate 计算下一次执行时间', () => {
   assert.equal(nextCronDate(parseCron('0 0 30 2 *'), new Date('2025-01-01T00:00:00')), null);
 });
 
-test('markdownCard 分片与截断', () => {
+test('markdownCard 使用 2.0 渲染并保留跨旧分片边界的 Markdown 结构', () => {
   const card = markdownCard({ title: '报告', body: '短内容' });
+  assert.equal(card.schema, '2.0');
   assert.equal(card.header.template, 'blue');
-  assert.deepEqual(card.elements[0], { tag: 'markdown', content: '短内容' });
+  assert.deepEqual(card.body.elements[0], { tag: 'markdown', content: '短内容' });
   const empty = markdownCard({ title: 'x', body: '' });
-  assert.equal(empty.elements[0].content, '（无输出）');
-  const long = markdownCard({ title: 'x', body: '字'.repeat(900 * 11) });
-  assert.equal(long.elements.length, 11);
-  assert.match(long.elements.at(-1).content, /已截断/);
-  assert.ok(JSON.stringify(markdownCard({ title: 'x', body: '好'.repeat(9000) })).length <= 30000);
-  assert.ok(Buffer.byteLength(JSON.stringify(markdownCard({ title: 'x', body: '好'.repeat(9000) })), 'utf8') <= 30000);
+  assert.equal(empty.body.elements[0].content, '（无输出）');
+  const body = '# 报告\n\n' + '说明'.repeat(445) + '\n\n| 日期 | 跑量 |\n| --- | --- |\n| 今天 | 5 km |\n\n```js\n' + 'console.log(1);\n'.repeat(80) + '```';
+  const report = markdownCard({ title: 'x', body, footer: '来源' });
+  assert.equal(report.body.elements[0].content, body);
+  assert.equal(report.body.elements.at(-1).text_size, 'notation');
+  assert.equal(report.elements, undefined);
+});
+
+test('markdownCard 限制序列化字节数，保留 Unicode，超长内容有明确提示', () => {
+  for (const body of ['字'.repeat(9900), '😀'.repeat(9900), '\u0000'.repeat(9900), '好'.repeat(9000)]) {
+    const card = markdownCard({ title: '报告', body, footer: '来源' });
+    assert.ok(Buffer.byteLength(JSON.stringify(card), 'utf8') <= 30000);
+    assert.ok(card.body.elements[0].content.isWellFormed());
+    if (body !== '好'.repeat(9000)) assert.match(card.body.elements[1].content, /已截断/);
+  }
 });
 
 test('validateTask 校验任务定义', () => {
@@ -109,7 +120,7 @@ function makeScheduler({ agent, now = () => Date.now() } = {}) {
   const config = { projects: { demo: dir }, stateDir: dir, ownerOpenId: 'ou_owner' };
   const messenger = { cards: [], sent: [], async card(target, content) { this.cards.push({ target, content }); }, async send(target, text) { this.sent.push(text); } };
   const scheduler = new Scheduler({
-    config, messenger, tasksDir: join(dir, 'tasks'), statePath: join(dir, 'scheduled-tasks.json'),
+    config, store: new Store(dir, config), messenger, tasksDir: join(dir, 'tasks'), statePath: join(dir, 'scheduled-tasks.json'),
     log: () => {}, now, createAgent: async () => agent ?? fakeAgent(),
   });
   const definition = { id: 'demo', agent: 'claude', project: 'demo', schedule: '0 7 * * *', prompt: async () => '请分析跑步数据。' };
@@ -123,8 +134,8 @@ test('runNow 无头执行并推送卡片，状态落盘', async () => {
   assert.equal(messenger.cards.length, 1);
   assert.equal(messenger.cards[0].target, 'ou_owner');
   assert.match(messenger.cards[0].content.header.title.content, /demo/);
-  assert.match(messenger.cards[0].content.elements[0].content, /一切正常/);
-  const state = JSON.parse(readFileSync(join(dir, 'scheduled-tasks.json'), 'utf8'));
+  assert.match(messenger.cards[0].content.body.elements[0].content, /一切正常/);
+  const state = scheduler.store.taskRecords();
   assert.equal(state.demo.lastStatus, 'completed');
   assert.equal(state.demo.lastError, null);
   const status = scheduler.status().find(row => row.id === 'demo');
@@ -137,8 +148,8 @@ test('执行失败时推送红色失败卡片', async () => {
   await scheduler.runNow('demo');
   assert.equal(messenger.cards.length, 1);
   assert.equal(messenger.cards[0].content.header.template, 'red');
-  assert.match(messenger.cards[0].content.elements[0].content, /agent 启动失败/);
-  assert.equal(scheduler.state.demo.lastStatus, 'failed');
+  assert.match(messenger.cards[0].content.body.elements[0].content, /agent 启动失败/);
+  assert.equal(scheduler.state.demo.lastStatus, 'unknown');
 });
 
 test('同一任务不并发执行；未知任务报错', async () => {
@@ -156,7 +167,7 @@ test('同一任务不并发执行；未知任务报错', async () => {
 
 test('check 触发到期任务并跳过停用任务', async () => {
   const { scheduler, messenger } = makeScheduler({ now: () => new Date('2025-06-02T08:00:00').getTime() });
-  scheduler.state.demo = { lastRunAt: '2025-06-01T07:00:00.000Z' };
+  scheduler.saveState('demo', { lastRunAt: '2025-06-01T07:00:00.000Z', nextRunAt: '2025-06-02T00:00:00.000Z' });
   scheduler.tasks.get('demo').enabled = false;
   await scheduler.check();
   await scheduler.idle();
@@ -190,4 +201,155 @@ test('close 停止调度并等待在途任务', async () => {
   await closed;
   assert.equal(scheduler.stopped, true);
   await assert.rejects(scheduler.runNow('demo'), /已停止/);
+});
+test('首次等下次排程，暂停持久化，重载失败保留原任务', async () => {
+  const { scheduler, dir } = makeScheduler({ now: () => new Date('2026-10-08T08:00:00').getTime() });
+  mkdirSync(join(dir, 'tasks'));
+  writeFileSync(join(dir, 'tasks/demo.mjs'), "export default {id:'demo',agent:'claude',project:'demo',schedule:'0 7 * * *',prompt:()=> 'x'}");
+  await scheduler.load();
+  assert.ok(scheduler.nextDue(scheduler.tasks.get('demo')).getTime() > scheduler.now());
+  scheduler.pause('demo', true); assert.equal(scheduler.store.taskRecord('demo').paused, true);
+  const old = scheduler.tasks;
+  writeFileSync(join(dir, 'tasks/bad.mjs'), 'export default {}');
+  await assert.rejects(scheduler.load(), /校验失败/); assert.equal(scheduler.tasks, old);
+});
+test('错过排程默认跳过，配置 once 仅补一次，unknown 不自动重跑', async () => {
+  const now = () => new Date('2026-10-08T08:00:00').getTime();
+  for (const policy of ['skip', 'once']) {
+    const { scheduler, dir, messenger } = makeScheduler({ now });
+    mkdirSync(join(dir, 'tasks'));
+    writeFileSync(join(dir, 'tasks/demo.mjs'), `export default {id:'demo',agent:'claude',project:'demo',schedule:'0 7 * * *',missedPolicy:'${policy}',prompt:()=> 'x'}`);
+    scheduler.saveState('demo', { lastRunAt: new Date('2026-10-07T07:00:00').toISOString() });
+    await scheduler.load(); await scheduler.check(); await scheduler.idle();
+    assert.equal(messenger.cards.length, policy === 'once' ? 1 : 0);
+    await scheduler.check(); await scheduler.idle(); assert.equal(messenger.cards.length, policy === 'once' ? 1 : 0);
+    scheduler.saveState('demo', { ...scheduler.state.demo, lastStatus: 'unknown', nextRunAt: new Date(0).toISOString() });
+    await scheduler.check(); await scheduler.idle(); assert.equal(messenger.cards.length, policy === 'once' ? 1 : 0);
+  }
+});
+test('准备阶段超时不启动 Agent，晚到启动确认后中断且不误报完成', async () => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const agent = fakeAgent(); let starts = 0;
+  agent.create = async cwd => { await delayed; return { id: 'fake:late', cwd }; };
+  agent.start = async () => { starts++; return { id: 'late-turn' }; };
+  const { scheduler } = makeScheduler({ agent });
+  scheduler.tasks.get('demo').timeoutMinutes = 0.0001;
+  await scheduler.runNow('demo'); assert.equal(scheduler.state.demo.lastStatus, 'interrupted');
+  release(); await new Promise(resolve => setImmediate(resolve)); assert.equal(starts, 0);
+
+  let resolveStart, interrupted = 0;
+  const second = fakeAgent();
+  second.start = () => new Promise(resolve => { resolveStart = resolve; });
+  second.interruptAndWait = async () => { interrupted++; };
+  const f = makeScheduler({ agent: second }); f.scheduler.tasks.get('demo').timeoutMinutes = 0.0001;
+  await f.scheduler.runNow('demo'); assert.equal(f.scheduler.state.demo.lastStatus, 'unknown');
+  resolveStart({ id: 'late' }); await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(interrupted, 1); assert.equal(f.scheduler.state.demo.lastStatus, 'interrupted');
+});
+test('中断失败保留 unknown；任务报告保存完整正文且交付文件', async () => {
+  const hanging = fakeAgent({ gate: new Promise(() => {}) });
+  hanging.interruptAndWait = async () => { throw new Error('not confirmed'); };
+  const f = makeScheduler({ agent: hanging }); f.scheduler.tasks.get('demo').timeoutMinutes = 0.0001;
+  await f.scheduler.runNow('demo'); assert.equal(f.scheduler.state.demo.lastStatus, 'unknown');
+  assert.match(f.scheduler.state.demo.lastError, /停止未确认/);
+  await assert.rejects(f.scheduler.runNow('demo'), /待核实/);
+  const agent = fakeAgent();
+  const g = makeScheduler({ agent });
+  writeFileSync(join(g.dir, 'report.txt'), 'result');
+  agent.start = async (sessionId, input) => {
+    const token = /"token":"([a-f0-9]{32})"/.exec(input.at(-1).text)[1];
+    setImmediate(() => {
+      agent.eventHandler({ type: 'message', sessionId, runId: 'export', text: '正文\n```god-file\n' + JSON.stringify({ token, path: 'report.txt' }) + '\n```' });
+      agent.eventHandler({ type: 'completed', sessionId, runId: 'export', status: 'completed' });
+    });
+    return { id: 'export' };
+  };
+  const files = []; g.messenger.sendFile = async (target, file) => files.push(file);
+  await g.scheduler.runNow('demo');
+  assert.equal(files[0].bytes.toString(), 'result');
+  assert.match(g.scheduler.runs.describe(g.scheduler.state.demo.activeRunId), /正文/);
+});
+
+test('已取得 turnId 的启动超时保持 unknown，阻止再次执行', async () => {
+  const agent = fakeAgent(); let starts = 0;
+  agent.start = async (id, input, accepted) => { starts++; accepted('uncertain'); throw new Error('response timed out'); };
+  const { scheduler } = makeScheduler({ agent });
+  await scheduler.runNow('demo');
+  const row = scheduler.store.runRecord(scheduler.state.demo.activeRunId);
+  assert.equal(row.state, 'unknown'); assert.equal(row.turnId, 'uncertain');
+  assert.equal(scheduler.runs.slots.has(row.id), true);
+  await assert.rejects(scheduler.runNow('demo'), /待核实/); assert.equal(starts, 1);
+});
+test('永不结束的 prompt 超时后允许再次手动执行，迟到工作不会启动', async () => {
+  const { scheduler } = makeScheduler();
+  const task = scheduler.tasks.get('demo'); task.timeoutMinutes = 0.0001;
+  task.prompt = () => new Promise(() => {});
+  await scheduler.runNow('demo');
+  assert.equal(scheduler.current.has('demo'), false); assert.equal(scheduler.state.demo.lastStatus, 'interrupted');
+  task.prompt = () => 'next'; task.timeoutMinutes = 1;
+  await scheduler.runNow('demo'); assert.equal(scheduler.state.demo.lastStatus, 'completed');
+});
+test('运行中 reload 保留本轮实例，下一轮使用新配置，关闭所有自有后端', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { scheduler, dir } = makeScheduler();
+  const models = [], closed = [];
+  scheduler.createAgent = async task => {
+    models.push(task.piModel ?? 'old');
+    const agent = fakeAgent(models.length === 1 ? { gate } : {}); agent.id = 'claude';
+    agent.close = async () => { closed.push(task.piModel ?? 'old'); };
+    return agent;
+  };
+  const first = scheduler.runNow('demo'); await new Promise(resolve => setTimeout(resolve, 10));
+  mkdirSync(join(dir, 'tasks'));
+  writeFileSync(join(dir, 'tasks/demo.mjs'), `export default { id:'demo',agent:'pi',piModel:'new',project:'demo',schedule:'0 7 * * *',prompt:()=> 'next' }`);
+  await scheduler.load(); assert.deepEqual(closed, []);
+  release(); await first; await scheduler.runNow('demo');
+  assert.deepEqual(models, ['old', 'new']); assert.deepEqual(closed, ['old']);
+  await scheduler.close(); assert.deepEqual(closed, ['old', 'new']);
+});
+test('卡片渲染或发送失败仍保存完整正文和附件，补发无需再次执行', async () => {
+  for (const renderFailure of [true, false]) {
+    const { scheduler, messenger, dir } = makeScheduler();
+    const task = scheduler.tasks.get('demo');
+    if (renderFailure) task.card = () => { throw new Error('render failed'); };
+    else messenger.card = async () => { throw new Error('network failed'); };
+    writeFileSync(join(dir, 'report.txt'), 'original');
+    const record = scheduler.runs.create({ source: 'task', taskId: task.id, target: 'ou_owner', project: 'demo', backend: 'claude' });
+    scheduler.runs.finish(record.id, 'completed');
+    const files = []; messenger.sendFile = async (target, file) => { files.push(file.bytes.toString()); };
+    await scheduler.deliver(task, new Date(), { status: 'completed', token: 'a'.repeat(32), text: '完整正文\n```god-file\n' + JSON.stringify({ token: 'a'.repeat(32), path: 'report.txt' }) + '\n```' }, record);
+    assert.deepEqual(files, ['original']); assert.match(scheduler.runs.describe(record.id), /完整正文/);
+    assert.equal(scheduler.store.deliveries(record.id).length, 2);
+    writeFileSync(join(dir, 'report.txt'), 'changed'); messenger.card = async () => {};
+    await scheduler.runs.resend(record.id); assert.deepEqual(files, ['original', 'original']);
+    if (renderFailure) assert.ok(messenger.sent.includes('完整正文'));
+  }
+});
+
+test('旧调度 JSON 仅导入一次，结果过期也清除任务错误正文', () => {
+  const { scheduler, config, dir } = makeScheduler();
+  // Recreate only the new migration tables, simulating a pre-upgrade state directory.
+  scheduler.store.db.exec('DELETE FROM task_records');
+  writeFileSync(join(dir, 'scheduled-tasks.json'), JSON.stringify({ demo: { lastRunAt: '2026-01-01T00:00:00Z', lastStatus: 'failed', lastError: 'old error' } }));
+  const options = { config, store: scheduler.store, messenger: {}, log() {} };
+  const first = new Scheduler(options); assert.equal(first.state.demo.lastError, 'old error');
+  writeFileSync(join(dir, 'scheduled-tasks.json'), '{broken');
+  const second = new Scheduler(options); assert.equal(second.state.demo.lastError, 'old error');
+  const row = second.runs.create({ source: 'task', taskId: 'demo' });
+  second.store.updateRun(row.id, { endedAt: 1, expiresAt: 1 });
+  second.saveState('demo', { activeRunId: row.id, lastError: 'private error', lastPreview: 'private text' });
+  second.tasks.set('demo', scheduler.tasks.get('demo'));
+  assert.doesNotMatch(second.describe(), /private error|private text/);
+  assert.equal(second.state.demo.lastError, null); assert.equal(second.state.demo.lastPreview, null);
+});
+
+test('恢复时任务摘要跟随持久运行终态，不残留取消前的 starting', () => {
+  const { scheduler, config } = makeScheduler();
+  const row = scheduler.runs.create({ source: 'task', taskId: 'demo' });
+  scheduler.saveState('demo', { activeRunId: row.id, lastStatus: 'starting' });
+  scheduler.runs.finish(row.id, 'cancelled');
+  const restored = new Scheduler({ config, store: scheduler.store, messenger: {}, log() {} });
+  assert.equal(restored.state.demo.lastStatus, 'cancelled');
 });

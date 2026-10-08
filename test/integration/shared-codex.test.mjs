@@ -90,18 +90,23 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   gatewayRpc = new CodexRpc({ socketPath, env });
   terminal.socket.on('error', error => console.error('test transport:', error.message));
   await terminal.initialize(); await gatewayRpc.initialize();
-  const config = { projects: { test: project }, ownerOpenId: 'fixture', botOpenId: 'bot', allowedGroupIds: [] };
+  const config = { maxConcurrentRuns: 20, maxConcurrentPerAgent: 20, projects: { test: project }, ownerOpenId: 'fixture', botOpenId: 'bot', allowedGroupIds: [] };
   store = new Store(join(root, 'state'), config);
   const replies = [], acknowledgements = [], approvals = [];
   gatewayRpc.on('request', request => approvals.push(request.method));
   let topicSequence = 0;
   const messenger = { acknowledge: async messageId => acknowledgements.push(messageId), downloadImages: async () => ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='], openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: `omt_fixture_${++topicSequence}` }), approval: async () => ({ messageId: 'card1' }), send: async (chat, text) => replies.push({ chat, text }), progress: async () => {}, finish: async () => {} };
+  messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   let gateway = new Gateway({ config, rpc: gatewayRpc, store, messenger });
   await gateway.dispatch('dm', '/new test');
   let threadId = store.binding('dm');
   assert.ok(threadId);
   commandPending = true;
   await gateway.dispatch('dm', 'hello fixture');
+  // A turn/start acknowledgement can precede rollout persistence. Verify the completed
+  // fixture result before testing cross-client history resume; active controls are exercised below.
+  await until(() => replies.some(reply => reply.text === 'local fixture reply'));
+  await until(async () => (await terminal.request('thread/read', { threadId, includeTurns: true })).thread.status.type === 'idle');
   const resumed = await terminal.request('thread/resume', { threadId });
   assert.equal(resumed.thread.id, threadId);
   assert.equal(resumed.approvalPolicy, 'never');

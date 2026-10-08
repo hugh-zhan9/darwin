@@ -8,6 +8,7 @@ import * as lark from '@larksuiteoapi/node-sdk';
 import { normalizeEvent, markdownRows, splitMessage, approvalCard } from '../src/feishu/messages.ts';
 import { imageDataUrl, Transport } from '../src/feishu/transport.ts';
 import { Feishu } from '../src/feishu.mjs';
+import { markdownCard } from '../src/scheduler.mjs';
 
 const pictures = JSON.parse(readFileSync(new URL('./fixtures/images.json', import.meta.url)));
 const image = name => Buffer.from(pictures[name], 'base64');
@@ -111,6 +112,31 @@ test('failed or misrouted replies are not retried or sent to the main chat', asy
   client.im.v1.message.reply = async () => ({ code: 0, data: { message_id: 'om_wrong', thread_id: 'omt_wrong' } });
   await assert.rejects(run('send', { ...target, text: 'private response' }), /destination/);
   await assert.rejects(run('openTopic', { ...target, text: 'new' }), /identity/);
+});
+test('report cards reach owner and topic as JSON 2.0; oversized UTF-8 payloads never send', async () => {
+  const { run, calls } = fixture();
+  const card = markdownCard({ title: '报告', body: '# 概览\n\n| 日期 | 值 |\n| --- | --- |\n| 今天 | 1 |', footer: 'god' });
+  await run('card', { chatId: 'ou_owner', card });
+  assert.equal(calls[0].params.receive_id_type, 'open_id');
+  assert.deepEqual(JSON.parse(calls[0].data.content), card);
+  await run('card', { ...target, card });
+  assert.equal(calls[1].path.message_id, target.rootMessageId);
+  assert.equal(calls[1].data.reply_in_thread, true);
+  assert.deepEqual(JSON.parse(calls[1].data.content), card);
+  await assert.rejects(run('card', { chatId: 'ou_owner', card: { body: '字'.repeat(11000) } }), /Card too large/);
+  assert.equal(calls.length, 2);
+});
+test('file messages normalize and bounded downloads use original resource IDs', async () => {
+  const data = normalizeEvent({ message: { message_type: 'file', content: JSON.stringify({ file_key: 'file_x', file_name: 'data.csv' }) } }, 'bot');
+  assert.deepEqual(JSON.parse(data.message.content).files, [{ key: 'file_x', name: 'data.csv' }]);
+  const { run, calls, client } = fixture();
+  client.im.v1.messageResource.get = async args => { calls.push(args); return { getReadableStream: () => Readable.from([Buffer.from('a,1')]) }; };
+  assert.deepEqual(await run('downloadFiles', { messageId: 'om_source', files: [{ key: 'file_x', name: 'data.csv' }] }), { files: [{ name: 'data.csv', bytes: Buffer.from('a,1') }] });
+  assert.deepEqual(calls[0].path, { message_id: 'om_source', file_key: 'file_x' });
+  assert.equal(calls[0].params.type, 'file');
+  await assert.rejects(run('downloadFiles', { messageId: 'om_source', files: [{ key: '../../x', name: 'data.csv' }] }));
+  client.im.v1.messageResource.get = async () => ({ getReadableStream: () => Readable.from([Buffer.alloc(10 * 1024 * 1024 + 1)]) });
+  await assert.rejects(run('downloadFiles', { messageId: 'om_source', files: [{ key: 'file_x', name: 'data.csv' }] }));
 });
 test('image requests use incoming IDs, reject invalid refs, serialize batches and fail atomically', async () => {
   const { run, calls, client } = fixture();
@@ -242,9 +268,9 @@ test('real Feishu SDK uploads multipart bytes and sends downloadable file messag
   const client = new lark.Client({ ...config, appId: `file-fixture-${server.address().port}`, domain: `http://127.0.0.1:${server.address().port}`, logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} } });
   const transport = new Transport(config, { client, wsFactory: () => ({ start: async () => {}, close() {} }) });
   t.after(() => transport.close());
-  for (const destination of [{ chatId: 'oc_private' }, target]) await transport.execute('sendFile', { ...destination, file: { name: '报告 空格.xlsx', bytes: binary }, valid: () => true }, new AbortController().signal);
+  for (const destination of [{ chatId: 'oc_private' }, target, { chatId: 'ou_owner' }]) await transport.execute('sendFile', { ...destination, file: { name: '报告 空格.xlsx', bytes: binary }, valid: () => true }, new AbortController().signal);
   const uploads = requests.filter(r => r.url === '/open-apis/im/v1/files');
-  assert.equal(uploads.length, 2);
+  assert.equal(uploads.length, 3);
   for (const upload of uploads) {
     assert.match(upload.headers['content-type'], /^multipart\/form-data; boundary=/);
     assert.equal(upload.headers.authorization, 'Bearer file-fixture-token');
@@ -252,7 +278,27 @@ test('real Feishu SDK uploads multipart bytes and sends downloadable file messag
     assert.match(upload.bytes.toString(), /name="file_type"\r\n\r\nstream/);
   }
   const messages = requests.filter(r => r.url.includes('/messages')).map(r => ({ ...r, body: JSON.parse(r.bytes) }));
-  assert.equal(messages.length, 2); assert.equal(messages[0].body.receive_id, 'oc_private');
+  assert.equal(messages.length, 3); assert.equal(messages[0].body.receive_id, 'oc_private');
+  assert.equal(messages[2].body.receive_id, 'ou_owner'); assert.match(messages[2].url, /receive_id_type=open_id/);
   assert.equal(messages[1].url, '/open-apis/im/v1/messages/om_root/reply'); assert.equal(messages[1].body.reply_in_thread, true);
   assert.ok(messages.every(r => r.body.msg_type === 'file' && r.body.content === '{"file_key":"file_fixture"}'));
+});
+
+test('doctor auth uses the real SDK token contract without opening sockets or sending messages', async t => {
+  const urls = [];
+  const server = createServer(async (req, res) => {
+    urls.push(req.url); const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { app_id: 'cli_1234567890abcdef', app_secret: 'fixture-secret' });
+    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ code: 0, tenant_access_token: 'secret-token', expire: 3600 }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const config = { appId: 'cli_1234567890abcdef', appSecret: 'fixture-secret', botOpenId: 'ou_bot' };
+  const client = new lark.Client({ ...config, domain: `http://127.0.0.1:${server.address().port}`, logger: { error() {}, warn() {}, info() {}, debug() {}, trace() {} } });
+  let connections = 0;
+  const transport = new Transport(config, { client, wsFactory: () => ({ start: async () => { connections++; }, close() {} }) });
+  t.after(() => transport.close());
+  assert.deepEqual(await transport.execute('health', {}, new AbortController().signal), { authenticated: true });
+  // The SDK obtains its cached token before the explicit credential probe. Both calls are auth-only.
+  assert.deepEqual(urls, Array(2).fill('/open-apis/auth/v3/tenant_access_token/internal')); assert.equal(connections, 0);
 });

@@ -94,6 +94,7 @@ test('real Codex exports a file through Gateway and delivers original bytes', { 
     sendFile: async (target, file, valid) => { assert.equal(valid(), true); files.push({ target, file }); },
     send: async (chat, text) => replies.push({ chat, text }), progress: async () => {}, finish: async () => {},
   };
+  messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   const gateway = new Gateway({ config, rpc: gatewayRpc, store, messenger });
   await gateway.dispatch('dm', '/new test');
   const threadId = store.binding('dm');

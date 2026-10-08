@@ -1,4 +1,5 @@
 // 定时任务示例：每天通过跑鸭（yayarun）MCP 读取跑步数据并生成训练计划。
+// 示例目录不会自动加载；按需复制到本机 tasks/，修改项目、模型和调度后使用。
 // 任务接口说明见 docs/operations.md「定时任务」一节。
 // 凭证通过环境变量 YAYARUN_AUTHORIZATION 注入（写在项目 .env，不要提交到 Git）。
 const authorization = process.env.YAYARUN_AUTHORIZATION;
