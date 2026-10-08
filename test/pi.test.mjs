@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,10 +15,12 @@ function fixture(t, overrides = {}) {
   const store = new Store(dir, config), calls = [], clients = [], events = [];
   const rpcFactory = (args, handlers) => {
     const options = JSON.parse(args[1]);
-    const client = { child: { pid: process.pid }, handlers, options, closed: false,
+    const client = { child: { pid: process.pid }, handlers, options, closed: false, model: { provider: 'fixture', id: 'original' },
       request: async (type, fields) => {
         calls.push({ type, fields });
-        if (type === 'get_state') return { sessionId: options.id, sessionFile: join(options.sessionDir, `${options.id}.jsonl`), isStreaming: false };
+        if (type === 'get_state') return { sessionId: options.id, sessionFile: join(options.sessionDir, `${options.id}.jsonl`), isStreaming: false, model: client.model };
+        if (type === 'get_available_models') return { models: [{ provider: 'fixture', id: 'chosen' }, { provider: 'one', id: 'duplicate' }, { provider: 'two', id: 'duplicate' }, { provider: '黑白', id: 'z-ai/glm-5.3' }] };
+        if (type === 'set_model') { if (overrides.setModel) await overrides.setModel(); client.model = { provider: fields.provider, id: fields.modelId }; return client.model; }
         if (type === 'prompt' && overrides.prompt) return overrides.prompt(client, fields);
         if (type === 'abort') handlers.event({ type: 'agent_settled' });
       },
@@ -41,6 +43,70 @@ function fixture(t, overrides = {}) {
 test('pi environment excludes bot secrets, node injection and arbitrary variables', () => {
   const env = piEnvironment({ HOME: '/home', USER: 'user', OPENAI_API_KEY: 'key', FEISHU_APP_SECRET: 'bot', NODE_OPTIONS: '--import malicious', UNKNOWN_SECRET: 'x' });
   assert.deepEqual(env, { HOME: '/home', USER: 'user', OPENAI_API_KEY: 'key', PI_OFFLINE: '1' });
+});
+
+test('pi model validation is exact, side-effect free, and switching preserves the session and tools', async t => {
+  const f = fixture(t), session = await f.agent.create(f.dir, 'read');
+  assert.equal(await f.agent.resolveModel(session.id, 'chosen'), 'fixture/chosen');
+  await assert.rejects(f.agent.resolveModel(session.id, 'duplicate'), /重复/);
+  await assert.rejects(f.agent.resolveModel(session.id, 'missing'), /不存在/);
+  assert.equal(await f.agent.resolveModel(session.id, 'one/duplicate'), 'one/duplicate');
+  assert.equal(f.calls.some(call => ['set_model', 'prompt'].includes(call.type)), false);
+  assert.equal(await f.agent.resolveModel(session.id, 'z-ai/glm-5.3'), '黑白/z-ai/glm-5.3');
+  assert.equal(await f.agent.resolveModel(session.id, '黑白/z-ai/glm-5.3'), '黑白/z-ai/glm-5.3');
+  await f.agent.start(session.id, [{ type: 'text', text: 'question' }], () => {}, '黑白/z-ai/glm-5.3');
+  assert.deepEqual(f.calls.slice(-3).map(call => call.type), ['set_model', 'god_begin', 'prompt']);
+  assert.equal(f.clients.length, 1); assert.equal(f.clients[0].options.mode, 'read'); assert.equal((await f.agent.read(session.id)).model, '黑白/z-ai/glm-5.3');
+});
+
+test('pi holds concurrent starts while setting a model and never prompts when model setup fails', async t => {
+  let release; const waiting = new Promise(resolve => { release = resolve; });
+  const f = fixture(t, { setModel: () => waiting }), session = await f.agent.create(f.dir);
+  await f.agent.resume(session.id);
+  const first = f.agent.start(session.id, [{ type: 'text', text: 'first' }], () => {}, 'fixture/chosen');
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(f.agent.start(session.id, [{ type: 'text', text: 'race' }]), /失效|执行/);
+  release(); await first;
+  assert.equal(f.calls.filter(call => call.type === 'prompt').length, 1);
+  f.clients[0].handlers.event({ type: 'agent_settled' });
+  const request = f.clients[0].request;
+  f.clients[0].request = async (type, fields) => { if (type === 'set_model') throw Object.assign(new Error('model rejected'), { rejected: true }); return request(type, fields); };
+  await assert.rejects(f.agent.start(session.id, [{ type: 'text', text: 'bad' }], () => {}, 'fixture/missing'), /model rejected/);
+  assert.equal(f.calls.filter(call => call.type === 'prompt').length, 1); assert.equal(f.agent.clients.get(session.id).preparing, false);
+});
+
+test('uncertain pi model setup terminates the old worker before another model can start', async t => {
+  const dir = realpathSync(mkdtempSync('/tmp/god-pi-model-race-'));
+  const config = { projects: { p: dir } }, store = new Store(join(dir, 'state'), config), clients = [];
+  // Emulate the native concurrent line handlers and asynchronous model resolution.
+  const script = `
+    const fs=require('node:fs'),o=JSON.parse(process.argv[1]);let b='',model={provider:'fixture',id:'original'};
+    const respond=(r,data)=>process.stdout.write(JSON.stringify({type:'response',id:r.id,success:true,data})+'\\n');
+    process.send({type:'god_ready',tools:['read','bash','edit','write','grep','find','ls']});
+    process.on('message',r=>process.send({type:'god_response',id:r.id,success:true}));
+    process.stdin.setEncoding('utf8');process.stdin.on('data',data=>{b+=data;let i;while((i=b.indexOf('\\n'))>=0){
+      const r=JSON.parse(b.slice(0,i));b=b.slice(i+1);
+      if(r.type==='get_state')respond(r,{sessionId:o.id,sessionFile:o.sessionDir+'/'+o.id+'.jsonl',model,isStreaming:false});
+      else if(r.type==='set_model'){
+        const apply=()=>{model={provider:r.provider,id:r.modelId};if(r.modelId==='late-A')fs.writeFileSync(o.cwd+'/late-model-applied','bad');respond(r,model);};
+        if(r.modelId==='late-A')setTimeout(apply,300);else apply();
+      }else respond(r,{});
+    }});process.stdin.on('end',()=>process.exit());`;
+  const agent = new PiAgent({ config, store, env: {}, rpcFactory: (args, handlers) => {
+    const rpc = new PiRpc(process.execPath, ['-e', script, args[1]], { ...handlers, timeoutMs: 1000 }); clients.push(rpc);
+    const request = rpc.request.bind(rpc);
+    rpc.request = (type, fields) => { if (type !== 'set_model' || fields.modelId !== 'late-A') return request(type, fields); rpc.timeoutMs = 30; const result = request(type, fields); rpc.timeoutMs = 1000; return result; };
+    return rpc;
+  } });
+  agent.context = () => ({ active: true, mode: 'write' });
+  t.after(async () => { await agent.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const session = await agent.create(dir);
+  await assert.rejects(agent.start(session.id, [{ type: 'text', text: 'A' }], () => {}, 'fixture/late-A'), error => error.uncertain && error.status === 'failed');
+  assert.equal(clients[0].closed, true); assert.equal((await agent.read(session.id)).status.type, 'idle');
+  await agent.start(session.id, [{ type: 'text', text: 'B' }], () => {}, 'fixture/B');
+  await delay(350);
+  assert.equal(clients.length, 2); assert.equal((await clients[1].request('get_state')).model.id, 'B');
+  assert.equal(existsSync(join(dir, 'late-model-applied')), false);
 });
 
 test('pi timeout becomes a completed failure with an actionable, credential-free explanation', async t => {

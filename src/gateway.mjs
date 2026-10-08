@@ -8,6 +8,7 @@ import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } fro
 import { Runs } from './runs.mjs';
 import { extractAttachment } from './attachments.mjs';
 import { markdownCard } from './feishu/cards.mjs';
+import { modelName } from './agents/model.ts';
 
 function validImageDataUrl(url) {
   if (typeof url !== 'string' || url.length > 7 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(url)) return false;
@@ -33,6 +34,7 @@ const PRIVATE_HELP = `私聊 · 仅配置的本人可操作
 当前会话
 /cc — 查看当前 agent 和可选列表
 /cc codex、/cc claude 或 /cc pi — 切换 agent，分别保留各自会话
+/model [模型] — 查询模型；指定模型保留上下文，并更新本私聊该 agent 的新会话默认
 /status — 查看当前 agent、任务状态与最近回复（未绑定也可查询）
 /sync [on|off] — 查询/开启全部同步/仅推送飞书任务（默认）
 /tasks — 查看定时任务；支持 run、pause、resume、stop、history 任务ID 和 validate、reload
@@ -73,6 +75,7 @@ const GROUP_HELP = `项目群 · 在群主消息流中 @机器人提问或发送
 
 群主消息流 @普通文字默认只读；可写任务用 /new，任务和审批请进入对应话题。
 默认仅推送飞书任务；本人可在话题内 /sync on 开启全部会话输出，/sync off 恢复默认。
+话题内 /model 查询模型；本人 /model 模型 设置当前话题及本群该 agent 的新话题默认，其他旧话题不变。
 ${TOPIC_MENTION_HELP}
 多个会话共用项目目录，不自动隔离。/help 再次查看帮助（仅本人）。`;
 
@@ -250,7 +253,7 @@ export class Gateway {
     if (message.senderId !== this.config.ownerOpenId) {
       if (message.chatType !== 'group' || !this.store.group(message.chatId)) return;
       if (message.topicId) {
-        if (this.store.mode(target) !== 'read' || (message.text.startsWith('/') && message.text !== '/status')) return;
+        if (message.text !== '/model' && (this.store.mode(target) !== 'read' || (message.text.startsWith('/') && message.text !== '/status'))) return;
       } else if (message.text.startsWith('/') && !/^\/ask(?:\s|$)/.test(message.text)) return;
     }
     if (!this.store.claim(message.messageId, target)) return;
@@ -258,7 +261,7 @@ export class Gateway {
     this.enqueue(target, async () => {
       if (this.stopped) return;
       await this.dispatch(target, message.text, message);
-    }, message.messageId, /^\/(?:stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+stop(?:\s|$)/.test(message.text));
+    }, message.messageId, message.text === '/model' || /^\/(?:stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+stop(?:\s|$)/.test(message.text));
   }
 
   serialize(target, work) {
@@ -374,6 +377,7 @@ export class Gateway {
       try {
         const thread = await this.agentFor(id).create(this.project(this.store.group(target.chatId)), 'read');
         this.checkGroupProject(target.chatId, thread);
+        this.store.setSessionModel(thread.id, this.store.sessionModel(id));
         this.store.completeReadWake(id, thread.id);
         this.readTopics.delete(id); this.forget(id);
         this.touchReadTopic(target);
@@ -440,6 +444,7 @@ export class Gateway {
       if (!thread) {
         thread = await agent.create(this.project(project), mode);
         this.checkGroupProject(chatId, thread);
+        this.store.setSessionModel(thread.id, this.store.modelDefault(target, agent.id));
       }
       this.store.bind(target, thread.id);
       // Bind before resume: the backend may replay outstanding approvals immediately.
@@ -526,6 +531,7 @@ export class Gateway {
     if ((context.imageKeys?.length || context.files?.length) && text.startsWith('/')) throw new Error('图片或附件消息不能执行管理命令，请将命令单独以文字发送。');
     if (context.chatType === 'group' && !context.topicId) return this.dispatchGroup(chatId, text, context);
     if (typeof chatId !== 'string' && /^\/(new|ask|resume|death|bind|sessions|projects)(?:\s|$)/.test(text)) throw new Error('会话管理请回到群主消息流 @机器人操作。');
+    if (/^\/model(?:\s|$)/.test(text)) return this.modelCommand(chatId, text.split(/\s+/).slice(1), context);
     await this.wakeReadTopic(chatId);
     this.touchReadTopic(chatId);
     if (text === '/help') {
@@ -535,6 +541,7 @@ export class Gateway {
 
 ${readOnly ? '直接发送问题。项目文件查询只读，Flux CLI 和 skill 完整可用（含写操作）。旧话题需新建问答使用原生 Flux。空闲且5分钟无收发后自动休眠；已有历史恢复原会话，空白会话下次来消息时新建。群成员共享本话题上下文。' : '直接发送任务或补充要求，可修改本项目文件。其他群成员不能介入任务。'}
 /status — 查看当前 agent、任务与最近回复
+/model [模型] — 查询模型；仅本人可设置当前话题及本群该 agent 的新话题默认
 /sync [on|off] — 查询/开启全部同步/仅推送飞书任务（仅本人）
 /stop — 停止当前一轮，保留绑定${readOnly ? '（仅本人）' : ''}
 ${readOnly ? '' : `\n收到审批或问题时\n${APPROVAL_HELP}\n`}
@@ -599,6 +606,7 @@ ${INPUT_HELP}`, '话题使用帮助');
       const cwd = this.project(args[0]);
       await this.requireIdle(chatId);
       const thread = await this.selected(chatId).create(cwd);
+      this.store.setSessionModel(thread.id, this.store.modelDefault(chatId, this.store.selected(chatId)));
       const previous = this.store.binding(chatId);
       this.store.bind(chatId, thread.id);
       if (previous) this.forget(previous);
@@ -656,6 +664,42 @@ ${INPUT_HELP}`, '话题使用帮助');
     if (['/approve', '/deny', '/answer'].includes(command)) return this.answer(chatId, command, args);
     if (text.startsWith('/')) throw new Error('未知命令。使用 /help 查看支持的命令。');
     return this.submitInput(chatId, text, context);
+  }
+
+  async modelCommand(target, args, context) {
+    if (args.length > 1) throw new Error('用法：/model 或 /model 模型');
+    if (args.length && context.senderId !== this.config.ownerOpenId) throw new Error('仅配置的本人可修改模型。');
+    const inFlight = id => this.store.runRecords().some(row => row.sessionId === id && !row.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(row.state));
+    if (args.length) {
+      modelName(args[0]);
+      if (inFlight(this.store.binding(target))) throw new Error('当前会话正在执行、排队或状态未确认，不能切换模型。');
+      await this.wakeReadTopic(target);
+    }
+    const agent = this.selected(target), id = this.store.binding(target);
+    const scope = typeof target === 'string' ? '本私聊' : '本群';
+    if (!args.length) {
+      // Querying a parked empty topic must not recreate it or start a pi worker.
+      const thread = id && !this.store.readWake(id) ? await agent.read(id, false) : null;
+      if (thread && typeof target !== 'string') this.checkGroupProject(target.chatId, thread);
+      const choice = id && this.store.sessionModel(id);
+      return this.notice(target, `当前 agent：${agent.id}\n当前模型：${choice ?? thread?.model ?? '未知（后端尚未报告）'}${choice ? '（飞书下一轮选择）' : ''}\n后端报告模型：${thread?.model ?? '未知'}\n${scope}该 agent 的新会话默认：${this.store.modelDefault(target, agent.id) ?? '沿用后端默认'}${id ? '' : '\n尚未绑定会话，请先 /new 或 /resume。'}\n/model 模型 — 保留上下文，下一轮飞书任务起生效；仅本人可设置。`, '模型设置');
+    }
+    if (!id) throw new Error('请先 /new 或 /resume 绑定会话，再设置模型。');
+    const check = async () => {
+      if (!agent.available || this.stopped || this.store.binding(target) !== id || this.selected(target) !== agent) throw new Error('Agent 不可用或会话已变化，未修改模型。');
+      if (this.store.readWake(id)) throw new Error('空白话题已休眠，请先发送问题恢复后再设置模型。');
+      if (inFlight(id)) throw new Error('当前会话正在执行、排队或状态未确认，不能切换模型。');
+      let thread = await agent.read(id, false);
+      if (typeof target !== 'string') this.checkGroupProject(target.chatId, thread);
+      if (agent.id === 'codex' && thread.status.type === 'notLoaded') thread = await this.resume(id);
+      if (this.store.binding(target) !== id || !agent.available || this.stopped) throw new Error('会话已变化，未修改模型。');
+      if (thread.status.type !== 'idle' || this.activeTurn(thread) || inFlight(id)) throw new Error('当前会话正在执行、排队或状态未确认，不能切换模型。');
+    };
+    await check();
+    const model = await agent.resolveModel(id, args[0]);
+    await check();
+    this.store.chooseModel(target, id, model);
+    return this.notice(target, `已设置模型：${model}\n当前上下文保留，下一轮飞书任务起生效。${scope}以后新建的 ${agent.label} 会话也使用此模型，其他已有会话不变。\n模型账号权限及接口可用性在实际任务时确认。`, '模型已设置');
   }
 
   async switchAgent(target, args) {
@@ -743,7 +787,7 @@ ${INPUT_HELP}`, '话题使用帮助');
     const scheduled = this.runs.schedule(record, async () => {
       const current = await this.current(chatId);
       if (current.id !== thread.id || current.status.type !== 'idle' || this.activeTurn(current)) { const error = new Error('会话已变化或正在执行，排队任务未提交。'); error.status = 'cancelled'; throw error; }
-      await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).start(thread.id, input, accepted), publication, record);
+      await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).start(thread.id, input, accepted, this.store.sessionModel(thread.id)), publication, record);
       if (context.messageId) {
         try { await this.messenger.acknowledge(context.messageId); }
         catch { this.log('任务已提交，但飞书 [了解] 表情回执失败；未重试，不影响任务执行。'); }

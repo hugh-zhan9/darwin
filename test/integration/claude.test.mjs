@@ -83,10 +83,10 @@ test('real Claude SDK: full access without execution approval, question, images,
   agent = new ClaudeAgent({ config, store, env }); attach();
   const before = bodies.length;
   mode = 'text';
-  await agent.start(first.id, [{ type: 'text', text: 'resumed image task' }, { type: 'image', url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==' }]);
+  await agent.start(first.id, [{ type: 'text', text: 'resumed image task' }, { type: 'image', url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==' }], () => {}, 'claude-opus-4-6');
   await finished(first.id);
   const resumed = bodies.slice(before).find(body => JSON.stringify(body.messages).includes('resumed image task'));
-  assert.ok(resumed); assert.ok(JSON.stringify(resumed.messages).includes('fixture write')); assert.ok(!JSON.stringify(resumed.messages).includes('fixture deny'));
+  assert.ok(resumed); assert.equal(resumed.model, 'claude-opus-4-6'); assert.equal((await agent.read(first.id)).model, 'claude-opus-4-6'); assert.ok(JSON.stringify(resumed.messages).includes('fixture write')); assert.ok(!JSON.stringify(resumed.messages).includes('fixture deny'));
   assert.ok(resumed.messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image')));
   interactions.length = 0;
   await start(first.id, 'bash'); await finished(first.id);

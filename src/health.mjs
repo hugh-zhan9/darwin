@@ -1,12 +1,11 @@
 import { accessSync, constants, existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { CodexRpc } from './rpc.mjs';
 import { alive } from './instance.mjs';
 
-const require = createRequire(import.meta.url);
 export function readHealth(stateDir, { now = Date.now(), pid, isAlive = alive } = {}) {
   try {
     const row = JSON.parse(readFileSync(join(stateDir, '.health.json'), 'utf8'));
@@ -35,7 +34,7 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
     catch { add(`目录 ${name}`, 'error', '不可读写，请检查权限'); }
   }
   for (const [name, dependency] of [['Claude', '@anthropic-ai/claude-agent-sdk'], ['pi', '@earendil-works/pi-coding-agent']]) {
-    try { require.resolve(dependency); add(`${name} 依赖`, 'ok', '已安装'); } catch { add(`${name} 依赖`, 'error', '未安装'); }
+    try { if (!existsSync(fileURLToPath(import.meta.resolve(dependency)))) throw new Error('missing entry'); add(`${name} 依赖`, 'ok', '已安装'); } catch { add(`${name} 依赖`, 'error', '未安装'); }
   }
   const rpc = rpcFactory({ ...config, timeoutMs: 3000 });
   try { await rpc.initialize(); add('Codex 协议', 'ok', '共享后端已连接，未调用模型'); }

@@ -25,6 +25,7 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   mkdirSync(home); mkdirSync(project);
   let hold = false;
   let inferenceRequests = 0, commandPending = false;
+  const requestedModels = [];
   const sockets = new Set();
   const server = createServer(async (req, res) => {
     if (req.url === '/health') { res.end('full-access-network'); return; }
@@ -36,7 +37,7 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
       if (req.aborted && error.code === 'ECONNRESET') return;
       throw error;
     }
-    inferenceRequests++;
+    inferenceRequests++; requestedModels.push(JSON.parse(raw).model);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const emit = data => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
     const item = { id: 'msg_test', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'local fixture reply', annotations: [] }] };
@@ -101,6 +102,9 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   await gateway.dispatch('dm', '/new test');
   let threadId = store.binding('dm');
   assert.ok(threadId);
+  await gateway.dispatch('dm', '/model fixture-chosen', { senderId: 'fixture', chatType: 'p2p' });
+  assert.equal(inferenceRequests, 0);
+  assert.equal(store.binding('dm'), threadId);
   commandPending = true;
   await gateway.dispatch('dm', 'hello fixture');
   // A turn/start acknowledgement can precede rollout persistence. Verify the completed
@@ -109,6 +113,8 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   await until(async () => (await terminal.request('thread/read', { threadId, includeTurns: true })).thread.status.type === 'idle');
   const resumed = await terminal.request('thread/resume', { threadId });
   assert.equal(resumed.thread.id, threadId);
+  assert.ok(requestedModels.every(model => model === 'fixture-chosen'));
+  assert.equal(resumed.model, 'fixture-chosen');
   assert.equal(resumed.approvalPolicy, 'never');
   assert.equal(resumed.sandbox.type, 'dangerFullAccess');
   await until(() => replies.some(reply => reply.text === 'local fixture reply'));

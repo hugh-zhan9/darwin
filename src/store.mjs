@@ -55,6 +55,9 @@ export class Store {
       }
       this.db.exec(`
       CREATE TABLE IF NOT EXISTS agent_preferences (chat_id TEXT PRIMARY KEY, backend_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS session_models (session_id TEXT PRIMARY KEY, model TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS model_preferences (entry_type TEXT NOT NULL, chat_id TEXT NOT NULL, backend_id TEXT NOT NULL, model TEXT NOT NULL,
+        PRIMARY KEY(entry_type,chat_id,backend_id));
       CREATE TABLE IF NOT EXISTS group_agent_preferences (chat_id TEXT PRIMARY KEY, backend_id TEXT NOT NULL CHECK(backend_id IN ('codex','pi')));
       CREATE TABLE IF NOT EXISTS pi_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('write','read')),
         materialized INTEGER NOT NULL DEFAULT 0, session_file TEXT, state TEXT NOT NULL DEFAULT 'idle', run_id TEXT,
@@ -63,6 +66,9 @@ export class Store {
         state TEXT NOT NULL DEFAULT 'idle', run_id TEXT, pid INTEGER, last_text TEXT NOT NULL DEFAULT '', error TEXT, updated_at INTEGER NOT NULL);
     `);
       if (!this.db.prepare('PRAGMA table_info(claude_sessions)').all().some(row => row.name === 'run_status')) this.db.exec("ALTER TABLE claude_sessions ADD COLUMN run_status TEXT NOT NULL DEFAULT 'completed'");
+      for (const table of ['claude_sessions', 'pi_sessions']) {
+        if (!this.db.prepare(`PRAGMA table_info(${table})`).all().some(row => row.name === 'last_model')) this.db.exec(`ALTER TABLE ${table} ADD COLUMN last_model TEXT`);
+      }
       if (!this.db.prepare('PRAGMA table_info(routes)').all().some(row => row.name === 'backend_id')) this.db.exec("ALTER TABLE routes ADD COLUMN backend_id TEXT NOT NULL DEFAULT 'codex'");
       if (!this.db.prepare('PRAGMA table_info(routes)').all().some(row => row.name === 'mode')) this.db.exec("ALTER TABLE routes ADD COLUMN mode TEXT NOT NULL DEFAULT 'write' CHECK(mode IN ('write','read'))");
       if (!this.db.prepare('PRAGMA table_info(routes)').all().some(row => row.name === 'sync_all')) this.db.exec('ALTER TABLE routes ADD COLUMN sync_all INTEGER NOT NULL DEFAULT 0 CHECK(sync_all IN (0,1))');
@@ -95,6 +101,19 @@ export class Store {
   topic(chatId, topicId) { const row = this.db.prepare('SELECT * FROM routes WHERE route_key=?').get(keyOf({ chatId, topicId })); return row && targetOf(row); }
   selected(target) { return typeof target === 'string' ? this.db.prepare('SELECT backend_id FROM agent_preferences WHERE chat_id=?').get(target)?.backend_id ?? 'codex' : this.db.prepare('SELECT backend_id FROM routes WHERE route_key=?').get(keyOf(target))?.backend_id ?? 'codex'; }
   groupAgent(chatId) { return this.db.prepare('SELECT backend_id FROM group_agent_preferences WHERE chat_id=?').get(chatId)?.backend_id ?? 'codex'; }
+  sessionModel(id) { return this.db.prepare('SELECT model FROM session_models WHERE session_id=?').get(id)?.model; }
+  setSessionModel(id, model) { if (model !== undefined) this.db.prepare('INSERT INTO session_models VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET model=excluded.model').run(id, model); }
+  modelDefault(target, backend) { return this.db.prepare('SELECT model FROM model_preferences WHERE entry_type=? AND chat_id=? AND backend_id=?').get(typeof target === 'string' ? 'private' : 'group', chatOf(target), backend)?.model; }
+  chooseModel(target, id, model) {
+    if (this.binding(target) !== id) throw new Error('会话绑定已变化，未修改模型。');
+    this.db.exec('BEGIN');
+    try {
+      this.setSessionModel(id, model);
+      this.db.prepare('INSERT INTO model_preferences VALUES (?,?,?,?) ON CONFLICT(entry_type,chat_id,backend_id) DO UPDATE SET model=excluded.model')
+        .run(typeof target === 'string' ? 'private' : 'group', chatOf(target), backendOf(id), model);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   selectGroup(chatId, backend) {
     if (!this.group(chatId) || !['codex', 'pi'].includes(backend)) throw new Error('群默认仅支持 Codex/pi，且需先绑定项目。');
     this.db.prepare('INSERT INTO group_agent_preferences VALUES (?,?) ON CONFLICT(chat_id) DO UPDATE SET backend_id=excluded.backend_id').run(chatId, backend);
@@ -164,10 +183,10 @@ export class Store {
   claudeSession(id) { return this.db.prepare('SELECT * FROM claude_sessions WHERE id=?').get(id); }
   saveClaude(row) {
     const previous = this.claudeSession(row.id);
-    const next = { materialized: 0, state: 'idle', run_status: 'completed', run_id: null, pid: null, last_text: '', error: null, ...previous, ...row, updated_at: Date.now() };
-    this.db.prepare(`INSERT INTO claude_sessions (id,cwd,materialized,state,run_id,pid,last_text,error,updated_at,run_status) VALUES (?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET materialized=excluded.materialized,state=excluded.state,run_id=excluded.run_id,pid=excluded.pid,last_text=excluded.last_text,error=excluded.error,updated_at=excluded.updated_at,run_status=excluded.run_status`)
-      .run(next.id,next.cwd,next.materialized,next.state,next.run_id,next.pid,next.last_text,next.error,next.updated_at,next.run_status);
+    const next = { materialized: 0, state: 'idle', run_status: 'completed', run_id: null, pid: null, last_text: '', last_model: null, error: null, ...previous, ...row, updated_at: Date.now() };
+    this.db.prepare(`INSERT INTO claude_sessions (id,cwd,materialized,state,run_id,pid,last_text,error,updated_at,run_status,last_model) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET materialized=excluded.materialized,state=excluded.state,run_id=excluded.run_id,pid=excluded.pid,last_text=excluded.last_text,error=excluded.error,updated_at=excluded.updated_at,run_status=excluded.run_status,last_model=excluded.last_model`)
+      .run(next.id,next.cwd,next.materialized,next.state,next.run_id,next.pid,next.last_text,next.error,next.updated_at,next.run_status,next.last_model);
     return next;
   }
   claudeSessions(cwd) { return this.db.prepare('SELECT * FROM claude_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd); }
@@ -180,10 +199,10 @@ export class Store {
   }
   piSession(id) { return this.db.prepare('SELECT * FROM pi_sessions WHERE id=?').get(id); }
   savePi(row) {
-    const next = { mode: 'write', materialized: 0, session_file: null, state: 'idle', run_status: 'completed', run_id: null, pid: null, last_text: '', error: null, ...this.piSession(row.id), ...row, updated_at: Date.now() };
-    this.db.prepare(`INSERT INTO pi_sessions (id,cwd,mode,materialized,session_file,state,run_id,run_status,pid,last_text,error,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET materialized=excluded.materialized,session_file=excluded.session_file,state=excluded.state,run_id=excluded.run_id,run_status=excluded.run_status,pid=excluded.pid,last_text=excluded.last_text,error=excluded.error,updated_at=excluded.updated_at`)
-      .run(next.id,next.cwd,next.mode,next.materialized,next.session_file,next.state,next.run_id,next.run_status,next.pid,next.last_text,next.error,next.updated_at);
+    const next = { mode: 'write', materialized: 0, session_file: null, state: 'idle', run_status: 'completed', run_id: null, pid: null, last_text: '', last_model: null, error: null, ...this.piSession(row.id), ...row, updated_at: Date.now() };
+    this.db.prepare(`INSERT INTO pi_sessions (id,cwd,mode,materialized,session_file,state,run_id,run_status,pid,last_text,error,updated_at,last_model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET materialized=excluded.materialized,session_file=excluded.session_file,state=excluded.state,run_id=excluded.run_id,run_status=excluded.run_status,pid=excluded.pid,last_text=excluded.last_text,error=excluded.error,updated_at=excluded.updated_at,last_model=excluded.last_model`)
+      .run(next.id,next.cwd,next.mode,next.materialized,next.session_file,next.state,next.run_id,next.run_status,next.pid,next.last_text,next.error,next.updated_at,next.last_model);
     return next;
   }
   piSessions(cwd) { return this.db.prepare('SELECT * FROM pi_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd); }

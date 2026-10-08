@@ -1,7 +1,7 @@
 /** Adapter contract. IDs are backend-scoped; native protocol requests never reach Gateway. */
 export type AgentInput = { type: 'text'; text: string } | { type: 'image'; url: string };
 export type AgentTurn = { id: string; status: string; items: { type: 'agentMessage'; text: string }[] };
-export type AgentSession = { id: string; cwd: string; status: { type: string }; turns?: AgentTurn[]; preview?: string; name?: string };
+export type AgentSession = { id: string; cwd: string; status: { type: string }; turns?: AgentTurn[]; preview?: string; name?: string; model?: string | null };
 export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected'; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string }; requestId?: string | number };
 export type Interaction = { id: string | number; sessionId: string; runId?: string; kind: 'approval' | 'question'; details: unknown; questions?: { id: string; question: string }[]; canApprove: boolean };
 export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record<string, string[]> };
@@ -17,8 +17,10 @@ export interface Agent {
   list(cwd: string, cursor?: string): Promise<{ data: AgentSession[]; nextCursor?: string | null }>;
   read(id: string, includeTurns?: boolean, includeItems?: boolean): Promise<AgentSession>;
   resume(id: string): Promise<AgentSession>;
+  /** Validate without changing a model or starting inference. */
+  resolveModel(id: string, model: string): Promise<string>;
   /** Report the confirmed run before awaiting delivery of its events or interactions. */
-  start(id: string, input: AgentInput[], onAccepted?: (runId: string) => void): Promise<AgentTurn>;
+  start(id: string, input: AgentInput[], onAccepted?: (runId: string) => void, model?: string): Promise<AgentTurn>;
   steer(id: string, runId: string, input: AgentInput[], onAccepted?: (runId: string) => void): Promise<unknown>;
   interrupt(id: string, runId: string): Promise<unknown>;
   interruptAndWait(id: string, runId: string): Promise<unknown>;

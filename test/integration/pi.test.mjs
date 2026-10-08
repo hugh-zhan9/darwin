@@ -67,7 +67,7 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
   });
   server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  writeFileSync(join(agentDir, 'models.json'), JSON.stringify({ providers: { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}`, api: 'anthropic-messages', apiKey: 'fixture-key', models: [{ id: 'local', input: ['text', 'image'], reasoning: false, contextWindow: 64000, maxTokens: 1024 }] } } }));
+  writeFileSync(join(agentDir, 'models.json'), JSON.stringify({ providers: { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}`, api: 'anthropic-messages', apiKey: 'fixture-key', models: ['local', 'alternate'].map(id => ({ id, input: ['text', 'image'], reasoning: false, contextWindow: 64000, maxTokens: 1024 })) } } }));
   const fluxBin = join(root, 'flux-fixture'); writeFileSync(fluxBin, '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
   const skillPath = join(root, 'SKILL.md'); writeFileSync(skillPath, 'Fixture Flux skill');
   const config = { projects: { test: project } }, store = new Store(join(root, 'state'), config);
@@ -90,6 +90,14 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
   await start(write.id, 'bash'); assert.equal(readFileSync(join(root, 'bash.txt'), 'utf8'), 'native-bash');
   await start(read.id, 'query');
   assert.ok(JSON.stringify(bodies.at(-1).messages).includes('project-readable'));
+  assert.deepEqual(bodies.at(-1).tools.map(tool => tool.name).sort(), ['flux', 'flux_skill', 'project_query']);
+  const beforeModel = count;
+  assert.equal(await agent.resolveModel(read.id, 'alternate'), 'fixture/alternate');
+  assert.equal(count, beforeModel, 'model validation must not infer');
+  mode = 'text';
+  await agent.start(read.id, [{ type: 'text', text: 'same read context' }], () => {}, 'fixture/alternate'); await finished(read.id);
+  assert.equal(bodies.at(-1).model, 'alternate');
+  assert.ok(JSON.stringify(bodies.at(-1).messages).includes('fixture query'));
   assert.deepEqual(bodies.at(-1).tools.map(tool => tool.name).sort(), ['flux', 'flux_skill', 'project_query']);
   await start(read.id, 'secret'); assert.ok(!JSON.stringify(bodies).includes('SECRET_FIXTURE_VALUE'));
   await start(read.id, 'deny'); assert.equal(existsSync(join(root, 'forbidden')), false);

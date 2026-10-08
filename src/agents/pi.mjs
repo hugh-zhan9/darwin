@@ -8,6 +8,9 @@ import { PiMcp } from './pi-mcp.mjs';
 import { Flux, FluxError } from '../flux.mjs';
 import { projectQuery } from '../readonly.mjs';
 import { isAllowedCwd } from '../config.mjs';
+import { modelName } from './model.ts';
+
+const modelId = model => model?.provider && model?.id ? `${model.provider}/${model.id}` : null;
 
 export function piEnvironment(env = process.env) {
   const keys = ['PATH', 'HOME', 'USER', 'TMPDIR', 'LANG', 'LC_ALL', 'PI_CODING_AGENT_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS',
@@ -51,7 +54,7 @@ export class PiAgent {
     return row;
   }
   snapshot(row, turns = true, items = false) {
-    return { id: `pi:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text,
+    return { id: `pi:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model,
       ...(turns ? { turns: row.run_id ? [{ id: row.run_id, status: row.state !== 'idle' ? 'inProgress' : row.run_status, items: items && row.last_text ? [{ type: 'agentMessage', text: row.last_text }] : [] }] : [] } : {}),
     };
   }
@@ -75,6 +78,16 @@ export class PiAgent {
     // Loading does not prompt a model, and verifies the original file before use.
     await this.client(id);
     return this.read(id, true, true);
+  }
+  async resolveModel(id, value) {
+    modelName(value);
+    const entry = await this.client(id);
+    const { models } = await entry.rpc.request('get_available_models');
+    const exact = models.find(model => modelId(model) === value);
+    if (exact) return modelId(exact);
+    const matches = models.filter(model => model.id === value);
+    if (matches.length !== 1) throw new Error(matches.length ? 'pi 模型名称重复，请使用 provider/model 完整名称。' : 'pi 模型不存在或未配置认证，请使用本机可用的 model 或 provider/model。');
+    return modelId(matches[0]);
   }
   emit(event) { void this.eventHandler(event).catch(() => {}); }
   async client(id) {
@@ -124,7 +137,7 @@ export class PiAgent {
         await toolReady;
         const state = await entry.rpc.request('get_state');
         if (state.sessionId !== row.id || !state.sessionFile || dirname(resolve(state.sessionFile)) !== this.sessionDir || state.isStreaming) throw new Error('pi 恢复身份或状态不匹配。');
-        this.store.savePi({ id: row.id, session_file: state.sessionFile });
+        this.store.savePi({ id: row.id, session_file: state.sessionFile, last_model: modelId(state.model) });
       } catch (error) { await entry.rpc.close(); throw error; }
       finally { clearTimeout(timer); }
     })();
@@ -162,11 +175,35 @@ export class PiAgent {
     });
     return { message: input.filter(p => p.type === 'text').map(p => p.text).join('\n'), ...(images.length ? { images } : {}) };
   }
-  async start(id, input, accepted = () => {}) {
+  async start(id, input, accepted = () => {}, model) {
+    if (model !== undefined) modelName(model);
     const payload = this.input(input), row = this.row(id);
     if (!this.context(id).active || row.state !== 'idle') throw new Error('pi 会话未绑定、仍在执行或状态未知。');
     const entry = await this.client(id);
-    if (!this.context(id).active || entry.closing || entry.run || this.store.piSession(row.id).state !== 'idle') throw new Error('pi 会话已失效或仍在执行。');
+    if (!this.context(id).active || entry.closing || entry.run || entry.preparing || this.store.piSession(row.id).state !== 'idle') throw new Error('pi 会话已失效或仍在执行。');
+    entry.preparing = true;
+    try {
+      if (model) {
+        const separator = model.indexOf('/');
+        if (separator <= 0 || separator === model.length - 1) throw new Error('pi 模型需要 provider/model 完整名称。');
+        const chosen = await entry.rpc.request('set_model', { provider: model.slice(0, separator), modelId: model.slice(separator + 1) });
+        if (modelId(chosen) !== model) throw new Error('pi 未确认指定模型，未提交任务。');
+        this.store.savePi({ id: row.id, last_model: model });
+      }
+      if (!this.context(id).active || entry.closing || this.clients.get(id) !== entry) throw new Error('pi 会话已失效，未提交任务。');
+    } catch (error) {
+      if (!error.rejected) {
+        // A timed-out native set_model can still finish after a later prompt.
+        // Fence that worker by confirming its exit before this session is reusable.
+        entry.closing = true;
+        this.store.savePi({ id: row.id, state: 'unknown', last_model: null });
+        entry.rpc.fail();
+        await entry.rpc.close();
+      }
+      error.status = 'failed'; // No prompt or begin token was sent.
+      throw error;
+    }
+    finally { entry.preparing = false; }
     const run = { id: randomUUID() }; entry.run = run;
     this.store.savePi({ id: row.id, state: 'active', run_id: run.id, run_status: 'inProgress', last_text: '', error: null });
     accepted(run.id);

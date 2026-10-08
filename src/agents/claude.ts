@@ -4,8 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Agent, AgentInput, AgentSession, AgentEvent, Interaction, Answer } from './contract.ts';
+import { modelName } from './model.ts';
 
-type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; error: string | null; updated_at: number };
+type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; last_model: string | null; error: string | null; updated_at: number };
 type SessionStore = { configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
 type Run = { sessionId: string; runId: string; query?: Query; child?: ChildProcess; exited?: Promise<void>; done?: Promise<void>; interrupting?: Promise<void>; interrupted: boolean };
 const joinHome = (home: string | undefined) => resolve(home ?? '.', '.claude');
@@ -71,7 +72,7 @@ export class ClaudeAgent implements Agent {
     return row;
   }
   snapshot(row: Row, includeTurns = true, includeItems = false): AgentSession {
-    return { id: `claude:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text,
+    return { id: `claude:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model,
       ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status: this.runs.has(`claude:${row.id}`) ? 'inProgress' : row.run_status, items: includeItems && row.last_text ? [{ type: 'agentMessage' as const, text: row.last_text }] : [] }] : [] } : {}) };
   }
   async create(cwd: string, mode = 'write') {
@@ -87,6 +88,7 @@ export class ClaudeAgent implements Agent {
   }
   async read(id: string, includeTurns = true, includeItems = false) { return this.snapshot(this.row(id), includeTurns, includeItems); }
   async resume(id: string) { return this.read(id, true, true); }
+  async resolveModel(_id: string, model: string) { return modelName(model); }
   async unsubscribe(_id: string) {}
   async steer(_id: string, _runId: string, _input: AgentInput[]) { throw new Error('Claude 不支持执行中追加，请等待完成或 /stop。'); }
   forget(id: string, runId?: string) {
@@ -122,7 +124,8 @@ export class ClaudeAgent implements Agent {
     } catch { return deny('问题发送失败，未获得回答。'); }
     finally { signal.removeEventListener('abort', abort); this.requests.delete(id); }
   }
-  async start(id: string, input: AgentInput[], onAccepted: (runId: string) => void = () => {}) {
+  async start(id: string, input: AgentInput[], onAccepted: (runId: string) => void = () => {}, model?: string) {
+    if (model !== undefined) modelName(model);
     if (!this.available) throw new Error('Claude 适配器已关闭。');
     const row = this.row(id);
     if (!input.length || input.some(part => part.type !== 'text' && (part.type !== 'image' || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(part.url)))) throw new Error('无效 Claude 输入。');
@@ -143,6 +146,7 @@ export class ClaudeAgent implements Agent {
     const prompt = async function* (): AsyncGenerator<SDKUserMessage> { yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: row.id }; };
     const options: Options = {
       cwd: row.cwd, env: this.env, pathToClaudeCodeExecutable: this.config.claudeBin,
+      ...(model ? { model } : {}),
       ...(row.materialized ? { resume: row.id } : { sessionId: row.id }), persistSession: true,
       settingSources: [], tools: [...TOOLS, ...this.extraTools], permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [],
       mcpServers: this.mcpServers as Options['mcpServers'], extraArgs: { 'strict-mcp-config': null },
@@ -168,7 +172,7 @@ export class ClaudeAgent implements Agent {
       try {
         run.query = this.queryFn({ prompt: prompt(), options });
         for await (const message of run.query) {
-          if (message.type === 'system' && message.subtype === 'init') { clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress' }); accept(); }
+          if (message.type === 'system' && message.subtype === 'init') { clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress', last_model: message.model ?? null }); accept(); }
           else if (message.type === 'system' && message.subtype === 'api_retry') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 模型接口暂时不可用，正在重试（${message.attempt}/${message.max_retries}）。` });
           else if (message.type === 'assistant') {
             if (message.error === 'authentication_failed') failure = 'Claude 认证失败：未登录或凭据无效。请检查 god .env 中的 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN 和 ANTHROPIC_BASE_URL；网关不读取全局 settings.json。';

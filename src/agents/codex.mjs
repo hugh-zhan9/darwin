@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { FLUX_TOOL, FLUX_SKILL_TOOL, Flux, FluxError } from '../flux.mjs';
 import { isAllowedCwd } from '../config.mjs';
 import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQuery } from '../readonly.mjs';
+import { modelName } from './model.ts';
 
 export class CodexAgent extends EventEmitter {
   id = 'codex';
@@ -36,9 +37,10 @@ export class CodexAgent extends EventEmitter {
     return thread;
   }
   list(cwd, cursor) { return this.rpc.request('thread/list', { cwd, limit: 10, cursor: cursor ?? null, sourceKinds: ['cli', 'appServer', 'exec', 'vscode'], modelProviders: [] }); }
-  async start(id, input, onAccepted = () => {}) {
+  async resolveModel(_id, model) { return modelName(model); }
+  async start(id, input, onAccepted = () => {}, model) {
     if (this.pendingSubscriptions.has(id)) this.catchups.set(id, { turnId: null, items: new Set(), completed: new Set() });
-    const result = await this.rpc.request('turn/start', { threadId: id, input, ...(this.context(id).mode === 'read' ? READ_TURN : {}) });
+    const result = await this.rpc.request('turn/start', { threadId: id, input, ...(model ? { model: modelName(model) } : {}), ...(this.context(id).mode === 'read' ? READ_TURN : {}) });
     onAccepted(result.turn.id);
     if (this.pendingSubscriptions.has(id)) await this.attachStarted(id, result.turn.id);
     return result.turn;

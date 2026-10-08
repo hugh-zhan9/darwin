@@ -12,6 +12,7 @@ test('doctor isolates failures and never equates installed/auth configured with 
     env: { ANTHROPIC_API_KEY: 'secret' }, rpcFactory: () => ({ initialize: async () => { throw new Error('secret'); }, close: () => { closed = true; } }),
     probeFeishu: async () => { throw new Error('secret'); }, snapshot: () => ({ state: 'unknown', reason: 'stale' }),
   });
+  assert.equal(report.checks.find(c => c.name === 'pi 依赖').state, 'ok'); // pi only exports its ESM import entry.
   assert.equal(closed, true); assert.equal(report.ok, false); assert.equal(report.modelProbe, false);
   assert.equal(report.checks.find(c => c.name === 'Claude 认证').state, 'unverified');
   assert.doesNotMatch(JSON.stringify(report), /secret/);
