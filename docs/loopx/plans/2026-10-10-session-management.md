@@ -87,4 +87,14 @@ slices:
 - 代码初审：同一独立 reviewer 复现 3 项 Important：Codex preview 非最近回复、交接首次输入可能走 steer、晚到完成造成 preparing 永久阻塞。已新增 4 个先失败回归（`/tmp/god-session-center-review-regressions-red.log`），修正最近回复取数、准确 ID/idle/首次输入预约与目标串行、原生 idle 时交接状态收敛。review_session_design 增量复审通过，无剩余 Critical/Important；其运行 35 项相关测试及 diff 检查通过。非阻塞的空白休眠提示已使用独立 nativeTitle 状态说明并补回归。最终全量及集成在修复后重跑，结果见上表。
 - Blockers：无。
 - Residual risks：真实飞书 UI/应用权限未验证；本机无 mmdc，设计图未渲染。
-- Resume note：四项功能、文档、隔离验证和独立审查已完成。`/center`、`/dashboard`、`/handoff` 为新入口，旧命令保持。未提交、推送、部署或发送真实飞书测试消息；现有运行实例尚未加载本轮修改。
+- Resume note：四项功能、文档、隔离验证和独立审查已完成。`/center`、`/dashboard`、`/handoff` 为新入口，旧命令保持。后续已按用户新授权提交、推送并在本机加载；部署事实见下节。未发送真实飞书测试消息。
+
+## 2026-10-10 提交与本机部署
+
+用户追加授权“提交并 push，使用最新代码重新部署”。功能提交 `83a0b99` 已推送 `origin/main`。正常停止旧网关 PID 3728 后，将配置、凭据及完整 stateDir 备份到本机 `.state/deploy-backups/20261010T070502Z`，SQLite integrity_check=ok；未改凭据或模型配置。
+
+`npm ci --no-fund` 按原锁文件安装 478 个包。安装后 `npm test` 291/291、串行隔离集成 7/7、`npm run check` 均通过，退出码 0；日志分别为 `/tmp/god-session-deploy-tests.log`、`/tmp/god-session-deploy-integration.log`、`/tmp/god-session-deploy-check.log`。npm 审计报告 8 个依赖漏洞（5 moderate、3 high），本次未变更依赖版本或执行 audit fix。
+
+新网关 PID 56193，ready=true、飞书 connected；`god check` 和 `god doctor --json` 通过。Codex 共享后端仍为 PID 2843。SQLite 新增 session_metadata 7 行、handoffs 0 行，所有现有绑定均获得匹配范围。routes、project_groups、thread_modes、session_models、model_preferences、agent_preferences、group_agent_preferences 的内容摘要与备份一致；配置、凭据和源码哈希未变。原运行状态计数仍为 completed=2、failed=3、unknown=1，没有重放旧任务。
+
+本机核验记录为 `.state/session-management-deployment.json`。真实飞书 UI、消息/资源权限，以及 Claude/pi 模型账号的实际调用仍未验证；没有发送测试消息或调用付费模型。部署记录的后续文档提交不改变运行源码，无需再次重启。
