@@ -396,3 +396,6 @@ AC-58 / TC-62 补充：覆盖本人私聊、项目群、成员拒绝、跨群和
 修改前基线：`npm test` 300/300、`npm run check`（JavaScript 语法及 TypeScript）、`node --test --test-concurrency=1 test/integration/*.test.mjs` 7/7 均通过，退出码 0。集成使用隔离模型接口、临时目录和测试服务，没有发送真实飞书消息或调用付费模型。基线输出位于 `/tmp/god-collaboration-baseline-test.log`、`/tmp/god-collaboration-baseline-integration.log`；基线不代表新协作能力已验证。
 
 状态：总体方案和 Q1～Q3 均已确认，AC-56～59 已实现。最终 330/330 单元、7/7 隔离集成、check 通过；协作专项 30/30，10 项关键手工变异全部捕获。独立设计/实现审查 Important 均已关闭。实际证据、审查修正和未验证范围见[协作实施记录](../../../docs/loopx/plans/2026-10-10-collaboration.md)。没有提交、推送、部署或发送生产飞书消息，真实飞书 UI 未验证。
+
+
+后续授权与部署（2026-10-10）：用户明确要求提交、push 并用最新代码重新部署。协作及五种帮助文案提交 `ec97a1f` 已推送 `origin/main`；完整备份配置和 stateDir 后按锁文件安装，新网关 PID 66717、ready=true、飞书 connected，check/doctor 通过，原 7 条绑定及配置保持。最终 330/330 单元、7/7 隔离集成和 check 通过；初次两处时序相关失败及未改代码的复验过程如实保留于[部署记录](../../../docs/loopx/plans/2026-10-10-collaboration.md)。新协作表为空，原 unknown=1 保留且未重放；没有真实飞书 UI 或模型账号验收。

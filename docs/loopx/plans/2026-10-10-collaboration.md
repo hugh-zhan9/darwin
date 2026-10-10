@@ -98,3 +98,11 @@ P-001：Store/CAS/归属、项目资格及版本快照已实现；6 项基础回
 ## 提交与本机部署（2026-10-10）
 
 用户明确授权“提交并 push，使用最新代码重新部署”。本次包含协作能力、五种帮助文案及相应文档和测试。提交前核对远端 main，没有新增远端提交；当前运行网关 PID 77071，ready=true、飞书 connected，active=0、queued=0、unknown=1（已有未确认记录）。部署先正常停止、备份配置及完整 stateDir，再按锁文件安装、验证并启动新版；部署结果在完成后补记。
+
+部署完成：功能及帮助更新提交 `ec97a1f1cb7d1a7a707bc88253612761fd6ad997` 已推送 `origin/main`。旧网关正常停止后，将 `config.json`、`.env` 和完整 stateDir 备份到 `.state/deploy-backups/20261010T084452Z`；备份与原库内容摘要一致，SQLite integrity_check=ok。按现有锁文件执行 `npm ci --no-fund`，安装 478 个包，依赖版本未变；审计仍报告原有 8 个漏洞（5 moderate、3 high），未执行 audit fix。npm 另提示 4 个安装脚本尚未由 allowScripts 覆盖，未额外批准执行；后续真实客户端隔离集成通过。
+
+初次同时运行单元、类型检查和集成套件时，单元为 329/330，Flux 测试在 800 ms 执行超时后未等到 fixture 子进程标记；集成为 6/7，shared-codex 测试在已有回复时未满足回执数量断言。两处源码均不在本次改动中，分别单独复核后 Flux 7/7、shared-codex 1/1 通过。未修改业务代码或测试断言；随后不再重叠运行两套测试，完整 `npm test` **330/330**、串行隔离集成 **7/7** 通过，`npm run check` 通过，退出码均为 0。首次失败和复验输出分别保留在 `/tmp/god-collaboration-deploy-{unit,integration}.log`、`/tmp/god-collaboration-deploy-{flux,codex}-recheck.log`、`/tmp/god-collaboration-deploy-{unit,integration}-recheck.log`，未将首次失败记录覆盖成成功。
+
+新网关 PID **66717**，ready=true、飞书 connected，三个 Agent available=true；`god check`、`god doctor --json` 通过。原 Codex 共享后端仍为 PID **2843**。本机只读核验确认 routes（7 条）、project_groups、thread_modes、各模型/Agent 偏好、session_metadata、handoffs 及原 metadata 的内容摘要与备份一致；配置、凭据及运行源码哈希未变。新增 collaborations、collaboration_members、inspection_sessions 均创建成功且为空。原运行计数仍为 completed=2、failed=3、unknown=1，没有重放未确认任务。
+
+部署核验报告 `.state/collaboration-deployment.json`，原始备份及报告均留在本机忽略目录中。未发送真实飞书测试消息或调用付费模型；真实 UI、消息/资源权限和模型账号调用仍未验收。当前协作及新版 `/help` 已在本机网关加载；重启前旧卡片令牌失效，重新发送 `/help`、`/collab` 或 `/dashboard` 可打开新版入口。后续部署记录提交只改文档，运行源码相同，无需再次重启。
