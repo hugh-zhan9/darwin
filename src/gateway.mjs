@@ -10,6 +10,7 @@ import { extractAttachment } from './attachments.mjs';
 import { markdownCard } from './feishu/cards.mjs';
 import { modelName } from './agents/model.ts';
 import { Management } from './management.mjs';
+import { Collaborations } from './collaborations.mjs';
 import { Handoffs } from './handoffs.mjs';
 
 function validImageDataUrl(url) {
@@ -18,72 +19,104 @@ function validImageDataUrl(url) {
   return payload.length % 4 === 0 && Buffer.byteLength(payload, 'base64') <= 5 * 1024 * 1024;
 }
 
-const INPUT_HELP = `支持文字、图片和附件，每条最多 5 图（单张 5 MiB）或 5 个附件（单个 10 MiB）。
-附件支持 CSV、Excel（xlsx）、PDF、Word（docx）和文本／日志；扫描 PDF 暂不支持 OCR。
-空闲时发送会开始新一轮，执行中发送会补充当前要求。[了解] 表示已提交，不代表已完成。`;
+const INPUT_HELP = `可发送文字、图片和附件。每条消息最多 5 张图片（每张 5 MiB）或 5 个附件（每个 10 MiB）；1 MiB = 1024 × 1024 字节。
+附件支持 CSV、Excel（xlsx）、PDF、Word（docx）和文本／日志；扫描 PDF 暂不支持文字识别。
+消息上的「了解」表情表示任务已提交，不代表已完成。`;
 const TOPIC_MENTION_HELP = '话题内建议 @机器人发送；能否免 @ 取决于飞书是否向机器人推送该消息。';
-const APPROVAL_HELP = `/approve 请求码 — 允许本次请求
-/deny 请求码 — 拒绝本次请求
-/answer 请求码 {"问题ID":["回答"]} — 按提示回答 Codex 问题`;
-const PRIVATE_HELP = `私聊 · 仅配置的本人可操作
+const APPROVAL_HELP = `/approve 请求码 — 批准这一次操作
+/deny 请求码 — 拒绝这一次操作
+/answer 请求码 {"问题ID":["回答"]} — 回答当前任务的问题，请按提问消息里的格式填写`;
+const PRIVATE_HELP = `私聊仅供配置中指定的本人使用。命令里的方括号表示参数可以省略。
 
-开始任务
-/projects — 查看可用项目名（区分大小写）
-/center — 会话中心：跨 Agent 查询、筛选、命名、收藏及归档
-/dashboard — 任务面板：查看、停止、取消排队和补发
-/handoff — 预览并编辑交接摘要，确认后交给另一 Agent
-/new 项目名 — 新建 full access 会话，无需执行审批，例如 /new god
-/sessions 项目名 [游标] — 查看项目历史；游标用于翻页，可省略
-/resume 会话ID — 继续历史会话，也可接入活动任务；原只读会话仍只读
+**开始一个任务**
+/projects — 查看可用项目名，填写时注意大小写
+/new 项目名 — 创建会话，例如 /new god，然后直接发送任务
+/collab — 选择项目，让 Codex 和 Claude 讨论需求；确认方案和分工后，一方执行、另一方审查
 
-当前会话
-/cc — 查看当前 agent 和可选列表
-/cc codex、/cc claude 或 /cc pi — 切换 agent，分别保留各自会话
-/model [模型] — 查询模型；指定模型保留上下文，并更新本私聊该 agent 的新会话默认
-/status — 查看当前 agent、任务状态与最近回复（未绑定也可查询）
-/sync [on|off] — 查询/开启全部同步/仅推送飞书任务（默认）
-/tasks — 查看定时任务；支持 run、pause、resume、stop、history 任务ID 和 validate、reload
-/runs [运行编号] — 查看所有入口的运行状态及完整结果
-/resend 运行编号 — 向原会话补发已保存结果，不重新执行
-/queue [cancel 运行编号] — 查看队列或取消等待任务
-/stop — 停止当前一轮，保留会话绑定
-/death — 停止任务并解除绑定，保留历史，可用 /resume 恢复
+/new 创建的会话有完整执行权限（full access），工具执行无需逐次审批。普通会话空闲时，发消息开始新一轮；Codex 和 pi 执行中可接收补充要求，Claude 需等任务完成或先 /stop。
 
-收到审批或问题时
+**找回和整理会话**
+/center — 查看各 Agent 的会话，搜索、筛选、命名、收藏或归档
+/sessions 项目名 [游标] — 查看当前 Agent 的项目历史；有下一页时，复制返回的游标翻页
+/resume 会话ID — 继续当前 Agent 的历史会话；Codex 也可接入活动任务，原只读会话仍保持只读
+/handoff — 整理当前会话的交接摘要；预览并修改后，确认交给另一 Agent
+
+会话 ID 请从 /sessions 完整复制，保留显示出的前缀。协作成员请回原协作话题操作。
+
+**查看和控制当前会话**
+/status — 查看当前 Agent、任务状态和最近回复；尚未创建会话也可以查询
+/cc — 查看当前 Agent 和可选列表
+/cc codex、/cc claude 或 /cc pi — 切换 Agent，各自保留独立会话，不复制上下文
+/model [模型] — 不带参数时查询；指定模型时保留上下文，同时设为此私聊中该 Agent 的新会话默认
+/stop — 停止当前一轮，保留会话，之后可以继续
+/death — 停止任务并解除绑定，历史保留，可用 /resume 恢复
+
+当前或目标会话执行中、状态未确认时，不能切换 Agent。
+/sync — 查看当前推送范围
+/sync on — 推送此会话的全部输出，包括终端发起的任务
+/sync off — 只推送飞书发起或补充的任务，这是默认设置
+
+**查看运行和补发结果**
+/dashboard — 打开任务面板，查看状态、停止指定运行、取消排队或补发结果；筛选、翻页和刷新会更新原卡片
+/runs [运行编号] — 查看各入口的运行记录；指定编号可查看完整结果
+/resend 运行编号 — 向原会话补发已保存的结果，不重新执行任务
+/queue — 查看等待执行的任务
+/queue cancel 运行编号 — 取消仍在排队的任务
+
+**管理定时任务**
+/tasks — 查看已配置的定时任务
+/tasks run 任务ID — 立即执行一次
+/tasks pause 任务ID、/tasks resume 任务ID — 暂停或恢复定时执行
+/tasks stop 任务ID — 停止当前执行
+/tasks history 任务ID — 查看运行历史
+/tasks validate、/tasks reload — 检查或重新加载任务配置
+
+**收到审批或提问时**
+按消息里的请求码操作：
 ${APPROVAL_HELP}
 
+**发送图片和附件**
 ${INPUT_HELP}
-Codex/pi 支持执行中补充；Claude 请等待完成或 /stop 后再发。
-切换不复制上下文；执行中或状态未确认时不能切换。
-会话ID请从当前 agent 的 /sessions 复制完整 UUID。/help 再次查看帮助。`;
-const GROUP_HELP = `项目群 · 在群主消息流中 @机器人提问或发送命令
 
-首次使用（仅配置的本人）
-/projects — 查看可用项目名（区分大小写）
+/help — 再次查看本帮助。协作话题有单独的 /help，暂停和继续请按那里的说明操作。`;
+const GROUP_HELP = `项目群中，请先 @机器人，再发送问题或命令。
+“本人”指机器人配置中指定的使用者，不一定是群主；方括号中的参数可以省略。
+
+**首次使用：绑定项目（仅本人）**
+/projects — 查看可用项目名，填写时注意大小写
 /bind 项目名 — 绑定本群，例如 /bind corporate-action
-/cc [codex|pi] — 查看或设置新话题默认 agent；旧话题不变，仅本人操作
+/cc [codex|pi] — 查看或设置新话题默认使用的 Agent，已有话题不变
+
 一个群绑定一个项目，同一项目可绑定多个群；已有绑定不能覆盖。
 
-创建话题（先绑定项目）
-/new — 新建 full access 任务，无需执行审批，仅配置的本人可创建和操作
-@机器人 问题 — 默认新建只读问答；仅 @ 可先创建空话题
-/ask [问题] — 同样创建只读问答；群成员均可创建和参与
-创建后进入对应话题发送任务或问题。问答话题的项目文件查询保持只读；Flux CLI 和 skill 完整可用，Flux 操作不限制为只读。
+**绑定后，选择要做的事**
+/new — 创建可写任务话题，只有本人能创建和操作；进入话题后发送任务
+/collab — 本人发起 Codex 与 Claude 协作，先讨论需求，再确认方案和分工，之后由一方执行、另一方审查
+@机器人 问题 — 创建只读问答话题并提交问题；仅 @ 可先创建空话题
+/ask [问题] — 创建只读问答话题，也可以同时提交首问；群成员均可创建和参与
 
-管理会话（仅配置的本人）
-/center — 本群会话中心；/dashboard — 本群任务面板
-/sessions [游标] — 查看本项目会话；游标用于翻页，可省略
-/resume 会话ID — 继续原会话；已解绑的会话会创建新的话题入口
-/status 会话ID — 查看 agent、状态与最近回复
-/stop 会话ID — 停止当前一轮，保留话题绑定
-/death 会话ID — 停止任务并解绑，保留历史，可用 /resume 恢复
-会话ID请从 /sessions 复制；pi 会话保留 pi: 前缀。
+/new 使用完整执行权限（full access），工具执行无需逐次审批。
+问答中的项目文件查询只读；Flux 命令行及 skill 完整可用，允许写操作。协作中的讨论和审查则不开放写工具或 Flux。
 
-群主消息流 @普通文字默认只读；可写任务用 /new，任务和审批请进入对应话题。
-默认仅推送飞书任务；本人可在话题内 /sync on 开启全部会话输出，/sync off 恢复默认。
-话题内 /model 查询模型；本人 /model 模型 设置当前话题及本群该 agent 的新话题默认，其他旧话题不变。
+**查找和管理会话（仅本人）**
+/center — 打开本群会话中心，搜索、筛选和整理会话
+/dashboard — 打开本群任务面板，查看或控制运行；筛选、翻页和刷新会更新原卡片
+/sessions [游标] — 查看本项目当前默认 Agent 的历史；有下一页时，复制返回的游标翻页
+/resume 会话ID — 继续原会话；已解绑的会话会新建话题，已绑定的会话仍在原话题继续
+/status 会话ID — 在对应话题查看 Agent、状态和最近回复
+/stop 会话ID — 停止对应话题当前一轮，保留会话
+/death 会话ID — 停止任务并解绑，历史保留，可用 /resume 恢复
+
+会话 ID 请从 /sessions 完整复制；pi 会话保留 pi: 前缀。协作成员请回原协作话题操作。
+
+**进入话题后**
+在对应话题发送任务、回答问题或处理审批；发送 /help 可查看这个话题的用法。
+/model 查询模型；本人用 /model 模型 设置当前话题及本群该 Agent 的新会话默认，其他已有话题不变。
+默认只推送飞书任务。本人可用 /sync on 接收该会话全部输出，用 /sync off 恢复默认。
 ${TOPIC_MENTION_HELP}
-多个会话共用项目目录，不自动隔离。/help 再次查看帮助（仅本人）。`;
+
+多个会话共用项目目录，不自动隔离。协作执行、修复和审查期间，同项目其他可写任务会排队。
+/help — 再次查看本帮助（仅本人）。`;
 
 export function normalizeMessage(data, config) {
   const message = data?.message;
@@ -127,15 +160,20 @@ export class Gateway {
     this.ready = Promise.resolve();
     this.management = new Management({ gateway: this });
     this.handoffs = new Handoffs({ gateway: this });
+    this.collaborations = new Collaborations({ gateway: this });
     for (const agent of this.agents.values()) {
       agent.context = id => {
+        if (store.collaborationMember(id)) return this.collaborations.context(id);
         const target = store.route(id);
         return { mode: store.threadMode(id), active: this.isActive(id), acceptsRun: runId => this.acceptsRun(id, runId),
           validate: thread => { if (target && typeof target !== 'string') this.checkGroupProject(target.chatId, thread); } };
       };
       agent.markRead = id => store.markReadThread(id);
+      agent.markInspect = id => store.markInspectThread(id);
       agent.eventHandler = event => {
+        if (event.sessionId && store.collaborationMember(event.sessionId)) return this.collaborations.event(agent, event);
         if (event.type === 'disconnected') {
+          this.collaborations.disconnected(agent.id);
           for (const [token, request] of this.pending) if (backendOf(request.sessionId) === agent.id) this.pending.delete(token);
           return Promise.resolve();
         }
@@ -152,15 +190,21 @@ export class Gateway {
           }
         });
       };
-      agent.interactionHandler = request => this.deliver(request.sessionId, async target => {
+      agent.interactionHandler = request => {
+        if (store.collaborationMember(request.sessionId)) return this.collaborations.track((async () => {
+          if (await this.collaborations.accepts(request.sessionId, request.runId)) return this.onInteraction(agent, request, this.collaborations.target(request.sessionId));
+        })());
+        return this.deliver(request.sessionId, async target => {
         if (await this.acceptsRun(request.sessionId, request.runId) && sameTarget(this.store.route(request.sessionId), target)) return this.onInteraction(agent, request, target);
-      });
+      }); };
     }
   }
   agentFor(id) { return this.agents.get(backendOf(id)); }
   selected(target) { return this.agents.get(this.store.selected(target)); }
-  isActive(id) { const target = this.store.route(id); return !this.stopped && this.store.readWake(id) === 0 && !['sleeping', 'suspending'].includes(this.readTopics.get(id)?.state) && target != null && !this.switching.has(keyOf(target)) && this.store.binding(target) === id; }
+  sessionTarget(id) { return this.store.collaborationMember(id) ? this.collaborations.target(id) : this.store.route(id); }
+  isActive(id) { if (this.store.collaborationMember(id)) return this.collaborations.active(id); const target = this.store.route(id); return !this.stopped && this.store.readWake(id) === 0 && !['sleeping', 'suspending'].includes(this.readTopics.get(id)?.state) && target != null && !this.switching.has(keyOf(target)) && this.store.binding(target) === id; }
   async acceptsRun(id, runId) {
+    if (this.store.collaborationMember(id)) return this.collaborations.accepts(id, runId);
     await this.submissions.get(id);
     return this.isActive(id) && this.store.notifies(id, runId);
   }
@@ -197,9 +241,10 @@ export class Gateway {
     return output;
   }
   async read(id, ...args) {
+    const observed = new Map(this.store.runRecords().filter(row => row.sessionId === id).map(row => [row.id, JSON.stringify(row)]));
     const session = await this.agentFor(id).read(id, ...args);
     if (session.status?.type === 'idle') for (const row of this.store.runRecords()) {
-      if (row.sessionId !== id || (!row.turnId && row.state !== 'unknown') || !this.runs.slots.has(row.id)) continue;
+      if (observed.get(row.id) !== JSON.stringify(row) || this.submissions.has(id) || row.sessionId !== id || (!row.turnId && row.state !== 'unknown') || !this.runs.slots.has(row.id)) continue;
       const turn = session.turns?.find(turn => turn.id === row.turnId);
       this.runs.finish(row.id, turn && turn.status !== 'inProgress' ? turn.status : 'unknown');
       this.store.updateRun(row.id, { executionEnded: true }); this.runs.slots.delete(row.id); this.runs.drain();
@@ -208,6 +253,7 @@ export class Gateway {
     return session;
   }
   async resume(id, ...args) {
+    if (this.store.collaborationMember(id) || this.store.threadMode(id) === 'inspect') throw new Error('协作成员只能从原协作话题操作。');
     if (this.store.readWake(id)) throw new Error('原空白会话已关闭，请在原话题发问以新建只读会话。');
     const entry = this.readTopics.get(id);
     if (entry) entry.state = 'waking';
@@ -222,10 +268,11 @@ export class Gateway {
     }
   }
   interruptAndWait(id, runId) { this.cancelArtifacts(id, runId); return this.agentFor(id).interruptAndWait(id, runId); }
-  async close() { clearInterval(this.readIdleTimer); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
+  async close() { clearInterval(this.readIdleTimer); this.collaborations.close(); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
 
   async restore() {
     this.handoffs.recover();
+    this.collaborations.recover();
     const notify = async (target, text) => {
       try { await this.notice(target, text); }
       catch { this.log('恢复提示发送失败；保留原路由，继续恢复其他会话。'); }
@@ -253,6 +300,15 @@ export class Gateway {
     const message = normalizeMessage(data, this.config);
     if (!message || (!message.text && !message.imageKeys?.length && !message.files?.length && !(message.chatType === 'group' && !message.topicId && message.mentioned))) return;
     let target = message.chatId;
+    if (message.topicId) {
+      const collaboration = this.store.collaborationTopic({ chatId: message.chatId, topicId: message.topicId });
+      if (collaboration) {
+        if (message.senderId !== this.config.ownerOpenId || (message.rootMessageId && message.rootMessageId !== collaboration.target.rootMessageId) || (collaboration.scope.type === 'group' && this.store.group(message.chatId) !== collaboration.project)) return;
+        if (!this.store.claim(message.messageId, collaboration.target)) return;
+        return this.enqueue(collaboration.target, () => this.collaborations.command(collaboration.target, message.text, message), message.messageId, true);
+      }
+      if (message.chatType === 'p2p') return; // Unknown private topic must not feed the ordinary private binding.
+    }
     if (message.chatType === 'group') {
       if (message.topicId) {
         if (!this.store.group(message.chatId)) return;
@@ -271,7 +327,7 @@ export class Gateway {
     this.enqueue(target, async () => {
       if (this.stopped) return;
       await this.dispatch(target, message.text, message);
-    }, message.messageId, message.text === '/model' || /^\/(?:center|dashboard|handoff|stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+stop(?:\s|$)/.test(message.text));
+    }, message.messageId, message.text === '/model' || /^\/(?:center|dashboard|handoff|collab|stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+stop(?:\s|$)/.test(message.text));
   }
 
   serialize(target, work) {
@@ -314,7 +370,7 @@ export class Gateway {
     const request = this.pending.get(token);
     if (!request?.card || request.card.chatId !== chatId || request.card.messageId !== messageId) return;
     const target = request.card.target;
-    if (!sameTarget(this.store.route(request.sessionId), target)) return;
+    if (!sameTarget(this.sessionTarget(request.sessionId), target)) return;
     this.enqueue(target, () => this.answer(target, `/${action}`, [token]), undefined, true);
   }
 
@@ -329,7 +385,7 @@ export class Gateway {
     if (this.config.appSecret) text = text.replaceAll(this.config.appSecret, '[redacted]');
     return text.slice(0, 1800);
   }
-  async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); await Promise.allSettled(this.management.operations); }
+  async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); await Promise.allSettled(this.management.operations); await this.collaborations.idle(); }
   async say(chatId, text) { await this.messenger.send(chatId, text); this.touchReadTopic(chatId); }
   async notice(target, text, title = '系统通知', template = 'blue') {
     await this.messenger.card(target, markdownCard({ title, body: text, template }));
@@ -509,7 +565,7 @@ export class Gateway {
     if (command === '/sessions') {
       if (args.length > 1) throw new Error('用法：@机器人 /sessions [游标]');
       const result = await this.agents.get(this.store.groupAgent(chatId)).list(this.project(project), args[0]);
-      const lines = result.data.map(sessionEntry);
+      const lines = result.data.filter(thread => !this.store.collaborationMember(thread.id) && this.store.threadMode(thread.id) !== 'inspect').map(sessionEntry);
       // Empty app-server sessions need not yet appear in persisted history.
       const listed = new Set(result.data.map(thread => thread.id));
       for (const row of this.store.bindings().filter(row => row.chat_id === chatId)) {
@@ -522,6 +578,7 @@ export class Gateway {
     if (args.length !== 1 || !/^(?:pi:)?[a-f0-9-]{36}$/i.test(args[0])) throw new Error(`用法：@机器人 ${command} 完整会话UUID（pi 保留 pi: 前缀）`);
     const id = args[0];
     const target = this.store.route(id);
+    if (this.store.collaborationMember(id) || this.store.threadMode(id) === 'inspect') throw new Error('请在原协作话题管理成员。');
     const existing = this.store.readWake(id) && command === '/death' && typeof target !== 'string' && target?.chatId === chatId
       ? null : await this.read(id, false);
     if (existing) this.checkGroupProject(chatId, existing);
@@ -543,6 +600,7 @@ export class Gateway {
   }
 
   async dispatch(chatId, text, context = {}) {
+    if (this.store.collaborationTopic(chatId) || /^\/collab(?:\s|$)/.test(text)) return this.collaborations.command(chatId, text, context);
     if (/^\/cc(?:\s|$)/.test(text) && typeof chatId !== 'string') throw new Error('群话题固定使用创建时的 agent；请在群主消息流 /cc 设置新话题默认。');
     if ((context.imageKeys?.length || context.files?.length) && text.startsWith('/')) throw new Error('图片或附件消息不能执行管理命令，请将命令单独以文字发送。');
     if (/^\/(center|dashboard|handoff)(?:\s|$)/.test(text)) return this.management.command(chatId, text, context);
@@ -554,18 +612,30 @@ export class Gateway {
     if (text === '/help') {
       if (typeof chatId === 'string') return this.notice(chatId, PRIVATE_HELP, '私聊使用帮助');
       const readOnly = this.store.mode(chatId) === 'read';
-      return this.notice(chatId, `${readOnly ? '只读问答话题 · 群成员可参与' : '可写任务话题 · 仅配置的本人可操作'}
+      return this.notice(chatId, `${readOnly ? '只读问答话题 · 群成员可共同提问，本帮助仅本人可查看。' : '可写任务话题 · 只有配置中指定的本人可以发送任务和操作。'}
 
-${readOnly ? '直接发送问题。项目文件查询只读，Flux CLI 和 skill 完整可用（含写操作）。旧话题需新建问答使用原生 Flux。空闲且5分钟无收发后自动休眠；已有历史恢复原会话，空白会话下次来消息时新建。群成员共享本话题上下文。' : '直接发送任务或补充要求，可修改本项目文件。其他群成员不能介入任务。'}
-/status — 查看当前 agent、任务与最近回复
-/model [模型] — 查询模型；仅本人可设置当前话题及本群该 agent 的新话题默认
-/sync [on|off] — 查询/开启全部同步/仅推送飞书任务（仅本人）
-/stop — 停止当前一轮，保留绑定${readOnly ? '（仅本人）' : ''}
-${readOnly ? '' : `\n收到审批或问题时\n${APPROVAL_HELP}\n`}
-创建、查询历史、恢复或解绑会话，请回群主消息流 @机器人操作；那里发送 /help 可查看群管理命令。
+**在这里可以做什么**
+${readOnly ? '直接发送问题，也可在执行中补充说明。参与成员共用本话题的上下文。项目文件查询只读；Flux 命令行及 skill 完整可用，允许写操作。使用旧 Flux 查询工具的话题，需新建问答才能使用原生 Flux。' : '直接发送任务，Agent 可以修改本项目文件；执行中也可补充要求。其他群成员可以看到内容，但不能介入任务。'}
 
+**查看和控制当前任务**
+/status — 查看当前 Agent、任务状态和最近回复
+/model — 查询当前模型，群成员也可查询
+/model 模型 — 设置当前话题及本群该 Agent 的新会话默认，其他已有话题不变（仅本人）
+/stop — 停止当前一轮，保留会话${readOnly ? '（仅本人）' : ''}
+/sync — 查看推送范围（仅本人）
+/sync on、/sync off — 接收该会话全部输出，或恢复为只推送飞书任务（仅本人）
+
+**管理会话或交给另一 Agent**
+/center — 查看和整理本群会话
+/dashboard — 查看本群任务；筛选、翻页和刷新更新原卡片
+/handoff — 预览并修改当前会话的交接摘要，确认后交给另一 Agent${readOnly ? '，目标会话仍保持只读' : ''}
+
+新建、查询历史、恢复或解绑普通会话，请回群主消息流 @机器人操作；在那里发送 /collab 可以另开 Codex 与 Claude 协作话题。
+${readOnly ? '\n任务空闲且连续 5 分钟没有收发消息后会自动休眠。再次发消息时，有历史的会话会恢复，空白会话会重新创建。\n' : `\n**收到审批或提问时**\n按消息里的请求码操作：\n${APPROVAL_HELP}\n`}
+**发送内容**
+${INPUT_HELP}
 ${TOPIC_MENTION_HELP}
-${INPUT_HELP}`, '话题使用帮助');
+/help — 再次查看本话题帮助（仅本人）。`, '话题使用帮助');
     }
     if (text === '/unsupported') return this.notice(chatId, '支持文字、图片、PDF、DOCX、XLSX、CSV 和文本/日志附件；暂不支持音频或视频。');
     if (text === '/projects') return this.say(chatId, Object.entries(this.config.projects).map(([name, cwd]) => `${name}  ${cwd}`).join('\n'));
@@ -634,7 +704,7 @@ ${INPUT_HELP}`, '话题使用帮助');
       if (args.length < 1 || args.length > 2) throw new Error('用法：/sessions 项目名 [上一页返回的游标]');
       const cwd = this.project(args[0]);
       const result = await this.selected(chatId).list(cwd, args[1]);
-      const lines = result.data.map(sessionEntry);
+      const lines = result.data.filter(thread => !this.store.collaborationMember(thread.id) && this.store.threadMode(thread.id) !== 'inspect').map(sessionEntry);
       return this.say(chatId, (lines.length ? `项目：${args[0]}\n\n${lines.join('\n\n')}\n\n继续指定会话：/resume 会话ID` : '这个项目还没有会话。') + (result.nextCursor ? `\n\n下一页：/sessions ${args[0]} ${result.nextCursor}` : ''));
     }
     if (command === '/resume') {
@@ -798,6 +868,8 @@ ${INPUT_HELP}`, '话题使用帮助');
     const turn = this.activeTurn(thread);
     if (context.purpose?.startsWith('handoff-') && (thread.id !== context.expectedSessionId || turn || thread.status.type !== 'idle')) throw new Error('交接会话或轮次已变化，未提交。');
     if (turn) {
+      const project = Object.entries(this.config.projects).find(([, cwd]) => cwd === thread.cwd)?.[0];
+      if (!this.runs.projectAllowed({ project, source: 'chat' })) throw new Error('项目由协作占用，不能向其他轮次追加写入；请待协作释放后提交。');
       if (!this.agentFor(thread.id).capabilities.steer) throw new Error('当前 agent 不支持执行中追加；请等待完成或 /stop 后再发送。');
       const record = this.store.runForTurn(thread.id, turn.id) ?? this.runs.create({ source: 'chat', external: true, target: chatId, sessionId: thread.id, turnId: turn.id, state: 'running', project: Object.entries(this.config.projects).find(([, cwd]) => cwd === thread.cwd)?.[0], backend: this.agentFor(thread.id).id });
       this.runs.cache.associate(cachedInputs, record.id);
@@ -837,9 +909,9 @@ ${INPUT_HELP}`, '话题使用帮助');
   }
 
   artifactLive(state) {
-    if (state.controller.signal.aborted || this.artifacts.get(JSON.stringify([state.id, state.runId])) !== state || !this.isActive(state.id) || this.store.threadMode(state.id) !== 'write' || !sameTarget(this.store.route(state.id), state.target)) return false;
+    if (state.controller.signal.aborted || this.artifacts.get(JSON.stringify([state.id, state.runId])) !== state || !this.isActive(state.id) || this.store.threadMode(state.id) !== 'write' || !sameTarget(this.sessionTarget(state.id), state.target)) return false;
     if (!isAllowedCwd(this.config, state.cwd)) return false;
-    if (typeof state.target !== 'string') {
+    if (typeof state.target !== 'string' && (!this.store.collaborationMember(state.id) || this.store.collaboration(this.store.collaborationMember(state.id).collaboration_id).scope.type === 'group')) {
       try { this.checkGroupProject(state.target.chatId, { cwd: state.cwd }); } catch { return false; }
     }
     return true;
@@ -928,7 +1000,7 @@ ${INPUT_HELP}`, '话题使用帮助');
   async answer(chatId, command, args) {
     const [token, ...rest] = args;
     const request = this.pending.get(token);
-    if (!request || !this.isActive(request.sessionId) || !this.store.notifies(request.sessionId, request.runId) || this.store.binding(chatId) !== request.sessionId) throw new Error('请求已过期或不属于当前聊天。');
+    if (!request || !this.isActive(request.sessionId) || (this.store.collaborationMember(request.sessionId) ? !(await this.collaborations.accepts(request.sessionId, request.runId)) || !sameTarget(this.collaborations.target(request.sessionId), chatId) : !this.store.notifies(request.sessionId, request.runId) || this.store.binding(chatId) !== request.sessionId)) throw new Error('请求已过期或不属于当前聊天。');
     if (command === '/approve' && !request.approvable) throw new Error('该请求缺少完整审批内容或涉及会话级授权，请在终端处理。');
     let answers;
     if (request.kind === 'question') {

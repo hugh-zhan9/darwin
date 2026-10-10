@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { FileCache } from './cache.mjs';
+import { relative, isAbsolute } from 'node:path';
 import { sameTarget } from './target.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -32,7 +33,27 @@ export class Runs {
     if (state !== 'unknown') { this.slots.delete(id); this.drain(); }
     return row;
   }
+  overlaps(a, b) {
+    const left = this.config.projects[a], right = this.config.projects[b];
+    if (!left || !right) return a === b;
+    const contains = (base, path) => { const rel = relative(base, path); return rel === '' || (!rel.startsWith('..' + '/') && rel !== '..' && !isAbsolute(rel)); };
+    return contains(left, right) || contains(right, left);
+  }
+  projectOwner(project) {
+    return this.store.collaborationRecords().filter(row => row.projectTicket && this.overlaps(row.project, project))
+      .sort((a, b) => a.projectTicket - b.projectTicket)[0];
+  }
+  projectAllowed(row) {
+    if (row.source === 'collaboration' && row.access === 'inspect' && !row.protected) return true;
+    const owner = this.projectOwner(row.project);
+    if (!owner) return true;
+    if (owner.id !== row.collaborationId) return false;
+    return !this.store.runRecords().some(other => other.id !== row.id && this.overlaps(other.project, row.project) &&
+      other.collaborationId !== owner.id && !(other.source === 'collaboration' && other.access === 'inspect') &&
+      !other.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(other.state));
+  }
   capacity(row) {
+    if (!this.projectAllowed(row)) return false;
     const active = [...this.slots].map(id => this.store.runRecord(id)).filter(Boolean);
     return active.length < (this.config.maxConcurrentRuns ?? 2) && active.filter(item => item.backend === row.backend).length < (this.config.maxConcurrentPerAgent ?? 1);
   }
@@ -80,6 +101,11 @@ export class Runs {
   queued() { return this.queue.map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
   close() { this.closed = true; for (const job of [...this.queue]) this.cancel(job.row.id); }
   validTarget(row) {
+    if (row.source === 'collaboration') {
+      const owner = this.store.collaboration(row.collaborationId), member = this.store.collaborationMember(row.sessionId);
+      return !!owner?.target && member?.collaboration_id === owner.id && sameTarget(owner.target, row.target) && owner.target.rootMessageId === row.target.rootMessageId &&
+        (owner.scope.type === 'private' || this.store.group(owner.target.chatId) === owner.project);
+    }
     if (row.source === 'task') return row.target === this.config.ownerOpenId && !!this.config.projects[row.project];
     const route = this.store.route(row.sessionId);
     return sameTarget(route, row.target) && (typeof route === 'string' || route.rootMessageId === row.target.rootMessageId) && this.store.binding(row.target) === row.sessionId &&
@@ -132,7 +158,7 @@ export class Runs {
     if (!rows.length) return '暂无运行记录。';
     return rows.map(row => {
       const items = this.store.deliveries(row.id);
-      const summary = `${row.id}\n${row.source === 'task' ? `定时任务 ${row.taskId}` : '聊天'} · ${row.project} · ${row.backend} · 模型 ${row.model ?? '未知'}\n${row.state} · ${Math.max(0, Math.round(((row.endedAt ?? this.now()) - row.startedAt) / 1000))} 秒 · 交付 ${items.map(item => item.state).join(', ') || '暂无'}`;
+      const summary = `${row.id}\n${row.source === 'task' ? `定时任务 ${row.taskId}` : row.source === 'collaboration' ? `协作 ${row.collaborationId} · ${row.label}` : '聊天'} · ${row.project} · ${row.backend} · 模型 ${row.model ?? '未知'}\n${row.state} · ${Math.max(0, Math.round(((row.endedAt ?? this.now()) - row.startedAt) / 1000))} 秒 · 交付 ${items.map(item => item.state).join(', ') || '暂无'}`;
       if (!id) return summary;
       if (!this.live(row)) return summary + '\n结果已过期。';
       return summary + '\n\n' + items.map(item => item.kind === 'file' ? `附件：${this.store.cachedFile(item.payload?.fileId)?.name ?? item.payload?.name ?? '已过期'}` : item.kind === 'report' ? item.payload?.text : typeof item.payload === 'string' ? item.payload : JSON.stringify(item.payload)).join('\n\n');

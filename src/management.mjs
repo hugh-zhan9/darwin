@@ -18,7 +18,7 @@ export class Management {
   scope(target, context) {
     if (context.senderId !== this.g.config.ownerOpenId) throw new Error('管理界面仅配置的本人可操作。');
     const chatId = chatOf(target);
-    if (context.chatType === 'group' || typeof target !== 'string') {
+    if (context.chatType === 'group' || (context.chatType !== 'p2p' && typeof target !== 'string')) {
       if (!this.g.store.group(chatId)) throw new Error('请先在本群 /bind 项目名。');
       return { type: 'group', chatId, target };
     }
@@ -40,16 +40,18 @@ export class Management {
       return actionButton(label, token, options);
     };
     const card = managementCard(title, build(button));
-    if (view === 'dashboard') card.config.update_multi = true;
+    if (['dashboard', 'collaboration', 'collaborationList'].includes(view)) card.config.update_multi = true;
+    if (['collaboration', 'collaborationList'].includes(view) && messageId) for (const [key, row] of this.actions) if (row.messageId === messageId && row.scope.chatId === scope.chatId) this.actions.delete(key);
     const allowed = () => this.validScope(scope) && valid();
     const result = messageId
       ? await this.g.messenger.updateCard(scope.target, messageId, card, allowed)
       : await this.g.messenger.card(scope.target, card, allowed);
     if (!result?.messageId) throw new Error('未确认管理卡片消息 ID，请重新打开。');
     if (messageId && result.messageId !== messageId) throw new Error('卡片更新结果未确认，请重新发送 /dashboard。');
-    if (!valid() || !this.validScope(scope)) return;
+    if (!valid() || !this.validScope(scope)) return result;
     for (const [token, row] of pending) this.actions.set(token, { ...row, messageId: result.messageId });
     this.prune(); this.g.touchReadTopic(scope.target);
+    return result;
   }
   receive(event) {
     if (event?.operator?.open_id !== this.g.config.ownerOpenId || this.g.stopped) return;
@@ -58,7 +60,7 @@ export class Management {
     this.prune();
     const row = this.actions.get(token);
     if (!row || row.scope.chatId !== event.context?.open_chat_id || row.messageId !== event.context?.open_message_id) return;
-    if (row.view === 'dashboard' && ['dashboard', 'dashboardFilter'].includes(row.operation)) {
+    if (row.view === 'collaborationList' && row.operation === 'collabList' || row.view === 'collaboration' && row.operation !== 'collabText' || row.view === 'dashboard' && ['dashboard', 'dashboardFilter'].includes(row.operation)) {
       // Invalidate this rendered page before IO; stale siblings cannot overwrite its replacement.
       for (const [key, action] of this.actions) if (action.messageId === row.messageId && action.scope.chatId === row.scope.chatId) this.actions.delete(key);
     } else this.actions.delete(token);
@@ -99,7 +101,7 @@ export class Management {
       if (result.errors.length) elements.push(md(`未完整查询：\n${result.errors.slice(0, 8).map(esc).join('\n')}${result.errors.length > 8 ? '\n其余来源也存在查询失败，请缩小筛选范围。' : ''}`));
       if (page) elements.push(button('上一页', 'center', { filters: f, page: page - 1, snapshot: result }));
       if (page + 1 < pages) elements.push(button('下一页', 'center', { filters: f, page: page + 1, snapshot: result }));
-      elements.push(button('新建会话', 'newForm'), button('任务面板', 'dashboard'), button('交接记录', 'handoffs'), button('刷新', 'center', { filters: f, page }));
+      elements.push(button('新建会话', 'newForm'), button('任务面板', 'dashboard'), button('交接记录', 'handoffs'), button('协作任务', 'collabList'), button('刷新', 'center', { filters: f, page }));
       return elements;
     }, () => selected.every(row => this.sessions.allowed(scope, row.id)));
   }
@@ -227,7 +229,7 @@ export class Management {
     const row = this.run(scope, id), items = this.g.store.deliveries(id);
     const requests = [...this.g.pending.entries()].filter(([, request]) => request.sessionId === row.sessionId && request.runId === row.turnId);
     return this.send(scope, '运行详情', button => [
-      md(`**${esc(row.project)} · ${esc(row.backend)} · ${runStates[row.state] ?? '未知'}**\n运行：${esc(id)}\n会话：${esc(row.sessionId ?? '尚未确认')}\n模型：${esc(row.model ?? '未知')}\n开始：${time(row.startedAt)}\n交付：${esc(items.map(item => item.state).join('、') || '暂无')}${row.handoffId ? `\n交接：${esc(row.handoffId)}` : ''}`),
+      md(`**${esc(row.project)} · ${esc(row.backend)} · ${runStates[row.state] ?? '未知'}**\n运行：${esc(id)}\n会话：${esc(row.sessionId ?? '尚未确认')}\n模型：${esc(row.model ?? '未知')}\n开始：${time(row.startedAt)}\n交付：${esc(items.map(item => item.state).join('、') || '暂无')}${row.handoffId ? `\n交接：${esc(row.handoffId)}` : ''}${row.collaborationId ? `\n协作：${esc(row.collaborationId)} · ${esc(row.label)}` : ''}`),
       ...requests.map(([token, request]) => md(`待回答：${esc(JSON.stringify(request.details).slice(0, 900))}\n请在原会话按原提示使用 ${request.kind === 'question' ? '/answer' : '/approve 或 /deny'} ${esc(token)}`)),
       button('查看完整结果与交互', 'runText', { id }),
       ...(row.state === 'queued' ? [button('取消排队', 'cancelRun', { id })] : []),
@@ -239,6 +241,7 @@ export class Management {
   async stopRun(scope, data) {
     const row = this.run(scope, data.id);
     if (row.executionEnded || (row.endedAt && row.state !== 'unknown')) throw new Error('此运行已结束，未停止其他任务。');
+    if (row.source === 'collaboration') return this.g.collaborations.pauseRun(row.id, '从任务面板停止协作运行。');
     if (row.source === 'task') {
       if (!this.g.scheduler) throw new Error('定时任务调度器不可用。');
       return this.g.notice(scope.target, await this.g.scheduler.stop(row.taskId, row.id));
@@ -258,6 +261,8 @@ export class Management {
   }
   async handle({ scope, operation, data, view, messageId }, form) {
     if (!this.validScope(scope) || !form || typeof form !== 'object' || Array.isArray(form)) throw new Error('管理入口或表单已失效。');
+    if (operation === 'collabList') return this.g.collaborations.list(scope, data.page, view === 'collaborationList' ? messageId : undefined);
+    if (operation.startsWith('collab')) return this.g.collaborations.handle(scope, operation, data, form);
     switch (operation) {
       case 'center': return this.center(scope, data.filters, data.page, data.snapshot);
       case 'centerFilter': return this.center(scope, { ...data.filters, ...Object.fromEntries(['project', 'agent', 'query', 'favorite', 'archive'].filter(key => Object.hasOwn(form, key)).map(key => [key, form[key]])) });
@@ -279,7 +284,7 @@ export class Management {
         for (const [token, request] of this.g.pending) if (request.sessionId === row.sessionId && request.runId === row.turnId) await this.g.say(scope.target, `请在原会话回答请求 ${token}\n${JSON.stringify(request.details, null, 2)}`);
         return;
       }
-      case 'cancelRun': this.run(scope, data.id); this.g.runs.cancel(data.id); return this.runDetail(scope, data.id);
+      case 'cancelRun': { const row = this.run(scope, data.id); if (row.source === 'collaboration') return this.g.collaborations.pauseRun(row.id, '从任务面板取消协作排队。', true); } this.g.runs.cancel(data.id); return this.runDetail(scope, data.id);
       case 'stopRun': return this.stopRun(scope, data);
       case 'resend': this.run(scope, data.id); return this.g.notice(scope.target, await this.g.runs.resend(data.id));
       case 'handoffs': return this.g.handoffs.list(scope);

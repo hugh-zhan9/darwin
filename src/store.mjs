@@ -70,6 +70,11 @@ export class Store {
         scope_type TEXT CHECK(scope_type IN ('private','group')), chat_id TEXT, updated_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS session_scope ON session_metadata(scope_type,chat_id);
       CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS collaborations (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS collaboration_topic ON collaborations(json_extract(data,'$.target.chatId'),json_extract(data,'$.target.topicId')) WHERE json_extract(data,'$.target.topicId') IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS collaboration_members (session_id TEXT PRIMARY KEY, collaboration_id TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('inspect','write')), role TEXT NOT NULL CHECK(role IN ('discuss','execute','review')));
+      CREATE INDEX IF NOT EXISTS collaboration_member_owner ON collaboration_members(collaboration_id);
+      CREATE TABLE IF NOT EXISTS inspection_sessions (session_id TEXT PRIMARY KEY);
     `);
       if (!this.db.prepare('PRAGMA table_info(claude_sessions)').all().some(row => row.name === 'run_status')) this.db.exec("ALTER TABLE claude_sessions ADD COLUMN run_status TEXT NOT NULL DEFAULT 'completed'");
       for (const table of ['claude_sessions', 'pi_sessions']) {
@@ -151,11 +156,13 @@ export class Store {
   }
   mode(target) { return this.db.prepare('SELECT mode FROM routes WHERE route_key=?').get(this.routeKey(target))?.mode ?? 'write'; }
   markReadThread(threadId) { this.db.prepare("INSERT OR IGNORE INTO thread_modes VALUES (?, 'read')").run(threadId); }
-  threadMode(threadId) { return this.db.prepare('SELECT mode FROM thread_modes WHERE thread_id=?').get(threadId)?.mode ?? 'write'; }
+  markInspectThread(id) { if (this.route(id)) throw new Error('已绑定会话不能改为审查角色。'); this.db.prepare('INSERT OR IGNORE INTO inspection_sessions VALUES (?)').run(id); }
+  threadMode(threadId) { if (this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(threadId)) return 'inspect'; return this.db.prepare('SELECT mode FROM thread_modes WHERE thread_id=?').get(threadId)?.mode ?? 'write'; }
   createTopic(target, mode = 'write', backend = 'codex') {
     this.db.prepare('INSERT INTO routes (route_key,chat_id,topic_id,root_message_id,mode,backend_id) VALUES (?,?,?,?,?,?)').run(keyOf(target), target.chatId, target.topicId, target.rootMessageId, mode, backend);
   }
   bind(target, threadId) {
+    if (this.collaborationMember(threadId) || this.threadMode(threadId) === 'inspect') throw new Error('协作成员只能在原协作话题使用，不能接管为普通会话。');
     const backend = backendOf(threadId);
     if (backend !== this.selected(target)) throw new Error('会话与当前 agent 不一致。');
     const mode = this.threadMode(threadId) === 'read' || (this.mode(target) === 'read' && (!this.binding(target) || this.binding(target) === threadId)) ? 'read' : 'write';
@@ -185,6 +192,7 @@ export class Store {
     if (!result.changes) throw new Error('空白话题新建状态未确认，不会重复创建。');
   }
   completeReadWake(previous, next) {
+    if (this.collaborationMember(next)) throw new Error('不能接管协作成员。');
     if (this.threadMode(next) !== 'read' || backendOf(next) !== backendOf(previous)) throw new Error('替代会话必须保持只读及原后端。');
     this.atomic(() => {
     const target = this.route(previous), metadata = this.sessionMetadata(previous);
@@ -250,6 +258,50 @@ export class Store {
       .run(state, JSON.stringify(data), id, revision, row.state);
     if (!result.changes) throw new Error('交接状态已变化，请重新打开交接记录。');
     return this.handoff(id);
+  }
+  collaboration(id) {
+    const row = this.db.prepare('SELECT * FROM collaborations WHERE id=?').get(id);
+    return row && { ...JSON.parse(row.data), id: row.id, revision: row.revision, state: row.state };
+  }
+  collaborationRecords() { return this.db.prepare('SELECT id FROM collaborations ORDER BY rowid').all().map(row => this.collaboration(row.id)); }
+  collaborationTopic(target) {
+    if (!target || typeof target === 'string') return undefined;
+    const row = this.db.prepare("SELECT id FROM collaborations WHERE json_extract(data,'$.target.chatId')=? AND json_extract(data,'$.target.topicId')=?").get(target.chatId, target.topicId);
+    return row && this.collaboration(row.id);
+  }
+  createCollaboration({ id, state = 'creating', ...data }) {
+    this.db.prepare('INSERT INTO collaborations VALUES (?,0,?,?)').run(id, state, JSON.stringify(data));
+    return this.collaboration(id);
+  }
+  updateCollaboration(id, revision, patch) {
+    const row = this.collaboration(id);
+    if (!row || row.revision !== revision) throw new Error('协作已变化，请刷新后操作。');
+    const { id: ignoredId, revision: ignoredRevision, state, ...data } = { ...row, ...patch };
+    const result = this.db.prepare('UPDATE collaborations SET revision=revision+1,state=?,data=? WHERE id=? AND revision=?').run(state, JSON.stringify(data), id, revision);
+    if (!result.changes) throw new Error('协作已变化，请刷新后操作。');
+    return this.collaboration(id);
+  }
+  collaborationTicket() {
+    // Single Store writer; transaction gives a durable order, independent of wall clocks.
+    return this.atomic(() => {
+      this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('collaboration_ticket','0')").run();
+      this.db.prepare("UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='collaboration_ticket'").run();
+      return Number(this.db.prepare("SELECT value FROM metadata WHERE key='collaboration_ticket'").get().value);
+    });
+  }
+  setCollaborationPanel(id, messageId) {
+    // Transport metadata does not change the business revision or invalidate its buttons.
+    this.db.prepare("UPDATE collaborations SET data=json_set(data,'$.panelMessageId',?) WHERE id=?").run(messageId, id);
+  }
+  collaborationMember(id) { return this.db.prepare('SELECT * FROM collaboration_members WHERE session_id=?').get(id); }
+  collaborationMembers(id) { return this.db.prepare('SELECT * FROM collaboration_members WHERE collaboration_id=?').all(id); }
+  addCollaborationMember(id, sessionId, mode, role) {
+    if (!this.collaboration(id) || this.route(sessionId) || this.collaborationMember(sessionId)) throw new Error('成员已占用或协作不存在。');
+    this.atomic(() => {
+      if (mode === 'inspect') this.markInspectThread(sessionId);
+      if (this.threadMode(sessionId) !== mode) throw new Error('成员权限不匹配。');
+      this.db.prepare('INSERT INTO collaboration_members VALUES (?,?,?,?)').run(sessionId, id, mode, role);
+    });
   }
   configureClaude(identity) {
     const fingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex');

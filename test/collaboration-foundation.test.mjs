@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync, symlinkSync, unlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { Store } from '../src/store.mjs';
+import { Runs } from '../src/runs.mjs';
+import { workspaceSnapshot, workspaceChanges } from '../src/workspace.mjs';
+
+function fixture(t) {
+  const root = mkdtempSync('/tmp/god-collaboration-foundation-'), project = join(root, 'project'); mkdirSync(project); mkdirSync(join(project, 'child')); mkdirSync(join(root, 'other'));
+  const config = { projects: { p: project, alias: project, child: join(project, 'child'), other: join(root, 'other') }, maxConcurrentRuns: 4, maxConcurrentPerAgent: 4 };
+  let store = new Store(join(root, 'state'), config);
+  t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+  return { project, config, get store() { return store; }, reopen() { store.close(); store = new Store(join(root, 'state'), config); }, runs: () => new Runs({ store, config, messenger: {}, log() {} }) };
+}
+test('collaboration persistence: CAS, unique topic/member, immutable inspection policy and no ordinary takeover', t => {
+  const f = fixture(t), s = f.store;
+  const c = s.createCollaboration({ id: 'c', target: { chatId: 'dm', topicId: 'topic', rootMessageId: 'root' }, project: 'p' });
+  const next = s.updateCollaboration(c.id, c.revision, { state: 'paused' });
+  assert.throws(() => s.updateCollaboration(c.id, c.revision, { state: 'executing' }));
+  assert.throws(() => s.createCollaboration({ id: 'other', target: c.target }));
+  s.addCollaborationMember(c.id, 'native', 'inspect', 'discuss');
+  assert.equal(s.threadMode('native'), 'inspect');
+  assert.throws(() => s.bind('dm', 'native'), /协作/);
+  assert.throws(() => s.addCollaborationMember(c.id, 'native', 'write', 'execute'));
+  s.addCollaborationMember(c.id, 'writer', 'write', 'execute');
+  assert.throws(() => s.bind('dm', 'writer'), /协作/);
+  const ticket = s.collaborationTicket(); f.reopen();
+  assert.equal(f.store.collaboration('c').revision, next.revision);
+  assert.equal(f.store.threadMode('native'), 'inspect');
+  assert.equal(f.store.collaborationMembers('c').length, 2);
+  assert.equal(f.store.collaborationTicket(), ticket + 1);
+});
+test('project qualification covers aliases, nested directories, external unknowns and stage gaps', t => {
+  const f = fixture(t), r = f.runs();
+  f.store.createCollaboration({ id: 'c', project: 'alias', state: 'waiting_project', projectTicket: f.store.collaborationTicket() });
+  assert.equal(r.projectAllowed({ project: 'p', source: 'task' }), false);
+  assert.equal(r.projectAllowed({ project: 'child', source: 'chat' }), false);
+  assert.equal(r.projectAllowed({ project: 'other', source: 'task' }), true);
+  const external = r.create({ source: 'chat', external: true, project: 'p', state: 'unknown' });
+  const own = { id: 'mine', source: 'collaboration', collaborationId: 'c', project: 'p', backend: 'codex', protected: true };
+  assert.equal(r.projectAllowed(own), false);
+  f.store.updateRun(external.id, { executionEnded: true });
+  assert.equal(r.projectAllowed(own), true);
+  assert.equal(r.projectAllowed({ source: 'chat', project: 'p' }), false, 'stage gap retains reservation');
+  assert.equal(r.projectAllowed({ source: 'collaboration', project: 'p', access: 'inspect' }), true);
+  const c = f.store.collaboration('c'); f.store.updateCollaboration(c.id, c.revision, { projectTicket: null });
+  assert.equal(r.projectAllowed({ source: 'chat', project: 'p' }), true);
+});
+test('existing run completes before collaboration; blocked work retains normal queue cancellation', async t => {
+  const f = fixture(t), r = f.runs(), calls = [];
+  const active = r.create({ project: 'p', backend: 'codex', source: 'chat' });
+  await r.schedule(active, async () => calls.push('old')).done;
+  f.store.createCollaboration({ id: 'c', project: 'p', projectTicket: f.store.collaborationTicket() });
+  const mine = r.create({ project: 'p', backend: 'claude', source: 'collaboration', collaborationId: 'c', protected: true });
+  const job = r.schedule(mine, async () => calls.push('collaboration'));
+  assert.equal(job.queued, true); assert.deepEqual(calls, ['old']);
+  const other = r.create({ project: 'p', backend: 'codex', source: 'task' });
+  const queued = r.schedule(other, async () => calls.push('wrong'));
+  r.cancel(other.id); await assert.rejects(queued.done, /取消/);
+  r.finish(active.id, 'completed'); await job.done;
+  assert.deepEqual(calls, ['old', 'collaboration']);
+});
+test('workspace versions include dirty, untracked and chmod changes without touching repository', t => {
+  const { project } = fixture(t);
+  execFileSync('git', ['init', '-q', project]);
+  writeFileSync(join(project, '.gitignore'), 'ignored\n');
+  mkdirSync(join(project, 'build')); writeFileSync(join(project, 'build/source.js'), 'first\n');
+  execFileSync('git', ['-C', project, 'add', '.']);
+  const initial = workspaceSnapshot(project);
+  writeFileSync(join(project, 'build/source.js'), 'second\n');
+  writeFileSync(join(project, 'new.js'), 'new\n');
+  writeFileSync(join(project, 'ignored'), 'not versioned');
+  const next = workspaceSnapshot(project), change = JSON.parse(workspaceChanges(initial, next));
+  assert.notEqual(initial.id, next.id);
+  assert.deepEqual(change.changes.map(x => x.path), ['build/source.js', 'new.js']);
+  chmodSync(join(project, 'new.js'), 0o755); assert.notEqual(workspaceSnapshot(project).id, next.id);
+});
+test('sensitive and link changes invalidate a version and cannot be accepted as complete review evidence', t => {
+  const { project } = fixture(t);
+  writeFileSync(join(project, 'secret.key'), 'private');
+  symlinkSync('secret.key', join(project, 'link'));
+  const first = workspaceSnapshot(project);
+  assert.equal(first.files.find(x => x.path === 'secret.key').text, undefined);
+  writeFileSync(join(project, 'secret.key'), 'different');
+  const second = workspaceSnapshot(project);
+  assert.notEqual(first.id, second.id); assert.throws(() => workspaceChanges(first, second), /无法完整审查/);
+  unlinkSync(join(project, 'link')); symlinkSync('elsewhere', join(project, 'link'));
+  const third = workspaceSnapshot(project); assert.notEqual(second.id, third.id); assert.throws(() => workspaceChanges(second, third), /无法完整审查/);
+});
+test('empty, deleted and oversized workspace evidence is explicit', t => {
+  const { project } = fixture(t), empty = workspaceSnapshot(project);
+  assert.deepEqual(JSON.parse(workspaceChanges(empty, empty)).changes, []);
+  writeFileSync(join(project, 'a'), 'a'); const one = workspaceSnapshot(project);
+  unlinkSync(join(project, 'a')); assert.equal(JSON.parse(workspaceChanges(one, workspaceSnapshot(project))).changes[0].after, null);
+  writeFileSync(join(project, 'huge'), 'a'.repeat(1024 * 1024 + 1)); assert.throws(() => workspaceSnapshot(project), /1 MiB/);
+});
+
+test('package and cloud credential files never enter clear-text snapshots or review evidence', t => {
+  const { project } = fixture(t);
+  for (const name of ['.npmrc', '.pypirc', '.netrc', 'auth.json']) writeFileSync(join(project, name), 'FAKE_BEFORE');
+  const before = workspaceSnapshot(project);
+  assert.doesNotMatch(JSON.stringify(before), /FAKE_BEFORE/);
+  writeFileSync(join(project, '.npmrc'), '//registry.invalid/:_authToken=FAKE_AFTER');
+  const after = workspaceSnapshot(project); assert.doesNotMatch(JSON.stringify(after), /FAKE_AFTER/);
+  assert.throws(() => workspaceChanges(before, after), /无法完整审查/);
+});
+test('deleting an entire tracked directory remains complete deletion evidence', t => {
+  const { project } = fixture(t); execFileSync('git', ['init', '-q', project]);
+  mkdirSync(join(project, 'tracked')); writeFileSync(join(project, 'tracked/a.js'), 'before');
+  execFileSync('git', ['-C', project, 'add', '.']); const before = workspaceSnapshot(project);
+  rmSync(join(project, 'tracked'), { recursive: true });
+  assert.equal(JSON.parse(workspaceChanges(before, workspaceSnapshot(project))).changes[0].after, null);
+});
+
+test('collaboration schema migration rolls back atomically and preserves ordinary routes', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync('/tmp/god-collab-migration-'), config = { projects: { p: root } };
+  let store = new Store(join(root, 'state'), config); store.bind('dm', 'ordinary'); store.close();
+  const db = new DatabaseSync(join(root, 'state/gateway.sqlite'));
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  db.exec('DROP TABLE collaboration_members; DROP TABLE collaborations; DROP TABLE inspection_sessions; CREATE VIEW collaboration_members AS SELECT 1 AS collaboration_id;');
+  assert.throws(() => new Store(join(root, 'state'), config));
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='collaborations'").get(), undefined);
+  assert.equal(db.prepare('SELECT thread_id FROM routes WHERE chat_id=?').get('dm').thread_id, 'ordinary');
+  db.exec('DROP VIEW collaboration_members');
+  store = new Store(join(root, 'state'), config); assert.equal(store.binding('dm'), 'ordinary'); assert.deepEqual(store.collaborationRecords(), []); store.close();
+});

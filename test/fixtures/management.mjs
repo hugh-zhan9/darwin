@@ -10,7 +10,7 @@ export function managementFixture(t) {
   const store = new Store(join(dir, 'state'), config), threads = new Map(), calls = [], output = [], updates = [];
   let message = 0;
   const agents = ['codex', 'claude', 'pi'].map(id => ({
-    id, label: id, available: true, capabilities: { steer: id !== 'claude', readOnly: id !== 'claude' },
+    id, label: id, available: true, capabilities: { steer: id !== 'claude', readOnly: id !== 'claude', inspect: id !== 'pi' },
     create: async (cwd, mode = 'write') => {
       calls.push({ method: 'create', backend: id, mode });
       const thread = { id: (id === 'codex' ? '' : id + ':') + randomUUID(), cwd, status: { type: 'idle' }, turns: [], preview: '' };

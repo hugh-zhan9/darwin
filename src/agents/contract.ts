@@ -8,7 +8,7 @@ export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record
 export interface Agent {
   id: string;
   label: string;
-  capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean };
+  capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean; inspect?: boolean };
   available: boolean;
   context: (id: string) => { mode: string; active: boolean; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void };
   eventHandler: (event: AgentEvent) => Promise<unknown>;

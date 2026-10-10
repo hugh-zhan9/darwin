@@ -97,13 +97,13 @@ codex resume --remote "unix://$PWD/.state/codex.sock" <会话ID>
 
 依赖固定为 Claude Agent SDK **0.3.278**，配套 CLI **2.1.278**；默认使用 SDK 自带程序，也可配置 `claudeBin`。认证沿用本机登录或 `ANTHROPIC_API_KEY`，只传必要的运行和认证环境变量（包括 `USER`），不传飞书密钥。使用 `CLAUDE_CONFIG_DIR` 时须保持目录稳定；可执行路径或配置目录变化会使适配器不可用，需恢复原配置或使用新 `stateDir`。
 
-Claude 仅管理网关创建的独立私聊会话，不接管其他终端的活动任务，也不提供群问答。完整对话由官方 SDK 持久化，SQLite 只保存索引、状态和最近回复摘要。
+Claude 管理网关创建的独立私聊会话及协作成员会话；协作可从私聊或项目群发起。它不接管其他终端的活动任务，也不提供普通群问答。完整对话由官方 SDK 持久化，SQLite 只保存索引、状态和最近回复摘要。
 
 若本机 Claude 通过 `~/.claude/settings.json` 的 `env` 使用自定义接口，需将连接配置单独放进项目 `.env`：`ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`，以及需要的 `ANTHROPIC_DEFAULT_*_MODEL`。网关不会读取全局 settings；修改 `.env` 后执行 `god restart`。认证失败会明确提示检查这些字段。
 
 Claude 对临时模型接口错误默认最多重试 2 次，可在 `.env` 中用 `CLAUDE_CODE_MAX_RETRIES=0`～`3` 调整。这是同一轮内部的 API 请求重试，不会重新提交任务或重放已执行的工具；认证错误仍直接失败。接口服务错误会显示分类及接口域名。
 
-只开放 Read、Glob、Grep、Edit、Write、Bash、AskUserQuestion，不加载用户或项目 settings、磁盘 hooks、插件、MCP 或 CLAUDE.md。每轮使用 `bypassPermissions`，允许本机完整文件和命令访问，不启用执行沙箱或项目路径门禁；无需执行审批。澄清问题通过 `/answer` 回答，停止或完成后旧问题失效。升级 SDK 后应重跑真实 SDK 集成测试。
+普通可写会话只开放 Read、Glob、Grep、Edit、Write、Bash、AskUserQuestion，不加载用户或项目 settings、磁盘 hooks、插件、MCP 或 CLAUDE.md。每轮使用 `bypassPermissions`，允许本机完整文件和命令访问，不启用执行沙箱或项目路径门禁；无需执行审批。澄清问题通过 `/answer` 回答，停止或完成后旧问题失效。升级 SDK 后应重跑真实 SDK 集成测试。
 
 ### pi
 
@@ -224,3 +224,16 @@ pi 任务的 MCP 当前支持 Streamable HTTP：`{ type: 'http', url: 'https://e
 飞书消息算法来自 Hermes 提交 `593aa74c6182ce2e5e23bc102daaaae71710c05d`，保留 [MIT 许可](../src/feishu/HERMES-LICENSE)和[来源说明](../src/feishu/SOURCE.md)。`messages.ts` 负责文字、富文本及图片引用规范化、Markdown 行构造、Unicode 分片和单次审批卡片；`transport.ts` 使用官方 Node SDK 处理长连接、请求、话题目标检查、受限图片下载及 sharp 完整解码。`src/feishu.mjs` 保留每目标发送队列和进度消息管理。
 
 `python/`、`test/python/` 和抽取脚本仅保留为旧版迁移对照，启动路径不加载它们，旧配置中的 `pythonBin` 不再使用。`test/fixtures/feishu-normalization.json` 来自迁移前 Python 实现，Node 测试用它核对内容、发送人和话题元数据。仅在核对旧版传输时才需要执行 `uv sync --frozen --python 3.13` 和 `npm run test:python`。
+
+
+## 协作任务运行与升级
+
+协作使用原 SQLite Store 新增 collaborations、collaboration_members、inspection_sessions 及话题唯一索引，迁移与既有多 Agent 表处于同一事务。项目资格按真实路径和持久递增 ticket 派生；不要手动删除 unknown 运行或清空 ticket 来绕过正在执行的任务。停止尚未确认时继续占用，明确结束后才释放。
+
+升级前停止网关并备份完整 stateDir；回滚须先确认所有外部执行停止，再恢复升级前数据库并启动对应旧代码，不能让旧版忽略新协作的项目占用。配置和凭据不需为此变更。新版本重启保留方案、公开讨论、成员及原生运行标识；不会自动继续模型执行。恢复查询不把缺失 ID 的提交当成已结束。
+
+每个协作子运行在原 run_records 中标记 source=collaboration，并含 collaborationId、stage、generation、sessionId、turnId；按运行编号查日志和交付记录。inspect 策略固定保存，不能通过普通恢复将其提升成 write。独立审查使用新 inspect 会话；普通 /ask 的 Flux 例外不变。
+
+代码快照用于版本比较与审查材料：最多 4000 文件、8000 非 Git 目录项、单文件 1 MiB、快照总字节 32 MiB、单次完整差异材料 1 MiB。Git 清单使用固定参数，不执行仓库 diff/textconv/fsmonitor 工具。敏感文件和二进制文件只保存摘要，其变化无法形成完整审查材料时阻止通过。快照与公开讨论保存于协作记录，模型原生历史仍由各后端拥有；stateDir 按原规则只限本机用户访问。
+
+原位卡片更新失败只记诊断，不自动补发替代面板；原消息 ID 保留，可显式刷新。阶段回复通过 Runs 保存交付状态，可在任务面板查看或补发原结果，不重新执行模型。真实 Feishu 账号权限和 UI 仍需部署后人工验收，本地协议测试不能代替。

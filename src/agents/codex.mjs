@@ -7,13 +7,14 @@ import { modelName } from './model.ts';
 export class CodexAgent extends EventEmitter {
   id = 'codex';
   label = 'Codex';
-  capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true };
+  capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true, inspect: true };
   requests = new Map();
   fileChanges = new Map();
   pendingSubscriptions = new Set();
   catchups = new Map();
   context = () => ({ mode: 'write', active: false });
   markRead = () => {};
+  markInspect = () => {};
   eventHandler = async () => {};
   interactionHandler = async () => {};
   constructor({ rpc, config, log = console.error, flux = new Flux() }) {
@@ -28,19 +29,19 @@ export class CodexAgent extends EventEmitter {
     catch (error) { this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
   }
   async create(cwd, mode = 'write') {
-    const options = mode === 'read'
-      ? { ...await readOnlyOptions(this.rpc, cwd), dynamicTools: [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
+    const options = ['read', 'inspect'].includes(mode)
+      ? { ...await readOnlyOptions(this.rpc, cwd, mode === 'inspect'), dynamicTools: mode === 'inspect' ? [QUERY_TOOL] : [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
       : { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never' };
     const response = await this.rpc.request('thread/start', options);
     const thread = this.validateThread(response.thread);
-    if (mode === 'read') { this.markRead(thread.id); verifyReadOnly(response); }
+    if (['read', 'inspect'].includes(mode)) { if (mode === 'inspect') this.markInspect(thread.id); else this.markRead(thread.id); verifyReadOnly(response); }
     return thread;
   }
   list(cwd, cursor) { return this.rpc.request('thread/list', { cwd, limit: 10, cursor: cursor ?? null, sourceKinds: ['cli', 'appServer', 'exec', 'vscode'], modelProviders: [] }); }
   async resolveModel(_id, model) { return modelName(model); }
   async start(id, input, onAccepted = () => {}, model) {
     if (this.pendingSubscriptions.has(id)) this.catchups.set(id, { turnId: null, items: new Set(), completed: new Set() });
-    const result = await this.rpc.request('turn/start', { threadId: id, input, ...(model ? { model: modelName(model) } : {}), ...(this.context(id).mode === 'read' ? READ_TURN : {}) });
+    const result = await this.rpc.request('turn/start', { threadId: id, input, ...(model ? { model: modelName(model) } : {}), ...(['read', 'inspect'].includes(this.context(id).mode) ? READ_TURN : {}) });
     onAccepted(result.turn.id);
     if (this.pendingSubscriptions.has(id)) await this.attachStarted(id, result.turn.id);
     return result.turn;
@@ -106,9 +107,9 @@ export class CodexAgent extends EventEmitter {
   async resume(threadId, turnId) {
     const summary = await this.read(threadId, false); // Validate before loading or subscribing.
     try {
-      const options = this.context(threadId).mode === 'read' ? await readOnlyOptions(this.rpc, summary.cwd) : {};
+      const options = ['read', 'inspect'].includes(this.context(threadId).mode) ? await readOnlyOptions(this.rpc, summary.cwd, this.context(threadId).mode === 'inspect') : {};
       const response = await this.rpc.request('thread/resume', { threadId, ...options, excludeTurns: true });
-      if (this.context(threadId).mode === 'read') verifyReadOnly(response);
+      if (['read', 'inspect'].includes(this.context(threadId).mode)) verifyReadOnly(response);
       const thread = this.validateThread(response.thread);
       this.pendingSubscriptions.delete(threadId);
       return await this.recentTurn(thread, true, turnId);
@@ -206,14 +207,16 @@ export class CodexAgent extends EventEmitter {
     if (!request.params?.threadId) return;
     const context = this.context(request.params.threadId);
     if (!context.active) return; // Other clients own their unbound sessions and approvals.
-    if (context.mode === 'read') {
+    if (['read', 'inspect'].includes(context.mode)) {
+      if (context.mode === 'inspect' && context.acceptsRun && !await context.acceptsRun(request.params.turnId)) return this.rpc.reject(request.id, '审查轮次已失效。');
+      if (context.mode === 'inspect' && (request.method !== 'item/tool/call' || request.params.tool !== QUERY_TOOL.name)) return this.rpc.reject(request.id, '协作讨论和审查仅允许项目只读查询。');
       if (request.method === 'item/tool/call' && request.params.tool === 'flux_query') return this.rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: '旧 flux_query 已停用；请新建 /ask 话题使用原生 Flux CLI 和 skill，原会话历史保留。' }], success: false });
       if (request.method !== 'item/tool/call' || ![QUERY_TOOL.name, FLUX_SKILL_TOOL.name, FLUX_TOOL.name].includes(request.params.tool)) return this.rpc.reject(request.id, '只读问答不支持此工具或审批。请直接用文字交流。');
       this.requests.set(request.id, request);
       const live = () => {
         if (this.requests.get(request.id) !== request) return false;
         const current = this.context(request.params.threadId);
-        if (current.active && current.mode === 'read') return true;
+        if (current.active && current.mode === context.mode) return true;
         this.requests.delete(request.id); this.rpc.reject(request.id, '会话已解除绑定。'); return false;
       };
       try {

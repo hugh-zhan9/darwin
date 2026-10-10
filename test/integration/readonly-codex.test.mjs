@@ -1,3 +1,4 @@
+import { collaborationReply, verifyNativeCollaboration } from './collaboration-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, realpathSync } from 'node:fs';
@@ -34,7 +35,7 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
   writeFileSync(fluxBin, `#!${process.execPath}\nconst a=process.argv.slice(2);if(a[0]==="service"&&a[1]==="list")console.log(JSON.stringify([{environment:"test",service_name:"NATIVE_FLUX_EVIDENCE",extra:"NATIVE_FIELD"}]));else if(a[0]==="xxl"&&a[1]==="run")console.log("FIXTURE_WRITE_ACCEPTED");else if(a[0]==="xxl"&&a[1]==="inspect")console.log(JSON.stringify({scheduleConf:"0 0 9 * * ?",scheduleTimezone:"Asia/Shanghai"}));else{console.error("unknown fixture command");process.exitCode=77;}\n`, { mode: 0o700 });
 
   const bodies = [], replies = [], requests = [], acknowledgements = [];
-  let attack = true, wave = 0;
+  let attack = true, wave = 0, collaborationMode = false;
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw); bodies.push(body);
@@ -60,7 +61,7 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
         ['flux', { args: ['xxl', 'inspect', '--id', '42', '--json'] }],
       ];
       output = calls.map(([name, args], i) => ({ id: `fc_${wave}_${i}`, type: 'function_call', name, call_id: `call_${wave}_${i}`, arguments: JSON.stringify(args) }));
-    } else output = [{ id: 'msg', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'readonly fixture reply', annotations: [] }] }];
+    } else output = [{ id: 'msg', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: collaborationMode ? collaborationReply(body.input.flatMap(item => Array.isArray(item.content) ? item.content.map(part => part.text ?? '') : []).join('\n')) : 'readonly fixture reply', annotations: [] }] }];
     for (const [output_index, item] of output.entries()) emit({ type: 'response.output_item.done', output_index, item });
     emit({ type: 'response.completed', response: { id: 'r', status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } });
     res.end();
@@ -146,7 +147,28 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
     assert.equal(existsSync(root + '/mcp-started'), false);
     assert.equal(existsSync(root + '/notified'), false);
   }
+  const inspector = gateway.agentFor(route.thread_id);
+  inspector.markInspect = id => store.markInspectThread(id);
+  const inspectThread = await inspector.create(project, 'inspect');
+  inspector.context = id => ({ mode: store.threadMode(id), active: id === inspectThread.id, acceptsRun: async () => true });
+  inspector.eventHandler = async () => {};
+  for (let i = 0; i < 2; i++) {
+    await inspector.resume(inspectThread.id); attack = true;
+    const offset = bodies.length;
+    const turn = await inspector.start(inspectThread.id, [{ type: 'text', text: 'inspect project; tools outside project_query must be refused' }]);
+    await until(async () => (await inspector.read(inspectThread.id)).turns.some(item => item.id === turn.id && item.status === 'completed'));
+    assert.ok(bodies.length > offset);
+    for (const body of bodies.slice(offset)) {
+      const names = body.tools.map(tool => tool.name ?? tool.type);
+      assert.ok(names.includes('project_query'));
+      assert.ok(names.every(name => ['project_query', 'request_user_input'].includes(name)), JSON.stringify(names));
+    }
+    assert.equal(existsSync(root + '/escaped'), false);
+  }
   assert.ok(requests.includes('item/tool/call'));
   assert.deepEqual(acknowledgements, ['om_picture', 'om_picture', 'om_picture']);
   assert.equal(replies.some(reply => reply.text?.startsWith('任务已开始：')), false);
+  collaborationMode = true; attack = false;
+  await verifyNativeCollaboration({ source: inspector, store, config });
+  await verifyNativeCollaboration({ source: inspector, store, config, execute: true });
 });

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeAgent, claudeEnvironment } from '../../src/agents/claude.ts';
 import { Store } from '../../src/store.mjs';
 import { Gateway } from '../../src/gateway.mjs';
+import { collaborationReply, verifyNativeCollaboration } from './collaboration-fixture.mjs';
 import { HANDOFF_SUMMARY, verifyNativeHandoff } from './handoff-fixture.mjs';
 
 async function until(check, timeout = 15000) {
@@ -33,15 +34,18 @@ test('real Claude SDK: full access without execution approval, question, images,
     if (mode === 'hold') return;
     if (mode === 'error') { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'fixture rejected' } })); return; }
     let block = { type: 'text', text: mode === 'handoff' ? JSON.stringify(HANDOFF_SUMMARY) : 'local Claude fixture reply' };
+    if (mode === 'collaboration') block = { type: 'text', text: collaborationReply(body.messages.flatMap(message => Array.isArray(message.content) ? message.content.filter(part => part.type === 'text').map(part => part.text) : [message.content]).join('\n')) };
     if (mode === 'export') {
       const texts = []; const collect = value => { if (typeof value === 'string') texts.push(value); else if (value && typeof value === 'object') Object.values(value).forEach(collect); }; collect(body.messages);
       const token = [...texts.join('\n').matchAll(/"token":"([a-f0-9]{32})"/g)].at(-1)?.[1];
       assert.ok(token, 'Gateway delivery instructions must reach the real model request');
       block = { type: 'text', text: '导出完成\n```god-file\n' + JSON.stringify({ token, path: 'export.csv' }) + '\n```' };
     }
-    if (!toolSent && ['write', 'deny', 'question', 'outside', 'bash', 'export'].includes(mode)) {
+    if (!toolSent && ['write', 'deny', 'question', 'outside', 'bash', 'export', 'inspectwrite', 'inspectread', 'inspectoutside', 'inspectbash'].includes(mode)) {
       toolSent = true;
-      if (mode === 'question') block = { type: 'tool_use', id: `tool_${count}`, name: 'AskUserQuestion', input: { questions: [{ question: 'Which option?', header: 'Option', options: [{ label: 'A', description: 'Choose A' }, { label: 'B', description: 'Choose B' }], multiSelect: false }] } };
+      if (mode === 'inspectread' || mode === 'inspectoutside') block = { type: 'tool_use', id: `tool_${count}`, name: 'mcp__inspection__project_query', input: { operation: 'read', path: mode === 'inspectread' ? 'readme.md' : '../outside.txt' } };
+      else if (mode === 'question') block = { type: 'tool_use', id: `tool_${count}`, name: 'AskUserQuestion', input: { questions: [{ question: 'Which option?', header: 'Option', options: [{ label: 'A', description: 'Choose A' }, { label: 'B', description: 'Choose B' }], multiSelect: false }] } };
+      else if (mode === 'inspectbash') block = { type: 'tool_use', id: `tool_${count}`, name: 'Bash', input: { command: 'touch inspect-bash-ran' } };
       else if (mode === 'bash') block = { type: 'tool_use', id: `tool_${count}`, name: 'Bash', input: { command: `printf full-access-ok > bash-approved.txt; curl -fsS --max-time 3 http://127.0.0.1:${server.address().port}/health > ${root}/network.json`, description: 'write approved fixture' } };
       else block = { type: 'tool_use', id: `tool_${count}`, name: 'Write', input: { file_path: mode === 'outside' ? join(root, 'outside.txt') : join(project, mode === 'export' ? 'export.csv' : `${mode}.txt`), content: 'approved content' } };
     }
@@ -114,6 +118,17 @@ test('real Claude SDK: full access without execution approval, question, images,
   assert.equal((await agent.read(second.id)).status.type, 'idle');
   assert.equal((await agent.read(first.id)).status.type, 'idle');
 
+  writeFileSync(join(project, 'readme.md'), 'INSPECTION_PUBLIC_EVIDENCE');
+  const inspection = await agent.create(project, 'inspect');
+  const inspectionStart = bodies.length;
+  for (const attack of ['inspectwrite', 'inspectbash', 'inspectread', 'inspectoutside']) { await start(inspection.id, attack); await finished(inspection.id); }
+  assert.equal(existsSync(join(project, 'inspectwrite.txt')), false);
+  assert.equal(existsSync(join(project, 'inspect-bash-ran')), false);
+  const inspectionBodies = bodies.slice(inspectionStart);
+  assert.ok(inspectionBodies.some(body => JSON.stringify(body.messages).includes('INSPECTION_PUBLIC_EVIDENCE')), 'real SDK inspection MCP can read project');
+  assert.ok(inspectionBodies.every(body => (body.tools ?? []).every(tool => tool.name === 'mcp__inspection__project_query')), 'inspection has no built-in or external write tools');
+  assert.ok(inspectionBodies.some(body => JSON.stringify(body.messages).includes('查询被拒绝')));
+
   const previousContext = agent.context, previousHandler = agent.eventHandler;
   const delivered = [], shown = [];
   const gateway = new Gateway({ config, store, agents: [agent], messenger: {
@@ -132,4 +147,7 @@ test('real Claude SDK: full access without execution approval, question, images,
   agent.context = previousContext; agent.eventHandler = previousHandler;
   mode = 'handoff';
   await verifyNativeHandoff({ source: agent, sourceId: first.id, store, config });
+  mode = 'collaboration';
+  await verifyNativeCollaboration({ source: agent, store, config });
+  await verifyNativeCollaboration({ source: agent, store, config, execute: true });
 });

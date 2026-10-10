@@ -42,5 +42,5 @@ export async function verifyNativeHandoff({ source, sourceId, store, config }) {
     assert.match(starts[0].input[0].text, /用户修改后的交接事项/); assert.match(starts[0].input[0].text, /只做独立审查/);
     assert.ok(cards.some(({ card }) => card.body.elements.some(element => element.tag === 'form')));
     gateway.runs.finish(row.targetRunId, 'completed');
-  } finally { gateway.runs.close(); gateway.stopped = true; Object.assign(source, original); }
+  } finally { for (const id of sessions.keys()) { const route = store.route(id); if (route) store.detach(route); } gateway.collaborations.close(); gateway.runs.close(); gateway.stopped = true; Object.assign(source, original); }
 }

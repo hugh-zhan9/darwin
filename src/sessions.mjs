@@ -25,6 +25,7 @@ export class Sessions {
     return filters;
   }
   allowed(scope, id) {
+    if (this.store.collaborationMember(id) || this.store.threadMode(id) === 'inspect') return false;
     if (scope.type === 'private') return true;
     const meta = this.store.sessionMetadata(id), route = this.store.route(id);
     return meta?.scope_type === 'group' && meta.chat_id === scope.chatId &&
@@ -63,6 +64,7 @@ export class Sessions {
   async list(scope, input = {}) {
     const filters = this.filters(scope, input), rows = new Map(), errors = [];
     const add = thread => {
+      if (this.store.collaborationMember(thread.id) || this.store.threadMode(thread.id) === 'inspect') return;
       const row = this.entry(scope, thread);
       if (filters.project !== 'all' && filters.project !== row.project) return;
       if (filters.agent !== 'all' && filters.agent !== row.backend) return;

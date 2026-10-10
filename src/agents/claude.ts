@@ -1,3 +1,6 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { QUERY_TOOL, projectQuery } from '../readonly.mjs';
 import { query, type Query, type Options, type SDKUserMessage, type PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -7,7 +10,7 @@ import type { Agent, AgentInput, AgentSession, AgentEvent, Interaction, Answer }
 import { modelName } from './model.ts';
 
 type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; last_model: string | null; error: string | null; updated_at: number };
-type SessionStore = { configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
+type SessionStore = { markInspectThread(id: string): void; threadMode(id: string): string; configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
 type Run = { sessionId: string; runId: string; query?: Query; child?: ChildProcess; exited?: Promise<void>; done?: Promise<void>; interrupting?: Promise<void>; interrupted: boolean };
 const joinHome = (home: string | undefined) => resolve(home ?? '.', '.claude');
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
@@ -32,7 +35,7 @@ export function claudeEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.
 export class ClaudeAgent implements Agent {
   id = 'claude';
   label = 'Claude';
-  capabilities = { steer: false, readOnly: false, sharedTerminal: false, images: true };
+  capabilities = { steer: false, readOnly: false, sharedTerminal: false, images: true, inspect: true };
   available = true;
   context: Agent['context'] = () => ({ mode: 'write', active: false });
   eventHandler: Agent['eventHandler'] = async () => {};
@@ -76,8 +79,10 @@ export class ClaudeAgent implements Agent {
       ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status: this.runs.has(`claude:${row.id}`) ? 'inProgress' : row.run_status, items: includeItems && row.last_text ? [{ type: 'agentMessage' as const, text: row.last_text }] : [] }] : [] } : {}) };
   }
   async create(cwd: string, mode = 'write') {
-    if (mode !== 'write') throw new Error('Claude 暂不提供只读问答。');
-    return this.snapshot(this.store.saveClaude({ id: randomUUID(), cwd: this.checkCwd(cwd) }));
+    if (!['write', 'inspect'].includes(mode)) throw new Error('Claude 暂不提供只读问答。');
+    const row = this.store.saveClaude({ id: randomUUID(), cwd: this.checkCwd(cwd) });
+    if (mode === 'inspect') this.store.markInspectThread(`claude:${row.id}`);
+    return this.snapshot(row);
   }
   async list(cwd: string, cursor?: string) {
     if (cursor && !/^\d+$/.test(cursor)) throw new Error('无效历史游标。');
@@ -100,11 +105,12 @@ export class ClaudeAgent implements Agent {
     if (!request || !this.context(request.sessionId).active || this.runs.get(request.sessionId)?.runId !== request.runId) throw new Error('请求已过期。');
     this.requests.delete(String(id)); request.resolve(answer);
   }
-  allowedInput(name: string, input: Record<string, unknown>) {
+  allowedInput(name: string, input: Record<string, unknown>, id?: string) {
+    if (id && this.store.threadMode(id) === 'inspect') return name === 'mcp__inspection__project_query' && !!input && typeof input === 'object' && !Array.isArray(input);
     return (TOOLS.includes(name) || toolMatches(this.extraTools, name)) && !!input && typeof input === 'object' && !Array.isArray(input);
   }
   async permission(run: Run, name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionResult> {
-    if (!this.allowedInput(name, input) || !this.context(run.sessionId).active || this.runs.get(run.sessionId) !== run || signal.aborted) return deny();
+    if (!this.allowedInput(name, input, run.sessionId) || !this.context(run.sessionId).active || this.runs.get(run.sessionId) !== run || signal.aborted) return deny();
     if (name !== 'AskUserQuestion') return { behavior: 'allow', updatedInput: input };
     const questions = Array.isArray(input.questions) ? input.questions as { question: string }[] : [];
     if (!questions.length || questions.some(q => typeof q.question !== 'string' || !q.question) || new Set(questions.map(q => q.question)).size !== questions.length) return deny('问题格式无法完整展示。');
@@ -144,18 +150,26 @@ export class ClaudeAgent implements Agent {
       return { type: 'image' as const, source: { type: 'base64' as const, media_type: `image/${match[1]}` as 'image/png', data: match[2]! } };
     });
     const prompt = async function* (): AsyncGenerator<SDKUserMessage> { yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: row.id }; };
+    const inspect = this.store.threadMode(id) === 'inspect';
+    const inspection = new McpServer({ name: 'inspection', version: '1.0.0' }, { capabilities: { tools: {} } });
+    inspection.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [QUERY_TOOL] }));
+    inspection.server.setRequestHandler(CallToolRequestSchema, async request => {
+      if (!inspect || request.params.name !== QUERY_TOOL.name || !this.context(id).active || this.runs.get(id) !== run || run.interrupted) throw new Error('审查查询已失效。');
+      try { return { content: [{ type: 'text', text: JSON.stringify(projectQuery(row.cwd, request.params.arguments)) }] }; }
+      catch { return { content: [{ type: 'text', text: '查询被拒绝：仅允许项目内非敏感普通文本文件。' }], isError: true }; }
+    });
     const options: Options = {
       cwd: row.cwd, env: this.env, pathToClaudeCodeExecutable: this.config.claudeBin,
       ...(model ? { model } : {}),
       ...(row.materialized ? { resume: row.id } : { sessionId: row.id }), persistSession: true,
-      settingSources: [], tools: [...TOOLS, ...this.extraTools], permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [],
-      mcpServers: this.mcpServers as Options['mcpServers'], extraArgs: { 'strict-mcp-config': null },
+      settingSources: [], tools: inspect ? [] : [...TOOLS, ...this.extraTools], ...(inspect ? { allowedTools: ['mcp__inspection__project_query'], systemPrompt: '你在协作讨论/审查模式。仅可使用项目只读查询，不能写入、执行命令、Flux 或其他外部工具。' } : {}), permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [],
+      mcpServers: inspect ? { inspection: { type: 'sdk', name: 'inspection', instance: inspection } } : this.mcpServers as Options['mcpServers'], extraArgs: { 'strict-mcp-config': null },
       sandbox: { enabled: false },
       // AskUserQuestion needs the SDK callback even in bypass mode; the hook explicitly asks only for questions.
       canUseTool: (name, args, context) => this.permission(run, name, args, context.signal),
       hooks: { PreToolUse: [{ hooks: [async event => {
         if (event.hook_event_name !== 'PreToolUse') return {};
-        const allowed = this.allowedInput(event.tool_name, event.tool_input as Record<string, unknown>) && this.context(id).active && this.runs.get(id) === run;
+        const allowed = this.allowedInput(event.tool_name, event.tool_input as Record<string, unknown>, id) && this.context(id).active && this.runs.get(id) === run;
         return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: !allowed ? 'deny' : event.tool_name === 'AskUserQuestion' ? 'ask' : 'allow', permissionDecisionReason: allowed ? '本人 /new 会话使用 full access；澄清问题仍交给用户。' : '会话已失效或工具不受支持。' } };
       }] }] },
       spawnClaudeCodeProcess: options => {
