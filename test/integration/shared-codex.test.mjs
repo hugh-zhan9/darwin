@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { CodexRpc } from '../../src/rpc.mjs';
 import { Gateway } from '../../src/gateway.mjs';
 import { Store } from '../../src/store.mjs';
+import { HANDOFF_SUMMARY, verifyNativeHandoff } from './handoff-fixture.mjs';
 
 async function until(check, timeout = 15000) {
   const end = Date.now() + timeout;
@@ -24,6 +25,7 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   const project = join(root, 'project');
   mkdirSync(home); mkdirSync(project);
   let hold = false;
+  let handoffMode = false;
   let inferenceRequests = 0, commandPending = false;
   const requestedModels = [];
   const sockets = new Set();
@@ -40,7 +42,7 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
     inferenceRequests++; requestedModels.push(JSON.parse(raw).model);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const emit = data => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
-    const item = { id: 'msg_test', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'local fixture reply', annotations: [] }] };
+    const item = { id: 'msg_test', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: handoffMode ? JSON.stringify(HANDOFF_SUMMARY) : 'local fixture reply', annotations: [] }] };
     emit({ type: 'response.created', response: { id: 'resp_test', status: 'in_progress', output: [] } });
     if (hold) return; // Remain active until another client interrupts the turn.
     if (commandPending) {
@@ -57,7 +59,7 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
     }
     emit({ type: 'response.output_item.added', output_index: 0, item: { ...item, content: [] } });
     emit({ type: 'response.content_part.added', item_id: item.id, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
-    emit({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'local fixture reply' });
+    emit({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: item.content[0].text });
     emit({ type: 'response.output_item.done', output_index: 0, item });
     emit({ type: 'response.completed', response: { id: 'resp_test', status: 'completed', output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } });
     res.end();
@@ -252,5 +254,6 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   await gateway.dispatch('dm', '/death');
   assert.equal(store.binding('dm'), undefined);
   assert.equal((await terminal.request('thread/read', { threadId, includeTurns: false })).thread.status.type, 'idle');
-
+  hold = false; handoffMode = true;
+  await verifyNativeHandoff({ source: gateway.agents.get('codex'), sourceId: threadId, store, config });
 });

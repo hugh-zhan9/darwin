@@ -54,7 +54,7 @@ export class PiAgent {
     return row;
   }
   snapshot(row, turns = true, items = false) {
-    return { id: `pi:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model,
+    return { id: `pi:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model, updatedAt: row.updated_at,
       ...(turns ? { turns: row.run_id ? [{ id: row.run_id, status: row.state !== 'idle' ? 'inProgress' : row.run_status, items: items && row.last_text ? [{ type: 'agentMessage', text: row.last_text }] : [] }] : [] } : {}),
     };
   }

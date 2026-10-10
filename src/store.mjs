@@ -64,6 +64,12 @@ export class Store {
         run_status TEXT NOT NULL DEFAULT 'completed', pid INTEGER, last_text TEXT NOT NULL DEFAULT '', error TEXT, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS claude_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, materialized INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL DEFAULT 'idle', run_id TEXT, pid INTEGER, last_text TEXT NOT NULL DEFAULT '', error TEXT, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS session_metadata (session_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+        favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1)), archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+        revision INTEGER NOT NULL DEFAULT 0, binding_revision INTEGER NOT NULL DEFAULT 0,
+        scope_type TEXT CHECK(scope_type IN ('private','group')), chat_id TEXT, updated_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS session_scope ON session_metadata(scope_type,chat_id);
+      CREATE TABLE IF NOT EXISTS handoffs (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);
     `);
       if (!this.db.prepare('PRAGMA table_info(claude_sessions)').all().some(row => row.name === 'run_status')) this.db.exec("ALTER TABLE claude_sessions ADD COLUMN run_status TEXT NOT NULL DEFAULT 'completed'");
       for (const table of ['claude_sessions', 'pi_sessions']) {
@@ -80,6 +86,10 @@ export class Store {
           if (!(config.allowedGroupIds ?? []).includes(row.chat_id)) this.bind(row.chat_id, row.thread_id);
         }
         this.db.prepare("INSERT INTO metadata VALUES ('topic_migration', '1')").run();
+      }
+      for (const row of this.bindings()) if (row.thread_id) {
+        this.db.prepare(`INSERT OR IGNORE INTO session_metadata (session_id,scope_type,chat_id,binding_revision,updated_at) VALUES (?,?,?,1,?)`)
+          .run(row.thread_id, row.topic_id ? 'group' : 'private', row.chat_id, Date.now());
       }
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); this.db.close(); throw error; }
@@ -151,12 +161,19 @@ export class Store {
     const mode = this.threadMode(threadId) === 'read' || (this.mode(target) === 'read' && (!this.binding(target) || this.binding(target) === threadId)) ? 'read' : 'write';
     // Preserve the read-only origin even if route insertion fails or is later detached.
     if (mode === 'read') this.markReadThread(threadId);
+    this.atomic(() => {
+    const previous = this.binding(target);
     const result = this.db.prepare(`INSERT INTO routes (route_key,chat_id,topic_id,root_message_id,thread_id,mode,backend_id) VALUES (?,?,?,?,?,?,?)
       ON CONFLICT(route_key) DO UPDATE SET thread_id=excluded.thread_id,mode=excluded.mode,
         sync_all=CASE WHEN routes.thread_id=excluded.thread_id THEN routes.sync_all ELSE 0 END,
         notify_turn=CASE WHEN routes.thread_id=excluded.thread_id THEN routes.notify_turn ELSE NULL END
       WHERE routes.topic_id='' OR routes.thread_id IS NULL OR routes.thread_id=excluded.thread_id`).run(this.routeKey(target), chatOf(target), target.topicId ?? '', target.rootMessageId ?? null, threadId, mode, backend);
     if (!result.changes) throw new Error('话题已经绑定其他会话，不能覆盖。');
+    if (previous !== threadId) {
+      if (previous) this.advanceBinding(previous);
+      this.advanceBinding(threadId, target);
+    }
+    });
   }
   readWake(threadId) { if (!threadId) return 0; return this.db.prepare('SELECT read_wake FROM routes WHERE thread_id=?').get(threadId)?.read_wake ?? 0; }
   parkEmptyReadThread(threadId) {
@@ -169,10 +186,71 @@ export class Store {
   }
   completeReadWake(previous, next) {
     if (this.threadMode(next) !== 'read' || backendOf(next) !== backendOf(previous)) throw new Error('替代会话必须保持只读及原后端。');
+    this.atomic(() => {
+    const target = this.route(previous), metadata = this.sessionMetadata(previous);
     const result = this.db.prepare("UPDATE routes SET thread_id=?,read_wake=0,notify_turn=NULL,sync_all=0 WHERE thread_id=? AND mode='read' AND backend_id IN ('codex','pi') AND topic_id<>'' AND read_wake=2").run(next, previous);
     if (!result.changes) throw new Error('话题绑定已变更，未替换会话。');
+    this.advanceBinding(previous);
+    this.db.prepare('UPDATE session_metadata SET scope_type=NULL,chat_id=NULL WHERE session_id=?').run(previous);
+    this.advanceBinding(next, target);
+    if (metadata) this.updateSessionMetadata(next, this.sessionMetadata(next).revision, { title: metadata.title, favorite: !!metadata.favorite, archived: !!metadata.archived });
+    });
   }
-  detach(target) { this.db.prepare('DELETE FROM routes WHERE route_key=?').run(this.routeKey(target)); }
+  detach(target) {
+    this.atomic(() => {
+      const previous = this.binding(target);
+      this.db.prepare('DELETE FROM routes WHERE route_key=?').run(this.routeKey(target));
+      if (previous) this.advanceBinding(previous);
+    });
+  }
+  atomic(work) {
+    if (this.db.isTransaction) return work();
+    this.db.exec('BEGIN');
+    try { const result = work(); this.db.exec('COMMIT'); return result; }
+    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  sessionMetadata(id) { return this.db.prepare('SELECT * FROM session_metadata WHERE session_id=?').get(id); }
+  sessionMetadataRows() { return this.db.prepare('SELECT * FROM session_metadata').all(); }
+  ensureSessionMetadata(id) {
+    this.db.prepare('INSERT OR IGNORE INTO session_metadata (session_id,updated_at) VALUES (?,?)').run(id, Date.now());
+    return this.sessionMetadata(id);
+  }
+  advanceBinding(id, target) {
+    this.ensureSessionMetadata(id);
+    if (target) this.db.prepare('UPDATE session_metadata SET scope_type=?,chat_id=? WHERE session_id=?')
+      .run(typeof target === 'string' ? 'private' : 'group', chatOf(target), id);
+    this.db.prepare('UPDATE session_metadata SET revision=revision+1,binding_revision=binding_revision+1,updated_at=? WHERE session_id=?').run(Date.now(), id);
+  }
+  updateSessionMetadata(id, revision, patch) {
+    const row = this.sessionMetadata(id);
+    if (!row || row.revision !== revision) throw new Error('会话信息已变化，请刷新后操作。');
+    if (Object.keys(patch).some(key => !['title', 'favorite', 'archived'].includes(key)) ||
+      (patch.title !== undefined && (typeof patch.title !== 'string' || [...patch.title].length > 120 || /[\p{Cc}\p{Cf}]/u.test(patch.title))) ||
+      ['favorite', 'archived'].some(key => patch[key] !== undefined && typeof patch[key] !== 'boolean')) throw new Error('无效的会话整理信息。');
+    const next = { ...row, ...patch };
+    const result = this.db.prepare('UPDATE session_metadata SET title=?,favorite=?,archived=?,revision=revision+1,updated_at=? WHERE session_id=? AND revision=?')
+      .run(next.title, Number(next.favorite), Number(next.archived), Date.now(), id, revision);
+    if (!result.changes) throw new Error('会话信息已变化，请刷新后操作。');
+    return this.sessionMetadata(id);
+  }
+  handoff(id) {
+    const row = this.db.prepare('SELECT * FROM handoffs WHERE id=?').get(id);
+    return row && { ...JSON.parse(row.data), id: row.id, revision: row.revision, state: row.state };
+  }
+  handoffRecords() { return this.db.prepare('SELECT id FROM handoffs ORDER BY rowid DESC').all().map(row => this.handoff(row.id)); }
+  createHandoff({ id, state = 'preparing', ...data }) {
+    this.db.prepare('INSERT INTO handoffs VALUES (?,0,?,?)').run(id, state, JSON.stringify(data));
+    return this.handoff(id);
+  }
+  updateHandoff(id, revision, states, patch) {
+    const row = this.handoff(id);
+    if (!row || row.revision !== revision || !states.includes(row.state)) throw new Error('交接状态已变化，请重新打开交接记录。');
+    const { id: ignoredId, revision: ignoredRevision, state, ...data } = { ...row, ...patch };
+    const result = this.db.prepare('UPDATE handoffs SET revision=revision+1,state=?,data=? WHERE id=? AND revision=? AND state=?')
+      .run(state, JSON.stringify(data), id, revision, row.state);
+    if (!result.changes) throw new Error('交接状态已变化，请重新打开交接记录。');
+    return this.handoff(id);
+  }
   configureClaude(identity) {
     const fingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
     const old = this.db.prepare("SELECT value FROM metadata WHERE key='claude_scope'").get();

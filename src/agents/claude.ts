@@ -72,7 +72,7 @@ export class ClaudeAgent implements Agent {
     return row;
   }
   snapshot(row: Row, includeTurns = true, includeItems = false): AgentSession {
-    return { id: `claude:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model,
+    return { id: `claude:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model, updatedAt: row.updated_at,
       ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status: this.runs.has(`claude:${row.id}`) ? 'inProgress' : row.run_status, items: includeItems && row.last_text ? [{ type: 'agentMessage' as const, text: row.last_text }] : [] }] : [] } : {}) };
   }
   async create(cwd: string, mode = 'write') {

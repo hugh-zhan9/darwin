@@ -25,6 +25,7 @@ macOS 的 `god install` 安装当前用户的 LaunchAgent，立即启动，并�
 | --- | --- |
 | 项目根目录 `config.json`、`.env` | 身份、项目、后端路径及凭据 |
 | `config.json` 的 `stateDir` | SQLite 绑定、去重、会话索引、运行/交付及定时任务状态 |
+| 同一 SQLite 的 `session_metadata`、`handoffs` | 会话名称/收藏/归档、最后管理范围及绑定代次；交接草稿、来源/目标/运行关联 |
 | `stateDir/.god-cache` | 输入附件与导出快照（默认保留 7 天、上限 1 GiB） |
 | `stateDir/.health.json` | 带 PID 和时间戳的运行快照，不含正文或凭据 |
 | `stateDir/pi-sessions` | pi 对话历史 |
@@ -75,6 +76,10 @@ codex resume --remote "unix://$PWD/.state/codex.sock" <会话ID>
 5. 在飞书验证受影响的实际操作。进程就绪或协议检查通过，不代表消息、图片、卡片和免 @ 权限均已验收。
 
 状态库迁移会保留原 Codex ID、路由、只读来源和去重记录，并加入后端选择及 Claude/pi 索引。旧程序不能直接处理新版本的多后端或话题路由；回滚须停止新程序，恢复升级前数据库备份，再运行匹配的旧版本。
+
+会话中心升级在同一迁移事务中增加整理和交接表，只从当前绑定回填管理范围，不用旧运行记录推断群归属。整理字段、路由范围及绑定代次持久化；解绑后重新绑定仍能识别旧草稿，防止旧卡片启动交接。归档不删除历史或路由。仍应备份整个 stateDir，不只备份新表。
+
+管理卡片复用已订阅的 `card.action.trigger`，无需新增飞书菜单事件或额外服务。按钮令牌保留在进程内，有效期 30 分钟，重启后由用户重新打开界面。交接草稿和关联持久化；重启把未完成 preparing/starting 记录标为 unknown，不自动执行创建、提交或发送。ready 草稿可从「交接记录」重开；正文沿用 retentionDays，过期清理正文但保留关系。数据库回滚不能撤销已发生的原生 Agent 执行或飞书消息。
 
 身份、项目范围、后端路径或旧 `allowedGroupIds` 属于状态范围校验的一部分。修改这些配置时，应使用新的 `stateDir`，或按已批准的迁移方案保留原绑定；不要删除 SQLite 或绕过校验来启动。群内 `/bind` 写入 SQLite，不修改配置，也不要求更换 `stateDir`。
 

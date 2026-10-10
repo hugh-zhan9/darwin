@@ -269,7 +269,8 @@ export class Scheduler {
     const task = this.tasks.get(id); if (!task) throw new Error('未知定时任务。');
     this.saveState(id, { ...this.state[id], paused, nextRunAt: nextCronDate(task.cron, new Date(this.now()))?.toISOString() ?? null });
   }
-  async stop(id) {
+  async stop(id, expectedRunId) {
+    if (expectedRunId && this.state[id]?.activeRunId !== expectedRunId) throw new Error('定时任务已进入其他运行，未停止。');
     const queued = this.state[id]?.activeRunId;
     if (queued && this.store.runRecord(queued)?.state === 'queued') { this.runs.cancel(queued); return '排队任务已取消。'; }
     const run = this.current.get(id);
@@ -282,6 +283,7 @@ export class Scheduler {
       try {
         const session = await agent.read(row.sessionId, true);
         const turn = session.turns?.findLast(turn => turn.status === 'inProgress');
+        if (expectedRunId && (this.state[id]?.activeRunId !== expectedRunId || (turn && turn.id !== row.turnId))) throw new Error('定时任务轮次已变化，未停止。');
         if (turn) await agent.interruptAndWait(row.sessionId, turn.id);
         else if (session.status?.type !== 'idle') throw new Error('原会话状态仍未确认。');
         this.runs.finish(row.id, 'interrupted'); this.saveState(id, { ...state, lastStatus: 'interrupted' });

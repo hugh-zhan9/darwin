@@ -9,6 +9,7 @@ import { normalizeEvent, markdownRows, splitMessage, approvalCard } from '../src
 import { imageDataUrl, Transport } from '../src/feishu/transport.ts';
 import { Feishu } from '../src/feishu.mjs';
 import { markdownCard } from '../src/scheduler.mjs';
+import { managementCard, cardForm, cardInput, actionButton } from '../src/feishu/cards.mjs';
 
 const pictures = JSON.parse(readFileSync(new URL('./fixtures/images.json', import.meta.url)));
 const image = name => Buffer.from(pictures[name], 'base64');
@@ -185,6 +186,8 @@ test('real Node SDK emits HTTP contracts with channel UA, token, topic, update, 
   const run = (method, p) => transport.execute(method, p, new AbortController().signal);
   await run('openTopic', { ...target, text: 'new' });
   await run('send', { ...target, text: '# heading\n```js\nhello\n```\nafter' });
+  const interactive = managementCard('交接预览', [cardForm('draft', [cardInput('goal', '目标', '中文摘要', { multiline: true, required: true }), actionButton('开始', 'fixture-token', { name: 'start', submit: true })])]);
+  await run('card', { ...target, card: interactive });
   await run('edit', { messageId: 'om_progress', text: 'done' });
   await run('acknowledge', { messageId: 'om_original' });
   await run('downloadImages', { messageId: 'om_original', imageKeys: ['img_a'] });
@@ -192,6 +195,8 @@ test('real Node SDK emits HTTP contracts with channel UA, token, topic, update, 
   const replies = requests.filter(r => r.url.includes('/reply'));
   assert.ok(replies.every(r => r.url === '/open-apis/im/v1/messages/om_root/reply' && r.body.reply_in_thread && r.body.uuid));
   assert.ok(replies.every(r => r.headers.authorization === 'Bearer fixture-token' && r.headers['user-agent'].includes('channel')));
+  const cardRequest = replies.find(r => r.body.msg_type === 'interactive');
+  assert.deepEqual(JSON.parse(cardRequest.body.content), interactive);
   assert.ok(requests.some(r => r.method === 'PUT' && r.url === '/open-apis/im/v1/messages/om_progress'));
   assert.ok(requests.some(r => r.url === '/open-apis/im/v1/messages/om_original/reactions' && r.body.reaction_type.emoji_type === 'Get'));
   assert.ok(requests.some(r => r.url === '/open-apis/im/v1/messages/om_original/resources/img_a?type=image'));

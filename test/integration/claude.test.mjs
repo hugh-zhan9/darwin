@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeAgent, claudeEnvironment } from '../../src/agents/claude.ts';
 import { Store } from '../../src/store.mjs';
 import { Gateway } from '../../src/gateway.mjs';
+import { HANDOFF_SUMMARY, verifyNativeHandoff } from './handoff-fixture.mjs';
 
 async function until(check, timeout = 15000) {
   const end = Date.now() + timeout;
@@ -31,7 +32,7 @@ test('real Claude SDK: full access without execution approval, question, images,
     if (mode === 'transient' && transientFailures-- > 0) { res.writeHead(503, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'fixture temporary outage' } })); return; }
     if (mode === 'hold') return;
     if (mode === 'error') { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'fixture rejected' } })); return; }
-    let block = { type: 'text', text: 'local Claude fixture reply' };
+    let block = { type: 'text', text: mode === 'handoff' ? JSON.stringify(HANDOFF_SUMMARY) : 'local Claude fixture reply' };
     if (mode === 'export') {
       const texts = []; const collect = value => { if (typeof value === 'string') texts.push(value); else if (value && typeof value === 'object') Object.values(value).forEach(collect); }; collect(body.messages);
       const token = [...texts.join('\n').matchAll(/"token":"([a-f0-9]{32})"/g)].at(-1)?.[1];
@@ -129,4 +130,6 @@ test('real Claude SDK: full access without execution approval, question, images,
   assert.equal(delivered[0].file.bytes.toString(), 'approved content');
   assert.ok(shown.includes('导出完成')); assert.ok(!shown.some(text => text.includes('god-file')));
   agent.context = previousContext; agent.eventHandler = previousHandler;
+  mode = 'handoff';
+  await verifyNativeHandoff({ source: agent, sourceId: first.id, store, config });
 });

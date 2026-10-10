@@ -9,6 +9,8 @@ import { Runs } from './runs.mjs';
 import { extractAttachment } from './attachments.mjs';
 import { markdownCard } from './feishu/cards.mjs';
 import { modelName } from './agents/model.ts';
+import { Management } from './management.mjs';
+import { Handoffs } from './handoffs.mjs';
 
 function validImageDataUrl(url) {
   if (typeof url !== 'string' || url.length > 7 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(url)) return false;
@@ -27,6 +29,9 @@ const PRIVATE_HELP = `私聊 · 仅配置的本人可操作
 
 开始任务
 /projects — 查看可用项目名（区分大小写）
+/center — 会话中心：跨 Agent 查询、筛选、命名、收藏及归档
+/dashboard — 任务面板：查看、停止、取消排队和补发
+/handoff — 预览并编辑交接摘要，确认后交给另一 Agent
 /new 项目名 — 新建 full access 会话，无需执行审批，例如 /new god
 /sessions 项目名 [游标] — 查看项目历史；游标用于翻页，可省略
 /resume 会话ID — 继续历史会话，也可接入活动任务；原只读会话仍只读
@@ -66,6 +71,7 @@ const GROUP_HELP = `项目群 · 在群主消息流中 @机器人提问或发送
 创建后进入对应话题发送任务或问题。问答话题的项目文件查询保持只读；Flux CLI 和 skill 完整可用，Flux 操作不限制为只读。
 
 管理会话（仅配置的本人）
+/center — 本群会话中心；/dashboard — 本群任务面板
 /sessions [游标] — 查看本项目会话；游标用于翻页，可省略
 /resume 会话ID — 继续原会话；已解绑的会话会创建新的话题入口
 /status 会话ID — 查看 agent、状态与最近回复
@@ -119,6 +125,8 @@ export class Gateway {
     this.stopped = false;
     this.previousIncomplete = store.incomplete();
     this.ready = Promise.resolve();
+    this.management = new Management({ gateway: this });
+    this.handoffs = new Handoffs({ gateway: this });
     for (const agent of this.agents.values()) {
       agent.context = id => {
         const target = store.route(id);
@@ -196,6 +204,7 @@ export class Gateway {
       this.runs.finish(row.id, turn && turn.status !== 'inProgress' ? turn.status : 'unknown');
       this.store.updateRun(row.id, { executionEnded: true }); this.runs.slots.delete(row.id); this.runs.drain();
     }
+    await this.handoffs.reconcile(id, session);
     return session;
   }
   async resume(id, ...args) {
@@ -216,6 +225,7 @@ export class Gateway {
   async close() { clearInterval(this.readIdleTimer); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
 
   async restore() {
+    this.handoffs.recover();
     const notify = async (target, text) => {
       try { await this.notice(target, text); }
       catch { this.log('恢复提示发送失败；保留原路由，继续恢复其他会话。'); }
@@ -261,7 +271,7 @@ export class Gateway {
     this.enqueue(target, async () => {
       if (this.stopped) return;
       await this.dispatch(target, message.text, message);
-    }, message.messageId, message.text === '/model' || /^\/(?:stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+stop(?:\s|$)/.test(message.text));
+    }, message.messageId, message.text === '/model' || /^\/(?:center|dashboard|handoff|stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+stop(?:\s|$)/.test(message.text));
   }
 
   serialize(target, work) {
@@ -276,7 +286,7 @@ export class Gateway {
     return next;
   }
 
-  enqueue(target, work, messageId, control = false) {
+  enqueue(target, work, messageId, control = false, trackOutput = true) {
     const run = async () => {
       try {
         await this.ready;
@@ -290,7 +300,7 @@ export class Gateway {
       }
     };
     const promise = control ? Promise.resolve().then(run) : this.serialize(target, run);
-    if (control) { this.outputs.set(promise, keyOf(target)); void promise.finally(() => this.outputs.delete(promise)).catch(() => {}); }
+    if (control && trackOutput) { this.outputs.set(promise, keyOf(target)); void promise.finally(() => this.outputs.delete(promise)).catch(() => {}); }
     return promise.catch(async error => { if (messageId) this.store.finish(messageId, 'unknown'); this.log('飞书回复失败或队列已满；输入未重试。'); if (/队列已满/.test(error.message)) await this.notice(target, error.message).catch(() => {}); });
   }
 
@@ -299,6 +309,7 @@ export class Gateway {
     const chatId = event.context?.open_chat_id;
     const messageId = event.context?.open_message_id;
     const { token, god_action: action } = event.action?.value ?? {};
+    if (action === 'manage') return this.management.receive(event);
     if (!['approve', 'deny'].includes(action) || typeof token !== 'string') return;
     const request = this.pending.get(token);
     if (!request?.card || request.card.chatId !== chatId || request.card.messageId !== messageId) return;
@@ -318,7 +329,7 @@ export class Gateway {
     if (this.config.appSecret) text = text.replaceAll(this.config.appSecret, '[redacted]');
     return text.slice(0, 1800);
   }
-  async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); }
+  async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); await Promise.allSettled(this.management.operations); }
   async say(chatId, text) { await this.messenger.send(chatId, text); this.touchReadTopic(chatId); }
   async notice(target, text, title = '系统通知', template = 'blue') {
     await this.messenger.card(target, markdownCard({ title, body: text, template }));
@@ -430,19 +441,23 @@ export class Gateway {
     if (!project || !isAllowedCwd({ projects: { [project]: this.project(project) } }, thread.cwd)) throw new Error('该会话不属于此群绑定的项目。');
   }
 
-  async createGroupTopic(chatId, context, project, existing, mode = 'write', question = '') {
+  async createGroupTopic(chatId, context, project, existing, mode = 'write', question = '', options = {}) {
     if (!context.messageId) throw new Error('缺少创建话题的根消息。');
-    const agent = existing ? this.agentFor(existing.id) : this.agents.get(this.store.groupAgent(chatId));
+    const agent = existing ? this.agentFor(existing.id) : this.agents.get(options.backend ?? this.store.groupAgent(chatId));
     if (!agent?.available || (mode === 'read' && !agent.capabilities.readOnly)) throw new Error('目标 agent 不可用或不支持只读问答。');
+    if (options.valid && !options.valid()) throw new Error('来源已变化，未创建话题。');
     const target = await this.messenger.openTopic(chatId, context.messageId, `项目：${project}\n正在${existing ? '接入' : '创建'} ${agent.label} 会话，请稍候。`);
     if (target?.chatId !== chatId || !target.topicId || target.rootMessageId !== context.messageId) throw new Error('飞书未返回有效话题，未创建 agent 会话。');
     if (existing) mode = this.store.threadMode(existing.id);
     this.store.createTopic(target, mode, agent.id);
+    options.onTarget?.(target);
     this.store.retarget(context.messageId, target);
     return this.serialize(target, async () => {
       let thread = existing;
       if (!thread) {
+        if (options.valid && !options.valid()) throw new Error('来源已变化，未创建 Agent 会话。');
         thread = await agent.create(this.project(project), mode);
+        options.onCreated?.(thread, target);
         this.checkGroupProject(chatId, thread);
         this.store.setSessionModel(thread.id, this.store.modelDefault(target, agent.id));
       }
@@ -452,9 +467,10 @@ export class Gateway {
       if (mode === 'read') {
         await this.notice(target, `已创建只读问答 ${displayId(thread.id)}\n项目：${project}\n群成员可在本话题提问。${TOPIC_MENTION_HELP}项目文件查询只读；Flux CLI 和 skill 完整可用（含写操作）；空闲5分钟自动休眠，下次消息恢复（空白会话重新创建）；/status 查看状态。`);
         if (question || context.files?.length) await this.submitInput(target, question, context);
-        return;
+        return thread;
       }
       await this.notice(target, `已${existing ? '接入' : '创建'}会话 ${displayId(thread.id)}\n项目：${project}\n在本话题直接发文字即可继续，无需 @。/status 查看状态，/stop 中断任务。`);
+      return thread;
     });
   }
 
@@ -529,6 +545,7 @@ export class Gateway {
   async dispatch(chatId, text, context = {}) {
     if (/^\/cc(?:\s|$)/.test(text) && typeof chatId !== 'string') throw new Error('群话题固定使用创建时的 agent；请在群主消息流 /cc 设置新话题默认。');
     if ((context.imageKeys?.length || context.files?.length) && text.startsWith('/')) throw new Error('图片或附件消息不能执行管理命令，请将命令单独以文字发送。');
+    if (/^\/(center|dashboard|handoff)(?:\s|$)/.test(text)) return this.management.command(chatId, text, context);
     if (context.chatType === 'group' && !context.topicId) return this.dispatchGroup(chatId, text, context);
     if (typeof chatId !== 'string' && /^\/(new|ask|resume|death|bind|sessions|projects)(?:\s|$)/.test(text)) throw new Error('会话管理请回到群主消息流 @机器人操作。');
     if (/^\/model(?:\s|$)/.test(text)) return this.modelCommand(chatId, text.split(/\s+/).slice(1), context);
@@ -739,6 +756,11 @@ ${INPUT_HELP}`, '话题使用帮助');
 
   async submitInput(chatId, text, context = {}) {
     let thread = await this.current(chatId);
+    const reserved = this.handoffs.reservedTarget(thread.id);
+    if (reserved && (context.purpose !== 'handoff-target' || context.handoffId !== reserved.id)) throw new Error('此会话正在接收交接，请等待首次提交完成后再发送任务。');
+    if (context.purpose?.startsWith('handoff-') && (thread.id !== context.expectedSessionId || thread.status.type !== 'idle' || this.activeTurn(thread))) throw new Error('交接要求准确且空闲的原会话，未追加到其他轮次。');
+    const preparing = this.handoffs.preparing(thread.id);
+    if (preparing && (context.purpose !== 'handoff-summary' || context.handoffId !== preparing.id)) throw new Error('此会话正在生成交接摘要，请等待完成或停止后再发送任务。');
     const cachedInputs = [];
     const input = [{ type: 'text', text: text || (context.files?.length ? '请分析这些附件。' : '请分析这些图片。') }];
     if (context.files?.length) {
@@ -770,10 +792,11 @@ ${INPUT_HELP}`, '话题使用帮助');
       // A turn may have completed while the resource download was in flight.
       thread = await this.current(chatId);
     }
-    const publication = this.store.threadMode(thread.id) === 'write'
+    const publication = this.store.threadMode(thread.id) === 'write' && context.purpose !== 'handoff-summary'
       ? { token: randomBytes(16).toString('hex'), cwd: thread.cwd, target: typeof chatId === 'string' ? chatId : { ...chatId } } : null;
     if (publication) input.push({ type: 'text', text: fileInstructions(publication.token) });
     const turn = this.activeTurn(thread);
+    if (context.purpose?.startsWith('handoff-') && (thread.id !== context.expectedSessionId || turn || thread.status.type !== 'idle')) throw new Error('交接会话或轮次已变化，未提交。');
     if (turn) {
       if (!this.agentFor(thread.id).capabilities.steer) throw new Error('当前 agent 不支持执行中追加；请等待完成或 /stop 后再发送。');
       const record = this.store.runForTurn(thread.id, turn.id) ?? this.runs.create({ source: 'chat', external: true, target: chatId, sessionId: thread.id, turnId: turn.id, state: 'running', project: Object.entries(this.config.projects).find(([, cwd]) => cwd === thread.cwd)?.[0], backend: this.agentFor(thread.id).id });
@@ -782,7 +805,9 @@ ${INPUT_HELP}`, '话题使用帮助');
       return this.notice(chatId, `已向当前任务 ${turn.id} 补充要求。`);
     }
     if (thread.status.type !== 'idle') throw new Error('当前会话状态不允许开始新任务，请 /status 检查。');
-    const record = this.runs.create({ source: 'chat', target: chatId, sessionId: thread.id, project: Object.entries(this.config.projects).find(([, cwd]) => cwd === thread.cwd)?.[0], backend: this.agentFor(thread.id).id });
+    const record = this.runs.create({ source: 'chat', target: chatId, sessionId: thread.id, project: Object.entries(this.config.projects).find(([, cwd]) => cwd === thread.cwd)?.[0], backend: this.agentFor(thread.id).id,
+      ...(context.purpose ? { purpose: context.purpose, handoffId: context.handoffId } : {}) });
+    context.onRunCreated?.(record);
     this.runs.cache.associate(cachedInputs, record.id);
     const scheduled = this.runs.schedule(record, async () => {
       const current = await this.current(chatId);
@@ -794,7 +819,10 @@ ${INPUT_HELP}`, '话题使用帮助');
       }
     }, () => this.isActive(thread.id) && this.store.binding(chatId) === thread.id);
     if (scheduled.queued) {
-      void scheduled.done.catch(error => this.notice(chatId, `运行 ${record.id}：${this.safeError(error)}`).catch(() => {}));
+      void scheduled.done.catch(error => {
+        if (record.purpose === 'handoff-summary') this.handoffs.failed(this.store.runRecord(record.id), error);
+        return this.notice(chatId, `运行 ${record.id}：${this.safeError(error)}`).catch(() => {});
+      });
       return this.notice(chatId, `任务已排队：${record.id}。本人可在私聊 /queue 查看或取消。`);
     }
     await scheduled.done;
@@ -820,6 +848,7 @@ ${INPUT_HELP}`, '话题使用帮助');
   async publishMessage(event, target) {
     const parsed = extractFiles(event.text);
     const record = this.store.runForTurn(event.sessionId, event.runId);
+    if (record?.purpose === 'handoff-summary') { this.handoffs.message(record, event); return; }
     const state = this.artifacts.get(JSON.stringify([event.sessionId, event.runId]));
     const work = [];
     for (const file of parsed.files) {
@@ -873,6 +902,7 @@ ${INPUT_HELP}`, '话题使用帮助');
       if (state) await Promise.allSettled(state.pending);
       const record = this.store.runForTurn(id, runId);
       if (record) this.runs.finish(record.id, event.status ?? 'completed');
+      if (record?.purpose === 'handoff-summary') await this.handoffs.completed(this.store.runRecord(record.id), event);
       this.forget(id, runId);
       await this.messenger.finish(target, `${id}:${runId}`, `本轮任务：${turnStatus(event.status)}\n任务 ID：${runId}${event.error ? `\n错误说明：${this.safeError(event.error)}` : ''}`);
       this.touchReadTopic(target);

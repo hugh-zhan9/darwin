@@ -8,6 +8,7 @@ import { Store } from '../../src/store.mjs';
 import { Gateway } from '../../src/gateway.mjs';
 import { PiAgent } from '../../src/agents/pi.mjs';
 import { Flux } from '../../src/flux.mjs';
+import { HANDOFF_SUMMARY, verifyNativeHandoff } from './handoff-fixture.mjs';
 
 async function until(check) {
   const end = Date.now() + 15000;
@@ -34,7 +35,7 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
     const body = JSON.parse(raw); bodies.push(body); count++;
     if (mode === 'hold') return;
     if (mode === 'error') { res.writeHead(503, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'fixture rejected' } })); return; }
-    let block = { type: 'text', text: 'pi fixture reply \u2028 intact' };
+    let block = { type: 'text', text: mode === 'handoff' ? JSON.stringify(HANDOFF_SUMMARY) : 'pi fixture reply \u2028 intact' };
     if (mode === 'export') {
       const texts = []; const collect = value => { if (typeof value === 'string') texts.push(value); else if (value && typeof value === 'object') Object.values(value).forEach(collect); }; collect(body.messages);
       const token = [...texts.join('\n').matchAll(/"token":"([a-f0-9]{32})"/g)].at(-1)?.[1];
@@ -199,4 +200,6 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
   assert.ok(shown.includes('导出完成')); assert.ok(!shown.some(text => text.includes('god-file')));
   agent.context = previousContext; agent.eventHandler = previousHandler;
   await assert.rejects(agent.resume('pi:00000000-0000-4000-8000-000000000000'), /不接入外部/);
+  mode = 'handoff';
+  await verifyNativeHandoff({ source: agent, sourceId: write.id, store, config });
 });
