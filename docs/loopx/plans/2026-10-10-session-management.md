@@ -106,3 +106,5 @@ slices:
 相关基线 31/31，新行为 4 项先失败（`/tmp/god-dashboard-edit-red.log`）；最终相关 40/40、全量 300/300、check 通过，日志为 `/tmp/god-dashboard-edit-green.log`、`/tmp/god-dashboard-edit-full.log`、`/tmp/god-dashboard-edit-check.log`。真实 SDK PATCH 合同与超时测试包含在相关测试中；本修订未改 Agent 协议，未重复运行模型集成套件。
 
 独立审查 `review_session_design` 未发现 Critical/Important，其执行当时相关 39/39 测试通过，后续补充其他管理界面首次打开的回归后为 40/40。手工变异 3 项均被捕获（shared mode、旧页面兄弟按钮、跨界面入口），killed=3 / surviving=0 / invalid=0；变异前及恢复后测试通过，工作区源码哈希未变。报告 `/tmp/god-dashboard-mutation-ap_kvn4b/report.json`。真实飞书 UI 仍未验收；沿用用户此前同一任务的提交、推送和部署授权更新本机，部署结果随后追加。
+
+本修订已提交为 `d72fc94` 并推送 `origin/main`。停止旧网关后将配置及完整 stateDir 备份至 `.state/deploy-backups/20261010T073107Z`，启动新进程 PID 77071，ready=true、飞书 connected，check/doctor 通过。原路由、项目/权限/模型偏好、整理及交接表内容摘要与备份一致，配置和凭据未改，Codex 后端仍为 PID 2843；无依赖变更，未重复安装依赖。核验记录 `.state/dashboard-update-deployment.json`。重启后的旧按钮失效，用户重新 `/dashboard` 打开后使用原位更新；未代发真实测试消息或验收实际飞书点击。
