@@ -127,6 +127,21 @@ test('report cards reach owner and topic as JSON 2.0; oversized UTF-8 payloads n
   await assert.rejects(run('card', { chatId: 'ou_owner', card: { body: '字'.repeat(11000) } }), /Card too large/);
   assert.equal(calls.length, 2);
 });
+
+test('card PATCH keeps the exact message, shared mode and payload limits; invalid or failed updates never create messages', async () => {
+  const { client, run, calls } = fixture(), patches = [];
+  client.im.v1.message.patch = async request => { patches.push(request); return { code: 0, data: {} }; };
+  const card = { schema: '2.0', config: { update_multi: true }, body: { elements: [{ tag: 'markdown', content: '第 2 页' }] } };
+  assert.deepEqual(await run('updateCard', { ...target, messageId: 'om_original', card, valid: () => true }), { messageId: 'om_original' });
+  assert.deepEqual(patches[0], { path: { message_id: 'om_original' }, data: { content: JSON.stringify(card) } });
+  for (const override of [{ messageId: '../forged' }, { card: { ...card, config: {} } }, { card: { ...card, body: '字'.repeat(11000) } }, { valid: () => false }, { chatId: 'oc_chat', topicId: 'topic-only', rootMessageId: undefined }]) {
+    await assert.rejects(run('updateCard', { ...target, messageId: 'om_original', card, ...override }));
+  }
+  assert.equal(patches.length, 1); assert.equal(calls.length, 0);
+  client.im.v1.message.patch = async request => { patches.push(request); return { code: 999 }; };
+  await assert.rejects(run('updateCard', { ...target, messageId: 'om_original', card }));
+  assert.equal(patches.length, 2); assert.equal(calls.length, 0);
+});
 test('file messages normalize and bounded downloads use original resource IDs', async () => {
   const data = normalizeEvent({ message: { message_type: 'file', content: JSON.stringify({ file_key: 'file_x', file_name: 'data.csv' }) } }, 'bot');
   assert.deepEqual(JSON.parse(data.message.content).files, [{ key: 'file_x', name: 'data.csv' }]);
@@ -176,6 +191,7 @@ test('real Node SDK emits HTTP contracts with channel UA, token, topic, update, 
     res.end(JSON.stringify(req.url.includes('tenant_access_token') ? { code: 0, tenant_access_token: 'fixture-token', expire: 3600 }
       : req.url.includes('/reactions') ? { code: 0, data: { reaction_id: 'reaction' } }
       : req.url.includes('/reply') ? { code: 0, data: { message_id: 'om_reply', thread_id: 'omt_topic', root_id: 'om_root', chat_id: 'oc_chat' } }
+      : req.method === 'PATCH' ? { code: 0, data: {} }
       : req.method === 'PUT' ? { code: 0, data: { message_id: 'om_progress' } } : { code: 999, msg: 'fixture error' }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -187,7 +203,10 @@ test('real Node SDK emits HTTP contracts with channel UA, token, topic, update, 
   await run('openTopic', { ...target, text: 'new' });
   await run('send', { ...target, text: '# heading\n```js\nhello\n```\nafter' });
   const interactive = managementCard('交接预览', [cardForm('draft', [cardInput('goal', '目标', '中文摘要', { multiline: true, required: true }), actionButton('开始', 'fixture-token', { name: 'start', submit: true })])]);
+  interactive.config.update_multi = true;
   await run('card', { ...target, card: interactive });
+  const dashboard = { ...interactive, config: { ...interactive.config, update_multi: true } };
+  assert.deepEqual(await run('updateCard', { ...target, messageId: 'om_reply', card: dashboard }), { messageId: 'om_reply' });
   await run('edit', { messageId: 'om_progress', text: 'done' });
   await run('acknowledge', { messageId: 'om_original' });
   await run('downloadImages', { messageId: 'om_original', imageKeys: ['img_a'] });
@@ -197,6 +216,9 @@ test('real Node SDK emits HTTP contracts with channel UA, token, topic, update, 
   assert.ok(replies.every(r => r.headers.authorization === 'Bearer fixture-token' && r.headers['user-agent'].includes('channel')));
   const cardRequest = replies.find(r => r.body.msg_type === 'interactive');
   assert.deepEqual(JSON.parse(cardRequest.body.content), interactive);
+  const patch = requests.find(request => request.method === 'PATCH');
+  assert.equal(patch.url, '/open-apis/im/v1/messages/om_reply');
+  assert.deepEqual(patch.body, { content: JSON.stringify(dashboard) });
   assert.ok(requests.some(r => r.method === 'PUT' && r.url === '/open-apis/im/v1/messages/om_progress'));
   assert.ok(requests.some(r => r.url === '/open-apis/im/v1/messages/om_original/reactions' && r.body.reaction_type.emoji_type === 'Get'));
   assert.ok(requests.some(r => r.url === '/open-apis/im/v1/messages/om_original/resources/img_a?type=image'));
@@ -214,6 +236,22 @@ test('close and timeout reject waiting calls and prevent later chunks from being
   release(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls, 1);
   feishu.close(); await assert.rejects(feishu.send('oc_chat', 'next'), /不可用/);
+});
+
+test('card update timeout does not retry PATCH or fall back to sending a new card after a late response', async t => {
+  let release, patches = 0, creates = 0;
+  const hold = new Promise(resolve => { release = resolve; });
+  const client = { im: { v1: { message: {
+    patch: async () => { patches++; await hold; return { code: 0, data: {} }; },
+    create: async () => { creates++; return { code: 0, data: { message_id: 'om_new' } }; },
+  } } } };
+  const feishu = new Feishu({ ...config, transportTimeoutMs: 20 }, { client, wsFactory: () => ({ start: async () => {}, close() {} }) });
+  feishu.on('disconnect', () => {}); t.after(() => { release(); feishu.close(); });
+  await feishu.start(() => {}, () => {});
+  const card = { schema: '2.0', config: { update_multi: true }, body: { elements: [] } };
+  await assert.rejects(feishu.updateCard('oc_chat', 'om_original', card, () => true), /超时/);
+  release(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(patches, 1); assert.equal(creates, 0); assert.equal(feishu.pending.size, 0);
 });
 
 test('files upload once then reply to exact topic; invalid target, failed upload or changed authorization never sends', async () => {

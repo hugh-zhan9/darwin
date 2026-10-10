@@ -98,3 +98,11 @@ slices:
 新网关 PID 56193，ready=true、飞书 connected；`god check` 和 `god doctor --json` 通过。Codex 共享后端仍为 PID 2843。SQLite 新增 session_metadata 7 行、handoffs 0 行，所有现有绑定均获得匹配范围。routes、project_groups、thread_modes、session_models、model_preferences、agent_preferences、group_agent_preferences 的内容摘要与备份一致；配置、凭据和源码哈希未变。原运行状态计数仍为 completed=2、failed=3、unknown=1，没有重放旧任务。
 
 本机核验记录为 `.state/session-management-deployment.json`。真实飞书 UI、消息/资源权限，以及 Claude/pi 模型账号的实际调用仍未验证；没有发送测试消息或调用付费模型。部署记录的后续文档提交不改变运行源码，无需再次重启。
+
+## 后续修订：任务面板更新原卡片
+
+来源 AC-55/TC-59。筛选、上一页、下一页和刷新使用原消息 ID 更新共享卡片；首次打开保留发送行为，运行详情及其他界面未扩展。更新开始前失效原卡片的全部旧按钮，成功后登记新按钮；失败不重试或补发替代面板。复用原 Feishu 队列与超时机制，无数据库迁移。
+
+相关基线 31/31，新行为 4 项先失败（`/tmp/god-dashboard-edit-red.log`）；最终相关 40/40、全量 300/300、check 通过，日志为 `/tmp/god-dashboard-edit-green.log`、`/tmp/god-dashboard-edit-full.log`、`/tmp/god-dashboard-edit-check.log`。真实 SDK PATCH 合同与超时测试包含在相关测试中；本修订未改 Agent 协议，未重复运行模型集成套件。
+
+独立审查 `review_session_design` 未发现 Critical/Important，其执行当时相关 39/39 测试通过，后续补充其他管理界面首次打开的回归后为 40/40。手工变异 3 项均被捕获（shared mode、旧页面兄弟按钮、跨界面入口），killed=3 / surviving=0 / invalid=0；变异前及恢复后测试通过，工作区源码哈希未变。报告 `/tmp/god-dashboard-mutation-ap_kvn4b/report.json`。真实飞书 UI 仍未验收；沿用用户此前同一任务的提交、推送和部署授权更新本机，部署结果随后追加。

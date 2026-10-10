@@ -138,12 +138,20 @@ export class Transport extends EventEmitter {
         return { messageId };
       }
       if (method === 'approval') return { messageId: await this.rawSend(p, { msg_type: 'interactive', content: JSON.stringify(approvalCard(required(p.token), p.text ?? '')) }) };
-      if (method === 'card') {
+      if (method === 'card' || method === 'updateCard') {
         const card = p.card;
         if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('Invalid card');
         const content = JSON.stringify(card);
         if (Buffer.byteLength(content, 'utf8') > 30_000) throw new Error('Card too large');
         if (Boolean(p.topicId) !== Boolean(p.rootMessageId)) throw new Error('Incomplete topic destination');
+        if (method === 'updateCard') {
+          required(p.chatId);
+          const messageId = required(p.messageId);
+          if (!/^om_[A-Za-z0-9_-]{1,256}$/.test(messageId)) throw new Error('Invalid message id');
+          if ((card.config as { update_multi?: boolean } | undefined)?.update_multi !== true) throw new Error('Card update requires shared mode');
+          this.checked(await this.client.im.v1.message.patch({ path: { message_id: messageId }, data: { content } }));
+          return { messageId };
+        }
         return { messageId: await this.rawSend(p, { msg_type: 'interactive', content }) };
       }
       if (method === 'edit') {

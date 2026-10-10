@@ -71,6 +71,22 @@ test('topic destination reaches transport for text, cards and progress; sibling 
   assert.deepEqual(await feishu.openTopic('group', 'root_new', 'welcome'), { chatId: 'group', topicId: 'omt_new', rootMessageId: 'root_new' });
 });
 
+test('card updates reuse the destination queue and original message ID without sending a new message', async () => {
+  const feishu = new Feishu({}), calls = [];
+  const a = { chatId: 'group', topicId: 'topic-a', rootMessageId: 'root-a' }, b = { chatId: 'group', topicId: 'topic-b', rootMessageId: 'root-b' };
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  feishu.call = async (method, params) => { calls.push({ method, params }); if (params.text === 'hold') await hold; return { messageId: params.messageId ?? 'om_created' }; };
+  const waiting = feishu.send(a, 'hold');
+  const card = { schema: '2.0', config: { update_multi: true }, body: { elements: [] } };
+  const update = feishu.updateCard(a, 'om_card_a', card, () => true);
+  assert.deepEqual(await feishu.updateCard(b, 'om_card_b', card), { messageId: 'om_card_b' });
+  assert.equal(calls.some(call => call.params.messageId === 'om_card_a'), false);
+  release(); await waiting; assert.deepEqual(await update, { messageId: 'om_card_a' });
+  assert.equal(calls.at(-1).method, 'updateCard'); assert.equal(calls.at(-1).params.topicId, a.topicId);
+  assert.equal(calls.at(-1).params.rootMessageId, a.rootMessageId); assert.equal(calls.at(-1).params.valid(), true);
+});
+
 
 test('image download transport carries message references without writing local paths', async () => {
   const feishu = new Feishu({}); let call;

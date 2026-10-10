@@ -30,17 +30,23 @@ export class Management {
     for (const [token, row] of this.actions) if (row.expiresAt <= this.now()) this.actions.delete(token);
     while (this.actions.size > 2000) this.actions.delete(this.actions.keys().next().value);
   }
-  async send(scope, title, build, valid = () => true) {
+  async send(scope, title, build, valid = () => true, { view, messageId } = {}) {
     if (!this.validScope(scope) || !valid()) throw new Error('管理范围已变化，请重新打开。');
     this.prune();
     const pending = [];
     const button = (label, operation, data = {}, options = {}) => {
       const token = randomBytes(16).toString('hex');
-      pending.push([token, { operation, data, scope, expiresAt: this.now() + TTL }]);
+      pending.push([token, { operation, data, scope, view, expiresAt: this.now() + TTL }]);
       return actionButton(label, token, options);
     };
-    const result = await this.g.messenger.card(scope.target, managementCard(title, build(button)), () => this.validScope(scope) && valid());
+    const card = managementCard(title, build(button));
+    if (view === 'dashboard') card.config.update_multi = true;
+    const allowed = () => this.validScope(scope) && valid();
+    const result = messageId
+      ? await this.g.messenger.updateCard(scope.target, messageId, card, allowed)
+      : await this.g.messenger.card(scope.target, card, allowed);
     if (!result?.messageId) throw new Error('未确认管理卡片消息 ID，请重新打开。');
+    if (messageId && result.messageId !== messageId) throw new Error('卡片更新结果未确认，请重新发送 /dashboard。');
     if (!valid() || !this.validScope(scope)) return;
     for (const [token, row] of pending) this.actions.set(token, { ...row, messageId: result.messageId });
     this.prune(); this.g.touchReadTopic(scope.target);
@@ -52,7 +58,10 @@ export class Management {
     this.prune();
     const row = this.actions.get(token);
     if (!row || row.scope.chatId !== event.context?.open_chat_id || row.messageId !== event.context?.open_message_id) return;
-    this.actions.delete(token);
+    if (row.view === 'dashboard' && ['dashboard', 'dashboardFilter'].includes(row.operation)) {
+      // Invalidate this rendered page before IO; stale siblings cannot overwrite its replacement.
+      for (const [key, action] of this.actions) if (action.messageId === row.messageId && action.scope.chatId === row.scope.chatId) this.actions.delete(key);
+    } else this.actions.delete(token);
     // A switch drains agent output; it must not await its own control operation.
     const work = this.g.enqueue(row.scope.target, () => this.handle(row, event.action?.form_value ?? {}), undefined, true, false);
     this.operations.add(work);
@@ -199,7 +208,7 @@ export class Management {
     if (!this.visibleRun(scope, row)) throw new Error('运行不在本入口的管理范围。');
     return row;
   }
-  async dashboard(scope, filter = 'all', page = 0) {
+  async dashboard(scope, filter = 'all', page = 0, messageId) {
     if (!['all', 'active', 'queued', 'waiting', 'ended', 'delivery'].includes(filter)) throw new Error('未知任务筛选。');
     const rows = this.g.store.runRecords().filter(row => this.visibleRun(scope, row)).filter(row => filter === 'all' ||
       (filter === 'active' ? ['starting', 'running', 'unknown'].includes(row.state) : filter === 'ended' ? !!row.endedAt : filter === 'delivery' ? this.g.store.deliveries(row.id).some(item => ['failed', 'unknown'].includes(item.state)) : row.state === filter));
@@ -212,7 +221,7 @@ export class Management {
       ...(page ? [button('上一页', 'dashboard', { filter, page: page - 1 })] : []),
       ...(page + 1 < pages ? [button('下一页', 'dashboard', { filter, page: page + 1 })] : []),
       button('刷新', 'dashboard', { filter, page }), button('会话中心', 'center'),
-    ]);
+    ], () => true, { view: 'dashboard', messageId });
   }
   async runDetail(scope, id) {
     const row = this.run(scope, id), items = this.g.store.deliveries(id);
@@ -247,7 +256,7 @@ export class Management {
     await this.g.agentFor(row.sessionId).interrupt(row.sessionId, row.turnId);
     await this.g.notice(scope.target, '已请求停止所选运行，等待 Agent 确认。');
   }
-  async handle({ scope, operation, data }, form) {
+  async handle({ scope, operation, data, view, messageId }, form) {
     if (!this.validScope(scope) || !form || typeof form !== 'object' || Array.isArray(form)) throw new Error('管理入口或表单已失效。');
     switch (operation) {
       case 'center': return this.center(scope, data.filters, data.page, data.snapshot);
@@ -261,8 +270,8 @@ export class Management {
         await this.sessions.organize(scope, data.id, data.revision, data.field === 'title' ? { title: form.title ?? '' } : data.patch);
         return this.session(scope, data.id);
       });
-      case 'dashboard': return this.dashboard(scope, data.filter, data.page);
-      case 'dashboardFilter': return this.dashboard(scope, form.filter);
+      case 'dashboard': return this.dashboard(scope, data.filter, data.page, view === 'dashboard' ? messageId : undefined);
+      case 'dashboardFilter': return this.dashboard(scope, form.filter, 0, view === 'dashboard' ? messageId : undefined);
       case 'run': return this.runDetail(scope, data.id);
       case 'runText': {
         const row = this.run(scope, data.id);

@@ -119,3 +119,77 @@ test('sleeping empty Codex topics remain visible and continuing sends an explici
   assert.equal(f.calls.filter(call => call.method === 'create').length, 1);
   assert.equal(f.store.binding(target), row.id);
 });
+
+for (const scopeType of ['private', 'group']) {
+  test(`dashboard ${scopeType} navigation edits the original card and keeps fresh buttons usable without new messages`, async t => {
+    const f = managementFixture(t); f.store.bindGroup('group', 'p');
+    const scope = scopeType === 'group' ? f.groupScope : f.dmScope;
+    for (let i = 0; i < 7; i++) f.store.createRun({ id: `run-${i}`, project: 'p', backend: 'codex', source: 'chat', target: { chatId: 'group', topicId: 'topic' }, state: i < 3 ? 'queued' : 'completed', startedAt: Date.now() });
+    await f.gateway.management.dashboard(scope);
+    const messageId = f.card().messageId;
+    assert.equal(f.card().card.config.update_multi, true);
+    await f.click('下一页');
+    assert.equal(f.output.length, 1); assert.equal(f.updates.length, 1); assert.equal(f.card().messageId, messageId);
+    assert.match(JSON.stringify(f.card().card), /2\/2/);
+    await f.click('上一页'); await f.click('刷新');
+    assert.equal(f.output.length, 1); assert.equal(f.updates.length, 3);
+    await f.click('筛选', { filter: 'queued' });
+    assert.match(JSON.stringify(f.card().card), /3 次运行.*1\/1/);
+    assert.equal(f.card().card.body.elements.find(el => el.tag === 'form').elements[0].initial_option, 'queued');
+    assert.ok(f.updates.every(row => row.messageId === messageId));
+    assert.ok(f.updates.every(row => row.card.config.update_multi === true));
+    assert.equal(f.output.length, 1);
+    await f.click('查看运行'); assert.equal(f.output.length, 2); assert.equal(f.card().card.header.title.content, '运行详情');
+  });
+}
+
+test('dashboard update invalidates sibling old buttons before IO and never changes another card', async t => {
+  const f = managementFixture(t);
+  for (let i = 0; i < 6; i++) f.store.createRun({ id: `r-${i}`, project: 'p', backend: 'codex', source: 'chat', target: 'dm', state: 'completed', startedAt: Date.now() });
+  await f.gateway.management.dashboard(f.dmScope); const old = structuredClone(f.card());
+  await f.gateway.management.dashboard(f.dmScope); const other = structuredClone(f.card());
+  const update = f.messenger.updateCard; let release, entered;
+  const hold = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { entered = resolve; });
+  t.after(() => release());
+  f.messenger.updateCard = async (...args) => { entered(); await hold; return update(...args); };
+  const button = label => f.buttons(old).find(row => row.text.content === label).behaviors[0].value;
+  const event = label => ({ operator: { open_id: 'owner' }, context: { open_chat_id: 'dm', open_message_id: old.messageId }, action: { value: button(label) } });
+  const work = f.gateway.receiveCard(event('下一页'));
+  await Promise.race([started, work.then(() => assert.fail('navigation must update the original card'))]);
+  const staleRefresh = f.gateway.receiveCard(event('刷新')), duplicateNext = f.gateway.receiveCard(event('下一页'));
+  assert.equal(f.output.length, 2); release(); await Promise.all([work, staleRefresh, duplicateNext]); await f.gateway.idle();
+  assert.equal(f.updates.length, 1); assert.equal(f.updates[0].messageId, old.messageId);
+  assert.deepEqual(f.output.find(row => row.messageId === other.messageId).card, other.card);
+  await f.click('刷新', {}, other); assert.equal(f.updates.length, 2); assert.equal(f.output.length, 2);
+});
+
+test('dashboard edits handle empty filters and shrinking last pages; failed updates do not send replacement panels', async t => {
+  const f = managementFixture(t);
+  for (let i = 0; i < 6; i++) f.store.createRun({ id: `r-${i}`, project: 'p', backend: 'codex', source: 'chat', target: 'dm', state: 'queued', startedAt: Date.now() });
+  await f.gateway.management.dashboard(f.dmScope, 'queued'); await f.click('下一页');
+  for (let i = 0; i < 4; i++) f.store.updateRun(`r-${i}`, { state: 'completed' });
+  await f.click('刷新'); assert.match(JSON.stringify(f.card().card), /2 次运行.*1\/1/);
+  await f.click('筛选', { filter: 'waiting' }); assert.match(JSON.stringify(f.card().card), /暂无匹配运行/);
+  const original = structuredClone(f.card());
+  f.messenger.updateCard = async () => { throw Error('update result unknown'); };
+  await f.click('刷新', {}, original);
+  assert.equal(f.output.filter(row => row.card?.header.title.content === '任务面板').length, 1);
+  assert.equal([...f.gateway.management.actions.values()].filter(row => row.messageId === original.messageId).length, 0);
+  assert.deepEqual(f.output.find(row => row.messageId === original.messageId).card, original.card);
+});
+
+test('dashboard edits reject other actors and forged message identity before consuming the genuine button', async t => {
+  const f = managementFixture(t); await f.gateway.management.dashboard(f.dmScope); const original = structuredClone(f.card());
+  await f.click('刷新', {}, original, { operator: { open_id: 'other' } });
+  await f.click('刷新', {}, original, { context: { open_chat_id: 'other-chat', open_message_id: original.messageId } });
+  await f.click('刷新', {}, original, { context: { open_chat_id: 'dm', open_message_id: 'another-card' } });
+  assert.equal(f.updates.length, 0); assert.equal(f.output.length, 1);
+  await f.click('刷新', {}, original); assert.equal(f.updates.length, 1); assert.equal(f.output.length, 1);
+});
+
+test('opening a dashboard from another management view sends its own card before in-place navigation begins', async t => {
+  const f = managementFixture(t); await f.input('/center'); const center = structuredClone(f.card());
+  await f.click('任务面板'); assert.equal(f.output.length, 2); assert.equal(f.updates.length, 0);
+  assert.deepEqual(f.output[0].card, center.card); assert.equal(f.card().card.header.title.content, '任务面板');
+  await f.click('刷新'); assert.equal(f.output.length, 2); assert.equal(f.updates[0].messageId, f.card().messageId);
+});

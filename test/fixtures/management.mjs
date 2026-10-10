@@ -7,7 +7,7 @@ import { Gateway } from '../../src/gateway.mjs';
 export function managementFixture(t) {
   const dir = realpathSync(mkdtempSync('/tmp/god-management-')), other = join(dir, 'other'); mkdirSync(other);
   const config = { ownerOpenId: 'owner', botOpenId: 'bot', projects: { p: dir, q: other }, maxConcurrentRuns: 2, maxConcurrentPerAgent: 1 };
-  const store = new Store(join(dir, 'state'), config), threads = new Map(), calls = [], output = [];
+  const store = new Store(join(dir, 'state'), config), threads = new Map(), calls = [], output = [], updates = [];
   let message = 0;
   const agents = ['codex', 'claude', 'pi'].map(id => ({
     id, label: id, available: true, capabilities: { steer: id !== 'claude', readOnly: id !== 'claude' },
@@ -35,6 +35,12 @@ export function managementFixture(t) {
   };
   const messenger = {
     send: (target, value, valid) => push('text', target, value, valid), card: (target, value, valid) => push('card', target, value, valid),
+    updateCard: async (target, messageId, card, valid) => {
+      if (valid && !valid()) throw Error('invalid target');
+      const original = output.find(row => row.kind === 'card' && row.messageId === messageId);
+      if (!original || JSON.stringify(original.target) !== JSON.stringify(target)) throw Error('invalid card destination');
+      updates.push({ target, messageId, card }); original.card = card; return { messageId };
+    },
     openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: 'topic-' + rootMessageId }),
     progress: async () => {}, finish: async () => {}, acknowledge: async () => {}, approval: async () => ({ messageId: 'approval' }),
   };
@@ -67,5 +73,5 @@ export function managementFixture(t) {
     await agent.eventHandler({ type: 'completed', sessionId: id, runId: turn.id, status });
   };
   t.after(async () => { gateway.runs.close(); await gateway.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { dir, config, store, threads, calls, output, agents, messenger, gateway, owner, input, add, bindTopic, card, click, buttons, complete, groupScope, dmScope };
+  return { dir, config, store, threads, calls, output, updates, agents, messenger, gateway, owner, input, add, bindTopic, card, click, buttons, complete, groupScope, dmScope };
 }
