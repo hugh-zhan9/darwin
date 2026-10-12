@@ -5,6 +5,54 @@ import { join } from 'node:path';
 import { managementFixture } from './fixtures/management.mjs';
 import { reviewResult } from '../src/collaborations.mjs';
 
+test('collaboration failure preserves an actionable redacted cause in the panel, run and correlated log', async t => {
+  const f = await fixture(t), run = f.run(), logs = [];
+  f.gateway.log = line => logs.push(line);
+  await f.agents[0].eventHandler({ type: 'completed', sessionId: run.sessionId, runId: run.turnId, status: 'failed', error: { message: '401 Unauthorized invalid_api_key sk-test-private-value request id: req_fixture' } });
+  await f.gateway.idle();
+  assert.equal(f.row().state, 'paused');
+  assert.match(f.row().error, /Codex.*独立分析/);
+  assert.match(f.row().error, /认证失败/);
+  assert.match(f.row().error, /重新讨论/);
+  assert.match(JSON.stringify(f.card().card), /认证失败/);
+  assert.match(f.gateway.runs.describe(run.id), /认证失败/);
+  const line = logs.map(line => JSON.parse(line)).find(line => line.event === 'collaboration.run_failed');
+  assert.ok(line); assert.equal(line.collaborationId, f.id); assert.equal(line.runId, run.id); assert.equal(line.turnId, run.turnId);
+  assert.match(line.error, /req_fixture/); assert.ok(line.time);
+  assert.doesNotMatch(JSON.stringify([f.row(), f.store.runRecord(run.id), logs]), /sk-test-private-value/);
+  assert.equal(f.calls.filter(call => call.method === 'start').length, 1);
+});
+
+test('refresh recovers a discarded legacy failure only for the exact unchanged failed run', async t => {
+  for (const changed of [false, true]) await t.test(`changed=${changed}`, async t => {
+    const f = await fixture(t), run = f.run();
+    await f.finish('', 'failed');
+    f.gateway.collaborations.change(f.id, { error: '阶段结束：failed，未自动继续。' });
+    const thread = f.threads.get(run.sessionId);
+    thread.turns.at(-1).error = { message: '401 invalid_api_key sk-old-key' };
+    if (changed) thread.turns.at(-1).id = 'another-turn';
+    const count = f.calls.filter(call => call.method === 'start').length;
+    await f.gateway.collaborations.reconcile(f.id); await f.gateway.idle();
+    if (changed) assert.equal(f.row().error, '阶段结束：failed，未自动继续。');
+    else { assert.match(f.row().error, /认证失败/); assert.match(f.store.runRecord(run.id).error, /认证失败/); }
+    assert.equal(f.calls.filter(call => call.method === 'start').length, count);
+    assert.doesNotMatch(JSON.stringify(f.row()), /sk-old-key/);
+  });
+});
+
+test('collaboration refresh cannot relock a failed private session through synthetic unknown observations', async t => {
+  for (const preexisting of [false, true]) await t.test(`preexisting=${preexisting}`, async t => {
+    const f = await fixture(t); await f.gateway.collaborations.pause(f.id); await f.gateway.idle();
+    const thread = await f.add('codex'); f.store.bind('dm', thread.id);
+    thread.status.type = 'systemError'; thread.turns = [{ id: 'native-failed', status: 'failed' }];
+    if (preexisting) f.gateway.runs.create({ source: 'chat', backend: 'codex', project: 'p', external: true, observation: true, sessionId: thread.id, state: 'unknown', target: 'dm' });
+    await f.gateway.collaborations.reconcile(f.id);
+    await f.input('/death');
+    assert.equal(f.store.binding('dm'), undefined);
+    assert.equal(f.store.runRecords().some(run => run.sessionId === thread.id && !run.executionEnded && run.state === 'unknown'), false);
+  });
+});
+
 async function fixture(t, group = false) {
   const f = managementFixture(t);
   // A separate project avoids including the test Store's live SQLite files in the version.

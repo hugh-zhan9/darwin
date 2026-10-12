@@ -43,6 +43,7 @@ const HELP = `这是 Codex 与 Claude 共同工作的协作话题。只有配置
 协作成员会话请在本话题管理，不能用普通 /resume 接管。`;
 
 const STATES = { creating: '创建中', discussing: '讨论中', awaiting_plan: '等待确认方案', waiting_project: '等待项目或执行名额', executing: '执行中', reviewing: '审查中', pausing: '等待停止确认', paused: '已暂停', unknown: '执行结果未确认', completed: '审查通过' };
+const STAGES = { discussion: '讨论', answer: '指定回答', execute: '执行', review: '审查' };
 const text = (value, max = 64000) => {
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) throw new Error(`内容须为 1～${max} 字符的文本。`);
   return value.trim();
@@ -62,6 +63,11 @@ export class Collaborations {
   }
   track(promise) { this.operations.add(promise); void promise.finally(() => this.operations.delete(promise)).catch(() => {}); return promise; }
   row(id) { const row = this.store.collaboration(id); if (!row) throw new Error('协作不存在。'); return row; }
+  diagnostic(event, run, error) { this.g.diagnostic(event, { ...run, runId: run.id }, error); }
+  failureMessage(run, error) {
+    const name = { codex: 'Codex', claude: 'Claude' }[run.backend] ?? run.backend;
+    return `${name} · ${run.label}：${this.g.agentError(error, run.backend)}\n运行编号：${run.id}\n${['discussion', 'answer'].includes(run.stage) ? '修复原因后点击「重新讨论」，不会自动重试。' : '阶段已暂停；修复原因后核对原运行，再明确继续，不会自动重试。'}`;
+  }
   change(id, patch) { const row = this.row(id); return this.store.updateCollaboration(id, row.revision, patch); }
   member(id) { return this.store.collaborationMember(id); }
   target(id) { const member = this.member(id); return member && this.row(member.collaboration_id).target; }
@@ -106,7 +112,7 @@ export class Collaborations {
     try {
       for (const row of this.store.collaborationRecords().filter(row => row.state === 'waiting_project')) await this.observeProject(row.project);
       this.runs.drain();
-    } catch { /* A failed observation retains its unknown blocker. */ }
+    } catch (error) { this.g.diagnostic('collaboration.tick_failed', {}, error); /* A failed observation retains its unknown blocker. */ }
     finally { this.ticking = false; }
   }
   async observeProject(project) {
@@ -116,7 +122,8 @@ export class Collaborations {
       const observed = new Map(this.store.runRecords().filter(run => run.sessionId === binding.thread_id).map(run => [run.id, JSON.stringify(run)]));
       let session;
       try { session = await agent.read(binding.thread_id, true); if (!session || session.id !== binding.thread_id || typeof session.cwd !== 'string') throw new Error('原生会话身份无效。'); }
-      catch {
+      catch (error) {
+        this.g.diagnostic('collaboration.observation_failed', { backend: agent?.id, sessionId: binding.thread_id, project }, error);
         const known = this.store.runRecords().find(run => run.sessionId === binding.thread_id)?.project;
         const native = known ?? (binding.topic_id ? this.store.group(binding.chat_id) : null);
         if (native && !this.runs.overlaps(native, project)) continue;
@@ -127,6 +134,7 @@ export class Collaborations {
       const name = Object.entries(this.g.config.projects).find(([, cwd]) => cwd === session.cwd)?.[0];
       if (!name || !this.runs.overlaps(name, project)) continue;
       const active = this.g.activeTurn(session);
+      this.g.settleFailedObservations(session, observed);
       for (const run of this.store.runRecords().filter(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) {
         const turn = session.turns?.find(turn => turn.id === run.turnId);
         if (observed.get(run.id) === JSON.stringify(run) && !this.g.submissions.has(session.id) && ((run.turnId && (session.status.type === 'idle' || (turn && turn.status !== 'inProgress'))) || (run.observation && !run.turnId && session.status.type === 'idle'))) {
@@ -134,7 +142,7 @@ export class Collaborations {
         }
       }
       if (active && !this.store.runForTurn(session.id, active.id)) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, turnId: active.id, project: name, backend: agent.id, state: 'running', target: binding.target });
-      else if (!active && !['idle', 'notLoaded'].includes(session.status.type) && !this.store.runRecords().some(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, project: name, backend: agent.id, state: 'unknown', target: binding.target });
+      else if (!active && !this.g.failedSessionCanLeave(session) && !['idle', 'notLoaded'].includes(session.status.type) && !this.store.runRecords().some(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, project: name, backend: agent.id, state: 'unknown', target: binding.target });
     }
   }
   async create(scope, project, requirement) {
@@ -213,8 +221,10 @@ export class Collaborations {
     const run = this.store.runRecord(runId); if (!run || run.executionEnded) return;
     if (!run.submitted) { this.store.updateRun(runId, { executionEnded: true }); this.runs.finish(runId, 'failed'); }
     const row = this.row(run.collaborationId);
+    this.diagnostic('collaboration.launch_failed', run, error);
+    this.store.updateRun(runId, { error: this.g.agentError(error, run.backend) });
     if (row.activeRunId !== runId) return;
-    this.change(row.id, { state: run.submitted ? 'unknown' : 'paused', error: this.g.safeError(error), ...(run.submitted ? {} : { projectTicket: null }) });
+    this.change(row.id, { state: run.submitted ? 'unknown' : 'paused', error: run.submitted ? `${this.failureMessage(run, error)}\n提交结果未确认，须先查询原运行。` : this.failureMessage(run, error), ...(run.submitted ? {} : { projectTicket: null }) });
     this.runs.drain(); await this.panel(row.id);
   }
   event(agent, event) {
@@ -223,7 +233,7 @@ export class Collaborations {
     const work = previous.catch(() => {}).then(() => this.handleEvent(agent, event));
     this.events.set(event.sessionId, work);
     void work.finally(() => { if (this.events.get(event.sessionId) === work) this.events.delete(event.sessionId); }).catch(() => {});
-    return this.track(work.catch(error => { this.g.log(`协作事件未完成：${this.g.safeError(error)}`); }));
+    return this.track(work.catch(error => { this.g.diagnostic('collaboration.event_failed', { collaborationId: member.collaboration_id, backend: agent.id, sessionId: event.sessionId, turnId: event.runId }, error); }));
   }
   async handleEvent(agent, event) {
     await this.g.submissions.get(event.sessionId);
@@ -243,17 +253,18 @@ export class Collaborations {
         const label = `【${agent.label ?? agent.id} · ${run.label}】\n`;
         if (run.access === 'write') await this.g.publishMessage({ ...event, text: label + event.text }, row.target);
         else await this.runs.send(this.runs.add(run.id, 'text', label + event.text), live);
-      } catch { this.change(row.id, { deliveryError: '阶段回复未送达或结果不明，可在任务面板查看并显式补发；未自动重发。' }); }
+      } catch (error) { this.diagnostic('collaboration.delivery_failed', run, error); this.change(row.id, { deliveryError: '阶段回复未送达或结果不明，可在任务面板查看并显式补发；未自动重发。' }); }
       return;
     }
     if (event.type !== 'completed') return;
     const artifact = this.g.artifacts.get(JSON.stringify([event.sessionId, event.runId]));
     if (artifact) await Promise.allSettled(artifact.pending);
-    this.store.updateRun(run.id, { executionEnded: true }); this.runs.finish(run.id, event.status ?? 'unknown'); this.g.forget(event.sessionId, event.runId);
+    this.store.updateRun(run.id, { executionEnded: true, ...(event.error ? { error: this.g.agentError(event.error, run.backend) } : {}) }); this.runs.finish(run.id, event.status ?? 'unknown'); this.g.forget(event.sessionId, event.runId);
+    if (event.status !== 'completed' || event.error) this.diagnostic('collaboration.run_failed', run, event.error ?? new Error(`阶段结束：${event.status ?? '未知'}`));
     if (!live()) { await this.settlePause(row.id); return; }
     const latest = this.store.runRecord(run.id);
     if (event.status !== 'completed' || !latest.result?.trim()) {
-      this.change(row.id, { state: 'paused', projectTicket: null, error: event.status === 'completed' ? 'Agent 返回空回复，阶段未推进。' : `阶段结束：${event.status ?? '未知'}，未自动继续。` }); this.runs.drain(); await this.panel(row.id); return;
+      this.change(row.id, { state: 'paused', projectTicket: null, error: this.failureMessage(run, event.error ?? new Error(event.status === 'completed' ? 'Agent 返回空回复，阶段未推进。' : `阶段结束：${event.status ?? '未知'}，后端未提供错误详情。`)) }); this.runs.drain(); await this.panel(row.id); return;
     }
     try {
       row = this.row(row.id);
@@ -272,7 +283,7 @@ export class Collaborations {
         else if (review.verdict === 'changes' && row.repairCount < 3) { this.change(row.id, { repairCount: row.repairCount + 1 }); this.execute(row.id); }
         else this.change(row.id, { state: 'paused', projectTicket: null, activeRunId: null, error: review.verdict === 'changes' ? '已达到三次自动修复上限，请裁定后继续。' : '审查需要用户裁定：' + review.summary });
       }
-    } catch (error) { this.change(row.id, { state: 'paused', projectTicket: null, error: this.g.safeError(error) }); }
+    } catch (error) { this.diagnostic('collaboration.advance_failed', run, error); this.change(row.id, { state: 'paused', projectTicket: null, error: this.failureMessage(run, error) }); }
     this.runs.drain(); await this.panel(row.id);
   }
   execute(id) {
@@ -315,7 +326,7 @@ export class Collaborations {
       this.g.cancelArtifacts(run.sessionId, run.turnId);
       await this.g.agentFor(run.sessionId).interruptAndWait(run.sessionId, run.turnId);
       this.store.updateRun(run.id, { executionEnded: true }); this.runs.finish(run.id, 'interrupted'); this.g.forget(run.sessionId, run.turnId);
-    } catch { this.runs.finish(run.id, 'unknown'); }
+    } catch (error) { this.diagnostic('collaboration.stop_failed', run, error); this.runs.finish(run.id, 'unknown'); }
   }
   async settlePause(id) {
     const row = this.row(id); if (!['pausing', 'unknown'].includes(row.state) || this.launchesFor(id)) return;
@@ -336,6 +347,20 @@ export class Collaborations {
   }
   async reconcile(id) {
     const row = this.row(id);
+    // Older gateways discarded terminal error details. Recover only this exact
+    // failed run on explicit status/refresh, without resuming or replaying it.
+    const failed = this.store.runRecord(row.activeRunId);
+    if (row.state === 'paused' && failed?.state === 'failed' && !failed.error && failed.sessionId && failed.turnId && row.error === '阶段结束：failed，未自动继续。') {
+      try {
+        const session = await this.g.agentFor(failed.sessionId).read(failed.sessionId);
+        const turn = session.turns?.find(turn => turn.id === failed.turnId);
+        if (turn?.error && turn.status === 'failed' && this.row(id).revision === row.revision && JSON.stringify(this.store.runRecord(failed.id)) === JSON.stringify(failed)) {
+          this.store.updateRun(failed.id, { error: this.g.agentError(turn.error, failed.backend) });
+          this.change(id, { error: this.failureMessage(failed, turn.error) });
+          this.diagnostic('collaboration.error_recovered', failed, turn.error);
+        }
+      } catch (error) { this.diagnostic('collaboration.error_recovery_failed', failed, error); }
+    }
     for (const run of this.outstanding(id)) {
       if (!run.submitted || !run.sessionId || !run.turnId || this.g.submissions.has(run.sessionId) || this.events.has(run.sessionId)) continue;
       try {
@@ -346,7 +371,7 @@ export class Collaborations {
           const current = this.row(id);
           if (current.activeRunId === run.id && current.generation === run.generation && !['unknown', 'pausing', 'paused'].includes(current.state)) this.change(id, { state: 'paused', generation: current.generation + 1, projectTicket: null, error: '原生轮次已结束，但阶段完成通知尚未完整收敛；协作已暂停，未自动继续。请查看运行结果后明确继续。' });
         }
-      } catch { /* Unknown remains owned. */ }
+      } catch (error) { this.diagnostic('collaboration.reconcile_failed', run, error); /* Unknown remains owned. */ }
     }
     if (['unknown', 'pausing'].includes(row.state)) await this.settlePause(id);
     this.validateReview(id);
@@ -417,7 +442,7 @@ export class Collaborations {
       const scope = { ...row.scope, target: row.target };
       const result = await this.g.management.send(scope, '协作状态', button => {
         const data = { id, revision: row.revision };
-        const elements = [md(`${esc(row.project)} · **${STATES[row.state]}**\n协作：${id}\n阶段：${esc(row.stage ?? '准备')} · 修复 ${row.repairCount}/3\n执行者：${row.executor ?? '未指定'} · 审查者：${row.reviewer ?? '未指定'}\n需求修订：${row.requirementRevision}${row.reviewSnapshot ? `\n审查版本：${row.reviewSnapshot.id}\n${esc(row.reviewSnapshot.scope)}` : ''}${row.error ? '\n待处理：' + esc(row.error) : ''}${row.deliveryError ? '\n交付：' + esc(row.deliveryError) : ''}`), button('刷新', 'collabRefresh', { id }), button('暂停', 'collabPause', data), button('完整需求与方案', 'collabText', { id })];
+        const elements = [md(`${esc(row.project)} · **${STATES[row.state]}**\n协作：${id}\n阶段：${esc(STAGES[row.stage] ?? row.stage ?? '准备')} · 修复 ${row.repairCount}/3\n执行者：${row.executor ?? '未指定'} · 审查者：${row.reviewer ?? '未指定'}\n需求修订：${row.requirementRevision}${row.reviewSnapshot ? `\n审查版本：${row.reviewSnapshot.id}\n${esc(row.reviewSnapshot.scope)}` : ''}${row.error ? '\n待处理：' + esc(row.error) : ''}${row.deliveryError ? '\n交付：' + esc(row.deliveryError) : ''}`), button('刷新', 'collabRefresh', { id }), button('暂停', 'collabPause', data), button('完整需求与方案', 'collabText', { id })];
         if (['awaiting_plan', 'paused', 'completed'].includes(row.state) && row.plan) {
           elements.push(cardForm('collab_start', [
             ...(row.plan.length <= 1000 ? [cardInput('plan', '确认方案（可修改）', row.plan, { multiline: true, required: true })] : [md('方案较长，请查看完整方案；需修改时使用 /collab plan 完整文本。开始按钮确认已保存的完整方案。')]),
@@ -429,7 +454,7 @@ export class Collaborations {
         return elements;
       }, () => this.row(id).revision === row.revision, { view: 'collaboration', messageId: row.panelMessageId });
       if (result?.messageId) this.store.setCollaborationPanel(id, result.messageId);
-    }).catch(error => { this.g.log(`协作状态卡片更新失败：${this.g.safeError(error)}`); });
+    }).catch(error => { this.g.diagnostic('collaboration.panel_failed', { collaborationId: id }, error); });
     this.panels.set(id, work); void work.finally(() => { if (this.panels.get(id) === work) this.panels.delete(id); });
     return this.track(work);
   }

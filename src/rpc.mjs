@@ -1,10 +1,12 @@
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { logEvent } from './diagnostics.mjs';
 
 export class CodexRpc extends EventEmitter {
-  constructor({ socketPath, timeoutMs = 15000 }) {
+  constructor({ socketPath, timeoutMs = 15000, log = console.error, appSecret }) {
     super();
     this.timeoutMs = timeoutMs;
+    this.log = log; this.secrets = [appSecret];
     this.pending = new Map();
     this.nextId = 1;
     this.closed = false;
@@ -30,7 +32,10 @@ export class CodexRpc extends EventEmitter {
         if (!entry) return;
         clearTimeout(entry.timer);
         this.pending.delete(message.id);
-        if (message.error) entry.reject(new Error(`Codex ${entry.method}: ${message.error.message}`, { cause: message.error }));
+        if (message.error) {
+          const error = new Error(`Codex ${entry.method}: ${message.error.message}`, { cause: message.error });
+          logEvent(this.log, 'codex.rpc_failed', entry.context, error, this.secrets); entry.reject(error);
+        }
         else entry.resolve(message.result);
       }
     });
@@ -56,12 +61,14 @@ export class CodexRpc extends EventEmitter {
   request(method, params = {}) {
     if (this.closed) return Promise.reject(new Error('Codex 连接不可用。'));
     const id = this.nextId++;
+    const context = { backend: 'codex', method, sessionId: params.threadId, turnId: params.turnId ?? params.expectedTurnId };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Codex ${method} 响应超时；操作可能已执行，不会自动重试，请查询原会话状态。`));
+        const error = new Error(`Codex ${method} 响应超时；操作可能已执行，不会自动重试，请查询原会话状态。`);
+        logEvent(this.log, 'codex.rpc_timeout', context, error, this.secrets); reject(error);
       }, this.timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, method });
+      this.pending.set(id, { resolve, reject, timer, method, context });
       try { this.send({ id, method, params }); } catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
     });
   }

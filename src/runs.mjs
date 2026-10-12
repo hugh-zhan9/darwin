@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { FileCache } from './cache.mjs';
 import { relative, isAbsolute } from 'node:path';
 import { sameTarget } from './target.mjs';
+import { logEvent } from './diagnostics.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
 export class Runs {
@@ -22,14 +23,16 @@ export class Runs {
     this.prune();
   }
   create(data) {
-    return this.store.createRun({ id: randomUUID(), state: 'starting', startedAt: this.now(), endedAt: null, model: null, ...data });
+    const row = this.store.createRun({ id: randomUUID(), state: 'starting', startedAt: this.now(), endedAt: null, model: null, ...data });
+    this.diagnostic('run.created', row); return row;
   }
-  accepted(id, sessionId, turnId) { const row = this.store.runRecord(id); return this.store.updateRun(id, { sessionId, turnId, state: row.endedAt ? row.state : 'running' }); }
+  diagnostic(event, row, error) { logEvent(this.log, event, { ...row, runId: row.id }, error, [this.config.appSecret]); }
+  accepted(id, sessionId, turnId) { const row = this.store.runRecord(id); const updated = this.store.updateRun(id, { sessionId, turnId, state: row.endedAt ? row.state : 'running' }); this.diagnostic('run.accepted', updated); return updated; }
   finish(id, state) {
     const endedAt = this.now(), expiresAt = endedAt + (this.config.retentionDays ?? 7) * 86400000;
     const row = this.store.updateRun(id, { state, endedAt, expiresAt });
     this.cache.extend(id, expiresAt);
-    this.log(`运行 ${id}：${state}`);
+    this.diagnostic('run.finished', row);
     if (state !== 'unknown') { this.slots.delete(id); this.drain(); }
     return row;
   }
@@ -66,7 +69,7 @@ export class Runs {
     const queued = !this.capacity(row) || this.queue.some(item => this.capacity(item.row));
     if (queued) {
       if (this.queue.length >= (this.config.maxQueuedRuns ?? 20)) { this.finish(row.id, 'cancelled'); throw new Error('任务队列已满，请稍后再试。'); }
-      this.store.updateRun(row.id, { state: 'queued' }); this.queue.push(job); this.drain();
+      this.store.updateRun(row.id, { state: 'queued' }); this.diagnostic('run.queued', { ...row, state: 'queued' }); this.queue.push(job); this.drain();
     } else this.launch(job);
     return { queued, done };
   }
@@ -78,6 +81,7 @@ export class Runs {
       return await job.work();
     })().then(job.resolve, error => {
       const row = this.store.runRecord(job.row.id);
+      this.diagnostic('run.launch_failed', row, error);
       if (!row.endedAt) this.finish(row.id, error.status ?? 'unknown');
       job.reject(error);
     });
@@ -161,7 +165,7 @@ export class Runs {
       const summary = `${row.id}\n${row.source === 'task' ? `定时任务 ${row.taskId}` : row.source === 'collaboration' ? `协作 ${row.collaborationId} · ${row.label}` : '聊天'} · ${row.project} · ${row.backend} · 模型 ${row.model ?? '未知'}\n${row.state} · ${Math.max(0, Math.round(((row.endedAt ?? this.now()) - row.startedAt) / 1000))} 秒 · 交付 ${items.map(item => item.state).join(', ') || '暂无'}`;
       if (!id) return summary;
       if (!this.live(row)) return summary + '\n结果已过期。';
-      return summary + '\n\n' + items.map(item => item.kind === 'file' ? `附件：${this.store.cachedFile(item.payload?.fileId)?.name ?? item.payload?.name ?? '已过期'}` : item.kind === 'report' ? item.payload?.text : typeof item.payload === 'string' ? item.payload : JSON.stringify(item.payload)).join('\n\n');
+      return summary + (row.error ? '\n错误说明：' + row.error : '') + '\n\n' + items.map(item => item.kind === 'file' ? `附件：${this.store.cachedFile(item.payload?.fileId)?.name ?? item.payload?.name ?? '已过期'}` : item.kind === 'report' ? item.payload?.text : typeof item.payload === 'string' ? item.payload : JSON.stringify(item.payload)).join('\n\n');
     }).join('\n\n');
   }
   prune() {

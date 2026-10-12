@@ -12,6 +12,7 @@ import { modelName } from './agents/model.ts';
 import { Management } from './management.mjs';
 import { Collaborations } from './collaborations.mjs';
 import { Handoffs } from './handoffs.mjs';
+import { safeError, agentError, logEvent } from './diagnostics.mjs';
 
 function validImageDataUrl(url) {
   if (typeof url !== 'string' || url.length > 7 * 1024 * 1024 || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(url)) return false;
@@ -249,6 +250,7 @@ export class Gateway {
       this.runs.finish(row.id, turn && turn.status !== 'inProgress' ? turn.status : 'unknown');
       this.store.updateRun(row.id, { executionEnded: true }); this.runs.slots.delete(row.id); this.runs.drain();
     }
+    this.settleFailedObservations(session, observed);
     await this.handoffs.reconcile(id, session);
     return session;
   }
@@ -351,6 +353,7 @@ export class Gateway {
         if (messageId) this.store.finish(messageId, 'handled');
       } catch (error) {
         if (messageId) this.store.finish(messageId, 'unknown');
+        this.diagnostic('gateway.operation_failed', { messageId, sessionId: this.store.binding(target), backend: this.store.selected(target) }, error);
         // RPC payload errors are local user-facing failures; scrub the bot secret.
         await this.notice((messageId && this.store.messageTarget(messageId)) || target, `未完成：${this.safeError(error)}\n不要盲目重发执行指令；请查询原会话状态。`, '操作未完成', 'red');
       }
@@ -381,10 +384,10 @@ export class Gateway {
   }
 
   safeError(error) {
-    let text = String(error?.message ?? '操作失败');
-    if (this.config.appSecret) text = text.replaceAll(this.config.appSecret, '[redacted]');
-    return text.slice(0, 1800);
+    return safeError(error, [this.config.appSecret]);
   }
+  diagnostic(event, context, error) { logEvent(this.log, event, context, error, [this.config.appSecret]); }
+  agentError(error, backend) { return agentError(error, backend, [this.config.appSecret]); }
   async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); await Promise.allSettled(this.management.operations); await this.collaborations.idle(); }
   async say(chatId, text) { await this.messenger.send(chatId, text); this.touchReadTopic(chatId); }
   async notice(target, text, title = '系统通知', template = 'blue') {
@@ -467,10 +470,31 @@ export class Gateway {
     return await this.read(threadId, true, includeItems);
   }
   activeTurn(thread) { return [...(thread.turns ?? [])].reverse().find(turn => turn.status === 'inProgress'); }
+  unknownObservation(row) { return row.state === 'unknown' && row.external && row.observation && !row.submitted && !row.turnId; }
+  failedSessionCanLeave(thread, ignoreObservations = false) {
+    return backendOf(thread.id) === 'codex' && thread.status?.type === 'systemError' && thread.turns?.at(-1)?.status === 'failed' &&
+      !this.activeTurn(thread) && !this.submissions.has(thread.id) &&
+      !this.store.runRecords().some(row => row.sessionId === thread.id && !row.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(row.state) && !(ignoreObservations && this.unknownObservation(row)));
+  }
+  settleFailedObservations(thread, observed) {
+    if (!this.failedSessionCanLeave(thread, true)) return;
+    for (const row of this.store.runRecords()) if (row.sessionId === thread.id && !row.executionEnded && this.unknownObservation(row) && observed.get(row.id) === JSON.stringify(row)) {
+      // A synthetic observation never submitted work. Fresh failed-turn evidence
+      // can retire it; real unknown submissions remain blockers.
+      this.store.updateRun(row.id, { executionEnded: true }); this.runs.finish(row.id, 'failed');
+    }
+  }
+  canLeaveSession(thread) { return !this.activeTurn(thread) && (thread.status?.type === 'idle' || this.failedSessionCanLeave(thread)); }
+  failedSessionHelp(thread, target) {
+    const error = thread.turns?.at(-1)?.error;
+    const reason = error ? this.agentError(error, backendOf(thread.id)) : '会话运行异常，需要检查本机后端。';
+    if (!this.failedSessionCanLeave(thread)) return `${reason}\n尚未确认会话可安全退出，已保留绑定；请检查本机后端和 /dashboard 运行记录。`;
+    return `本轮已失败，当前没有执行中的任务。\n${reason}\n${typeof target === 'string' ? '可以用 /cc pi 或 /cc claude 切换，或 /death 解绑；历史保留。' : `可由本人在群主消息流 @机器人 /death ${displayId(thread.id)} 解绑；历史保留。`}`;
+  }
   async requireIdle(chatId) {
     if (!this.store.binding(chatId)) return;
-    const thread = await this.read(this.store.binding(chatId), false);
-    if (thread.status?.type !== 'idle' || this.activeTurn(thread)) throw new Error('当前任务仍在执行，请先等待完成或 /stop，再切换绑定。');
+    const thread = await this.read(this.store.binding(chatId));
+    if (!this.canLeaveSession(thread)) throw new Error(thread.status?.type === 'systemError' ? this.failedSessionHelp(thread, chatId) : '当前任务仍在执行或状态未确认，请先等待完成或 /stop，再切换绑定。');
   }
 
   async endSession(target) {
@@ -482,8 +506,8 @@ export class Gateway {
       if (turn) await this.interruptAndWait(threadId, turn.id);
       // A terminal may start a new turn while the previous one is stopping.
       // Never interrupt that new turn implicitly or drop its route as a result.
-      const confirmed = await this.read(threadId, false);
-      if (confirmed.status.type !== 'idle') throw new Error('会话仍在执行或状态未确认，保留绑定；请查询原会话状态。');
+      const confirmed = await this.read(threadId);
+      if (!this.canLeaveSession(confirmed)) throw new Error('会话仍在执行或状态未确认，保留绑定；请检查本机后端和 /dashboard 运行记录。');
       if (this.stopped) throw new Error('网关正在退出，保留绑定；请查询原会话状态。');
       await this.agentFor(threadId).unsubscribe(threadId);
     }
@@ -744,7 +768,7 @@ ${TOPIC_MENTION_HELP}
       const thread = await this.current(chatId);
       this.cancelArtifacts(thread.id);
       const turn = this.activeTurn(thread);
-      if (!turn) return this.notice(chatId, '当前没有执行中的任务。');
+      if (!turn) return this.notice(chatId, thread.status.type === 'systemError' ? this.failedSessionHelp(thread, chatId) : '当前没有执行中的任务。');
       await this.agentFor(thread.id).interrupt(thread.id, turn.id);
       return this.notice(chatId, `已请求中断 ${turn.id}，等待 agent 确认。`);
     }
@@ -807,10 +831,11 @@ ${TOPIC_MENTION_HELP}
       await Promise.all([...this.outputs].filter(([, route]) => route === key).map(([output]) => output));
       for (const id of [previous, destination]) {
         if (!id) continue;
-        const state = (await this.read(id, false)).status.type;
+        const session = await this.read(id), state = session.status.type;
         // Codex 未加载的历史会话没有活动任务，切回时恢复原会话即可。
-        if (state !== 'idle' && !(this.agentFor(id).id === 'codex' && state === 'notLoaded')) {
+        if (!(state === 'idle' && !this.activeTurn(session)) && !(id === previous && this.failedSessionCanLeave(session)) && !(this.agentFor(id).id === 'codex' && state === 'notLoaded')) {
           const location = id === previous ? '当前' : '目标';
+          if (state === 'systemError') throw new Error(`${location} ${this.agentFor(id).label} 会话运行异常，尚未确认可切换；请检查本机后端和 /dashboard 运行记录。`);
           throw new Error(`${location} ${this.agentFor(id).label} 会话 ${displayId(id)} 仍在执行或状态未确认（${state}）。${id === previous ? '请用 /status 查询或 /stop 停止当前任务。' : '请在该 agent 的原会话查询并停止任务；当前 /stop 不会操作目标会话。'}`);
         }
       }
@@ -973,10 +998,14 @@ ${TOPIC_MENTION_HELP}
       const state = this.artifacts.get(JSON.stringify([id, runId]));
       if (state) await Promise.allSettled(state.pending);
       const record = this.store.runForTurn(id, runId);
+      if (event.error) {
+        this.diagnostic('agent.turn_failed', { backend: agent.id, sessionId: id, turnId: runId, runId: record?.id }, event.error);
+        if (record) this.store.updateRun(record.id, { error: this.agentError(event.error, agent.id) });
+      }
       if (record) this.runs.finish(record.id, event.status ?? 'completed');
       if (record?.purpose === 'handoff-summary') await this.handoffs.completed(this.store.runRecord(record.id), event);
       this.forget(id, runId);
-      await this.messenger.finish(target, `${id}:${runId}`, `本轮任务：${turnStatus(event.status)}\n任务 ID：${runId}${event.error ? `\n错误说明：${this.safeError(event.error)}` : ''}`);
+      await this.messenger.finish(target, `${id}:${runId}`, `本轮任务：${turnStatus(event.status)}\n任务 ID：${runId}${event.error ? `\n错误说明：${this.agentError(event.error, agent.id)}${typeof target === 'string' ? '\n本轮已结束。可用 /cc pi、/cc claude 切换，或 /death 解绑；操作前会核对是否有新任务。' : ''}` : ''}`);
       this.touchReadTopic(target);
     }
   }

@@ -3,6 +3,7 @@ import { FLUX_TOOL, FLUX_SKILL_TOOL, Flux, FluxError } from '../flux.mjs';
 import { isAllowedCwd } from '../config.mjs';
 import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQuery } from '../readonly.mjs';
 import { modelName } from './model.ts';
+import { logEvent } from '../diagnostics.mjs';
 
 export class CodexAgent extends EventEmitter {
   id = 'codex';
@@ -20,13 +21,14 @@ export class CodexAgent extends EventEmitter {
   constructor({ rpc, config, log = console.error, flux = new Flux() }) {
     super(); Object.assign(this, { rpc, config, log, flux });
     this.available = !rpc.closed;
-    rpc.on('notification', event => this.notification(event).catch(() => log('Codex 事件转发失败；可用 /status 查询任务。')));
-    rpc.on('request', request => this.handleRequest(request).catch(() => log('Codex 交互转发失败；请在终端处理。')));
-    rpc.on('disconnect', () => { this.available = false; this.flux.close(); this.requests.clear(); void this.eventHandler({ type: 'disconnected' }).catch(() => {}); });
+    rpc.on('notification', event => this.notification(event).catch(error => this.diagnostic('codex.notification_failed', { method: event.method, sessionId: event.params?.threadId, turnId: event.params?.turnId ?? event.params?.turn?.id }, error)));
+    rpc.on('request', request => this.handleRequest(request).catch(error => this.diagnostic('codex.interaction_failed', { method: request.method, sessionId: request.params?.threadId, turnId: request.params?.turnId }, error)));
+    rpc.on('disconnect', error => { this.available = false; this.flux.close(); this.requests.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
   }
+  diagnostic(event, context, error) { logEvent(this.log, event, { backend: this.id, ...context }, error, [this.config.appSecret]); }
   async initialize({ strict = false } = {}) {
-    try { await this.rpc.initialize(); this.available = true; }
-    catch (error) { this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
+    try { const server = await this.rpc.initialize(); this.available = true; this.diagnostic('codex.connected', { version: server?.userAgent }); }
+    catch (error) { this.diagnostic('codex.initialize_failed', {}, error); this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
   }
   async create(cwd, mode = 'write') {
     const options = ['read', 'inspect'].includes(mode)

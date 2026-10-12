@@ -8,6 +8,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Agent, AgentInput, AgentSession, AgentEvent, Interaction, Answer } from './contract.ts';
 import { modelName } from './model.ts';
+import { logEvent } from '../diagnostics.mjs';
 
 type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; last_model: string | null; error: string | null; updated_at: number };
 type SessionStore = { markInspectThread(id: string): void; threadMode(id: string): string; configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
@@ -44,13 +45,15 @@ export class ClaudeAgent implements Agent {
   extraTools: string[] = [];
   runs = new Map<string, Run>();
   requests = new Map<string, { sessionId: string; runId: string; resolve: (answer: Answer | null) => void }>();
-  config: { projects: Record<string, string>; claudeBin?: string };
+  config: { projects: Record<string, string>; claudeBin?: string; appSecret?: string };
+  log: (line: string) => void;
   store: SessionStore;
   env: NodeJS.ProcessEnv;
   queryFn: typeof query;
   timeoutMs: number;
-  constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000, mcpServers = {}, extraTools = [] }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number; mcpServers?: Record<string, unknown>; extraTools?: string[] }) {
+  constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000, mcpServers = {}, extraTools = [], log = console.error }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number; mcpServers?: Record<string, unknown>; extraTools?: string[]; log?: (line: string) => void }) {
     this.config = config; this.store = store; this.env = env; this.queryFn = queryFn; this.timeoutMs = timeoutMs;
+    this.log = log;
     // Scheduled tasks may declare their own MCP servers and tool patterns; interactive sessions pass none.
     this.mcpServers = mcpServers && typeof mcpServers === 'object' && !Array.isArray(mcpServers) ? mcpServers : {};
     this.extraTools = (extraTools ?? []).filter(name => typeof name === 'string' && /^mcp__[\w.*:-]+$/.test(name));
@@ -189,16 +192,24 @@ export class ClaudeAgent implements Agent {
           if (message.type === 'system' && message.subtype === 'init') { clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress', last_model: message.model ?? null }); accept(); }
           else if (message.type === 'system' && message.subtype === 'api_retry') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 模型接口暂时不可用，正在重试（${message.attempt}/${message.max_retries}）。` });
           else if (message.type === 'assistant') {
+            const text = message.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
             if (message.error === 'authentication_failed') failure = 'Claude 认证失败：未登录或凭据无效。请检查 god .env 中的 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN 和 ANTHROPIC_BASE_URL；网关不读取全局 settings.json。';
             else if (message.error === 'server_error') {
               let host = '';
               try { host = new URL(this.env.ANTHROPIC_BASE_URL ?? '').hostname; } catch { /* Default provider or invalid URL; omit endpoint. */ }
               failure = `Claude 模型接口连接失败或服务异常（server_error）${host ? `：${host}` : ''}。请检查模型接口及网络；本次任务未完成。`;
             }
-            else if (message.error === 'rate_limit' || message.error === 'overloaded') failure = 'Claude 模型接口限流或繁忙，请稍后再试。';
+            else if (message.error === 'rate_limit') {
+              if (/hit your session limit/i.test(text)) {
+                const reset = /resets (\d{1,2})(?::(\d{2}))?(am|pm)\s*\(([A-Za-z_]+\/[A-Za-z_]+)\)/i.exec(text);
+                const time = reset ? `${String(Number(reset[1]) % 12 + (reset[3].toLowerCase() === 'pm' ? 12 : 0)).padStart(2, '0')}:${reset[2] ?? '00'}（${reset[4]}）` : '';
+                failure = `Claude 账号会话额度已用完（rate_limit）${time ? `，恢复时间：${time}` : ''}。请等待额度恢复后再试。`;
+              } else failure = 'Claude 模型接口限流（rate_limit），请检查账号额度或稍后再试。';
+            }
+            else if (message.error === 'overloaded') failure = 'Claude 模型服务繁忙（overloaded），请稍后再试。';
             else if (message.error === 'billing_error') failure = 'Claude 模型账户计费失败，请检查余额或额度。';
             else if (message.error === 'model_not_found') failure = 'Claude 模型不存在或未授权，请检查 ANTHROPIC_MODEL 和接口支持的模型。';
-            const text = message.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+            if (message.error) logEvent(this.log, 'claude.api_failed', { backend: this.id, sessionId: id, turnId: run.runId, status: message.error }, new Error(text || failure || message.error), [this.config.appSecret, this.env.ANTHROPIC_API_KEY, this.env.ANTHROPIC_AUTH_TOKEN, this.env.CLAUDE_CODE_OAUTH_TOKEN]);
             if (text) { this.store.saveClaude({ id: row.id, last_text: text }); await this.emit({ type: 'message', sessionId: id, runId: run.runId, text }); }
           } else if (message.type === 'tool_progress') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 正在执行：${message.tool_name}` });
           else if (message.type === 'result') {
@@ -208,7 +219,7 @@ export class ClaudeAgent implements Agent {
           }
         }
         if (!completed && !run.interrupted) failure = 'Claude 在返回最终结果前退出；未重发任务。';
-      } catch { failure = 'Claude 执行连接失败；未重发任务，请检查本机环境。'; }
+      } catch (error) { logEvent(this.log, 'claude.query_failed', { backend: this.id, sessionId: id, turnId: run.runId }, error, [this.config.appSecret, this.env.ANTHROPIC_API_KEY, this.env.ANTHROPIC_AUTH_TOKEN, this.env.CLAUDE_CODE_OAUTH_TOKEN]); failure = 'Claude 执行连接失败；未重发任务，请检查本机环境。'; }
       finally {
         clearTimeout(timer);
         reject(new Error(failure ?? 'Claude 未确认接收任务。'));

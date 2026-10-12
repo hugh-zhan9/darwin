@@ -9,6 +9,43 @@ import { Store } from '../src/store.mjs';
 
 const ID = '01950000-0000-7000-8000-000000000001';
 const ID2 = '01950000-0000-7000-8000-000000000002';
+
+test('private failed Codex session offers an exit and can be detached or replaced without retrying', async t => {
+  for (const command of ['/death', '/new project']) await t.test(command, async t => {
+    const f = fixture(t); f.store.bind('dm', ID);
+    f.thread.status.type = 'systemError';
+    f.thread.turns = [{ id: 'failed-turn', status: 'failed', error: { message: '401 Unauthorized invalid_api_key sk-private-value' }, items: [] }];
+    await f.gateway.dispatch('dm', '/stop');
+    assert.match(f.output.at(-1).text, /认证失败/);
+    assert.match(f.output.at(-1).text, /\/death/);
+    assert.match(f.output.at(-1).text, /\/cc pi/);
+    assert.doesNotMatch(f.output.at(-1).text, /sk-private-value|请.*\/stop/);
+    await f.gateway.dispatch('dm', command);
+    assert.equal(f.store.binding('dm'), command === '/death' ? undefined : ID2);
+    assert.equal(f.calls.some(call => ['turn/start', 'turn/interrupt'].includes(call.method)), false);
+    assert.ok(f.calls.some(call => call.method === 'thread/unsubscribe' && call.params.threadId === ID));
+  });
+});
+
+test('failed-session exit retains uncertain submissions, missing failures and newer active turns', async t => {
+  for (const scenario of ['empty', 'completed', 'unknown-run', 'queued', 'submitting', 'new-turn', 'read-error']) await t.test(scenario, async t => {
+    const f = fixture(t); f.store.bind('dm', ID); f.thread.status.type = 'systemError';
+    f.thread.turns = scenario === 'empty' ? [] : [{ id: 'failed-turn', status: scenario === 'completed' ? 'completed' : 'failed', items: [] }];
+    if (['unknown-run', 'queued'].includes(scenario)) f.gateway.runs.create({ sessionId: ID, backend: 'codex', project: 'project', state: scenario === 'queued' ? 'queued' : 'unknown' });
+    if (scenario === 'submitting') f.gateway.submissions.set(ID, Promise.resolve());
+    const request = f.rpc.request; let reads = 0;
+    f.rpc.request = async (method, params) => {
+      if (method === 'thread/read' && ++reads === 2) {
+        if (scenario === 'read-error') throw new Error('read failed');
+        if (scenario === 'new-turn') { f.thread.status.type = 'active'; f.thread.turns.push({ id: 'new', status: 'inProgress', items: [] }); }
+      }
+      return request(method, params);
+    };
+    await assert.rejects(f.gateway.dispatch('dm', '/death'));
+    assert.equal(f.store.binding('dm'), ID);
+    assert.equal(f.calls.some(call => call.method === 'thread/unsubscribe'), false);
+  });
+});
 function event(text, extra = {}) {
   return { sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: { message_id: Math.random().toString(), chat_id: 'dm', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }), ...extra } };
 }

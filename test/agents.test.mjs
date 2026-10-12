@@ -10,6 +10,16 @@ import { ClaudeAgent, claudeEnvironment } from '../src/agents/claude.ts';
 const UUID = '01950000-0000-7000-8000-000000000001';
 const owner = { chatType: 'p2p', senderId: 'owner' };
 
+test('private agent switch leaves a confirmed failed Codex session without losing its history or restarting it', async t => {
+  const f = fixture(t); f.store.bind('dm', UUID);
+  f.agents[0].session.status.type = 'systemError';
+  f.agents[0].session.turns = [{ id: 'failed-turn', status: 'failed' }];
+  await f.gateway.dispatch('dm', '/cc claude', owner);
+  assert.equal(f.store.selected('dm'), 'claude');
+  assert.equal(f.store.binding('dm', 'codex'), UUID);
+  assert.equal(f.calls.some(call => call.includes(':start:') || call.includes(':create')), false);
+});
+
 test('Claude environment preserves login identity without forwarding bot secrets', () => {
   const env = claudeEnvironment({ USER: 'local-user', HOME: '/home/local-user', ANTHROPIC_AUTH_TOKEN: 'relay-token', ANTHROPIC_BASE_URL: 'https://relay.example', ANTHROPIC_MODEL: 'relay-model', FEISHU_APP_SECRET: 'bot-secret', UNKNOWN_SECRET: 'unrelated' });
   assert.equal(env.USER, 'local-user');
@@ -333,6 +343,52 @@ test('Claude authentication failure survives the generic failed result', async t
   assert.match(f.store.claudeSession(session.id.slice(7)).error, /Claude 认证失败/);
   assert.match(events.find(event => event.type === 'completed').error.message, /ANTHROPIC_AUTH_TOKEN/);
   await agent.close();
+});
+
+test('Claude session quota failure retains the reset time and correlated redacted SDK diagnostics', async t => {
+  const f = fixture(t), events = [], logs = [];
+  const queryFn = () => Object.assign((async function* () {
+    yield { type: 'system', subtype: 'init' };
+    yield { type: 'assistant', error: 'rate_limit', message: { content: [{ type: 'text', text: "You've hit your session limit · resets 7:20pm (Asia/Shanghai) sk-private-key" }] } };
+    yield { type: 'result', subtype: 'error_during_execution', is_error: true };
+  })(), { close() {} });
+  const agent = new ClaudeAgent({ config: f.config, store: f.store, queryFn, log: line => logs.push(line) });
+  agent.eventHandler = async event => events.push(event);
+  const session = await agent.create(f.dir);
+  await agent.start(session.id, [{ type: 'text', text: 'hello' }]);
+  await Promise.all([...agent.runs.values()].map(run => run.done));
+  const failure = events.find(event => event.type === 'completed');
+  assert.match(failure.error.message, /会话额度已用完/);
+  assert.match(failure.error.message, /19:20.*Asia\/Shanghai/);
+  assert.equal(f.store.claudeSession(session.id.slice(7)).error, failure.error.message);
+  const logged = logs.map(line => JSON.parse(line)).find(row => row.event === 'claude.api_failed');
+  assert.equal(logged.sessionId, session.id); assert.equal(logged.turnId, failure.runId); assert.equal(logged.status, 'rate_limit');
+  assert.doesNotMatch(logs.join('') + failure.error.message, /sk-private-key/);
+  await agent.close();
+});
+
+test('Claude quota messages distinguish midnight, noon, missing reset time and server overload', async t => {
+  for (const [kind, text, expected] of [
+    ['rate_limit', "You've hit your session limit · resets 12am (Asia/Shanghai)", /00:00/],
+    ['rate_limit', "You've hit your session limit · resets 12:30pm (Asia/Shanghai)", /12:30/],
+    ['rate_limit', "You've hit your session limit", /会话额度已用完/],
+    ['rate_limit', 'Too many requests', /接口限流/],
+    ['overloaded', 'Server overloaded', /服务繁忙/],
+  ]) await t.test(text, async t => {
+    const f = fixture(t), events = [];
+    const queryFn = () => Object.assign((async function* () {
+      yield { type: 'system', subtype: 'init' };
+      yield { type: 'assistant', error: kind, message: { content: [{ type: 'text', text }] } };
+      yield { type: 'result', subtype: 'error_during_execution', is_error: true };
+    })(), { close() {} });
+    const agent = new ClaudeAgent({ config: f.config, store: f.store, queryFn, log() {} });
+    agent.eventHandler = async event => events.push(event);
+    const session = await agent.create(f.dir); await agent.start(session.id, [{ type: 'text', text: 'hello' }]);
+    await Promise.all([...agent.runs.values()].map(run => run.done));
+    const failure = events.find(event => event.type === 'completed'); assert.match(failure.error.message, expected);
+    if (!text.includes('resets')) assert.doesNotMatch(failure.error.message, /恢复时间/);
+    await agent.close();
+  });
 });
 
 test('Claude API failure reaches the completion event without exposing raw diagnostics or URL credentials', async t => {

@@ -11,6 +11,7 @@ import { CodexAgent } from './agents/codex.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { Runs } from './runs.mjs';
 import { doctor, formatDoctor, writeHealth } from './health.mjs';
+import { logEvent } from './diagnostics.mjs';
 
 const usage = `飞书 ↔ 本地 Codex / Claude / pi 网关
 用法：node src/cli.mjs <start|check|doctor> [--config config.json] [--json]
@@ -66,7 +67,7 @@ async function main(args) {
   rpc = new CodexRpc(config);
   rpc.on('disconnect', error => {
     if (!shuttingDown) {
-      console.error(error.message);
+      logEvent(console.error, 'gateway.codex_disconnected', {}, error, [config.appSecret]);
       console.error('Codex 已不可用；Claude 保持服务，恢复 Codex 连接需重启网关。');
     }
   });
@@ -77,6 +78,10 @@ async function main(args) {
     await shutdown();
     return;
   }
+  if (codex.available) {
+    try { const account = await rpc.request('account/read', { refreshToken: false }); logEvent(console.error, 'codex.auth_state', { backend: 'codex', authMode: account.account?.type ?? 'none' }); }
+    catch (error) { logEvent(console.error, 'codex.auth_state_failed', {}, error, [config.appSecret]); }
+  }
   const [{ Feishu }, { ClaudeAgent }, { PiAgent }] = await Promise.all([import('./feishu.mjs'), import('./agents/claude.ts'), import('./agents/pi.mjs')]);
   feishu = new Feishu(config);
   store = new Store(config.stateDir, config);
@@ -85,7 +90,7 @@ async function main(args) {
   scheduler = new Scheduler({ config, rpc, store, messenger: feishu, tasksDir: config.tasksDir, runs });
   gateway = new Gateway({ config, agents: [codex, new ClaudeAgent({ config, store }), new PiAgent({ config, store })], store, messenger: feishu, scheduler, runs });
   feishu.on('disconnect', error => {
-    if (!shuttingDown) { console.error(error.message); void shutdown(1); }
+    if (!shuttingDown) { logEvent(console.error, 'gateway.feishu_disconnected', {}, error, [config.appSecret]); void shutdown(1); }
   });
   process.once('SIGINT', () => void shutdown());
   process.once('SIGTERM', () => void shutdown());
@@ -102,15 +107,15 @@ async function main(args) {
   if (scheduler.tasks.size) {
     console.error(`定时任务已启动：${[...scheduler.tasks.values()].map(task => `${task.id}（${task.schedule}）`).join('、')}。`);
   }
-  const refreshHealth = () => { try { runs.prune(); writeHealth(config, gateway, feishu, scheduler); } catch { console.error('运行快照或缓存清理失败，请检查状态目录权限。'); } };
+  const refreshHealth = () => { try { runs.prune(); writeHealth(config, gateway, feishu, scheduler); } catch (error) { logEvent(console.error, 'gateway.health_failed', {}, error, [config.appSecret]); } };
   refreshHealth(); healthTimer = setInterval(refreshHealth, 15000); healthTimer.unref();
   instance.ready();
-  console.error('网关与飞书长连接已启动；连接结果请在飞书发送 /help 验证。终端需连接同一后端。');
+  logEvent(console.error, 'gateway.started');
 }
 
 export async function runGateway(args = process.argv.slice(2)) {
   try { await main([...args]); }
-  catch (error) { console.error(error.message); await shutdown(1); }
+  catch (error) { logEvent(console.error, 'gateway.start_failed', {}, error, [process.env.FEISHU_APP_SECRET]); await shutdown(1); }
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runGateway();
