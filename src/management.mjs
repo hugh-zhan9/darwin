@@ -4,7 +4,7 @@ import { backendOf } from './agents/identity.mjs';
 import { chatOf, keyOf, sameTarget } from './target.mjs';
 import { sessionStatus } from './presentation.mjs';
 import { extractFiles } from './artifacts.mjs';
-import { managementCard, actionButton, cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
+import { managementCard, actionButton, buttonRow, cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
 
 const PAGE = 5, TTL = 30 * 60 * 1000;
 const time = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未知';
@@ -99,9 +99,11 @@ export class Management {
       for (const row of selected) elements.push(md(`**${esc(row.title.slice(0, 120))}**${row.meta.favorite ? ' ★' : ''}${row.meta.archived ? ' · 已归档' : ''}\n${esc(row.project)} · ${esc(row.backend)} · ${sessionStatus(row.status)}\n最近活动：${time(row.updatedAt)}\n${row.summaryUnknown ? '最近回复暂不可查询' : esc(row.preview?.slice(0, 180) ?? '')}`),
         button('查看与管理', 'session', { id: row.id }));
       if (result.errors.length) elements.push(md(`未完整查询：\n${result.errors.slice(0, 8).map(esc).join('\n')}${result.errors.length > 8 ? '\n其余来源也存在查询失败，请缩小筛选范围。' : ''}`));
-      if (page) elements.push(button('上一页', 'center', { filters: f, page: page - 1, snapshot: result }));
-      if (page + 1 < pages) elements.push(button('下一页', 'center', { filters: f, page: page + 1, snapshot: result }));
-      elements.push(button('新建会话', 'newForm'), button('任务面板', 'dashboard'), button('交接记录', 'handoffs'), button('协作任务', 'collabList'), button('刷新', 'center', { filters: f, page }));
+      const navigation = [];
+      if (page) navigation.push(button('上一页', 'center', { filters: f, page: page - 1, snapshot: result }));
+      if (page + 1 < pages) navigation.push(button('下一页', 'center', { filters: f, page: page + 1, snapshot: result }));
+      if (navigation.length) elements.push(buttonRow(...navigation));
+      elements.push(buttonRow(button('新建会话', 'newForm'), button('任务面板', 'dashboard'), button('交接记录', 'handoffs'), button('协作任务', 'collabList'), button('刷新', 'center', { filters: f, page })));
       return elements;
     }, () => selected.every(row => this.sessions.allowed(scope, row.id)));
   }

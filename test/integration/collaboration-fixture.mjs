@@ -7,7 +7,7 @@ export function collaborationReply(prompt) {
   const snapshot = [...prompt.matchAll(/"snapshotId":"([a-f0-9]{64})"/g)].at(-1)?.[1];
   return prompt.includes('你是独立审查者') && snapshot ? JSON.stringify({ snapshotId: snapshot, verdict: 'pass', summary: 'Local fixture reviewed exact supplied version.', findings: [] }) : 'Native collaboration fixture: proposed plan and verification evidence.';
 }
-export async function verifyNativeCollaboration({ source, store, config, execute = false }) {
+export async function verifyNativeCollaboration({ source, store, config, execute = false, discussionMode = 'independent', firstSpeaker = 'codex', followup = false }) {
   const original = { context: source.context, eventHandler: source.eventHandler, interactionHandler: source.interactionHandler, markRead: source.markRead, markInspect: source.markInspect };
   const backend = source.id === 'codex' ? 'claude' : 'codex', sessions = new Map();
   const peer = { id: backend, label: backend, available: true, capabilities: { inspect: true, readOnly: true, steer: false },
@@ -30,8 +30,20 @@ export async function verifyNativeCollaboration({ source, store, config, execute
   try {
     const chat = 'native-collaboration-' + randomUUID();
     const scope = { type: 'private', chatId: chat, target: chat };
-    const row = await gateway.collaborations.create(scope, Object.keys(config.projects)[0], 'Discuss a small change, then verify the existing fixture.');
+    const row = await gateway.collaborations.create(scope, Object.keys(config.projects)[0], 'Discuss a small change, then verify the existing fixture.', { discussionMode, firstSpeaker });
     await until(() => store.collaboration(row.id).state === 'awaiting_plan'); await gateway.idle();
+    const discussion = store.collaboration(row.id);
+    const other = firstSpeaker === 'codex' ? 'claude' : 'codex';
+    assert.equal(discussion.discussionMode, discussionMode);
+    assert.deepEqual(discussion.transcript.map(entry => entry.backend), [firstSpeaker, other, firstSpeaker, other, firstSpeaker]);
+    if (followup) {
+      await gateway.collaborations.command(discussion.target, 'Based on those findings, propose a solution design.', { senderId: gateway.config.ownerOpenId });
+      await until(() => store.collaboration(row.id).state === 'awaiting_plan'); await gateway.idle();
+      const continued = store.collaboration(row.id);
+      assert.equal(continued.requirementRevision, 2); assert.equal(continued.discussionContext, discussion.plan);
+      assert.equal(continued.discussionMode, discussionMode); assert.equal(continued.firstSpeaker, firstSpeaker);
+      assert.deepEqual(continued.transcript.filter(entry => entry.round === continued.discussionRound).map(entry => entry.backend), [firstSpeaker, other, firstSpeaker, other, firstSpeaker]);
+    }
     assert.equal(store.collaborationMembers(row.id).filter(member => member.mode === 'write').length, 0);
     await gateway.collaborations.approve(scope, row.id, store.collaboration(row.id).revision, execute ? source.id : peer.id, 'User-approved complete fixture plan');
     await until(() => ['completed', 'paused', 'unknown'].includes(store.collaboration(row.id).state)); await gateway.idle();

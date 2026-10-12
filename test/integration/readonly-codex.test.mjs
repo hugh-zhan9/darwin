@@ -169,6 +169,6 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
   assert.deepEqual(acknowledgements, ['om_picture', 'om_picture', 'om_picture']);
   assert.equal(replies.some(reply => reply.text?.startsWith('任务已开始：')), false);
   collaborationMode = true; attack = false;
-  await verifyNativeCollaboration({ source: inspector, store, config });
-  await verifyNativeCollaboration({ source: inspector, store, config, execute: true });
+  await verifyNativeCollaboration({ source: inspector, store, config, followup: true });
+  await verifyNativeCollaboration({ source: inspector, store, config, execute: true, discussionMode: 'dialogue', firstSpeaker: 'claude' });
 });

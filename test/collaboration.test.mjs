@@ -4,6 +4,7 @@ import { writeFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { managementFixture } from './fixtures/management.mjs';
 import { reviewResult } from '../src/collaborations.mjs';
+import { Store } from '../src/store.mjs';
 
 test('collaboration failure preserves an actionable redacted cause in the panel, run and correlated log', async t => {
   const f = await fixture(t), run = f.run(), logs = [];
@@ -20,6 +21,40 @@ test('collaboration failure preserves an actionable redacted cause in the panel,
   assert.ok(line); assert.equal(line.collaborationId, f.id); assert.equal(line.runId, run.id); assert.equal(line.turnId, run.turnId);
   assert.match(line.error, /req_fixture/); assert.ok(line.time);
   assert.doesNotMatch(JSON.stringify([f.row(), f.store.runRecord(run.id), logs]), /sk-test-private-value/);
+  assert.equal(f.calls.filter(call => call.method === 'start').length, 1);
+});
+
+test('accepted collaboration subscription failure identifies the existing turn instead of suggesting resubmission', async t => {
+  const f = await fixture(t), run = f.run();
+  await f.gateway.collaborations.failed(run.id, new Error('first-turn subscription failed'));
+  assert.equal(f.row().state, 'unknown'); assert.match(f.row().error, /任务已接收/);
+  assert.ok(f.row().error.includes(run.turnId)); assert.match(f.row().error, /\/stop/);
+  assert.doesNotMatch(f.row().error, /重新讨论|提交结果未确认/);
+  assert.equal(f.calls.filter(call => call.method === 'start').length, 1);
+});
+
+test('refresh resolves an ended unconfirmed turn and makes its missed public output available without advancing', async t => {
+  const f = await fixture(t), run = f.run();
+  await f.gateway.collaborations.failed(run.id, new Error('subscription failed'));
+  const thread = f.threads.get(run.sessionId); thread.status.type = 'idle';
+  thread.turns.at(-1).status = 'completed'; thread.turns.at(-1).items = [{ type: 'agentMessage', text: 'File access was blocked; no project conclusions.' }];
+  await f.gateway.collaborations.reconcile(f.id); await f.gateway.idle();
+  assert.equal(f.row().state, 'paused'); assert.match(f.row().error, /原轮次已结束（已完成）/);
+  assert.match(f.row().error, /\/runs/); assert.doesNotMatch(f.row().error, /subscription failed/);
+  assert.match(f.gateway.runs.describe(run.id), /File access was blocked/);
+  assert.equal(f.calls.filter(call => call.method === 'start').length, 1);
+});
+
+test('recovered final output remains visible when an earlier progress message was already delivered', async t => {
+  const f = await fixture(t), run = f.run();
+  await f.agents[0].eventHandler({ type: 'message', sessionId: run.sessionId, runId: run.turnId, text: 'FIRST_PUBLIC_PROGRESS' });
+  await f.gateway.collaborations.failed(run.id, new Error('subscription failed'));
+  const thread = f.threads.get(run.sessionId); thread.status.type = 'idle';
+  thread.turns.at(-1).status = 'completed'; thread.turns.at(-1).items = [{ type: 'agentMessage', text: 'FIRST_PUBLIC_PROGRESS' }, { type: 'agentMessage', text: 'MISSED_FINAL_CONCLUSION' }];
+  const deliveries = f.output.length;
+  await f.gateway.collaborations.reconcile(f.id); await f.gateway.idle();
+  assert.match(f.gateway.runs.describe(run.id), /MISSED_FINAL_CONCLUSION/);
+  assert.equal(f.output.length, deliveries);
   assert.equal(f.calls.filter(call => call.method === 'start').length, 1);
 });
 
@@ -53,13 +88,13 @@ test('collaboration refresh cannot relock a failed private session through synth
   });
 });
 
-async function fixture(t, group = false) {
+async function fixture(t, group = false, settings = {}) {
   const f = managementFixture(t);
   // A separate project avoids including the test Store's live SQLite files in the version.
   const project = join(f.dir, 'source'); mkdirSync(project); f.config.projects.p = realpathSync(project);
   const scope = group ? f.groupScope : f.dmScope;
   if (group) f.store.bindGroup(scope.chatId, 'p');
-  const row = await f.gateway.collaborations.create(scope, 'p', 'Implement feature and verify it.');
+  const row = await f.gateway.collaborations.create(scope, 'p', 'Implement feature and verify it.', settings);
   await f.gateway.idle();
   return { ...f, id: row.id, project, row: () => f.store.collaboration(row.id),
     run: () => f.store.runRecord(f.store.collaboration(row.id).activeRunId),
@@ -67,6 +102,85 @@ async function fixture(t, group = false) {
     async plan() { for (let i = 0; i < 5; i++) await this.finish(`stage ${i} proposed plan`); },
   };
 }
+
+test('both discussion modes honor either first speaker, their context boundaries and a five-step limit', async t => {
+  for (const discussionMode of ['independent', 'dialogue']) for (const firstSpeaker of ['codex', 'claude']) await t.test(`${discussionMode}/${firstSpeaker}`, async t => {
+    const f = await fixture(t, false, { discussionMode, firstSpeaker });
+    const peer = firstSpeaker === 'codex' ? 'claude' : 'codex';
+    assert.equal(f.row().discussionMode, discussionMode); assert.equal(f.row().firstSpeaker, firstSpeaker);
+    f.gateway.collaborations.change(f.id, { transcript: [{ round: -1, cursor: 0, backend: peer, text: 'OLD_ROUND_SECRET' }] });
+    const order = [];
+    for (let step = 0; step < 5; step++) {
+      const run = f.run(), prompt = f.calls.findLast(call => call.method === 'start').input[0].text;
+      order.push(run.backend); assert.equal(run.access, 'inspect'); assert.doesNotMatch(prompt, /OLD_ROUND_SECRET/);
+      assert.match(JSON.stringify(f.card().card), new RegExp(`${step + 1}/5`));
+      if (step === 1 && discussionMode === 'independent') assert.doesNotMatch(prompt, /PUBLIC_STEP_0/);
+      if (step > 0 && discussionMode === 'dialogue') for (let prior = 0; prior < step; prior++) assert.ok(prompt.includes(`PUBLIC_STEP_${prior}`));
+      if (discussionMode === 'independent' && [2, 3].includes(step)) { assert.match(prompt, /PUBLIC_STEP_0/); assert.match(prompt, /PUBLIC_STEP_1/); assert.doesNotMatch(prompt, /PUBLIC_STEP_2/); }
+      if (step === 4) for (let prior = 0; prior < 4; prior++) assert.ok(prompt.includes(`PUBLIC_STEP_${prior}`));
+      await f.finish(`PUBLIC_STEP_${step}`);
+    }
+    assert.deepEqual(order, [firstSpeaker, peer, firstSpeaker, peer, firstSpeaker]);
+    assert.equal(f.row().state, 'awaiting_plan'); assert.equal(f.row().plan, 'PUBLIC_STEP_4');
+    assert.equal(f.calls.filter(call => call.method === 'start').length, 5);
+    assert.equal(f.calls.filter(call => call.method === 'create' && call.mode === 'write').length, 0);
+  });
+});
+
+test('discussion create form stores choices durably and rejects invalid choices before creating anything', async t => {
+  const f = managementFixture(t);
+  await f.gateway.collaborations.list(f.dmScope);
+  assert.match(JSON.stringify(f.card().card), /独立分析后互评/); assert.match(JSON.stringify(f.card().card), /轮流交流/);
+  await f.click('开始讨论', { project: 'p', requirement: 'Review project', discussionMode: 'dialogue', firstSpeaker: 'claude' });
+  const row = f.store.collaborationRecords()[0];
+  assert.equal(row.discussionMode, 'dialogue'); assert.equal(f.store.runRecord(row.activeRunId).backend, 'claude');
+  const reopened = new Store(f.store.dir, f.config);
+  try { assert.equal(reopened.collaboration(row.id).discussionMode, 'dialogue'); assert.equal(reopened.collaboration(row.id).firstSpeaker, 'claude'); } finally { reopened.close(); }
+  for (const options of [{ discussionMode: 'unknown' }, { firstSpeaker: 'pi' }, { discussionMode: '' }, { discussionMode: ['independent'] }, { firstSpeaker: ['codex'] }, { discussionMode: null }, { firstSpeaker: null }, { discussionMode: {} }, { firstSpeaker: {} }]) {
+    const count = f.store.collaborationRecords().length, outputs = f.output.length;
+    await assert.rejects(f.gateway.collaborations.create(f.dmScope, 'p', 'invalid choices', options), /模式|先手/);
+    assert.equal(f.store.collaborationRecords().length, count); assert.equal(f.output.length, outputs);
+  }
+});
+
+test('changing discussion settings requires idle state and a fresh card, then starts fresh contexts', async t => {
+  const f = await fixture(t); const c = f.gateway.collaborations;
+  await assert.rejects(c.restart(f.id, { discussionMode: 'dialogue', firstSpeaker: 'claude' }), /尚未确认结束/);
+  assert.equal(f.row().discussionMode, 'independent');
+  await f.plan(); const oldCard = structuredClone(f.card()), members = f.store.collaborationMembers(f.id).map(row => row.session_id);
+  await f.click('重新讨论', { discussionMode: 'dialogue', firstSpeaker: 'claude' }, oldCard);
+  assert.equal(f.row().discussionMode, 'dialogue'); assert.equal(f.row().firstSpeaker, 'claude');
+  assert.equal(f.row().plan, null); assert.equal(f.row().approvedRevision, null); assert.equal(f.row().cursor, 0);
+  assert.ok(!members.includes(f.run().sessionId)); assert.doesNotMatch(f.calls.findLast(call => call.method === 'start').input[0].text, /stage 0 proposed plan/);
+  const count = f.calls.filter(call => call.method === 'start').length;
+  await f.click('重新讨论', { discussionMode: 'independent', firstSpeaker: 'codex' }, oldCard);
+  assert.equal(f.calls.filter(call => call.method === 'start').length, count); assert.equal(f.row().firstSpeaker, 'claude');
+  await c.pause(f.id); await f.gateway.idle();
+  const before = f.row();
+  for (const options of [{ firstSpeaker: 'invalid' }, { firstSpeaker: ['claude'] }, { discussionMode: ['independent'] }, { discussionMode: null }, { firstSpeaker: {} }]) {
+    await assert.rejects(c.restart(f.id, options), /先手|模式/); assert.deepEqual(f.row(), before);
+  }
+  await c.command(f.row().target, '/collab discuss', f.owner); await f.gateway.idle();
+  assert.equal(f.run().backend, 'claude'); assert.equal(f.row().discussionMode, 'dialogue');
+});
+
+test('legacy collaboration without mode fields retains its original Codex-first independent order', async t => {
+  const f = await fixture(t); f.gateway.collaborations.change(f.id, { discussionMode: undefined, firstSpeaker: undefined });
+  await f.finish('LEGACY_CODEX_ANALYSIS');
+  assert.equal(f.run().backend, 'claude'); assert.doesNotMatch(f.calls.findLast(call => call.method === 'start').input[0].text, /LEGACY_CODEX_ANALYSIS/);
+});
+
+test('group dialogue allows Claude first while settings remain owner and original-card scoped', async t => {
+  const f = await fixture(t, true, { discussionMode: 'dialogue', firstSpeaker: 'claude' });
+  assert.equal(f.run().backend, 'claude'); assert.equal(f.run().access, 'inspect'); assert.equal(f.row().scope.chatId, 'group');
+  await f.plan(); const card = structuredClone(f.card()), before = f.row();
+  await f.click('重新讨论', { discussionMode: 'independent', firstSpeaker: 'codex' }, card, { operator: { open_id: 'other' } });
+  assert.deepEqual(f.row(), before);
+  await f.click('重新讨论', { discussionMode: 'independent', firstSpeaker: 'codex' }, card, { context: { open_chat_id: 'other-group', open_message_id: card.messageId } });
+  assert.deepEqual(f.row(), before);
+  await f.click('重新讨论', { discussionMode: 'independent', firstSpeaker: 'codex' }, card);
+  assert.equal(f.run().backend, 'codex'); assert.equal(f.row().discussionMode, 'independent');
+});
 test('collaboration: independent discussion, explicit approval, single writer, exact-version review and inline panel', async t => {
   const f = await fixture(t);
   assert.equal(f.row().state, 'discussing');
@@ -132,10 +246,83 @@ test('owner-only topic routing, message identity, stale cards and ordinary membe
   assert.equal(f.gateway.management.sessions.allowed(f.dmScope, memberId), false);
   const message = sender => ({ sender: { sender_id: { open_id: sender }, sender_type: 'user' }, message: { message_id: `m-${sender}`, chat_id: 'group', chat_type: 'group', thread_id: f.row().target.topicId, root_id: f.row().target.rootMessageId, message_type: 'text', content: JSON.stringify({ text: 'new requirement' }) } });
   f.gateway.receive(message('intruder')); await f.gateway.idle(); assert.equal(f.row().requirementRevision, 1);
-  f.gateway.receive(message('owner')); await f.gateway.idle(); assert.equal(f.row().requirementRevision, 2); assert.equal(f.row().state, 'paused');
+  f.gateway.receive(message('owner')); await f.gateway.idle(); assert.equal(f.row().requirementRevision, 2); assert.equal(f.row().state, 'discussing');
   await f.click('确认方案并开始', { executor: 'codex', plan: 'stale plan' }, panel);
   assert.equal(f.calls.filter(call => call.method === 'create' && call.mode === 'write').length, 0);
   assert.throws(() => f.gateway.collaborations.check({ type: 'group', chatId: 'other' }, f.id), /范围/);
+});
+
+test('idle topic follow-up continues once with prior findings, selected mode and no write permission', async t => {
+  for (const discussionMode of ['independent', 'dialogue']) await t.test(discussionMode, async t => {
+    const f = await fixture(t, false, { discussionMode, firstSpeaker: 'claude' });
+    for (let i = 0; i < 5; i++) await f.finish(i === 4 ? 'PREVIOUS_PUBLIC_FINDINGS' : `old analysis ${i}`);
+    const oldMembers = f.store.collaborationMembers(f.id).map(member => member.session_id), count = f.calls.filter(call => call.method === 'start').length;
+    const message = { sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: { message_id: 'followup-once', chat_id: f.row().target.chatId, chat_type: 'p2p', thread_id: f.row().target.topicId, root_id: f.row().target.rootMessageId, message_type: 'text', content: JSON.stringify({ text: '基于这些问题，请给我一个设计方案' }) } };
+    f.gateway.receive(message); await f.gateway.idle(); f.gateway.receive(message); await f.gateway.idle();
+    assert.equal(f.row().state, 'discussing'); assert.equal(f.row().requirementRevision, 2);
+    assert.equal(f.row().discussionMode, discussionMode); assert.equal(f.run().backend, 'claude'); assert.equal(f.run().access, 'inspect');
+    assert.equal(f.calls.filter(call => call.method === 'start').length, count + 1); assert.ok(!oldMembers.includes(f.run().sessionId));
+    assert.equal(f.row().plan, null); assert.equal(f.row().approvedRevision, null);
+    assert.equal(f.row().discussionContext, 'PREVIOUS_PUBLIC_FINDINGS');
+    let prompt = f.calls.findLast(call => call.method === 'start').input[0].text;
+    assert.match(prompt, /PREVIOUS_PUBLIC_FINDINGS/); assert.match(prompt, /基于这些问题，请给我一个设计方案/);
+    assert.ok(f.output.some(item => JSON.stringify(item.card ?? item.text).includes('继续讨论')));
+    await f.finish('NEW_FIRST_OPINION'); prompt = f.calls.findLast(call => call.method === 'start').input[0].text;
+    assert.match(prompt, /PREVIOUS_PUBLIC_FINDINGS/);
+    if (discussionMode === 'independent') assert.doesNotMatch(prompt, /NEW_FIRST_OPINION/); else assert.match(prompt, /NEW_FIRST_OPINION/);
+    assert.equal(f.calls.filter(call => call.method === 'create' && call.mode === 'write').length, 0);
+  });
+});
+
+test('follow-up during a run saves the request and pauses without automatically starting another run', async t => {
+  const f = await fixture(t), count = f.calls.filter(call => call.method === 'start').length;
+  await f.gateway.collaborations.command(f.row().target, 'Please focus on a solution', f.owner); await f.gateway.idle();
+  assert.equal(f.row().state, 'paused'); assert.equal(f.row().requirementRevision, 2);
+  assert.equal(f.calls.filter(call => call.method === 'start').length, count);
+  assert.match(f.row().requirement, /Please focus on a solution/);
+});
+
+test('a paused legacy follow-up recovers the prior summary; acknowledgement failure cannot replay or cancel the new round', async t => {
+  const f = await fixture(t); await f.plan();
+  f.gateway.collaborations.change(f.id, { state: 'paused', plan: null, approvedRevision: null });
+  f.gateway.notice = async () => { throw Error('notice send failed'); };
+  await f.gateway.collaborations.command(f.row().target, 'Continue with a design', f.owner); await f.gateway.idle();
+  assert.equal(f.row().state, 'discussing'); assert.equal(f.row().discussionContext, 'stage 4 proposed plan');
+  assert.equal(f.calls.filter(call => call.method === 'start').length, 6);
+});
+
+test('multi-round follow-up uses the newest completed summary after a restart and pause', async t => {
+  const f = await fixture(t), c = f.gateway.collaborations;
+  for (let i = 0; i < 5; i++) await f.finish(i === 4 ? 'SUMMARY_A' : 'analysis A');
+  await c.command(f.row().target, 'Prepare the next design', f.owner); await f.gateway.idle();
+  for (let i = 0; i < 5; i++) await f.finish(i === 4 ? 'SUMMARY_B' : 'analysis B');
+  await c.restart(f.id); await f.gateway.idle(); await c.pause(f.id); await f.gateway.idle();
+  await c.command(f.row().target, 'Continue with that latest design', f.owner); await f.gateway.idle();
+  assert.equal(f.row().discussionContext, 'SUMMARY_B');
+  const prompt = f.calls.findLast(call => call.method === 'start').input[0].text;
+  assert.match(prompt, /SUMMARY_B/); assert.doesNotMatch(prompt, /SUMMARY_A/);
+});
+
+test('follow-up after execution never reuses the previous write approval', async t => {
+  const f = await fixture(t); await f.plan();
+  await f.gateway.collaborations.approve(f.dmScope, f.id, f.row().revision, 'codex'); await f.gateway.idle();
+  await f.finish('implementation verified');
+  await f.finish(JSON.stringify({ snapshotId: f.row().reviewSnapshot.id, verdict: 'pass', summary: 'verified', findings: [] }));
+  assert.equal(f.row().state, 'completed');
+  const writes = f.calls.filter(call => call.method === 'create' && call.mode === 'write').length;
+  await f.gateway.collaborations.command(f.row().target, 'Now explain the next design change', f.owner); await f.gateway.idle();
+  assert.equal(f.row().state, 'discussing'); assert.equal(f.run().access, 'inspect'); assert.equal(f.row().approvedRevision, null);
+  assert.equal(f.calls.filter(call => call.method === 'create' && call.mode === 'write').length, writes);
+  await assert.rejects(f.gateway.collaborations.command(f.row().target, '/collab continue', f.owner), /尚未确认/);
+});
+
+test('unknown work is not automatically resumed by a follow-up and new empty discussions need no invented context', async t => {
+  const f = await fixture(t); const c = f.gateway.collaborations;
+  f.agents[0].interruptAndWait = async () => { throw Error('backend offline'); };
+  await c.failed(f.run().id, new Error('uncertain submission'));
+  await c.command(f.row().target, 'Please give a solution', f.owner); await f.gateway.idle();
+  assert.equal(f.row().state, 'unknown'); assert.equal(f.calls.filter(call => call.method === 'start').length, 1);
+  assert.equal(f.row().discussionContext, null); assert.match(f.row().requirement, /Please give a solution/);
 });
 test('pause stops exact active turn, prevents stale completion and allows a specific read-only answer', async t => {
   const f = await fixture(t), originalRun = f.run();

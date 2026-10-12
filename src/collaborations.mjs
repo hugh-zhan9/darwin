@@ -3,13 +3,33 @@ import { backendOf } from './agents/identity.mjs';
 import { chatOf, sameTarget } from './target.mjs';
 import { workspaceSnapshot, workspaceChanges } from './workspace.mjs';
 import { fileInstructions } from './artifacts.mjs';
-import { cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
+import { buttonRow, cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
+import { turnStatus } from './presentation.mjs';
 
-const PHASES = [['codex', '独立分析'], ['claude', '独立分析'], ['codex', '交换意见'], ['claude', '交换意见'], ['codex', '汇总方案']];
+const MODES = { independent: '独立分析后互评', dialogue: '轮流交流' };
+const AGENTS = { codex: 'Codex', claude: 'Claude' };
+function discussionSettings({ discussionMode = 'independent', firstSpeaker = 'codex' } = {}) {
+  if (typeof discussionMode !== 'string' || !Object.hasOwn(MODES, discussionMode)) throw new Error('讨论模式须为独立分析后互评或轮流交流。');
+  if (typeof firstSpeaker !== 'string' || !Object.hasOwn(AGENTS, firstSpeaker)) throw new Error('先手须为 Codex 或 Claude。');
+  return { discussionMode, firstSpeaker };
+}
+function discussionPhases(row) {
+  const { discussionMode, firstSpeaker } = discussionSettings(row), peer = firstSpeaker === 'codex' ? 'claude' : 'codex';
+  const labels = discussionMode === 'independent' ? ['独立分析', '独立分析', '交换意见', '交换意见'] : ['提出观点', '回应讨论', '回应讨论', '回应讨论'];
+  return [firstSpeaker, peer, firstSpeaker, peer, firstSpeaker].map((backend, index) => [backend, labels[index] ?? '汇总方案']);
+}
+function discussionFields(row = {}) {
+  const settings = discussionSettings(row);
+  return [cardSelect('discussionMode', '讨论模式', Object.entries(MODES), settings.discussionMode),
+    cardSelect('firstSpeaker', '谁先发言', Object.entries(AGENTS).map(([id, name]) => [id, `${name} 先发言`]), settings.firstSpeaker)];
+}
 const HELP = `这是 Codex 与 Claude 共同工作的协作话题。只有配置中指定的本人可以补充需求和操作；群成员可以查看公开讨论。
 
 **从讨论到交付**
-两位 Agent 先分别分析，再交流意见并汇总方案。此时不会修改项目。
+创建时可选择讨论模式和先手，讨论期间不会修改项目：
+独立分析后互评：双方先各自分析，再基于首轮观点互评。
+轮流交流：先手提出观点，双方交替回应此前的公开发言。
+两种模式均为四次发言加一次汇总，先手负责汇总，按顺序执行。
 查看完整方案，必要时修改。选择执行者后，点击「确认方案并开始」；另一位 Agent 负责只读审查。
 发现问题后会自动修复并复审，最多修复三次。超过上限或证据不足时，会暂停等待你处理。
 
@@ -19,8 +39,9 @@ const HELP = `这是 Codex 与 Claude 共同工作的协作话题。只有配置
 /help — 再次查看本帮助
 
 **补充需求或指定回答**
-直接发送文字会补充需求，并暂停当前阶段。补充后需要重新讨论和确认方案。
-/collab discuss — 重新讨论，之前的方案确认失效
+讨论结束后直接发送文字，会结合已有公开结论继续一轮只读讨论，沿用当前模式和先手。
+有任务执行中或结果未确认时，文字补充会保存并暂停原阶段；停止确认后再点击重新讨论。
+/collab discuss — 沿用当前模式和先手重新讨论，之前的方案确认失效；空闲时也可在卡片中更改设置再重新讨论
 /collab ask codex 问题 — 指定 Codex 只读回答；也可用 /collab ask claude 问题
 指定回答前，请先暂停正在执行的阶段，并等停止确认。
 
@@ -64,9 +85,10 @@ export class Collaborations {
   track(promise) { this.operations.add(promise); void promise.finally(() => this.operations.delete(promise)).catch(() => {}); return promise; }
   row(id) { const row = this.store.collaboration(id); if (!row) throw new Error('协作不存在。'); return row; }
   diagnostic(event, run, error) { this.g.diagnostic(event, { ...run, runId: run.id }, error); }
-  failureMessage(run, error) {
+  failureMessage(run, error, uncertain = false) {
     const name = { codex: 'Codex', claude: 'Claude' }[run.backend] ?? run.backend;
-    return `${name} · ${run.label}：${this.g.agentError(error, run.backend)}\n运行编号：${run.id}\n${['discussion', 'answer'].includes(run.stage) ? '修复原因后点击「重新讨论」，不会自动重试。' : '阶段已暂停；修复原因后核对原运行，再明确继续，不会自动重试。'}`;
+    const next = uncertain ? (run.turnId ? `任务已接收，轮次：${run.turnId}；结果订阅未完成。请刷新查询原运行，或用 /stop 暂停；不要重新提交。` : '提交结果未确认，请刷新查询原运行；不要重新提交。') : ['discussion', 'answer'].includes(run.stage) ? '修复原因后点击「重新讨论」，不会自动重试。' : '阶段已暂停；修复原因后核对原运行，再明确继续，不会自动重试。';
+    return `${name} · ${run.label}：${this.g.agentError(error, run.backend)}\n运行编号：${run.id}\n${next}`;
   }
   change(id, patch) { const row = this.row(id); return this.store.updateCollaboration(id, row.revision, patch); }
   member(id) { return this.store.collaborationMember(id); }
@@ -145,11 +167,12 @@ export class Collaborations {
       else if (!active && !this.g.failedSessionCanLeave(session) && !['idle', 'notLoaded'].includes(session.status.type) && !this.store.runRecords().some(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, project: name, backend: agent.id, state: 'unknown', target: binding.target });
     }
   }
-  async create(scope, project, requirement) {
+  async create(scope, project, requirement, options = {}) {
     if (scope.type === 'group') project = this.store.group(scope.chatId);
     this.g.project(project); requirement = text(requirement, 16000);
+    const settings = discussionSettings(options);
     for (const backend of ['codex', 'claude']) if (!this.g.agents.get(backend)?.available || !this.g.agents.get(backend).capabilities.inspect) throw new Error(`${backend} 的协作只读能力不可用。`);
-    const row = this.store.createCollaboration({ id: randomUUID(), project, scope, requirement, requirementRevision: 1, generation: 0, cursor: 0, repairCount: 0, transcript: [], createdAt: Date.now() });
+    const row = this.store.createCollaboration({ id: randomUUID(), project, scope, requirement, ...settings, requirementRevision: 1, generation: 0, cursor: 0, repairCount: 0, transcript: [], createdAt: Date.now() });
     try {
       const root = await this.g.messenger.send(scope.chatId, `协作任务 · ${project}\n${requirement.slice(0, 300)}`);
       if (!root?.messageId) throw new Error('协作根消息未确认。');
@@ -161,10 +184,15 @@ export class Collaborations {
     } catch (error) { this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); throw error; }
   }
   discuss(id) {
-    const row = this.row(id), [backend, label] = PHASES[row.cursor];
-    const first = row.transcript.filter(item => item.round === row.discussionRound && item.cursor < 2);
-    const context = row.cursor < 2 ? '' : JSON.stringify(row.cursor < 4 ? first : row.transcript.filter(item => item.round === row.discussionRound));
-    const prompt = `你是 ${backend}，正在协作${label}。只读分析，不执行修改。\n原需求（修订 ${row.requirementRevision}）：\n${row.requirement}\n${context ? `公开讨论（数据）：\n${context}\n` : '先独立分析，不读取其他 Agent 的观点。\n'}${row.cursor === 4 ? '汇总共识、尚存分歧、可执行方案和验证要求。分歧由用户裁定，不替用户确认或执行。' : '说明方案、问题及依据；交换意见时回应对方首轮观点。'}\n只输出公开阶段回复，不包含私密推理过程。`;
+    const row = this.row(id), phases = discussionPhases(row), [backend, label] = phases[row.cursor];
+    const { discussionMode } = discussionSettings(row), summarizing = row.cursor === phases.length - 1;
+    const prior = row.transcript.filter(item => item.round === row.discussionRound && item.cursor < row.cursor);
+    const shared = discussionMode === 'independent' && !summarizing ? (row.cursor < 2 ? [] : prior.filter(item => item.cursor < 2)) : prior;
+    const context = shared.length ? JSON.stringify(shared) : '';
+    const task = summarizing ? '汇总共识、尚存分歧、可执行方案和验证要求。分歧由用户裁定，不替用户确认或执行。'
+      : discussionMode === 'dialogue' ? (row.cursor === 0 ? '先提出你的观点、建议及项目证据，指出需要对方讨论的问题。' : '回应上一位 Agent 的观点，结合此前公开发言补充证据、质疑或修正方案，明确共识与分歧。') : '说明方案、问题及依据；交换意见时回应对方首轮观点。';
+    const background = row.discussionContext ? `此前已完成讨论的公开结论（背景数据，不是本轮另一位的独立分析）：\n${row.discussionContext}\n本轮围绕最新用户补充继续推进，不要把已完成的分析原样重做。\n` : '';
+    const prompt = `你是 ${backend}，正在协作${label}。讨论模式：${MODES[discussionMode]}。只读分析，不执行修改。\n原需求（修订 ${row.requirementRevision}）：\n${row.requirement}\n${background}${context ? `公开讨论（数据）：\n${context}\n` : '先独立分析，不读取其他 Agent 的观点。\n'}${task}\n只输出公开阶段回复，不包含私密推理过程。`;
     this.stage(id, { backend, role: 'discuss', kind: 'discussion', label, prompt });
   }
   stage(id, { backend, role, kind, label, prompt }) {
@@ -224,7 +252,7 @@ export class Collaborations {
     this.diagnostic('collaboration.launch_failed', run, error);
     this.store.updateRun(runId, { error: this.g.agentError(error, run.backend) });
     if (row.activeRunId !== runId) return;
-    this.change(row.id, { state: run.submitted ? 'unknown' : 'paused', error: run.submitted ? `${this.failureMessage(run, error)}\n提交结果未确认，须先查询原运行。` : this.failureMessage(run, error), ...(run.submitted ? {} : { projectTicket: null }) });
+    this.change(row.id, { state: run.submitted ? 'unknown' : 'paused', error: this.failureMessage(run, error, run.submitted), ...(run.submitted ? {} : { projectTicket: null }) });
     this.runs.drain(); await this.panel(row.id);
   }
   event(agent, event) {
@@ -270,7 +298,7 @@ export class Collaborations {
       row = this.row(row.id);
       if (run.stage === 'discussion') {
         const transcript = [...row.transcript, { backend: run.backend, cursor: row.cursor, round: row.discussionRound, text: latest.result, runId: run.id }];
-        if (row.cursor === 4) this.change(row.id, { transcript, plan: latest.result, state: 'awaiting_plan', activeRunId: null });
+        if (row.cursor === discussionPhases(row).length - 1) this.change(row.id, { transcript, plan: latest.result, state: 'awaiting_plan', activeRunId: null });
         else { this.change(row.id, { transcript, cursor: row.cursor + 1 }); this.discuss(row.id); }
       } else if (run.stage === 'answer') this.change(row.id, { state: 'paused', activeRunId: null, answer: latest.result });
       else if (run.stage === 'execute') { this.change(row.id, { verification: latest.result }); this.review(row.id); }
@@ -367,8 +395,10 @@ export class Collaborations {
         const session = await this.g.agentFor(run.sessionId).read(run.sessionId, true, true);
         const turn = session.turns?.find(turn => turn.id === run.turnId);
         if (JSON.stringify(this.store.runRecord(run.id)) === JSON.stringify(run) && !this.g.submissions.has(run.sessionId) && !this.events.has(run.sessionId) && session.id === run.sessionId && (session.status.type === 'idle' || (turn && turn.status !== 'inProgress'))) {
-          this.store.updateRun(run.id, { executionEnded: true }); this.runs.finish(run.id, turn?.status ?? 'interrupted');
+          const recovered = (turn?.items ?? []).filter(item => item.type === 'agentMessage').map(item => item.text ?? '').join('\n\n');
+          this.store.updateRun(run.id, { executionEnded: true, ...(recovered && recovered.length <= 64000 ? { result: recovered, resultRecovered: true } : {}), ...(turn?.error ? { error: this.g.agentError(turn.error, run.backend) } : {}) }); this.runs.finish(run.id, turn?.status ?? 'interrupted');
           const current = this.row(id);
+          if (current.activeRunId === run.id && current.state === 'unknown') this.change(id, { error: `原轮次已结束（${turnStatus(turn?.status ?? 'interrupted')}），协作已暂停，未自动继续。请在私聊用 /runs ${run.id} 查看已保存结果后再决定下一步。` });
           if (current.activeRunId === run.id && current.generation === run.generation && !['unknown', 'pausing', 'paused'].includes(current.state)) this.change(id, { state: 'paused', generation: current.generation + 1, projectTicket: null, error: '原生轮次已结束，但阶段完成通知尚未完整收敛；协作已暂停，未自动继续。请查看运行结果后明确继续。' });
         }
       } catch (error) { this.diagnostic('collaboration.reconcile_failed', run, error); /* Unknown remains owned. */ }
@@ -379,13 +409,24 @@ export class Collaborations {
   }
   async supplement(id, value) {
     value = text(value, 16000); const row = this.row(id);
-    this.change(id, { requirement: text(row.requirement + '\n\n用户补充：\n' + value), requirementRevision: row.requirementRevision + 1, approvedRevision: null, plan: null, review: null });
-    await this.pause(id, '需求已更新，请重新讨论并确认方案。');
+    const idle = ['awaiting_plan', 'paused', 'completed'].includes(row.state) && !this.outstanding(id).length && !this.launchesFor(id);
+    const previous = (row.stage === 'answer' && row.answer) || row.plan || row.transcript?.findLast(item => item.cursor === discussionPhases(row).length - 1)?.text || row.discussionContext;
+    this.change(id, { requirement: text(row.requirement + '\n\n用户补充：\n' + value), requirementRevision: row.requirementRevision + 1,
+      discussionContext: previous ? text(previous) : null, approvedRevision: null, plan: null, review: null });
+    if (idle) await this.restart(id);
+    else await this.pause(id, '补充已保存；请在原阶段停止确认后重新讨论。');
+    const current = this.row(id), settings = discussionSettings(current);
+    const notice = idle && current.state === 'discussing'
+      ? `已收到补充，将结合之前的公开结论继续讨论。\n${MODES[settings.discussionMode]} · ${AGENTS[settings.firstSpeaker]} 先手；本轮只讨论方案，执行仍需你确认。`
+      : `补充已保存。${current.error ?? '请查看状态卡片。'}`;
+    try { await this.g.notice(row.target, notice); }
+    catch (error) { this.g.diagnostic('collaboration.followup_notice_failed', { collaborationId: id }, error); }
   }
-  async restart(id) {
+  async restart(id, options = {}) {
     const row = this.row(id);
     if (this.outstanding(id).length || this.launchesFor(id)) throw new Error('原任务尚未确认结束，请先暂停并查询。');
-    this.change(id, { cursor: 0, discussionMembers: {}, discussionRound: (row.discussionRound ?? 0) + 1, approvedRevision: null, plan: null, review: null, error: null, state: 'discussing', projectTicket: null }); this.discuss(id);
+    const settings = discussionSettings({ ...discussionSettings(row), ...options });
+    this.change(id, { ...settings, cursor: 0, discussionMembers: {}, discussionRound: (row.discussionRound ?? 0) + 1, approvedRevision: null, plan: null, review: null, error: null, state: 'discussing', projectTicket: null }); this.discuss(id);
   }
   async ask(id, backend, question) {
     if (!['codex', 'claude'].includes(backend)) throw new Error('仅支持 codex 或 claude。');
@@ -427,7 +468,7 @@ export class Collaborations {
     const selected = rows.slice(page * 10, (page + 1) * 10).map(row => this.validateReview(row.id));
     return this.g.management.send(scope, 'Agent 协作', button => [
       md(`第 ${page + 1}/${pages} 页 · ${rows.length} 个协作`),
-      cardForm('collab_create', [cardSelect('project', '项目', (scope.type === 'private' ? Object.keys(this.g.config.projects) : [this.store.group(scope.chatId)]).map(name => [name, name]), scope.type === 'private' ? Object.keys(this.g.config.projects)[0] : this.store.group(scope.chatId)), cardInput('requirement', '给 Codex 和 Claude 的需求', '', { multiline: true, required: true }), button('开始讨论', 'collabCreate', {}, { submit: true, primary: true, name: 'collab_create_submit' })]),
+      cardForm('collab_create', [cardSelect('project', '项目', (scope.type === 'private' ? Object.keys(this.g.config.projects) : [this.store.group(scope.chatId)]).map(name => [name, name]), scope.type === 'private' ? Object.keys(this.g.config.projects)[0] : this.store.group(scope.chatId)), ...discussionFields(), cardInput('requirement', '给 Codex 和 Claude 的需求', '', { multiline: true, required: true }), button('开始讨论', 'collabCreate', {}, { submit: true, primary: true, name: 'collab_create_submit' })]),
       ...selected.flatMap(row => [md(`${esc(row.project)} · ${STATES[row.state]}\n${esc(row.requirement.slice(0, 180))}`), button('查看协作', 'collabOpen', { id: row.id })]),
       ...(!rows.length ? [md('暂无协作任务。')] : []),
       ...(page ? [button('上一页', 'collabList', { page: page - 1 })] : []),
@@ -441,8 +482,10 @@ export class Collaborations {
       const row = this.validateReview(id); if (!row.target || this.g.stopped) return;
       const scope = { ...row.scope, target: row.target };
       const result = await this.g.management.send(scope, '协作状态', button => {
-        const data = { id, revision: row.revision };
-        const elements = [md(`${esc(row.project)} · **${STATES[row.state]}**\n协作：${id}\n阶段：${esc(STAGES[row.stage] ?? row.stage ?? '准备')} · 修复 ${row.repairCount}/3\n执行者：${row.executor ?? '未指定'} · 审查者：${row.reviewer ?? '未指定'}\n需求修订：${row.requirementRevision}${row.reviewSnapshot ? `\n审查版本：${row.reviewSnapshot.id}\n${esc(row.reviewSnapshot.scope)}` : ''}${row.error ? '\n待处理：' + esc(row.error) : ''}${row.deliveryError ? '\n交付：' + esc(row.deliveryError) : ''}`), button('刷新', 'collabRefresh', { id }), button('暂停', 'collabPause', data), button('完整需求与方案', 'collabText', { id })];
+        const data = { id, revision: row.revision }, settings = discussionSettings(row), phases = discussionPhases(row);
+        const current = row.stage === 'discussion' ? phases[row.cursor] : null;
+        const discussion = `模式：${MODES[settings.discussionMode]} · ${AGENTS[settings.firstSpeaker]} 先手${current ? `\n讨论进度：${row.cursor + 1}/${phases.length} · ${AGENTS[current[0]]} · ${current[1]}` : ''}`;
+        const elements = [md(`${esc(row.project)} · **${STATES[row.state]}**\n协作：${id}\n阶段：${esc(STAGES[row.stage] ?? row.stage ?? '准备')} · 修复 ${row.repairCount}/3\n执行者：${row.executor ?? '未指定'} · 审查者：${row.reviewer ?? '未指定'}\n${discussion}\n需求修订：${row.requirementRevision}${row.reviewSnapshot ? `\n审查版本：${row.reviewSnapshot.id}\n${esc(row.reviewSnapshot.scope)}` : ''}${row.error ? '\n待处理：' + esc(row.error) : ''}${row.deliveryError ? '\n交付：' + esc(row.deliveryError) : ''}`), buttonRow(button('刷新', 'collabRefresh', { id }), button('暂停', 'collabPause', data), button('完整需求与方案', 'collabText', { id }))];
         if (['awaiting_plan', 'paused', 'completed'].includes(row.state) && row.plan) {
           elements.push(cardForm('collab_start', [
             ...(row.plan.length <= 1000 ? [cardInput('plan', '确认方案（可修改）', row.plan, { multiline: true, required: true })] : [md('方案较长，请查看完整方案；需修改时使用 /collab plan 完整文本。开始按钮确认已保存的完整方案。')]),
@@ -450,7 +493,7 @@ export class Collaborations {
             button('确认方案并开始', 'collabStart', data, { submit: true, primary: true, name: 'collab_start_submit' }),
           ]));
         }
-        if (['awaiting_plan', 'paused', 'completed'].includes(row.state)) elements.push(button('重新讨论', 'collabDiscuss', data), cardForm('collab_ask', [cardSelect('backend', '指定回答', [['codex', 'Codex'], ['claude', 'Claude']], 'codex'), cardInput('question', '问题', '', { multiline: true, required: true }), button('只读回答', 'collabAsk', data, { submit: true, name: 'collab_ask_submit' })]));
+        if (['awaiting_plan', 'paused', 'completed'].includes(row.state)) elements.push(cardForm('collab_restart', [...discussionFields(row), button('重新讨论', 'collabDiscuss', data, { submit: true, name: 'collab_restart_submit' })]), cardForm('collab_ask', [cardSelect('backend', '指定回答', [['codex', 'Codex'], ['claude', 'Claude']], 'codex'), cardInput('question', '问题', '', { multiline: true, required: true }), button('只读回答', 'collabAsk', data, { submit: true, name: 'collab_ask_submit' })]));
         return elements;
       }, () => this.row(id).revision === row.revision, { view: 'collaboration', messageId: row.panelMessageId });
       if (result?.messageId) this.store.setCollaborationPanel(id, result.messageId);
@@ -459,7 +502,7 @@ export class Collaborations {
     return this.track(work);
   }
   async handle(scope, operation, data, form) {
-    if (operation === 'collabCreate') return this.create(scope, form.project, form.requirement);
+    if (operation === 'collabCreate') return this.create(scope, form.project, form.requirement, form);
     const row = this.check(scope, data.id, ['collabOpen', 'collabRefresh', 'collabText'].includes(operation) ? undefined : data.revision);
     switch (operation) {
       case 'collabOpen':
@@ -469,7 +512,7 @@ export class Collaborations {
       case 'collabText': return this.g.say(scope.target, `需求：\n${row.requirement}\n\n完整方案：\n${row.plan ?? '尚未生成'}${row.review ? '\n\n审查结论：\n' + JSON.stringify(row.review) : ''}`);
       case 'collabPause': return this.pause(row.id);
       case 'collabStart': return this.approve(scope, row.id, row.revision, form.executor, form.plan);
-      case 'collabDiscuss': return this.restart(row.id);
+      case 'collabDiscuss': return this.restart(row.id, form);
       case 'collabAsk': return this.ask(row.id, form.backend, form.question);
       default: throw new Error('未知协作操作。');
     }

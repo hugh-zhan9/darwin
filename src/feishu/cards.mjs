@@ -37,6 +37,9 @@ export function actionButton(label, token, { name, submit = false, primary = fal
     behaviors: [{ type: 'callback', value: { god_action: 'manage', token } }],
     ...(name ? { name } : {}), ...(submit ? { form_action_type: 'submit' } : {}) };
 }
+/** Keep related actions inline; narrow clients can wrap columns naturally. */
+export const buttonRow = (...buttons) => ({ tag: 'column_set', flex_mode: 'flow',
+  columns: buttons.map(button => ({ tag: 'column', width: 'auto', elements: [button] })) });
 export function cardInput(name, label, value = '', { max = 1000, multiline = false, required = false } = {}) {
   return { tag: 'input', name, label: plain(label), label_position: 'top', default_value: value, width: 'fill',
     max_length: max, required, ...(multiline ? { input_type: 'multiline_text', rows: 3 } : {}) };

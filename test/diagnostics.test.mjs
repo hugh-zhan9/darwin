@@ -30,3 +30,10 @@ test('all cookie pairs and Set-Cookie attributes are removed, including quoted h
     assert.match(result, /HTTP 401/); assert.match(result, /req_cookie/);
   }
 });
+
+test('empty first-turn persistence has a user-facing explanation while diagnostics retain its detail', () => {
+  const error = new Error('failed to read thread: thread-store internal error: failed to read session metadata /private/session.jsonl: rollout at /private/session.jsonl is empty');
+  assert.match(agentError(error, 'codex'), /新会话记录尚未写入.*订阅/);
+  assert.doesNotMatch(agentError(error, 'codex'), /\/private\//);
+  assert.match(safeError(error), /rollout at/);
+});

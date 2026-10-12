@@ -19,6 +19,7 @@ export function safeError(error, secrets = []) {
 export function agentError(error, backend, secrets = []) {
   const detail = safeError(error, secrets);
   const name = { codex: 'Codex', claude: 'Claude', pi: 'pi' }[backend] ?? 'Agent';
+  if (backend === 'codex' && /failed to read session metadata .+: rollout at .+ is empty/.test(detail)) return 'Codex 新会话记录尚未写入，结果订阅暂未建立。';
   if (/invalid_api_key|incorrect api key|401\b|authentication[_ ]error/i.test(detail)) {
     return `${name} 认证失败（${/invalid_api_key/i.test(detail) ? '401 / invalid_api_key' : '401'}）。请在本机检查网关后端的登录或凭据；当前终端登录正常不代表该后台进程已更新。`;
   }

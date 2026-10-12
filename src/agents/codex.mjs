@@ -4,6 +4,7 @@ import { isAllowedCwd } from '../config.mjs';
 import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQuery } from '../readonly.mjs';
 import { modelName } from './model.ts';
 import { logEvent } from '../diagnostics.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export class CodexAgent extends EventEmitter {
   id = 'codex';
@@ -131,7 +132,20 @@ export class CodexAgent extends EventEmitter {
     const tracking = this.catchups.get(threadId) ?? { turnId: turnId ?? null, items: new Set(), completed: new Set() };
     if (turnId) tracking.turnId = turnId;
     this.catchups.set(threadId, tracking);
-    const thread = await this.resume(threadId, turnId);
+    const deadline = performance.now() + (this.rpc.timeoutMs ?? 15000);
+    let thread;
+    while (true) {
+      try { thread = await this.resume(threadId, turnId); break; }
+      catch (error) {
+        const paths = /^failed to read thread: thread-store internal error: failed to read session metadata (.+): rollout at (.+) is empty$/.exec(error.cause?.message ?? '');
+        const waiting = turnId && this.pendingSubscriptions.has(threadId) && this.catchups.get(threadId) === tracking &&
+          error.cause?.code === -32603 && paths?.[1] === paths?.[2] && paths?.[1]?.endsWith(`-${threadId}.jsonl`);
+        if (!waiting || this.rpc.closed || performance.now() >= deadline) throw error;
+        this.diagnostic('codex.subscription_waiting', { sessionId: threadId, turnId }, error);
+        await delay(Math.min(50, Math.max(1, deadline - performance.now())));
+        if (!this.pendingSubscriptions.has(threadId) || this.catchups.get(threadId) !== tracking || this.rpc.closed) throw error;
+      }
+    }
     if (this.pendingSubscriptions.has(threadId)) throw new Error('任务已提交，但结果订阅尚未建立。请用 /status 查看，不要重发任务。');
     // A fast first turn can finish before resume subscribes. Reconcile the last
     // snapshot with live notifications using item/turn identities, without replaying inputs.

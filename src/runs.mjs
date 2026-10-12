@@ -165,7 +165,7 @@ export class Runs {
       const summary = `${row.id}\n${row.source === 'task' ? `定时任务 ${row.taskId}` : row.source === 'collaboration' ? `协作 ${row.collaborationId} · ${row.label}` : '聊天'} · ${row.project} · ${row.backend} · 模型 ${row.model ?? '未知'}\n${row.state} · ${Math.max(0, Math.round(((row.endedAt ?? this.now()) - row.startedAt) / 1000))} 秒 · 交付 ${items.map(item => item.state).join(', ') || '暂无'}`;
       if (!id) return summary;
       if (!this.live(row)) return summary + '\n结果已过期。';
-      return summary + (row.error ? '\n错误说明：' + row.error : '') + '\n\n' + items.map(item => item.kind === 'file' ? `附件：${this.store.cachedFile(item.payload?.fileId)?.name ?? item.payload?.name ?? '已过期'}` : item.kind === 'report' ? item.payload?.text : typeof item.payload === 'string' ? item.payload : JSON.stringify(item.payload)).join('\n\n');
+      return summary + (row.error ? '\n错误说明：' + row.error : '') + ((row.resultRecovered || !items.length) && row.result ? '\n\n原轮次已保存的输出：\n' + row.result : '') + '\n\n' + items.map(item => item.kind === 'file' ? `附件：${this.store.cachedFile(item.payload?.fileId)?.name ?? item.payload?.name ?? '已过期'}` : item.kind === 'report' ? item.payload?.text : typeof item.payload === 'string' ? item.payload : JSON.stringify(item.payload)).join('\n\n');
     }).join('\n\n');
   }
   prune() {

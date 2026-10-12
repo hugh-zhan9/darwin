@@ -310,6 +310,51 @@ test('first-turn subscription reconciles fast results once, even when live deliv
   assert.equal(f.calls.filter(x => x.method === 'turn/start').length, 1);
 });
 
+test('accepted first turn waits for its empty rollout without resubmitting and delivers the result once', async t => {
+  const f = fixture(t); await f.input('/bind p', { mention: true }); const a = await f.create();
+  await f.input(`/resume ${a.thread_id}`, { mention: true });
+  const original = f.rpc.request; let accepted = false, emptyReads = 0;
+  f.rpc.request = async (method, params) => {
+    if (method === 'thread/read' && accepted && emptyReads++ < 2) {
+      const path = `/tmp/rollout-2026-10-12-${a.thread_id}.jsonl`;
+      throw new Error('rollout empty', { cause: { code: -32603, message: `failed to read thread: thread-store internal error: failed to read session metadata ${path}: rollout at ${path} is empty` } });
+    }
+    const response = await original(method, params);
+    if (method === 'turn/start') {
+      accepted = true; const thread = f.threads.get(a.thread_id), turn = thread.turns.at(-1);
+      thread.status.type = 'idle'; turn.status = 'completed'; turn.items = [{ type: 'agentMessage', id: 'persisted-result', text: 'Recovered first-turn result' }];
+    }
+    return response;
+  };
+  await f.input('run once', { topic: a.target.topicId });
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+  assert.equal(f.output.filter(item => item.text === 'Recovered first-turn result').length, 1);
+  assert.equal(f.gateway.agents.get('codex').pendingSubscriptions.has(a.thread_id), false);
+});
+
+test('first-turn empty-rollout wait is bounded and never masks other errors or cancelled subscriptions', async t => {
+  for (const scenario of ['timeout', 'wrong-thread', 'wrong-code', 'different-paths', 'cancelled', 'disconnected']) await t.test(scenario, async t => {
+    const f = fixture(t); await f.input('/bind p', { mention: true }); const a = await f.create();
+    await f.input(`/resume ${a.thread_id}`, { mention: true });
+    f.rpc.timeoutMs = 10;
+    const agent = f.gateway.agents.get('codex'), original = f.rpc.request; let accepted = false, reads = 0;
+    f.rpc.request = async (method, params) => {
+      if (method === 'thread/read' && accepted) {
+        reads++;
+        if (scenario === 'cancelled') agent.forget(a.thread_id);
+        if (scenario === 'disconnected') f.rpc.closed = true;
+        const path = `/tmp/rollout-${scenario === 'wrong-thread' ? uuid(999) : a.thread_id}.jsonl`;
+        throw new Error('read failed', { cause: { code: scenario === 'wrong-code' ? -32600 : -32603, message: `failed to read thread: thread-store internal error: failed to read session metadata ${path}: rollout at ${scenario === 'different-paths' ? '/other' : path} is empty` } });
+      }
+      const result = await original(method, params); if (method === 'turn/start') accepted = true; return result;
+    };
+    await assert.rejects(agent.start(a.thread_id, [{ type: 'text', text: 'once' }]), /read failed/);
+    assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+    if (scenario !== 'timeout') assert.equal(reads, 1);
+    assert.equal(f.calls.filter(call => call.method === 'turn/steer').length, 0);
+  });
+});
+
 test('catchup completion for an old turn cannot clear new terminal-turn approvals or grow tracking across turns', async t => {
   const f = fixture(t); await f.input('/bind p', { mention: true });
   const a = await f.create();

@@ -148,6 +148,6 @@ test('real Claude SDK: full access without execution approval, question, images,
   mode = 'handoff';
   await verifyNativeHandoff({ source: agent, sourceId: first.id, store, config });
   mode = 'collaboration';
-  await verifyNativeCollaboration({ source: agent, store, config });
-  await verifyNativeCollaboration({ source: agent, store, config, execute: true });
+  await verifyNativeCollaboration({ source: agent, store, config, firstSpeaker: 'claude', followup: true });
+  await verifyNativeCollaboration({ source: agent, store, config, execute: true, discussionMode: 'dialogue', firstSpeaker: 'codex' });
 });
