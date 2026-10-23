@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readlinkSync, symlinkSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readlinkSync, symlinkSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,6 +17,8 @@ function fixture(t) {
   writeFileSync(join(root, 'bin/god.mjs'), '// fixture');
   writeFileSync(join(root, '.env'), 'FEISHU_APP_SECRET=fixture-secret\n');
   const stateDir = join(dir, 'state');
+  const binaries = join(dir, 'binaries'); mkdirSync(binaries);
+  for (const name of ['node', 'codex']) symlinkSync(process.execPath, join(binaries, name));
   writeFileSync(join(root, 'config.json'), JSON.stringify({ appId: 'cli_1234567890abcdef', ownerOpenId: 'owner', botOpenId: 'bot', projects: { test: root }, stateDir, socketPath: join(dir, 'codex.sock') }));
   let loaded = false, failing = false, ready = true, owner = root;
   const calls = [];
@@ -33,7 +35,9 @@ function fixture(t) {
     if (args[0] === 'bootout') loaded = false;
     return { status: 0, stdout: '', stderr: '' };
   };
-  const service = new Service({ root, home, uid: 501, platform: 'darwin', run, timeoutMs: 150, env: { HOME: home, PATH: '/opt/homebrew/bin:/usr/bin', FEISHU_APP_SECRET: 'never-in-plist', ANTHROPIC_API_KEY: 'never-in-plist' } });
+  const service = new Service({ root, home, uid: 501, platform: 'darwin', run, timeoutMs: 150, env: { HOME: home, PATH: `${binaries}:/usr/bin`, FEISHU_APP_SECRET: 'never-in-plist', ANTHROPIC_API_KEY: 'never-in-plist' } });
+  // Lifecycle fixtures use temporary executables; production PATH intentionally excludes them.
+  service.binary = name => join(binaries, name);
   // Unit fake PID is this test process; wait-for-exit is separately exercised with real child processes.
   service.stopLoaded = async () => { if (service.loaded()) service.launch(['bootout', service.target]); };
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -63,6 +67,57 @@ test('plist preserves literal paths and explicitly bounds lifecycle without leak
   assert.equal(parsed.ProgramArguments[4], '/path/with space/codex');
   assert.equal(parsed.EnvironmentVariables.FEISHU_APP_SECRET, undefined); assert.equal(parsed.EnvironmentVariables.ANTHROPIC_API_KEY, undefined);
   assert.equal(parsed.AbandonProcessGroup, undefined);
+});
+
+test('service PATH omits transient and duplicate directories and uses the installing home', { skip: process.platform !== 'darwin' }, t => {
+  const f = fixture(t), file = join(f.dir, 'clean.plist');
+  writeFileSync(file, plist({ root: f.root, nodeBin: process.execPath, codexBin: '/stable/codex', env: { HOME: '/Users/new-owner', PATH: '/Users/new-owner/.codex/tmp/session:/tmp/shell/bin:relative:/opt/tools:/opt/tools:/usr/bin' } }));
+  const parsed = JSON.parse(spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' }).stdout);
+  const paths = parsed.EnvironmentVariables.PATH.split(':');
+  assert.ok(paths.includes('/Users/new-owner/.local/bin')); assert.ok(paths.includes('/opt/tools'));
+  assert.equal(paths[0], '/opt/tools');
+  assert.equal(paths.length, new Set(paths).size);
+  assert.ok(paths.every(path => path.startsWith('/') && !path.includes('/tmp/')));
+});
+
+test('reinstall refreshes owned launch paths after dependency relocation and preserves data', { skip: process.platform !== 'darwin' }, async t => {
+  const f = fixture(t);
+  f.service.binary = () => '/old/node-version/codex';
+  f.service.env.CODEX_HOME = '/owner/codex';
+  f.service.env.CLAUDE_CONFIG_DIR = '/owner/claude';
+  await f.service.mutate('install');
+  f.service.binary = () => '/new/node-version/codex';
+  f.service.env.PATH = '/new/node-version:/usr/bin';
+  f.service.env.CODEX_HOME = '/other/codex';
+  f.service.env.CLAUDE_CONFIG_DIR = '/other/claude';
+  await f.service.mutate('install');
+  assert.equal(f.service.descriptor().ProgramArguments.at(-1), '/new/node-version/codex');
+  assert.match(f.service.descriptor().EnvironmentVariables.PATH, /\/new\/node-version/);
+  assert.equal(f.service.status().ready, true);
+  assert.equal(f.service.descriptor().EnvironmentVariables.CODEX_HOME, '/owner/codex');
+  assert.equal(f.service.descriptor().EnvironmentVariables.CLAUDE_CONFIG_DIR, '/owner/claude');
+  assert.equal(readFileSync(join(f.root, '.env'), 'utf8'), 'FEISHU_APP_SECRET=fixture-secret\n');
+});
+
+test('application services separate executable code from writable configuration and reject a foreign launcher', { skip: process.platform !== 'darwin' }, async t => {
+  const f = fixture(t), codeRoot = join(f.dir, 'Gateway.app/Contents/Resources/app');
+  const executable = join(f.dir, 'Gateway.app/Contents/MacOS/god');
+  mkdirSync(codeRoot, { recursive: true }); mkdirSync(join(f.dir, 'Gateway.app/Contents/MacOS'));
+  writeFileSync(executable, 'fixture');
+  const service = new Service({ root: f.root, codeRoot, executable, home: f.home, run: f.service.run, env: f.service.env, platform: 'darwin', timeoutMs: 150 });
+  service.binary = f.service.binary;
+  const installed = await service.mutate('install');
+  assert.equal(installed.ready, true);
+  assert.equal(service.config().stateDir, f.stateDir);
+  assert.equal(service.cliEntry, join(codeRoot, 'bin/cli.mjs'));
+  assert.equal(readlinkSync(service.links[0]), executable);
+  const descriptor = service.descriptor();
+  assert.deepEqual(descriptor.ProgramArguments.slice(0, 3), [executable, '--run-service', f.root]);
+  assert.equal(descriptor.EnvironmentVariables.GOD_DATA_DIR, f.root);
+  assert.equal(descriptor.WorkingDirectory, f.root);
+  assert.throws(() => f.service.descriptor(), /其他安装/);
+  writeFileSync(service.path, readFileSync(service.path, 'utf8').replace('<string>--run-service</string>', '<string>--foreign</string>'));
+  assert.throws(() => service.descriptor(), /其他安装/);
 });
 
 test('install is idempotent, links both commands, enables launchd, and never modifies app state or env', { skip: process.platform !== 'darwin' }, async t => {
@@ -179,7 +234,7 @@ test('stale instance cleanup refuses symlinked directories or marker files and k
   assert.throws(() => acquireInstance(f.stateDir), /不是普通目录/);
   assert.equal(readFileSync(join(outside, 'pid'), 'utf8'), '2147483647');
   assert.equal(readFileSync(join(outside, 'ready.json'), 'utf8'), '{}');
-  rmSync(join(f.stateDir, 'instance.lock')); mkdirSync(join(f.stateDir, 'instance.lock'));
+  unlinkSync(join(f.stateDir, 'instance.lock')); mkdirSync(join(f.stateDir, 'instance.lock'));
   symlinkSync(join(outside, 'pid'), join(f.stateDir, 'instance.lock/pid'));
   assert.throws(() => acquireInstance(f.stateDir), /结构不符合/);
   assert.equal(readFileSync(join(outside, 'pid'), 'utf8'), '2147483647');

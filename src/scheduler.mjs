@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { validatePiMcp } from './agents/pi-mcp.mjs';
 import { Runs } from './runs.mjs';
+import { safeError, logEvent } from './diagnostics.mjs';
 import { markdownCard } from './feishu/cards.mjs';
 export { markdownCard } from './feishu/cards.mjs';
 import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } from './artifacts.mjs';
@@ -15,6 +16,7 @@ const CRON_FIELD_RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
 const TASK_ID = /^[\w-]{1,64}$/;
 const TASK_AGENTS = ['codex', 'claude', 'pi'];
 const messageOf = error => String(error?.message ?? error ?? '未知错误');
+const FAILURE_LABELS = { preparation_failed: '准备阶段失败，未提交模型任务', execution_unconfirmed: '执行结果未确认', execution_failed: '执行失败', execution_interrupted: '执行已中断' };
 
 function parseCronField(field, min, max) {
   const values = new Set();
@@ -222,6 +224,12 @@ export class Scheduler {
       this.saveState(task.id, { ...state, nextRunAt: next ?? null, schedule: task.schedule });
     }
     for (const [id, entry] of this.agents) if (!this.running.has(id) && !this.current.has(id)) { if (entry.agent.id !== 'codex') await entry.agent.close?.(); this.agents.delete(id); }
+    for (const task of definitions.values()) {
+      const state = this.state[task.id], row = state?.activeRunId && this.store.runRecord(state.activeRunId);
+      if (state?.lastStatus === 'unknown' && row?.state === 'unknown' && this.neverSubmittedPi(task, row) && !this.running.has(task.id) && !this.current.has(task.id)) {
+        this.resolveRecovery(task, state, row, 'failed', 'never_submitted');
+      }
+    }
     this.log(`已加载定时任务 ${this.tasks.size} 个（目录：${this.tasksDir}）。`);
     return definitions.size;
   }
@@ -269,6 +277,46 @@ export class Scheduler {
     const task = this.tasks.get(id); if (!task) throw new Error('未知定时任务。');
     this.saveState(id, { ...this.state[id], paused, nextRunAt: nextCronDate(task.cron, new Date(this.now()))?.toISOString() ?? null });
   }
+  neverSubmittedPi(task, row) {
+    if (row.source !== 'task' || row.taskId !== task.id || row.backend !== 'pi' || task.agent !== 'pi' || row.project !== task.project || row.target !== this.config.ownerOpenId || row.turnId || !['preparing', 'starting'].includes(row.phase) || !/^pi:[a-f0-9-]{36}$/i.test(row.sessionId ?? '')) return false;
+    const session = this.store.piSession(row.sessionId.slice(3));
+    return session?.cwd === this.config.projects[task.project] && session.state === 'idle' && !session.pid && !session.run_id && session.materialized === 0 && !session.session_file;
+  }
+  assertRecoveryCurrent(task, state, row) {
+    if (this.stopped || this.tasks.get(task.id) !== task || this.running.has(task.id) || this.current.has(task.id) ||
+      JSON.stringify(this.state[task.id]) !== JSON.stringify(state) || JSON.stringify(this.store.runRecord(row.id)) !== JSON.stringify(row)) throw new Error('定时任务或运行状态已变化，未恢复或停止。');
+  }
+  resolveRecovery(task, state, row, status, reason) {
+    this.assertRecoveryCurrent(task, state, row);
+    this.store.db.exec('BEGIN');
+    try {
+      this.store.updateRun(row.id, { state: status, executionEnded: true, recoveryReason: reason,
+        ...(reason === 'never_submitted' ? { failureCode: 'preparation_failed' } : {}) });
+      this.saveState(task.id, { ...state, lastStatus: status, nextRunAt: nextCronDate(task.cron, new Date(this.now()))?.toISOString() ?? null });
+      this.store.db.exec('COMMIT');
+    } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    this.runs.finish(row.id, status);
+    logEvent(this.log, 'task.recovered', { runId: row.id, sessionId: row.sessionId, state: status });
+    return `任务 ${task.id} 已恢复：${status}；已释放执行名额，未重放旧任务。${state.paused ? '当前仍暂停。' : '等待下一次计划时间。'}`;
+  }
+  async recover(id, expectedRunId) {
+    const task = this.tasks.get(id); if (!task) throw new Error('未知定时任务。');
+    const state = this.state[id];
+    if (expectedRunId && state?.activeRunId !== expectedRunId) throw new Error('定时任务已进入其他运行，未恢复。');
+    if (this.running.has(id) || this.current.has(id)) throw new Error(`任务仍在执行，请先 /tasks stop ${id}。`);
+    if (state?.lastStatus !== 'unknown') return `任务 ${id} 无需恢复。`;
+    const row = this.store.runRecord(state.activeRunId);
+    if (!row || row.state !== 'unknown' || row.source !== 'task' || row.taskId !== id || row.project !== task.project || row.backend !== task.agent || row.target !== this.config.ownerOpenId) throw new Error('原运行身份未确认，无法恢复。');
+    if (this.neverSubmittedPi(task, row)) return this.resolveRecovery(task, state, row, 'failed', 'never_submitted');
+    if (!row.sessionId || !row.turnId) throw new Error(`原提交没有可靠轮次，执行结果仍未确认；请核实后端。运行：${row.id}；/tasks history ${id}。`);
+    const agent = await this.agentFor(task);
+    const session = await agent.read(row.sessionId, true);
+    this.assertRecoveryCurrent(task, state, row);
+    const turn = session.turns?.find(turn => turn.id === row.turnId);
+    const failedCodex = row.backend === 'codex' && session.status?.type === 'systemError' && turn?.status === 'failed' && session.turns?.at(-1)?.id === row.turnId;
+    if (session.id !== row.sessionId || session.cwd !== this.config.projects[task.project] || (session.status?.type !== 'idle' && !failedCodex) || session.turns?.some(turn => turn.status === 'inProgress') || !['completed', 'failed', 'interrupted', 'cancelled'].includes(turn?.status)) throw new Error(`原轮次结束仍未确认；运行：${row.id}；可用 /tasks stop ${id} 请求停止。`);
+    return this.resolveRecovery(task, state, row, turn.status, 'original_turn_ended');
+  }
   async stop(id, expectedRunId) {
     if (expectedRunId && this.state[id]?.activeRunId !== expectedRunId) throw new Error('定时任务已进入其他运行，未停止。');
     const queued = this.state[id]?.activeRunId;
@@ -279,14 +327,18 @@ export class Scheduler {
     if (state?.lastStatus === 'unknown') {
       const row = this.store.runRecord(state.activeRunId), task = this.tasks.get(id);
       if (!task || !row?.sessionId) throw new Error('上次启动结果未确认，请在对应 Agent 核实，不能自动重跑。');
+      if (this.neverSubmittedPi(task, row)) return this.resolveRecovery(task, state, row, 'failed', 'never_submitted');
+      if (row.source !== 'task' || row.taskId !== id || row.project !== task.project || row.backend !== task.agent || row.target !== this.config.ownerOpenId || !row.turnId) throw new Error('原运行身份或轮次未确认，未停止。');
       const agent = this.agents.get(id)?.agent ?? await this.agentFor(task); this.active.add(row.sessionId);
       try {
         const session = await agent.read(row.sessionId, true);
+        this.assertRecoveryCurrent(task, state, row);
+        if (session.id !== row.sessionId || session.cwd !== this.config.projects[task.project]) throw new Error('原会话身份已变化，未停止。');
         const turn = session.turns?.findLast(turn => turn.status === 'inProgress');
-        if (expectedRunId && (this.state[id]?.activeRunId !== expectedRunId || (turn && turn.id !== row.turnId))) throw new Error('定时任务轮次已变化，未停止。');
+        if (turn && turn.id !== row.turnId) throw new Error('定时任务轮次已变化，未停止。');
         if (turn) await agent.interruptAndWait(row.sessionId, turn.id);
-        else if (session.status?.type !== 'idle') throw new Error('原会话状态仍未确认。');
-        this.runs.finish(row.id, 'interrupted'); this.saveState(id, { ...state, lastStatus: 'interrupted' });
+        else return await this.recover(id, row.id);
+        this.resolveRecovery(task, state, row, 'interrupted', 'stop_confirmed');
       }
       finally { this.active.delete(row.sessionId); }
       return '已确认停止。';
@@ -304,7 +356,12 @@ export class Scheduler {
       this.saveState(task.id, { ...previous, activeRunId: record.id, lastStatus: 'starting', lastRunAt: startedAt.toISOString(), nextRunAt: nextCronDate(task.cron, startedAt)?.toISOString() ?? null });
       let outcome;
       try { outcome = await this.runs.schedule(record, () => this.execute(task, previous, startedAt, record), () => !this.stopped && this.tasks.has(task.id)).done; }
-      catch (error) { outcome = { status: error.status ?? 'failed', error: messageOf(error), text: '' }; }
+      catch (error) {
+        const secrets = [this.config.appSecret, ...Object.values(task.mcpServers ?? {}).flatMap(server => Object.values(server.headers ?? {}))];
+        outcome = { status: error.status ?? 'failed', error: safeError(error, secrets), text: '', failureCode: error.failureCode === 'preparation_failed' ? error.failureCode : error.status === 'unknown' ? 'execution_unconfirmed' : error.status === 'interrupted' ? 'execution_interrupted' : 'execution_failed' };
+        logEvent(this.log, 'task.execution_failed', { ...record, runId: record.id }, error, secrets);
+      }
+      if (outcome.failureCode) this.store.updateRun(record.id, { failureCode: outcome.failureCode });
       this.runs.finish(record.id, outcome.status);
       this.remember(task, startedAt, outcome);
       try { await this.deliver(task, startedAt, outcome, record); }
@@ -406,7 +463,7 @@ export class Scheduler {
       const card = task.card
         ? await task.card({ ok, text: outcome.text, error: outcome.error, status: outcome.status, startedAt, state: this.state[task.id] })
         : ok ? markdownCard({ title: `${task.id} · ${startedAt.toISOString().slice(0, 10)}`, body: outcome.text, footer })
-          : markdownCard({ title: `${task.id} 执行失败`, body: `错误：${outcome.error ?? outcome.status}`, template: 'red', footer });
+          : markdownCard({ title: `${task.id} 执行失败`, body: `错误：${outcome.error ?? outcome.status}\n运行：${record.id}\n${outcome.status === 'unknown' ? `排程已阻塞。/tasks recover ${task.id} 核实并恢复；/tasks stop ${task.id} 请求停止。` : `可用 /tasks 查看下一次排程，或 /tasks run ${task.id} 手动执行。`}`, template: 'red', footer });
       if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('card() 必须返回飞书卡片对象。');
       report = this.store.saveDelivery({ ...report, payload: { ...report.payload, card } });
       await this.runs.send(report);
@@ -422,10 +479,13 @@ export class Scheduler {
     this.runs.prune();
     return [...this.tasks.values()].map(task => {
       const state = this.state[task.id] ?? {};
+      const run = state.activeRunId && this.store.runRecord(state.activeRunId);
       return {
         id: task.id, agent: task.agent, project: task.project, schedule: task.schedule, enabled: task.enabled && !state.paused,
         running: this.running.has(task.id), lastRunAt: state.lastRunAt ?? null, lastStatus: state.lastStatus ?? null,
         lastError: state.lastError ?? null, nextRunAt: this.nextDue(task)?.toISOString() ?? null,
+        activeRunId: state.activeRunId ?? null, failureReason: FAILURE_LABELS[run?.failureCode] ?? null,
+        blocked: state.lastStatus === 'unknown',
       };
     });
   }
@@ -434,7 +494,7 @@ export class Scheduler {
     const rows = this.status();
     if (!rows.length) return `没有定时任务。在 ${this.tasksDir} 目录添加自己的 *.mjs 任务定义（可参考 examples/tasks/yayarun-daily.mjs），使用 /tasks reload 加载。`;
     return ['定时任务 · /tasks run 任务ID 可立即执行', ...rows.map(row =>
-      `${row.running ? '⏳ ' : ''}${row.id} · ${row.agent} · ${row.project} · ${row.schedule}${row.enabled ? '' : '（已停用）'}\n上次：${row.lastRunAt ? `${row.lastRunAt} ${row.lastStatus ?? ''}${row.lastError ? ` · ${row.lastError.slice(0, 120)}` : ''}` : '尚未运行'}\n下次：${row.nextRunAt ?? '无法计算（cron 无匹配时间）'}`)].join('\n\n');
+      `${row.running ? '⏳ ' : ''}${row.id} · ${row.agent} · ${row.project} · ${row.schedule}${row.enabled ? '' : '（已停用）'}\n上次：${row.lastRunAt ? `${row.lastRunAt} ${row.lastStatus ?? ''}` : row.lastStatus ?? '尚未运行'}${row.lastError || row.failureReason ? ` · ${row.lastError?.slice(0, 120) ?? row.failureReason}` : ''}${row.activeRunId ? `\n运行：${row.activeRunId}` : ''}\n${row.blocked ? `排程已阻塞；/tasks recover ${row.id} 核实并恢复，/tasks stop ${row.id} 请求停止。` : `下次：${row.nextRunAt ?? '无法计算（cron 无匹配时间）'}`}`)].join('\n\n');
   }
 
   async idle() { await Promise.allSettled([...this.inflight]); }

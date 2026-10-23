@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { CodexRpc } from './rpc.mjs';
 import { alive } from './instance.mjs';
+import { Flux } from './flux.mjs';
 
 export function readHealth(stateDir, { now = Date.now(), pid, isAlive = alive } = {}) {
   try {
@@ -56,6 +57,9 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
   add('pi 认证/模型', 'unverified', `${config.piProvider ?? '默认 provider'}/${config.piModel ?? '默认 model'}；${piCredential ? '存在本地凭据' : '凭据未确认'}，未调用模型验证`);
   const runtime = snapshot(config.stateDir);
   add('飞书长连接', runtime.state === 'current' && runtime.feishu === 'connected' ? 'ok' : 'unverified', runtime.state === 'current' ? runtime.feishu : runtime.reason);
-  return { checks, runtime, ok: checks.every(check => check.state !== 'error'), modelProbe: false };
+  const flux = new Flux({ env }).inspect();
+  add('Flux 本机工具', flux.available ? 'ok' : 'warning', flux.available ? 'CLI 和 skill 可访问；平台登录和权限未验证' : `可选 Flux 能力不可用：${flux.missing.join('、')}；安装工具与 skill，或在 .env 配置 FLUX_BIN、FLUX_SKILL_PATH 的绝对路径。普通聊天不受影响。`);
+  if (runtime.state === 'current' && runtime.runs?.unknown) add('未确认运行', 'warning', `${runtime.runs.unknown} 条结果待核实；私聊 /tasks 查看定时任务，/tasks recover 任务ID 核实并恢复；聊天任务用 /status 或 /dashboard。`);
+  return { checks, runtime, ok: checks.every(check => check.state !== 'error'), degraded: checks.some(check => check.state === 'warning'), modelProbe: false };
 }
-export const formatDoctor = report => report.checks.map(check => `${check.name}：${check.state === 'ok' ? '正常' : check.state === 'error' ? '失败' : '未验证'} · ${check.detail}`).join('\n');
+export const formatDoctor = report => report.checks.map(check => `${check.name}：${check.state === 'ok' ? '正常' : check.state === 'error' ? '失败' : check.state === 'warning' ? '需处理' : '未验证'} · ${check.detail}`).join('\n');

@@ -4,6 +4,19 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, realpathS
 import { setTimeout as delay } from 'node:timers/promises';
 import { Flux } from '../src/flux.mjs';
 
+test('Flux explicit deployment paths work without a developer HOME or PATH and are inspected without execution', async t => {
+  const f = fixture(t);
+  const flux = new Flux({ env: { HOME: '/different/home', PATH: '/missing', FLUX_BIN: f.flux.bin, FLUX_SKILL_PATH: f.flux.skillPath } });
+  assert.equal(flux.inspect().available, true);
+  assert.match(flux.skill({}).text, /Flux/);
+  assert.equal(f.calls().length, 0);
+  await flux.execute(f.root, { args: ['version'] });
+  assert.equal(f.calls().length, 1);
+  const missing = new Flux({ env: { HOME: f.root, PATH: '/missing', FLUX_BIN: f.root + '/absent', FLUX_SKILL_PATH: f.root + '/absent.md' } });
+  assert.equal(missing.inspect().available, false);
+  assert.deepEqual(missing.inspect().missing, ['binary', 'skill']);
+});
+
 function fixture(t, options = {}) {
   const root = realpathSync(mkdtempSync('/tmp/god-flux-test-'));
   const bin = root + '/flux', skillPath = root + '/SKILL.md';

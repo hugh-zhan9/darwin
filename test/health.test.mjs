@@ -5,6 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { doctor, readHealth, writeHealth } from '../src/health.mjs';
 
+test('doctor exposes optional Flux absence and blocked tasks without inventing model or tool availability', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'god-health-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await doctor({ stateDir: dir, projects: { demo: dir } }, {
+    env: { HOME: dir, PATH: '/missing' }, rpcFactory: () => ({ initialize: async () => {}, close() {} }), probeFeishu: async () => {},
+    snapshot: () => ({ state: 'current', feishu: 'connected', runs: { unknown: 1 } }),
+  });
+  assert.equal(report.ok, true); assert.equal(report.degraded, true);
+  assert.equal(report.checks.find(row => row.name === 'Flux 本机工具').state, 'warning');
+  assert.match(report.checks.find(row => row.name === '未确认运行').detail, /\/tasks recover/);
+});
+
 test('doctor isolates failures and never equates installed/auth configured with a working model', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'god-health-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   let closed = false;

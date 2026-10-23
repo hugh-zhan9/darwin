@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 
@@ -55,8 +55,21 @@ function redact(text) {
 }
 
 export class Flux {
-  constructor({ env = process.env, bin, skillPath = join(env.HOME ?? homedir(), '.agents/skills/flux/SKILL.md'), timeoutMs = 60000, maxBytes = 4 * 1024 * 1024 } = {}) {
+  constructor({ env = process.env, bin = env.FLUX_BIN, skillPath = env.FLUX_SKILL_PATH ?? join(env.HOME ?? homedir(), '.agents/skills/flux/SKILL.md'), timeoutMs = 60000, maxBytes = 4 * 1024 * 1024 } = {}) {
     Object.assign(this, { env, bin, skillPath, timeoutMs, maxBytes }); this.active = new Map(); this.closed = false;
+  }
+  inspect() {
+    const missing = [];
+    try {
+      const path = this.bin ?? executable(this.env);
+      if (!isAbsolute(path) || !statSync(path).isFile()) throw new Error('invalid executable');
+      accessSync(path, constants.X_OK);
+    } catch { missing.push('binary'); }
+    try {
+      if (!isAbsolute(this.skillPath) || !statSync(this.skillPath).isFile()) throw new Error('invalid skill');
+      accessSync(this.skillPath, constants.R_OK);
+    } catch { missing.push('skill'); }
+    return { available: missing.length === 0, missing };
   }
   skill(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) throw new FluxError('flux_skill 不接受参数。');

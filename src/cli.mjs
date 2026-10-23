@@ -2,7 +2,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { acquireInstance } from './instance.mjs';
-import { resolve } from 'node:path';
+import { resolve, basename } from 'node:path';
 import { loadConfig } from './config.mjs';
 import { CodexRpc } from './rpc.mjs';
 import { Store } from './store.mjs';
@@ -118,4 +118,4 @@ export async function runGateway(args = process.argv.slice(2)) {
   catch (error) { logEvent(console.error, 'gateway.start_failed', {}, error, [process.env.FEISHU_APP_SECRET]); await shutdown(1); }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runGateway();
+if (process.argv[1] && basename(fileURLToPath(import.meta.url)) === 'cli.mjs' && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runGateway();

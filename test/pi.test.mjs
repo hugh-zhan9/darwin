@@ -45,6 +45,15 @@ test('pi environment excludes bot secrets, node injection and arbitrary variable
   assert.deepEqual(env, { HOME: '/home', USER: 'user', OPENAI_API_KEY: 'key', PI_OFFLINE: '1' });
 });
 
+test('pi MCP preparation failure is explicitly not submitted and never starts a worker', async t => {
+  const f = fixture(t), session = await f.agent.create(f.dir);
+  f.agent.mcp.open = async () => { throw new Error('MCP unavailable'); };
+  await assert.rejects(f.agent.start(session.id, [{ type: 'text', text: 'do not submit' }]), error =>
+    error.status === 'failed' && error.submitted === false && error.failureCode === 'preparation_failed');
+  assert.equal(f.clients.length, 0);
+  assert.equal((await f.agent.read(session.id)).status.type, 'idle');
+});
+
 test('pi model validation is exact, side-effect free, and switching preserves the session and tools', async t => {
   const f = fixture(t), session = await f.agent.create(f.dir, 'read');
   assert.equal(await f.agent.resolveModel(session.id, 'chosen'), 'fixture/chosen');

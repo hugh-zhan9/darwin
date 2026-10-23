@@ -128,6 +128,118 @@ function makeScheduler({ agent, now = () => Date.now() } = {}) {
   return { scheduler, messenger, dir, config };
 }
 
+function unknownTask(f, fields = {}) {
+  const row = f.scheduler.runs.create({ source: 'task', taskId: 'demo', target: 'ou_owner', project: 'demo', backend: 'pi', state: 'unknown', phase: 'starting', ...fields });
+  f.scheduler.runs.slots.add(row.id);
+  f.scheduler.saveState('demo', { activeRunId: row.id, lastStatus: 'unknown', nextRunAt: new Date(0).toISOString() });
+  return row;
+}
+
+test('known preparation failure releases capacity and preserves an actionable cause after retention', async () => {
+  const agent = fakeAgent();
+  agent.start = async () => { throw Object.assign(new Error('MCP unavailable secret detail'), { status: 'failed', submitted: false, failureCode: 'preparation_failed' }); };
+  const f = makeScheduler({ agent });
+  await f.scheduler.runNow('demo');
+  const row = f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId);
+  assert.equal(row.state, 'failed'); assert.equal(f.scheduler.runs.slots.size, 0);
+  assert.equal(row.failureCode, 'preparation_failed');
+  f.scheduler.store.updateRun(row.id, { expiresAt: 1 });
+  assert.match(f.scheduler.describe(), /准备阶段失败/);
+  assert.doesNotMatch(f.scheduler.describe(), /secret detail/);
+});
+
+test('legacy never-submitted pi task recovers on load without a worker, replay or delivery', async () => {
+  const f = makeScheduler();
+  const id = randomUUID();
+  f.scheduler.store.savePi({ id, cwd: f.dir, mode: 'write' });
+  const row = unknownTask(f, { sessionId: `pi:${id}` });
+  f.scheduler.saveState('demo', { ...f.scheduler.state.demo, paused: true });
+  f.scheduler.createAgent = async () => { throw new Error('must not create an agent'); };
+  mkdirSync(join(f.dir, 'tasks'));
+  writeFileSync(join(f.dir, 'tasks/demo.mjs'), `export default {id:'demo',agent:'pi',project:'demo',schedule:'0 7 * * *',prompt:()=> 'never replay'}`);
+  await f.scheduler.load();
+  assert.equal(f.scheduler.store.runRecord(row.id).state, 'failed');
+  assert.equal(f.scheduler.store.runRecord(row.id).executionEnded, true);
+  assert.equal(f.scheduler.runs.slots.size, 0);
+  assert.equal(f.scheduler.state.demo.paused, true);
+  assert.ok(Date.parse(f.scheduler.state.demo.nextRunAt) > Date.now());
+  assert.match(await f.scheduler.recover('demo'), /无需恢复/);
+  assert.deepEqual(f.messenger.cards, []); assert.deepEqual(f.messenger.sent, []);
+});
+
+test('recovery does not infer no submission from idle alone or discard live pi evidence', async () => {
+  for (const extra of [{ pid: process.pid }, { materialized: 1 }, { session_file: '/tmp/history' }, { run_id: 'original' }]) {
+    const f = makeScheduler(), id = randomUUID();
+    f.scheduler.tasks.get('demo').agent = 'pi';
+    f.scheduler.store.savePi({ id, cwd: f.dir, mode: 'write', ...extra });
+    const row = unknownTask(f, { sessionId: `pi:${id}` });
+    await assert.rejects(f.scheduler.recover('demo'), /未确认|无法/);
+    assert.equal(f.scheduler.store.runRecord(row.id).state, 'unknown');
+    assert.equal(f.scheduler.runs.slots.has(row.id), true);
+    assert.match(f.scheduler.describe(), /排程已阻塞/);
+    assert.match(f.scheduler.describe(), /\/tasks recover demo/);
+  }
+});
+
+test('unknown stop never interrupts a newer turn or overwrites state changed while awaiting the backend', async () => {
+  for (const scenario of ['other-turn', 'changed-read', 'changed-interrupt', 'confirmed']) {
+    const agent = fakeAgent(), f = makeScheduler({ agent });
+    const row = unknownTask(f, { backend: 'claude', sessionId: 'session', turnId: 'old-turn' });
+    let interrupts = 0;
+    agent.read = async () => {
+      if (scenario === 'changed-read') f.scheduler.saveState('demo', { ...f.scheduler.state.demo, activeRunId: 'new-run' });
+      return { id: 'session', cwd: f.dir, status: { type: 'active' }, turns: [{ id: scenario === 'other-turn' ? 'new-turn' : 'old-turn', status: 'inProgress' }] };
+    };
+    agent.interruptAndWait = async (id, turn) => {
+      assert.deepEqual([id, turn], ['session', 'old-turn']); interrupts++;
+      if (scenario === 'changed-interrupt') f.scheduler.store.updateRun(row.id, { turnId: 'new-turn' });
+    };
+    if (scenario === 'confirmed') {
+      assert.match(await f.scheduler.stop('demo'), /已确认停止/);
+      assert.equal(f.scheduler.runs.slots.size, 0);
+      assert.equal(f.scheduler.store.runRecord(row.id).state, 'interrupted');
+    } else {
+      await assert.rejects(f.scheduler.stop('demo'), /变化/);
+      assert.equal(f.scheduler.runs.slots.has(row.id), true);
+    }
+    assert.equal(interrupts, ['changed-interrupt', 'confirmed'].includes(scenario) ? 1 : 0);
+  }
+});
+
+test('recovery verifies exact terminal turn and rejects a stale task or run snapshot', async () => {
+  for (const change of ['none', 'task', 'run', 'other-turn', 'active']) {
+    const agent = fakeAgent(), f = makeScheduler({ agent });
+    const row = unknownTask(f, { backend: 'claude', sessionId: 'original-session', turnId: 'original-turn' });
+    agent.read = async () => {
+      if (change === 'task') f.scheduler.saveState('demo', { ...f.scheduler.state.demo, activeRunId: 'new-run' });
+      if (change === 'run') f.scheduler.store.updateRun(row.id, { turnId: 'new-turn' });
+      return { id: row.sessionId, cwd: f.dir, status: { type: change === 'active' ? 'active' : 'idle' }, turns: [{ id: change === 'other-turn' ? 'other' : row.turnId, status: 'completed' }] };
+    };
+    if (change === 'none') {
+      assert.match(await f.scheduler.recover('demo'), /已恢复/);
+      assert.equal(f.scheduler.store.runRecord(row.id).state, 'completed');
+      assert.equal(f.scheduler.runs.slots.size, 0);
+    } else {
+      await assert.rejects(f.scheduler.recover('demo'), /变化|未确认/);
+      assert.equal(f.scheduler.runs.slots.has(row.id), true);
+    }
+    assert.deepEqual(f.messenger.cards, []);
+  }
+});
+
+test('Codex systemError with the exact failed last turn is recoverable through recover and stop', async () => {
+  for (const action of ['recover', 'stop']) {
+    const agent = fakeAgent(), f = makeScheduler({ agent });
+    f.scheduler.tasks.get('demo').agent = 'codex';
+    const row = unknownTask(f, { backend: 'codex', sessionId: 'codex-session', turnId: 'failed-turn' });
+    agent.read = async () => ({ id: row.sessionId, cwd: f.dir, status: { type: 'systemError' }, turns: [{ id: row.turnId, status: 'failed' }] });
+    await f.scheduler[action]('demo');
+    assert.equal(f.scheduler.store.runRecord(row.id).state, 'failed');
+    assert.equal(f.scheduler.runs.slots.size, 0);
+    assert.equal(f.scheduler.state.demo.lastStatus, 'failed');
+  }
+});
+
 test('runNow 无头执行并推送卡片，状态落盘', async () => {
   const { scheduler, messenger, dir } = makeScheduler();
   await scheduler.runNow('demo');

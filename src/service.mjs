@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, symlinkSync, lstatSync, readlinkSync, realpathSync, unlinkSync, openSync, closeSync, statSync, readSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, symlinkSync, lstatSync, readlinkSync, realpathSync, unlinkSync, openSync, closeSync, statSync, readSync, accessSync, constants } from 'node:fs';
+import { join, dirname, resolve, isAbsolute, delimiter } from 'node:path';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,10 +8,21 @@ import { alive, mutex } from './instance.mjs';
 import { readHealth } from './health.mjs';
 
 export const LABEL = 'dev.god.gateway';
+export function serviceEnvironment(current, previous, home = current.HOME ?? homedir()) {
+  const env = { ...current, ...previous, PATH: current.PATH ?? previous?.PATH, HOME: home };
+  // An unset installed identity means the default HOME directory, not the upgrader's identity.
+  if (previous) for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) if (!Object.hasOwn(previous, key)) delete env[key];
+  return env;
+}
+export function servicePath(env, home = env.HOME ?? homedir()) {
+  const paths = [...(env.PATH ?? '').split(delimiter), join(home, '.local/bin'), join(home, 'go/bin'), '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  return [...new Set(paths.filter(path => isAbsolute(path) && !/(?:^\/(?:private\/)?tmp(?:\/|$)|^\/(?:private\/)?var\/folders\/|\/\.codex\/tmp(?:\/|$))/.test(path)))].join(delimiter);
+}
 const xml = text => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
-export function plist({ root, nodeBin, codexBin, env, label = LABEL }) {
-  const args = [nodeBin, `--env-file=${join(root, '.env')}`, join(root, 'src/service-runner.mjs'), root, codexBin];
-  const environment = { HOME: env.HOME, PATH: env.PATH, GOD_PROJECT_ROOT: root };
+export function plist({ root, nodeBin, codexBin, executable, env, label = LABEL }) {
+  const args = executable ? [executable, '--run-service', root, codexBin] : [nodeBin, `--env-file=${join(root, '.env')}`, join(root, 'src/service-runner.mjs'), root, codexBin];
+  const environment = { HOME: env.HOME, PATH: servicePath(env), GOD_PROJECT_ROOT: root };
+  if (executable) environment.GOD_DATA_DIR = root;
   for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'LANG']) if (env[key]) environment[key] = env[key];
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,12 +45,15 @@ export function parseStatus(text) {
 }
 
 export class Service {
-  constructor({ root, home = homedir(), uid = process.getuid?.(), platform = process.platform, run = spawnSync, timeoutMs = 30000, env = process.env, label = LABEL } = {}) {
+  constructor({ root, codeRoot = root, executable, home = homedir(), uid = process.getuid?.(), platform = process.platform, run = spawnSync, timeoutMs = 30000, env = process.env, label = LABEL } = {}) {
     Object.assign(this, { root: realpathSync(root), home, uid, platform, run, timeoutMs, env, label });
+    this.codeRoot = realpathSync(codeRoot);
+    this.executable = executable;
     this.domain = `gui/${uid}`; this.target = `${this.domain}/${label}`;
     this.path = join(home, 'Library/LaunchAgents', `${label}.plist`);
     this.links = ['god', '.god'].map(name => join(home, '.local/bin', name));
-    this.entry = join(this.root, 'bin/god.mjs');
+    this.entry = executable ?? join(this.codeRoot, 'bin/god.mjs');
+    this.cliEntry = join(this.codeRoot, executable ? 'bin/cli.mjs' : 'src/cli.mjs');
     this.log = join(this.root, '.state/gateway.log');
   }
   mac() { if (this.platform !== 'darwin') throw new Error('服务管理目前支持 macOS；其他平台可用 node src/cli.mjs start。'); }
@@ -59,7 +73,11 @@ export class Service {
     const result = this.command('/usr/bin/plutil', ['-convert', 'json', '-o', '-', this.path]);
     if (result.status !== 0) throw new Error('已有 LaunchAgent 无法读取，未覆盖。');
     const data = JSON.parse(result.stdout);
-    if (data.Label !== this.label || data.EnvironmentVariables?.GOD_PROJECT_ROOT !== this.root || data.ProgramArguments?.[2] !== join(this.root, 'src/service-runner.mjs')) throw new Error('已有 god 服务属于其他安装或已修改启动入口，未覆盖。');
+    const args = data.ProgramArguments;
+    const ownEntry = this.executable
+      ? args?.length === 4 && args[0] === this.executable && args[1] === '--run-service' && args[2] === this.root && data.EnvironmentVariables?.GOD_DATA_DIR === this.root
+      : args?.[2] === join(this.root, 'src/service-runner.mjs');
+    if (data.Label !== this.label || data.EnvironmentVariables?.GOD_PROJECT_ROOT !== this.root || !ownEntry) throw new Error('已有 god 服务属于其他安装或已修改启动入口，未覆盖。');
     return data;
   }
   config() { return loadConfig(join(this.root, 'config.json'), {}, false); }
@@ -89,9 +107,9 @@ export class Service {
     }
   }
   binary(name) {
-    for (const dir of (this.env.PATH ?? '').split(':').filter(Boolean)) {
+    for (const dir of servicePath(this.env, this.home).split(delimiter)) {
       const path = join(dir, name);
-      try { if (statSync(path).isFile()) return path; } catch { /* Continue PATH search. */ }
+      try { if (statSync(path).isFile()) { accessSync(path, constants.X_OK); return path; } } catch { /* Continue PATH search. */ }
     }
     throw new Error(`找不到 ${name} 可执行程序，请先安装并加入 PATH。`);
   }
@@ -140,17 +158,31 @@ export class Service {
     this.mac();
     const release = mutex(join(this.home, '.local/state/god-service-control.sqlite'));
     try {
-      this.descriptor(); this.assertLinks();
+      const descriptor = this.descriptor(); this.assertLinks();
       if (command === 'install') {
         this.config();
         if (!existsSync(join(this.root, '.env'))) throw new Error('缺少项目 .env，请先配置 FEISHU_APP_SECRET。');
-        const contents = plist({ root: this.root, nodeBin: this.binary('node'), codexBin: this.binary('codex'), label: this.label, env: { ...this.env, HOME: this.home } });
+        const contents = plist({ root: this.root, nodeBin: process.execPath, codexBin: this.binary('codex'), executable: this.executable, label: this.label, env: serviceEnvironment(this.env, descriptor?.EnvironmentVariables, this.home) });
         mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
         mkdirSync(dirname(this.links[0]), { recursive: true, mode: 0o755 });
         mkdirSync(join(this.root, '.state'), { recursive: true, mode: 0o700 });
         closeSync(openSync(this.log, 'a', 0o600));
-        if (!existsSync(this.path)) writeFileSync(this.path, contents, { mode: 0o600, flag: 'wx' });
         for (const link of this.links) { try { lstatSync(link); } catch (error) { if (error.code !== 'ENOENT') throw error; symlinkSync(this.entry, link); } }
+        const previous = existsSync(this.path) ? readFileSync(this.path, 'utf8') : null;
+        if (previous !== null && previous !== contents) {
+          const wasRunning = Boolean(this.loaded());
+          await this.stopLoaded();
+          try {
+            writeFileSync(this.path, contents, { mode: 0o600 });
+            return await this.startLoaded();
+          } catch (error) {
+            await this.stopLoaded();
+            writeFileSync(this.path, previous, { mode: 0o600 });
+            if (wasRunning) await this.startLoaded();
+            throw error;
+          }
+        }
+        if (previous === null) writeFileSync(this.path, contents, { mode: 0o600, flag: 'wx' });
         return await this.startLoaded();
       }
       if (command === 'start') return await this.startLoaded();

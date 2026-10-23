@@ -26,12 +26,15 @@ export class PiMcp {
   }
   async connect() {
     this.clients = []; this.definitions = []; this.routes.clear();
+    let stage = 'connect', serverName = '';
     try {
       for (const [server, config] of Object.entries(this.servers)) {
+        serverName = server; stage = 'connect';
         const client = new Client({ name: 'god-pi', version: '1.0.0' });
         this.clients.push(client);
         const transport = new StreamableHTTPClientTransport(new URL(config.url), { requestInit: { headers: config.headers }, reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 } });
         await client.connect(transport, { timeout: 15000 });
+        stage = 'tools/list';
         let cursor;
         do {
           const page = await client.listTools(cursor ? { cursor } : {}, { timeout: 15000 });
@@ -46,9 +49,16 @@ export class PiMcp {
         } while (cursor);
       }
       if (Object.keys(this.servers).length && !this.definitions.length) throw new Error('No permitted tools');
-    } catch {
+    } catch (error) {
       await this.close();
-      throw new Error('pi MCP 连接或工具发现失败，请检查服务器、凭证和 tools 配置。');
+      // Upstream response bodies can echo transformed credentials; never forward them.
+      const networkCode = error.cause?.code;
+      const detail = error.message === 'No permitted tools' ? '没有匹配 tools 配置的工具'
+        : error.message === 'Invalid MCP tool name' ? '工具名称无效或重复'
+          : ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(networkCode) ? networkCode
+            : error.code === -32001 || error.name === 'TimeoutError' ? '请求超时' : '请求失败';
+      const code = Number.isInteger(error.code) ? ` / ${error.code}` : '';
+      throw new Error(`pi MCP 连接或工具发现失败（${serverName} / ${stage}${code}）：${detail}。请检查服务器、凭证和 tools 配置。`);
     }
   }
   async call(name, args, signal) {

@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, unlinkSync, openSync, closeSync, writeFileSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
@@ -69,7 +69,7 @@ export async function runService(root, codexBin) {
   await runGateway(['start', '--config', join(root, 'config.json')]);
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && basename(fileURLToPath(import.meta.url)) === 'service-runner.mjs' && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { if (process.argv.length !== 4) throw new Error('内部启动参数无效。'); await runService(process.argv[2], process.argv[3]); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

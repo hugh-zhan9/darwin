@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-import { dirname, resolve, join } from 'node:path';
+import { dirname, resolve, join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { Service } from '../src/service.mjs';
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const codeRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const bundled = typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED;
+const root = bundled ? resolve(process.env.GOD_DATA_DIR ?? join(homedir(), 'Library/Application Support/god')) : codeRoot;
+const executable = bundled ? resolve(codeRoot, '../../MacOS/god') : undefined;
 const help = `god — 飞书 Agent 网关（.god 为同义命令）
 用法：god <命令> [选项]
   install      安装到 ~/.local/bin，启用 macOS 登录自启并立即启动
@@ -19,7 +23,7 @@ const help = `god — 飞书 Agent 网关（.god 为同义命令）
   uninstall    取消自启并移除命令；保留配置、会话、日志及 Codex 后端
   --help       显示帮助
   --version    显示版本
-配置：安装所在项目的 config.json 和 .env；可在任意目录执行。
+配置：应用版位于 ~/Library/Application Support/god；开发版位于项目目录。可在任意目录执行。
 自动启动指当前 macOS 用户登录后启动；不要求 sudo。
 重启/停止会终止网关拥有的 Claude 任务；Codex 共享后端保持运行。`;
 
@@ -34,13 +38,21 @@ export function parse(args) {
   throw new Error('参数无效；使用 god --help 查看用法。');
 }
 
-export async function main(args = process.argv.slice(2), service = new Service({ root })) {
+export async function main(args = process.argv.slice(2), service) {
+  if (bundled && args[0] === '--run-service') {
+    if (args.length !== 3 || realpathSync(args[1]) !== realpathSync(root)) throw new Error('内部启动参数无效。');
+    process.loadEnvFile(join(root, '.env'));
+    const { runService } = await import('../src/service-runner.mjs');
+    await runService(root, args[2]);
+    return;
+  }
   const options = parse(args);
   if (options.command === 'help') return console.log(help);
-  if (options.command === 'version') return console.log(JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
+  if (options.command === 'version') return console.log(JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version);
+  service ??= new Service({ root, codeRoot, executable });
   if (options.command === 'logs') return process.stdout.write(service.logs(options.lines));
   if (['check', 'doctor'].includes(options.command)) {
-    const result = spawnSync(process.execPath, [`--env-file=${join(root, '.env')}`, join(root, 'src/cli.mjs'), options.command, '--config', join(root, 'config.json'), ...(options.json ? ['--json'] : [])], { stdio: 'inherit', timeout: 30000 });
+    const result = spawnSync(process.execPath, [`--env-file=${join(service.root, '.env')}`, service.cliEntry, options.command, '--config', join(service.root, 'config.json'), ...(options.json ? ['--json'] : [])], { stdio: 'inherit', timeout: 30000 });
     process.exitCode = result.status ?? 1; return;
   }
   const status = options.command === 'status' ? service.status() : await service.mutate(options.command);
@@ -49,6 +61,6 @@ export async function main(args = process.argv.slice(2), service = new Service({
   if (options.command === 'install') console.log('命令：god / .god；若 shell 尚未包含 ~/.local/bin，请将它加入 PATH。');
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
+if (process.argv[1] && basename(fileURLToPath(import.meta.url)) === 'god.mjs' && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   try { await main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

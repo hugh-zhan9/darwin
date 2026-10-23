@@ -1,0 +1,81 @@
+import { build } from 'esbuild';
+import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, rmSync, renameSync, mkdtempSync, readdirSync, lstatSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+function run(bin, args, options = {}) {
+  const result = spawnSync(bin, args, { cwd: root, stdio: 'inherit', ...options });
+  if (result.error || result.status !== 0) throw new Error(`${bin} failed (${result.status ?? result.error.message})`);
+  return result;
+}
+if (process.platform !== 'darwin') throw new Error('应用构建需要 macOS；产物仅适用于构建机架构。');
+// Homebrew Node may depend on dylibs outside the bundle. Do not ship a broken runtime.
+const libraries = run('/usr/bin/otool', ['-L', process.execPath], { encoding: 'utf8', stdio: 'pipe' }).stdout;
+if (libraries.split('\n').slice(1).some(line => line.trim() && !/^\s+\/(usr\/lib|System\/Library)\//.test(line))) {
+  throw new Error('Node 依赖外部动态库，请用 nodejs.org 官方发行版（例如 nvm 安装）构建。');
+}
+const dist = join(root, 'dist');
+mkdirSync(dist, { recursive: true });
+const staging = mkdtempSync(join(dist, '.build-'));
+const app = join(staging, 'God Gateway.app'), contents = join(app, 'Contents');
+const resources = join(contents, 'Resources'), code = join(resources, 'app');
+try {
+  mkdirSync(join(contents, 'MacOS'), { recursive: true });
+  mkdirSync(join(resources, 'runtime'), { recursive: true });
+  mkdirSync(code);
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  // Install exactly the locked production dependencies into the artifact; no links to the checkout.
+  copyFileSync(join(root, 'package.json'), join(code, 'package.json'));
+  copyFileSync(join(root, 'package-lock.json'), join(code, 'package-lock.json'));
+  run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
+  await build({ absWorkingDir: root, entryPoints: {
+    'bin/god': 'bin/god.mjs', 'bin/cli': 'src/cli.mjs',
+    'bin/pi-worker': 'src/agents/pi-worker.mjs', 'bin/attachment-worker': 'src/attachment-worker.mjs',
+  }, outdir: code, outExtension: { '.js': '.mjs' }, bundle: true, packages: 'external',
+  platform: 'node', format: 'esm', target: 'node24', minify: true, keepNames: true,
+  sourcemap: false, legalComments: 'eof', define: { GOD_BUNDLED: 'true' } });
+  mkdirSync(join(code, 'licenses'));
+  copyFileSync(join(root, 'src/feishu/HERMES-LICENSE'), join(code, 'licenses/HERMES-LICENSE'));
+  copyFileSync(join(root, 'src/feishu/SOURCE.md'), join(code, 'licenses/HERMES-SOURCE.md'));
+  copyFileSync(process.execPath, join(resources, 'runtime/node'));
+  // The official Node distribution carries notices for Node and bundled libraries.
+  copyFileSync(join(dirname(process.execPath), '../LICENSE'), join(resources, 'runtime/LICENSE'));
+  chmodSync(join(resources, 'runtime/node'), 0o755);
+  run('/usr/bin/clang', ['-O2', '-Wall', '-Wextra', '-Werror', join(root, 'scripts/app-launcher.c'), '-o', join(contents, 'MacOS/god')]);
+  const revision = run('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim();
+  const dirty = Boolean(run('git', ['status', '--porcelain'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim());
+  const hash = createHash('sha256');
+  for (const entry of readdirSync(join(code, 'bin')).sort()) hash.update(entry).update(readFileSync(join(code, 'bin', entry)));
+  hash.update(readFileSync(join(code, 'package-lock.json'))).update(readFileSync(join(contents, 'MacOS/god')));
+  const manifest = { appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
+  writeFileSync(join(code, 'build.json'), JSON.stringify(manifest, null, 2) + '\n');
+  writeFileSync(join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.god.gateway</string>
+<key>CFBundleName</key><string>God Gateway</string>
+<key>CFBundleExecutable</key><string>god</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>${pkg.version}</string>
+<key>CFBundleVersion</key><string>${pkg.version}</string>
+<key>LSUIElement</key><true/>
+</dict></plist>\n`);
+  run(join(contents, 'MacOS/god'), ['--version'], { cwd: '/tmp', env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin' } });
+  run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', app]);
+  run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
+  // Never embed installation secrets or configuration in the distributable.
+  for (const name of ['.env', 'config.json', 'tasks', 'src']) {
+    try { lstatSync(join(code, name)); throw new Error(`Unexpected application resource: ${name}`); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  const output = join(dist, 'God Gateway.app');
+  rmSync(output, { recursive: true, force: true });
+  renameSync(app, output);
+  const zip = join(dist, `God-Gateway-${process.arch}.zip`);
+  rmSync(zip, { force: true });
+  run('/usr/bin/ditto', ['-c', '-k', '--keepParent', output, zip]);
+  console.log(`应用：${output}\n安装包：${zip}\n构建：${manifest.build.slice(0, 12)}`);
+} finally { rmSync(staging, { recursive: true, force: true }); }

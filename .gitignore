@@ -14,3 +14,4 @@ __pycache__/
 
 # Task implementations belong to each installation; share examples separately.
 /tasks/
+/dist/

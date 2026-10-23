@@ -179,7 +179,12 @@ export class PiAgent {
     if (model !== undefined) modelName(model);
     const payload = this.input(input), row = this.row(id);
     if (!this.context(id).active || row.state !== 'idle') throw new Error('pi 会话未绑定、仍在执行或状态未知。');
-    const entry = await this.client(id);
+    let entry;
+    try { entry = await this.client(id); }
+    catch (error) {
+      // No god_begin/prompt has been sent by this start invocation.
+      throw Object.assign(error, { status: 'failed', submitted: false, failureCode: 'preparation_failed' });
+    }
     if (!this.context(id).active || entry.closing || entry.run || entry.preparing || this.store.piSession(row.id).state !== 'idle') throw new Error('pi 会话已失效或仍在执行。');
     entry.preparing = true;
     try {

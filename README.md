@@ -30,6 +30,10 @@ npm ci
 cp config.example.json config.json
 ```
 
+示例项目路径 `~/project/god` 按当前用户展开；若仓库不在这里，修改 `projects` 为本机实际目录。每台机器单独配置，不复制另一台机器的 LaunchAgent 或状态库。
+
+Flux 是可选的运维能力，需要另外安装 CLI 和 skill。默认从 PATH 查找 `flux`，读取 `~/.agents/skills/flux/SKILL.md`；安装位置不同时，在 `.env` 设置 `FLUX_BIN` 和 `FLUX_SKILL_PATH` 的绝对路径。`god doctor` 会报告缺失项，普通聊天可继续使用；本机文件检查不代表平台已登录。
+
 ### 配置飞书应用
 
 在飞书开放平台启用机器人，允许本人使用，并将机器人加入需要接入的群。配置以下权限和订阅后，发布应用版本：
@@ -73,13 +77,19 @@ FEISHU_APP_SECRET=替换为应用密钥
 
 ### 启动
 
-macOS 下安装命令和当前用户的登录自启服务：
+macOS 下构建独立应用并安装当前用户的登录自启服务（构建需要 Xcode Command Line Tools 和官方 Node.js 24+，例如通过 nvm 安装）：
 
 ```sh
-./bin/god.mjs install
+npm run build:app
+npm run test:app
+npm run install:app
 ```
 
-安装后会立即启动。`god` 和 `.god` 是等价命令，位于 `~/.local/bin`；请确保该目录在 PATH 中。安装无需 sudo，也不会修改 shell 配置。
+产物为 `dist/God Gateway.app` 和对应架构的 ZIP 安装包。应用内置 Node、编译打包后的程序和生产依赖，安装到 `~/Applications/God Gateway.app`；修改仓库源码或运行 `npm ci` 不会改变已安装网关。它是后台应用，双击会启动已安装服务，没有聊天窗口。
+
+首次安装会把当前配置、凭据和定时任务迁到 `~/Library/Application Support/god`，保留原 `stateDir` 和会话。之后修改此目录内的 `config.json`、`.env` 和 `tasks/`。安装程序备份旧服务和数据，启动或健康检查失败时自动恢复原安装。应用更新仍执行上面三条命令。
+
+安装后会立即启动。`god` 和 `.god` 是等价命令，位于 `~/.local/bin`，指向应用内的原生启动器；请确保该目录在 PATH 中。安装无需 sudo，也不会修改 shell 配置。
 
 ```sh
 .god status
@@ -154,7 +164,7 @@ macOS 下安装命令和当前用户的登录自启服务：
 .god uninstall       # 移除自启和命令，保留配置与会话
 ```
 
-停止或重启网关会中断它拥有的 Claude/pi 任务；Codex 共享后端及任务继续运行。升级前先停止网关并备份配置与整个 `stateDir`，具体步骤见[运维与开发指南](docs/operations.md)。
+停止或重启网关会中断它拥有的 Claude/pi 任务；Codex 共享后端及任务继续运行。应用安装程序负责停服、备份、替换与启动验证，具体步骤见[运维与开发指南](docs/operations.md)。
 
 - [使用指南](docs/usage.md)：命令、会话恢复、群权限、图片和输出同步。
 - [运维与开发指南](docs/operations.md)：服务管理、终端共享、升级、测试和代码入口。

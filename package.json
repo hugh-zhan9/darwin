@@ -11,7 +11,10 @@
     "check": "node scripts/check.mjs",
     "test": "node --test test/*.test.mjs",
     "test:integration": "node --test test/integration/*.test.mjs",
-    "test:python": "PYTHONPATH=python .venv/bin/python -m unittest discover -s test/python -v"
+    "test:python": "PYTHONPATH=python .venv/bin/python -m unittest discover -s test/python -v",
+    "build:app": "node scripts/build-app.mjs",
+    "install:app": "node scripts/install-app.mjs",
+    "test:app": "node scripts/test-app.mjs"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.278",
@@ -27,6 +30,7 @@
   },
   "devDependencies": {
     "@types/node": "26.6.2",
+    "esbuild": "0.28.2",
     "typescript": "7.0.2"
   },
   "bin": {

@@ -69,6 +69,7 @@ const PRIVATE_HELP = `私聊仅供配置中指定的本人使用。命令里的�
 /tasks run 任务ID — 立即执行一次
 /tasks pause 任务ID、/tasks resume 任务ID — 暂停或恢复定时执行
 /tasks stop 任务ID — 停止当前执行
+/tasks recover 任务ID — 核实原运行并解除阻塞，不重跑；无需绑定聊天会话
 /tasks history 任务ID — 查看运行历史
 /tasks validate、/tasks reload — 检查或重新加载任务配置
 
@@ -329,7 +330,7 @@ export class Gateway {
     this.enqueue(target, async () => {
       if (this.stopped) return;
       await this.dispatch(target, message.text, message);
-    }, message.messageId, message.text === '/model' || /^\/(?:center|dashboard|handoff|collab|stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+stop(?:\s|$)/.test(message.text));
+    }, message.messageId, message.text === '/model' || /^\/(?:center|dashboard|handoff|collab|stop|status|approve|deny|answer|queue|runs)(?:\s|$)|^\/tasks\s+(?:stop|recover)(?:\s|$)/.test(message.text));
   }
 
   serialize(target, work) {
@@ -352,10 +353,10 @@ export class Gateway {
         await work();
         if (messageId) this.store.finish(messageId, 'handled');
       } catch (error) {
-        if (messageId) this.store.finish(messageId, 'unknown');
+        if (messageId) this.store.finish(messageId, error.submitted === false ? 'failed' : 'unknown');
         this.diagnostic('gateway.operation_failed', { messageId, sessionId: this.store.binding(target), backend: this.store.selected(target) }, error);
         // RPC payload errors are local user-facing failures; scrub the bot secret.
-        await this.notice((messageId && this.store.messageTarget(messageId)) || target, `未完成：${this.safeError(error)}\n不要盲目重发执行指令；请查询原会话状态。`, '操作未完成', 'red');
+        await this.notice((messageId && this.store.messageTarget(messageId)) || target, `未完成：${this.safeError(error)}${error.submitted === false ? '\n本条输入未提交给模型。' : '\n不要盲目重发执行指令；请查询原会话状态。'}`, '操作未完成', 'red');
       }
     };
     const promise = control ? Promise.resolve().then(run) : this.serialize(target, run);
@@ -466,7 +467,7 @@ export class Gateway {
   }
   async current(chatId, includeItems = false) {
     const threadId = this.store.binding(chatId);
-    if (!threadId) throw new Error('尚未绑定会话或创建结果未确认。请在群里 /sessions 查询后 /resume，私聊可 /new 项目名。');
+    if (!threadId) throw Object.assign(new Error('尚未绑定会话或创建结果未确认。请在群里 /sessions 查询后 /resume，私聊可 /new 项目名。定时任务可直接 /tasks 管理，无需绑定会话。'), { submitted: false });
     return await this.read(threadId, true, includeItems);
   }
   activeTurn(thread) { return [...(thread.turns ?? [])].reverse().find(turn => turn.status === 'inProgress'); }
@@ -684,10 +685,11 @@ ${TOPIC_MENTION_HELP}
         const count = args[0] === 'validate' ? (await this.scheduler.definitions()).size : await this.scheduler.load();
         return this.notice(chatId, `任务${args[0] === 'validate' ? '校验' : '重载'}成功：${count} 个。`);
       }
-      if (args.length === 2 && ['pause', 'resume', 'stop', 'history'].includes(args[0])) {
+      if (args.length === 2 && ['pause', 'resume', 'stop', 'recover', 'history'].includes(args[0])) {
         const [action, id] = args;
         if (action === 'history') return this.say(chatId, this.store.runRecords().filter(row => row.taskId === id).slice(0, 10).map(row => `${row.id} · ${row.state} · ${new Date(row.startedAt).toISOString()}`).join('\n') || '暂无任务历史。');
         if (action === 'stop') return this.notice(chatId, await this.scheduler.stop(id));
+        if (action === 'recover') return this.notice(chatId, await this.scheduler.recover(id));
         this.scheduler.pause(id, action === 'pause');
         return this.notice(chatId, `任务 ${id} 已${action === 'pause' ? '暂停' : '恢复排程'}。`);
       }
@@ -696,7 +698,7 @@ ${TOPIC_MENTION_HELP}
         void this.scheduler.runNow(args[1]).catch(error => this.notice(chatId, `定时任务 ${args[1]} 未执行：${this.safeError(error)}`).catch(() => this.log(`定时任务结果未送达：${this.safeError(error)}`)));
         return;
       }
-      throw new Error('用法：/tasks；/tasks validate|reload；/tasks run|pause|resume|stop|history 任务ID。');
+      throw new Error('用法：/tasks；/tasks validate|reload；/tasks run|pause|resume|stop|recover|history 任务ID。');
     }
     if (command === '/sync') {
       if (args.length > 1 || (args.length && !['on', 'off'].includes(args[0]))) throw new Error('用法：/sync [on|off]；on 同步全部输出，off 仅推送飞书任务。');

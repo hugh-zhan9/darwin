@@ -49,6 +49,15 @@ test('failed-session exit retains uncertain submissions, missing failures and ne
 function event(text, extra = {}) {
   return { sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: { message_id: Math.random().toString(), chat_id: 'dm', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }), ...extra } };
 }
+
+test('private unbound input is a known failure with recovery commands, not unknown execution', async t => {
+  const f = fixture(t);
+  f.gateway.receive(event('hello', { message_id: 'unbound-input' }));
+  await f.gateway.idle();
+  assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get('unbound-input').state, 'failed');
+  assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
+  assert.match(f.output.at(-1).text, /\/tasks/);
+});
 function fixture(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'god-test-')));
   const config = { ownerOpenId: 'owner', botOpenId: 'bot', allowedGroupIds: ['group'], projects: { project: dir } };
@@ -865,6 +874,20 @@ test('/tasks 命令仅本人在机器人私聊可用', async t => {
   assert.match(f.output.at(-1).text, /未执行：任务正在执行/);
   assert.rejects(f.gateway.dispatch('dm', '/tasks', { senderId: 'other', chatType: 'p2p' }), /仅配置的本人/);
   assert.rejects(f.gateway.dispatch('dm', '/tasks run', { senderId: 'owner', chatType: 'p2p' }), /用法/);
+});
+
+test('task recovery bypasses blocked chat input and does not need a private session binding', async t => {
+  const f = fixture(t); let recovered = 0, release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const busy = f.gateway.serialize('dm', () => blocked);
+  f.gateway.scheduler = { recover: async id => { assert.equal(id, 'demo'); recovered++; return '已恢复'; } };
+  f.gateway.receive(event('/tasks recover demo', { message_id: 'recover-control' }));
+  for (let i = 0; i < 20 && !recovered; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(recovered, 1);
+  assert.equal(f.store.binding('dm'), undefined);
+  release(); await busy; await f.gateway.idle();
+  await assert.rejects(f.gateway.dispatch('dm', '/tasks recover demo', { senderId: 'other', chatType: 'p2p' }), /本人/);
+  assert.equal(recovered, 1);
 });
 
 test('unknown start without turn ID releases capacity only after backend confirms idle', async t => {

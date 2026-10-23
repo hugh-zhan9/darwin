@@ -4,7 +4,7 @@
 
 ## 本机服务
 
-macOS 的 `god install` 安装当前用户的 LaunchAgent，立即启动，并在用户登录后自动启动。`god` 与 `.god` 等价，可在任意目录使用；配置始终从安装所在项目的 `config.json` 和 `.env` 读取。
+macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm run install:app` 安装并迁移已有源码服务。LaunchAgent 指向 `~/Applications/God Gateway.app/Contents/MacOS/god`，在用户登录后自动启动。`god` 与 `.god` 等价，可在任意目录使用；应用配置从 `~/Library/Application Support/god` 的 `config.json` 和 `.env` 读取。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -29,17 +29,25 @@ macOS 的 `god install` 安装当前用户的 LaunchAgent，立即启动，并�
 
 | 位置 | 内容 |
 | --- | --- |
-| 项目根目录 `config.json`、`.env` | 身份、项目、后端路径及凭据 |
+| `~/Applications/God Gateway.app` | 原生启动器、内置 Node、编译后的程序、生产依赖；不含用户配置 |
+| `~/Library/Application Support/god/config.json`、`.env` | 身份、项目、后端路径及凭据 |
+| `~/Library/Application Support/god/tasks/` | 当前安装的定时任务实现 |
 | `config.json` 的 `stateDir` | SQLite 绑定、去重、会话索引、运行/交付及定时任务状态 |
 | 同一 SQLite 的 `session_metadata`、`handoffs` | 会话名称/收藏/归档、最后管理范围及绑定代次；交接草稿、来源/目标/运行关联 |
 | `stateDir/.god-cache` | 输入附件与导出快照（默认保留 7 天、上限 1 GiB） |
 | `stateDir/.health.json` | 带 PID 和时间戳的运行快照，不含正文或凭据 |
 | `stateDir/pi-sessions` | pi 对话历史 |
-| 项目根目录 `.state/gateway.log` | 网关日志 |
-| 项目根目录 `.state/codex-app-server.log` | 由服务启动的 Codex 后端日志 |
+| `~/Library/Application Support/god/.state/gateway.log` | 网关日志 |
+| `~/Library/Application Support/god/.state/codex-app-server.log` | 由服务启动的 Codex 后端日志 |
 | `~/Library/LaunchAgents/dev.god.gateway.plist` | 当前用户的自启配置，记录路径和运行环境，飞书密钥留在 `.env` |
 
-安装后不要直接移动项目或删除 Node；迁移安装位置应先 uninstall，再从新位置 install。已安装服务时，不要并行手工启动第二个网关。
+开发目录的源码和依赖可独立修改，不影响已安装应用。项目仍是 agent 的工作目录，`config.json` 引用的项目路径需要保留。不要直接移动已安装的应用；服务和命令入口使用它的绝对路径。应用更新使用安装脚本，不在运行中手动覆盖。已安装服务时，不要并行手工启动第二个网关。
+
+安装生成的 LaunchAgent 使用当前用户 HOME，PATH 去重并排除临时 shell/Codex 目录。Node/Codex 位置变化后，在含新依赖 PATH 的终端重新运行 `god install`（或重新安装 App）：本安装的启动配置会刷新并重启，失败恢复原描述文件；其他安装仍拒绝覆盖。不要把另一台机器的 plist 直接复制过来。App 内置 Node，但 Codex CLI、模型认证和项目目录仍是本机依赖。
+
+`god doctor` 的 `ok` 表示核心检查没有失败，`degraded` 表示仍有需处理项。可选 Flux CLI/skill 缺失和未确认运行会明确列为 warning；模型账号和 Flux 平台权限仍需真实请求才能验证。Flux 可用 `.env` 中的 `FLUX_BIN`、`FLUX_SKILL_PATH` 指定本机绝对路径，不读取其他用户目录。
+
+构建使用 esbuild 打包本项目代码，保留 SDK 的生产依赖和原生资源，随应用附带官方 Node 运行时。产物针对当前 macOS 架构，经过本机 ad-hoc 签名，未做 Developer ID 公证。Codex CLI、Flux、模型登录和项目目录仍使用本机配置。打包不会包含 `.env`、会话库、定时任务或开发依赖。`npm run test:app` 将应用复制到临时目录，用内置 Node 检查搬迁、依赖与 worker/SDK 行为，不修改正式产物。
 
 ## 前台运行与 Codex 终端共享
 
@@ -73,7 +81,22 @@ codex resume --remote "unix://$PWD/.state/codex.sock" <会话ID>
 
 ## 升级、配置迁移与回滚
 
-升级已安装的服务时：
+升级应用版或从已有源码服务迁移时，在仓库执行：
+
+```sh
+npm ci
+npm run check
+npm test
+npm run build:app
+npm run test:app
+npm run install:app
+```
+
+安装前完成产物签名与可执行性检查，然后停止旧服务，将配置、凭据、定时任务、整个 `stateDir` 和旧应用备份到 `~/.local/state/god-app-backups/` 的独立目录。首次迁移复制配置到应用数据目录，保留身份、项目和会话范围；后续升级沿用应用目录中的配置。服务就绪及 `god doctor` 的连接检查成功后才报告安装成功；失败自动恢复旧应用、服务入口和状态文件，并恢复原先运行的服务。
+
+备份含私有数据，不要分享。部署成功后需要手动回滚时，先 `god stop`，再用匹配的备份同时恢复应用、配置、状态目录、LaunchAgent 与命令入口。不要直接启动旧应用访问升级后的数据库。
+
+仅开发调试时可以使用源码服务 `./bin/god.mjs install`。它与应用版共用同一服务名，不能同时安装；应用版安装后应使用 `god` 管理。维护尚未迁移的源码服务时：
 
 1. 使用 `god stop` 正常停止网关。
 2. 备份 `config.json`、`.env` 和整个 `stateDir`，保留备份的私有访问权限。
@@ -194,7 +217,7 @@ npm run test:integration
 
 先创建 `tasks/` 并添加自己的 `*.mjs`，或按需复制[跑鸭示例](../examples/tasks/yayarun-daily.mjs)，修改项目、模型、调度和提示词后在私聊执行 `/tasks validate`、`/tasks reload`。`tasksDir` 也可指向仓库外的个人任务目录；若使用仓库内其他目录，请自行将其加入 Git 忽略规则。升级前备份自己的任务实现，任务状态文件不包含源码。
 
-在机器人私聊中使用：`/tasks` 查看全部任务及下次执行时间；`/tasks run 任务ID` 立即执行一次。还可用 `/tasks pause|resume|stop|history 任务ID` 管理，详见[使用指南](usage.md#管理定时任务)。任务接口如下：
+在机器人私聊中使用：`/tasks` 查看全部任务及下次执行时间；`/tasks run 任务ID` 立即执行一次。还可用 `/tasks pause|resume|stop|recover|history 任务ID` 管理，详见[使用指南](usage.md#管理定时任务)。任务接口如下：
 
 ```js
 export default {
