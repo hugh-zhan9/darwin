@@ -19,8 +19,12 @@ export interface Agent {
   resume(id: string): Promise<AgentSession>;
   /** Validate without changing a model or starting inference. */
   resolveModel(id: string, model: string): Promise<string>;
-  /** Report the confirmed run before awaiting delivery of its events or interactions. */
-  start(id: string, input: AgentInput[], onAccepted?: (runId: string) => void, model?: string): Promise<AgentTurn>;
+  /** Report the stable run association synchronously before delivering events.
+   * Optional input-accepted proves the native input was accepted (not merely an
+   * ID reserved before prompt/query). The callback may throw on persistence failure.
+   * Callbacks must finish before start settles. Successful start returns this ID.
+   */
+  start(id: string, input: AgentInput[], onAccepted?: (runId: string, phase?: 'input-accepted') => void, model?: string): Promise<AgentTurn>;
   steer(id: string, runId: string, input: AgentInput[], onAccepted?: (runId: string) => void): Promise<unknown>;
   interrupt(id: string, runId: string): Promise<unknown>;
   interruptAndWait(id: string, runId: string): Promise<unknown>;

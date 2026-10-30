@@ -11,6 +11,8 @@ import { CodexAgent } from './agents/codex.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { Runs } from './runs.mjs';
 import { doctor, formatDoctor, writeHealth } from './health.mjs';
+import { Channels } from './channels/index.mjs';
+import { createSourceProviders } from './sources/index.mjs';
 import { logEvent } from './diagnostics.mjs';
 
 const usage = `飞书 ↔ 本地 Codex / Claude / pi 网关
@@ -34,6 +36,7 @@ async function shutdown(code = 0) {
   clearInterval(healthTimer);
   if (gateway) gateway.stopped = true;
   gateway?.runs.close();
+  gateway?.workitems.close();
   feishu?.close();
   await scheduler?.close();
   await gateway?.close();
@@ -85,10 +88,11 @@ async function main(args) {
   const [{ Feishu }, { ClaudeAgent }, { PiAgent }] = await Promise.all([import('./feishu.mjs'), import('./agents/claude.ts'), import('./agents/pi.mjs')]);
   feishu = new Feishu(config);
   store = new Store(config.stateDir, config);
-  const runs = new Runs({ store, config, messenger: feishu });
+  const channels = new Channels([feishu],store.identity);
+  const runs = new Runs({ store, config, messenger: channels });
   runs.recover();
-  scheduler = new Scheduler({ config, rpc, store, messenger: feishu, tasksDir: config.tasksDir, runs });
-  gateway = new Gateway({ config, agents: [codex, new ClaudeAgent({ config, store }), new PiAgent({ config, store })], store, messenger: feishu, scheduler, runs });
+  scheduler = new Scheduler({ config, rpc, store, messenger: channels, tasksDir: config.tasksDir, runs });
+  gateway = new Gateway({ config, agents: [codex, new ClaudeAgent({ config, store }), new PiAgent({ config, store })], store, messenger: channels, channels, scheduler, runs, sourceProviders: createSourceProviders({ ownFact:(source,fact)=>gateway.workitems.ownFact(source,fact) }) });
   feishu.on('disconnect', error => {
     if (!shuttingDown) { logEvent(console.error, 'gateway.feishu_disconnected', {}, error, [config.appSecret]); void shutdown(1); }
   });

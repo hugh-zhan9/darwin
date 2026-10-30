@@ -1,7 +1,9 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { FileCache } from './cache.mjs';
 import { relative, isAbsolute } from 'node:path';
-import { sameTarget } from './target.mjs';
+import { sameTarget, isPrivateTarget } from './target.mjs';
+import { recoverInputs, holdUnsubmittedInputs } from './inputs.mjs';
+import { holdUnsubmittedWorkItems } from './workitems.mjs';
 import { logEvent } from './diagnostics.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -16,8 +18,12 @@ export class Runs {
     this.closed = false;
   }
   recover() {
+    recoverInputs(this.store, this.now());
     for (const row of this.store.runRecords()) {
-      if (['queued', 'starting', 'running', 'waiting'].includes(row.state)) this.finish(row.id, row.state === 'queued' ? 'cancelled' : 'unknown');
+      const input = row.inputId && this.store.input(row.inputId);
+      if (input?.runId === row.id && input.phase === 'awaiting_resume' && !row.turnId) {
+        this.finish(row.id, 'cancelled'); this.store.updateRun(row.id, { executionEnded: true, recoveryReason: 'awaiting_input_confirmation' });
+      } else if (['queued', 'starting', 'running', 'waiting'].includes(row.state)) this.finish(row.id, row.state === 'queued' ? 'cancelled' : 'unknown');
       for (const item of this.store.deliveries(row.id)) if (item.state === 'sending') this.store.saveDelivery({ ...item, state: 'unknown' });
     }
     this.prune();
@@ -31,7 +37,8 @@ export class Runs {
   finish(id, state) {
     const endedAt = this.now(), expiresAt = endedAt + (this.config.retentionDays ?? 7) * 86400000;
     const row = this.store.updateRun(id, { state, endedAt, expiresAt });
-    this.cache.extend(id, expiresAt);
+    for (const input of this.store.inputs()) if (input.runId === id && input.phase === 'queued' && ['cancelled', 'failed'].includes(state)) this.store.updateInput(input.messageId, input.revision, { phase: state });
+    if (!this.store.inputs().some(input => input.runId === id && input.phase === 'awaiting_resume')) this.cache.extend(id, expiresAt);
     this.diagnostic('run.finished', row);
     if (state !== 'unknown') { this.slots.delete(id); this.drain(); }
     return row;
@@ -43,16 +50,16 @@ export class Runs {
     return contains(left, right) || contains(right, left);
   }
   projectOwner(project) {
-    return this.store.collaborationRecords().filter(row => row.projectTicket && this.overlaps(row.project, project))
+    return [...this.store.collaborationRecords().map(row=>({...row,ownerKind:'collaboration',ownerId:row.id})),...this.store.workItemRecords().map(row=>({...row,ownerKind:'workitem',ownerId:row.id}))].filter(row => row.projectTicket && this.overlaps(row.project, project))
       .sort((a, b) => a.projectTicket - b.projectTicket)[0];
   }
   projectAllowed(row) {
-    if (row.source === 'collaboration' && row.access === 'inspect' && !row.protected) return true;
+    if (['collaboration','workitem'].includes(row.source) && row.access === 'inspect' && !row.protected) return true;
     const owner = this.projectOwner(row.project);
     if (!owner) return true;
-    if (owner.id !== row.collaborationId) return false;
+    if (owner.ownerKind !== row.source || owner.ownerId !== (row.collaborationId ?? row.workItemId)) return false;
     return !this.store.runRecords().some(other => other.id !== row.id && this.overlaps(other.project, row.project) &&
-      other.collaborationId !== owner.id && !(other.source === 'collaboration' && other.access === 'inspect') &&
+      !(other.source === owner.ownerKind && (other.collaborationId ?? other.workItemId) === owner.ownerId) && !(['collaboration','workitem'].includes(other.source) && other.access === 'inspect') &&
       !other.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(other.state));
   }
   capacity(row) {
@@ -103,17 +110,21 @@ export class Runs {
     this.finish(id, 'cancelled'); job.reject(error);
   }
   queued() { return this.queue.map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
-  close() { this.closed = true; for (const job of [...this.queue]) this.cancel(job.row.id); }
+  close() { this.closed = true;for(const id of holdUnsubmittedWorkItems(this.store))this.finish(id,'cancelled'); holdUnsubmittedInputs(this.store, this.now()); for (const job of [...this.queue]) this.cancel(job.row.id); }
   validTarget(row) {
+    if (row.source === 'workitem') {
+      const attempt=this.store.workAttempt(row.attemptId), member=this.store.workSession(row.sessionId);
+      return !!attempt && member?.attempt_id===attempt.id && attempt.runId===row.id && sameTarget(row.target,this.store.target(this.config.ownerOpenId)) && !!this.config.projects[row.project];
+    }
     if (row.source === 'collaboration') {
       const owner = this.store.collaboration(row.collaborationId), member = this.store.collaborationMember(row.sessionId);
       return !!owner?.target && member?.collaboration_id === owner.id && sameTarget(owner.target, row.target) && owner.target.rootMessageId === row.target.rootMessageId &&
-        (owner.scope.type === 'private' || this.store.group(owner.target.chatId) === owner.project);
+        (owner.scope.type === 'private' || this.store.group(owner.target) === owner.project);
     }
-    if (row.source === 'task') return row.target === this.config.ownerOpenId && !!this.config.projects[row.project];
+    if (row.source === 'task') return sameTarget(row.target, this.store.target(this.config.ownerOpenId)) && !!this.config.projects[row.project];
     const route = this.store.route(row.sessionId);
-    return sameTarget(route, row.target) && (typeof route === 'string' || route.rootMessageId === row.target.rootMessageId) && this.store.binding(row.target) === row.sessionId &&
-      (typeof row.target === 'string' || this.store.group(row.target.chatId) === row.project);
+    return sameTarget(route, row.target) && (isPrivateTarget(route) || route.rootMessageId === row.target.rootMessageId) && this.store.binding(row.target) === row.sessionId &&
+      (isPrivateTarget(row.target) || this.store.group(row.target) === row.project);
   }
   live(row) { return !!row && (!row.expiresAt || row.expiresAt > this.now()); }
   add(runId, kind, payload, key = JSON.stringify(payload)) {
@@ -169,6 +180,7 @@ export class Runs {
     }).join('\n\n');
   }
   prune() {
+    this.store.pruneInputs(this.now());
     for (const row of this.store.runRecords()) if (!this.live(row)) {
       for (const item of this.store.deliveries(row.id)) if (!this.sending.has(item.id)) {
         const { payload, ...metadata } = item; this.store.saveDelivery({ ...metadata, state: 'expired' });

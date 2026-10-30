@@ -28,7 +28,7 @@ test('delivery failure survives reconstruction; explicit resend sends saved outp
   restored.recover();
   assert.deepEqual(f.sent, []);
   await restored.resend(f.row.id);
-  assert.deepEqual(f.sent, [['dm', '完整结果']]);
+  assert.deepEqual(f.sent, [[f.store.target('dm'), '完整结果']]);
   f.store.detach('dm');
   await assert.rejects(restored.resend(f.row.id), /绑定/);
 });
@@ -96,7 +96,7 @@ test('reopening SQLite preserves unknown delivery and immutable files, including
   const sent = []; runs = new Runs({ store, config, messenger: { sendFile: async (target, file) => sent.push([target, file.bytes.toString()]) }, log() {} });
   runs.recover(); assert.equal(store.delivery(file.id).state, 'unknown'); assert.deepEqual(sent, []);
   assert.match(await runs.resend(row.id), /补发 1 项，失败或未确认 1 项/);
-  assert.deepEqual(sent, [['dm', 'original']]);
+  assert.deepEqual(sent, [[store.target('dm'), 'original']]);
 });
 
 test('input snapshots remain available while queued/running and expire only after completion or cancellation', t => {
@@ -136,4 +136,18 @@ test('repeated output never retries a successful or uncertain delivery; explicit
   f.runs.finish(f.row.id, 'completed'); f.messenger.send = async () => { attempts++; };
   await f.runs.resend(f.row.id); await f.runs.send(item);
   assert.equal(attempts, 2); assert.equal(f.store.delivery(item.id).state, 'delivered');
+});
+
+test('workitem and collaboration project tickets share persistent ordering across overlapping paths',t=>{
+ const f=fixture(t);f.runs.finish(f.row.id,'completed');f.config.projects={demo:f.dir,alias:f.dir,child:join(f.dir,'sub'),other:'/tmp/else'};
+ const w=f.store.saveWorkItem({id:'w',project:'demo',projectTicket:f.store.collaborationTicket()});
+ f.store.createCollaboration({id:'c',project:'alias',projectTicket:f.store.collaborationTicket(),state:'waiting_project'});
+ assert.equal(f.runs.projectOwner('child').ownerKind,'workitem');assert.equal(f.runs.projectOwner('child').ownerId,w.id);
+ for(const source of ['chat','task','collaboration'])assert.equal(f.runs.projectAllowed({source,collaborationId:'c',project:'alias'}),false);
+ assert.equal(f.runs.projectAllowed({source:'workitem',workItemId:'w',project:'demo'}),true);
+ assert.equal(f.runs.projectAllowed({source:'chat',project:'other'}),true);
+ const unknown=f.runs.create({source:'chat',external:true,project:'child',backend:'codex',state:'unknown'});
+ assert.equal(f.runs.projectAllowed({source:'workitem',workItemId:'w',project:'demo'}),false);
+ f.store.updateRun(unknown.id,{executionEnded:true});assert.equal(f.runs.projectAllowed({source:'workitem',workItemId:'w',project:'demo'}),true);
+ f.store.saveWorkItem({...w,projectTicket:null},w.revision);assert.equal(f.runs.projectOwner('demo').ownerKind,'collaboration');
 });

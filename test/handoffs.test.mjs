@@ -11,7 +11,7 @@ async function prepare(f, { sourceBackend = 'codex', backend = 'claude', group =
   const source = await f.add(sourceBackend, 'p', mode);
   let target;
   if (group) target = f.bindTopic(source, 'group', mode);
-  else { f.store.select('dm', sourceBackend); f.store.bind('dm', source.id); target = 'dm'; }
+  else { f.store.select('dm', sourceBackend); f.store.bind('dm', source.id); target = f.store.target('dm'); }
   const scope = group && !global ? { ...f.groupScope, target } : f.dmScope;
   await f.gateway.handoffs.setup(scope, source.id);
   await f.click('生成交接摘要', { agent: backend, task: '请审查改动' });
@@ -47,7 +47,7 @@ for (const [sourceBackend, backend] of [['codex', 'claude'], ['claude', 'pi'], [
 
 test('global private controls of a group source preview privately but execute in a new same-group topic with original read mode', async t => {
   const f = managementFixture(t), state = await ready(f, { sourceBackend: 'codex', backend: 'pi', group: true, mode: 'read', global: true });
-  assert.equal(f.card().target, 'dm'); assert.match(JSON.stringify(f.card().card), /来源群 group/);
+  assert.deepEqual(f.card().target, f.store.target('dm')); assert.match(JSON.stringify(f.card().card), /来源群 group/);
   assert.deepEqual(f.store.runRecord(f.store.handoff(state.id).summaryRunId).target, state.target);
   await f.click('开始交接'); const row = f.store.handoff(state.id);
   assert.equal(row.state, 'started'); assert.equal(row.targetTarget.chatId, 'group');

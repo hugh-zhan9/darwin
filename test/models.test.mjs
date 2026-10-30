@@ -29,7 +29,7 @@ function fixture(t) {
     close() {}, forget() {}, unsubscribe: async () => {},
   }));
   const messenger = { card: async (target, card) => output.push({ target, card, text: card.body.elements.map(e => e.content).join('\n') }),
-    send: async (target, text) => output.push({ target, text }), openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: randomUUID() }) };
+    send: async (target, text) => output.push({ target, text }), openTopic: async (chatId, rootMessageId) => ({ ...(typeof chatId === 'object' ? chatId : {}), chatId: typeof chatId === 'string' ? chatId : chatId.chatId, rootMessageId, topicId: randomUUID() }) };
   const gateway = new Gateway({ config, store, agents, messenger, log() {} });
   t.after(async () => { gateway.runs.close(); await gateway.idle(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, config, store, sessions, starts, output, agents, messenger, gateway };

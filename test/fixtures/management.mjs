@@ -4,9 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { Store } from '../../src/store.mjs';
 import { Gateway } from '../../src/gateway.mjs';
 
-export function managementFixture(t) {
+export function managementFixture(t, overrides = {}) {
   const dir = realpathSync(mkdtempSync('/tmp/god-management-')), other = join(dir, 'other'); mkdirSync(other);
-  const config = { ownerOpenId: 'owner', botOpenId: 'bot', projects: { p: dir, q: other }, maxConcurrentRuns: 2, maxConcurrentPerAgent: 1 };
+  const config = { ownerOpenId: 'owner', botOpenId: 'bot', projects: { p: dir, q: other }, maxConcurrentRuns: 2, maxConcurrentPerAgent: 1, ...overrides };
   const store = new Store(join(dir, 'state'), config), threads = new Map(), calls = [], output = [], updates = [];
   let message = 0;
   const agents = ['codex', 'claude', 'pi'].map(id => ({
@@ -30,7 +30,7 @@ export function managementFixture(t) {
   }));
   const push = async (kind, target, value, valid) => {
     if (valid && !valid()) throw Error('invalid target');
-    const result = { messageId: 'message-' + ++message };
+    const result = { messageId: 'message-' + ++message, receiptTarget: store.target(target) };
     output.push({ ...result, kind, target, ...(kind === 'card' ? { card: value } : { text: value }) }); return result;
   };
   const messenger = {
@@ -39,18 +39,18 @@ export function managementFixture(t) {
       if (valid && !valid()) throw Error('invalid target');
       const original = output.find(row => row.kind === 'card' && row.messageId === messageId);
       if (!original || JSON.stringify(original.target) !== JSON.stringify(target)) throw Error('invalid card destination');
-      updates.push({ target, messageId, card }); original.card = card; return { messageId };
+      updates.push({ target, messageId, card }); original.card = card; return { messageId, receiptTarget: store.target(target) };
     },
-    openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: 'topic-' + rootMessageId }),
-    progress: async () => {}, finish: async () => {}, acknowledge: async () => {}, approval: async () => ({ messageId: 'approval' }),
+    openTopic: async (chatId, rootMessageId) => ({ ...store.target(chatId,'group'), rootMessageId, topicId: 'topic-' + rootMessageId }),
+    progress: async () => {}, finish: async () => {}, acknowledge: async () => {}, approval: async target => ({ messageId: 'approval', receiptTarget: store.target(target) }),
   };
   const gateway = new Gateway({ config, store, agents, messenger, log: () => {} });
   const owner = { senderId: 'owner', chatType: 'p2p' };
   const input = (text, target = 'dm', context = owner) => gateway.dispatch(target, text, { ...(typeof target === 'object' ? { topicId: target.topicId, rootMessageId: target.rootMessageId } : {}), ...context });
-  const groupScope = { type: 'group', chatId: 'group', target: 'group' }, dmScope = { type: 'private', chatId: 'dm', target: 'dm' };
+  const groupScope = { type: 'group', chatId: 'group', target: store.target('group','group') }, dmScope = { type: 'private', chatId: 'dm', target: store.target('dm') };
   const add = (backend = 'codex', project = 'p', mode = 'write') => agents.find(a => a.id === backend).create(config.projects[project], mode);
   const bindTopic = (thread, chatId = 'group', mode = 'write') => {
-    store.bindGroup(chatId, 'p'); const target = { chatId, topicId: randomUUID(), rootMessageId: randomUUID() };
+    store.bindGroup(chatId, 'p'); const target = store.target({ chatId, topicId: randomUUID(), rootMessageId: randomUUID() });
     store.createTopic(target, mode, thread.id.includes(':') ? thread.id.split(':')[0] : 'codex'); store.bind(target, thread.id); return target;
   };
   const card = () => output.findLast(row => row.kind === 'card');

@@ -1,3 +1,4 @@
+import { normalizeTarget } from '../src/target.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Feishu } from '../src/feishu.mjs';
@@ -17,20 +18,20 @@ import { Feishu } from '../src/feishu.mjs';
   t.after(() => { release(); feishu.close(); });
   await feishu.start(data => messages.push(data), data => cards.push(data));
   const invoke = (type, event) => dispatcher.invoke({ schema: '2.0', header: { event_type: type, event_id: 'fixture' }, event }, { needCheck: false });
-  await invoke('im.message.receive_v1', { sender: { sender_type: 'user' }, message: { message_type: 'text', content: JSON.stringify({ text: 'hello' }), thread_id: 'omt_topic', root_id: 'om_root' } });
-  assert.equal(messages[0].message.thread_id, 'omt_topic');
-  assert.equal(JSON.parse(messages[0].message.content).text, 'hello');
+  await invoke('im.message.receive_v1', { sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: { message_id: 'om_in', chat_id: 'oc_chat', chat_type: 'group', message_type: 'text', content: JSON.stringify({ text: 'hello' }), thread_id: 'omt_topic', root_id: 'om_root' } });
+  assert.equal(messages[0].target.topicId, 'omt_topic');
+  assert.equal(messages[0].text, 'hello');
   const card = { operator: { open_id: 'owner' }, context: { open_chat_id: 'oc_chat', open_message_id: 'om_card' }, action: { value: { god_action: 'approve', token: 't' } } };
   const toast = await invoke('card.action.trigger', card);
-  assert.equal(cards[0].operator.open_id, 'owner');
-  assert.equal(cards[0].context.open_message_id, 'om_card');
+  assert.equal(cards[0].origin.actorId, 'owner');
+  assert.equal(cards[0].origin.messageId, 'om_card');
   assert.equal(toast.toast.type, 'info');
   const formEvent = { ...card, action: { value: { god_action: 'manage', token: 'signed-action' }, form_value: { goal: '编辑后的摘要', task: '下一步任务' }, name: 'handoff_start' } };
   await invoke('card.action.trigger', formEvent);
-  assert.deepEqual(cards[1].action.form_value, formEvent.action.form_value);
+  assert.deepEqual(cards[1].form, formEvent.action.form_value);
   assert.equal(cards[1].action.value.token, 'signed-action');
   assert.deepEqual(options.extraUaTags, ['channel']);
-  assert.deepEqual(await feishu.send('oc_chat', 'hello'), { messageId: 'om_sent' });
+  const sent = await feishu.send('oc_chat', 'hello'); assert.equal(sent.messageId, 'om_sent'); assert.equal(sent.receiptTarget.chatId, 'oc_chat'); assert.equal(sent.receiptTarget.accountId, 'cli_0123456789abcdef');
   await assert.rejects(feishu.call('edit', { messageId: 'om_sent', text: 'x' }), /飞书发送失败/);
   const waiting = feishu.send('oc_chat', 'hold');
   await new Promise(resolve => setImmediate(resolve));
@@ -68,7 +69,7 @@ test('topic destination reaches transport for text, cards and progress; sibling 
   assert.equal(calls.at(-1).params.messageId, 'omt_b-message');
   await feishu.finish(a, 'no-progress-yet', 'done');
   assert.deepEqual(calls.at(-1), { method: 'send', params: { ...a, text: 'done' } });
-  assert.deepEqual(await feishu.openTopic('group', 'root_new', 'welcome'), { chatId: 'group', topicId: 'omt_new', rootMessageId: 'root_new' });
+  assert.deepEqual(await feishu.openTopic('group', 'root_new', 'welcome'), normalizeTarget({ chatId: 'group', topicId: 'omt_new', rootMessageId: 'root_new' }));
 });
 
 test('card updates reuse the destination queue and original message ID without sending a new message', async () => {
@@ -80,9 +81,9 @@ test('card updates reuse the destination queue and original message ID without s
   const waiting = feishu.send(a, 'hold');
   const card = { schema: '2.0', config: { update_multi: true }, body: { elements: [] } };
   const update = feishu.updateCard(a, 'om_card_a', card, () => true);
-  assert.deepEqual(await feishu.updateCard(b, 'om_card_b', card), { messageId: 'om_card_b' });
+  const receipt = await feishu.updateCard(b, 'om_card_b', card); assert.equal(receipt.messageId, 'om_card_b'); assert.deepEqual(receipt.receiptTarget, normalizeTarget(b));
   assert.equal(calls.some(call => call.params.messageId === 'om_card_a'), false);
-  release(); await waiting; assert.deepEqual(await update, { messageId: 'om_card_a' });
+  release(); await waiting; const updated = await update; assert.equal(updated.messageId, 'om_card_a'); assert.deepEqual(updated.receiptTarget, normalizeTarget(a));
   assert.equal(calls.at(-1).method, 'updateCard'); assert.equal(calls.at(-1).params.topicId, a.topicId);
   assert.equal(calls.at(-1).params.rootMessageId, a.rootMessageId); assert.equal(calls.at(-1).params.valid(), true);
 });

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { CodexRpc } from './rpc.mjs';
 import { alive } from './instance.mjs';
 import { Flux } from './flux.mjs';
+import { createSourceProviders } from './sources/index.mjs';
 
 export function readHealth(stateDir, { now = Date.now(), pid, isAlive = alive } = {}) {
   try {
@@ -19,6 +20,8 @@ export function writeHealth(config, gateway, feishu, scheduler, now = Date.now()
   const data = { pid: process.pid, updatedAt: now, feishu: feishu.connectionStatus(),
     agents: Object.fromEntries([...gateway.agents].map(([id, agent]) => [id, { available: agent.available }])),
     runs: { active: gateway.runs.slots.size, queued: gateway.runs.queue.length, unknown: rows.filter(row => row.state === 'unknown').length },
+    inputs: { awaitingResume: (gateway.store.inputs?.() ?? []).filter(row => row.phase === 'awaiting_resume').length },
+    workitems: { actions: {pending:(gateway.store.externalDrafts?.()??[]).filter(d=>d.state==='draft').length,partiallyFailed:(gateway.store.externalDrafts?.()??[]).filter(d=>d.state==='partially_failed').length,unknown:(gateway.store.externalActions?.()??[]).filter(a=>['sending','unknown'].includes(a.state)).length}, sources:(gateway.store.sourceBindings?.()??[]).map(s=>({id:s.id,unavailable:!!s.scanUnavailable,backpressured:!!s.scanBackpressured,paused:!!s.config.operatorPaused})), awaitingResume:(gateway.store.workItemRecords?.()??[]).filter(r=>r.state==='awaiting_resume').length },
     tasks: { loaded: scheduler.tasks.size, running: scheduler.running.size } };
   mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   const temporary = join(config.stateDir, `.health-${randomUUID()}.tmp`);
@@ -60,6 +63,20 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
   const flux = new Flux({ env }).inspect();
   add('Flux 本机工具', flux.available ? 'ok' : 'warning', flux.available ? 'CLI 和 skill 可访问；平台登录和权限未验证' : `可选 Flux 能力不可用：${flux.missing.join('、')}；安装工具与 skill，或在 .env 配置 FLUX_BIN、FLUX_SKILL_PATH 的绝对路径。普通聊天不受影响。`);
   if (runtime.state === 'current' && runtime.runs?.unknown) add('未确认运行', 'warning', `${runtime.runs.unknown} 条结果待核实；私聊 /tasks 查看定时任务，/tasks recover 任务ID 核实并恢复；聊天任务用 /status 或 /dashboard。`);
+  if (runtime.state === 'current' && runtime.inputs?.awaitingResume) add('待恢复输入', 'warning', `${runtime.inputs.awaitingResume} 条输入等待本人确认；请打开 /dashboard 的待恢复输入，不会自动执行。`);
+  if(runtime.state==='current'&&runtime.workitems?.actions?.unknown)add('平台回写未知','warning',`${runtime.workitems.actions.unknown} 个动作待核实；本人私聊 /dashboard → 工作项 → 查看回写／核实；不会自动重发。`);
+  const providers=createSourceProviders();
+  for(const source of config.sources??[]) {
+    if(source.configError){add(`来源 ${source.id}`,'error','来源配置无效，未启用。');continue;}
+    if(!source.enabled)continue;
+    let detail;
+    try {accessSync(source.cliPath,constants.F_OK);accessSync(source.cliPath,constants.X_OK);}
+    catch(error){detail=error.code==='ENOENT'?'CLI 程序不存在。':'CLI 缺少执行权限或不可访问。';}
+    if(!detail&&!providers[source.provider])detail='此构建的来源业务适配器未就绪；CLI 存在不代表业务响应已验证。';
+    add(`来源 ${source.id}`,detail?'warning':'unverified',detail?`${detail}普通聊天不受影响。`:'CLI 可执行；实际认证、类型与权限需来源预检，未发起业务请求。');
+    const observed=runtime.state==='current'&&runtime.workitems?.sources?.find(s=>s.id===source.id);
+    if(observed?.unavailable)add(`来源运行态 ${source.id}`,'warning','最近来源预检或读取不可用，未推进扫描水位；请在本人面板检查。');
+  }
   return { checks, runtime, ok: checks.every(check => check.state !== 'error'), degraded: checks.some(check => check.state === 'warning'), modelProbe: false };
 }
 export const formatDoctor = report => report.checks.map(check => `${check.name}：${check.state === 'ok' ? '正常' : check.state === 'error' ? '失败' : check.state === 'warning' ? '需处理' : '未验证'} · ${check.detail}`).join('\n');

@@ -172,3 +172,5 @@ npm run install:app
 - [历史记录](docs/history/2026-09-readme-records.md)：迁出的阶段验收和本机部署记录，不代表当前运行状态。
 
 飞书消息算法源自 Hermes，保留其 [MIT 许可](src/feishu/HERMES-LICENSE)和[来源说明](src/feishu/SOURCE.md)。
+
+显式配置 `sources` 可接入 GitHub 与 Meegle 工作项，默认空数组不监听。工作项结果进入本人面板，评论及状态/节点动作先完整预览，再由本人确认；unknown 动作不自动重发。Meegle 不监听评论，发布后的评论读取只用于核实原动作。配置及范围见 [使用说明](docs/usage.md#meegle-来源与确认回写)。

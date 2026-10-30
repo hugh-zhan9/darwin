@@ -244,3 +244,66 @@ Flux 需在本机安装并完成登录；`flux_skill` 按需读取 `~/.agents/sk
 首次启用等待下一计划时间。默认跳过停机时错过的排程，可配置仅补一次；执行结果不明时不自动重跑。报告正文与有效附件先保存再交付，单个发送失败不阻止其他项。自定义卡片生成失败时保留正文，手动补发会发送保存的文字。卡片使用 JSON 2.0 渲染 Markdown，超长内容会提示截断，完整结果可在 `/runs 运行编号` 查看。
 
 MCP 连接、工具发现等明确发生在模型提交前的失败记为 `failed`，不会阻断以后排程。旧 pi 任务若有可靠的“从未提交”记录，启动时会解除旧占位；其他 `unknown` 需要显式恢复。恢复后等待新的计划时间，不补跑旧输入；已暂停的任务仍暂停。`/tasks` 会显示阻塞状态、运行编号和恢复命令；错误正文过期后仍保留有限故障分类。
+
+### 重启后的待恢复输入
+
+本人打开 `/dashboard`，选择「待恢复输入」可查看上次尚未提交给 Agent 的文字、图片和附件任务。网关只保留这些输入，不会自动执行；「确认继续原输入」会核对原会话绑定、权限、模型、资源期限和空闲状态，再建立新运行，保留此前运行关联。「放弃此输入」清理输入正文并保留去重记录。
+
+恢复使用已保存的资源快照；准备中断、尚未保存快照时，会重新读取原消息资源。资源失效或绑定、模型变化会明确拒绝，不会改成无附件任务，也不会向另一个正在执行的任务追加要求。原输入及资源有保留期，到期后不能继续。
+
+提交结果未知的任务不提供重发按钮；可从详情「核实原运行」查询原会话和准确轮次。未保存完整正文的旧记录、控制命令和未绑定会话的输入不能通过此入口恢复。定时任务仍使用 `/tasks recover` 核实，不补跑旧任务。
+
+更新网关后，旧管理卡片需要重新打开。机器人只有确认卡片实际所在会话后才激活按钮；如果提示目的会话未确认，请查询原消息状态，系统不会自动重发卡片。私聊协作继续在原协作话题处理，普通会话不会接管协作成员。
+
+### GitHub 只读来源
+
+默认 `sources: []`，不会监听仓库。显式启用例子（项目 `demo` 必须已配置）：
+
+```json
+{"id":"github-demo","provider":"github","enabled":true,"operatorPaused":false,
+ "host":"github.com","profile":"example-user","account":"<viewer.id>",
+ "cliPath":"/absolute/path/to/gh","container":"example/project","types":["issue","pr"],
+ "project":"demo","agent":"codex","mode":"inspect","initialSync":"baseline",
+ "trustedActors":["<trusted-user-or-bot-node-id>"],"filters":{"states":["open"],"labels":["agent-ready"]},
+ "pollIntervalSeconds":60,"maxPages":10,"maxItems":100}
+```
+
+`profile` 是预期 GitHub login；`account` 是该用户 GraphQL `viewer.id` 稳定主体，不是 login、profile 名或 token。管理员可用 `gh api --hostname github.com graphql -f 'query=query { viewer { id login } }'` 在选定认证环境只读核实；god 不登录、不切全局账号。每轮扫描／提交前以及每个 GraphQL 读取验证真实主体，账号切换使来源认证 generation 失效，必须本人重新配置。外部 CLI 并发更换凭据仍存在检查到请求的窗口。
+
+`types` 为 `issue`／`pr`；状态为 `open`／`closed`／`merged`（Issue 不使用 merged）；全部 labels／assignees 条件必须满足。trustedActors 使用 User／Bot 的稳定 GraphQL Node ID（REST actor.node_id 同命名空间），不按可变 login 授权。只有新增／改写事实的实际 author/editor 或准确最新 head push 的 API actor 在 trustedActors 内才触发。不能证明的编辑／push 只作上下文，保留身份 `github:unattributed` 禁止受信任。机器人同样须显式列入信任范围。普通评论、行内评论和 review 关联原对象；评论中的伪造标记不算 god 自身回复。
+
+首次 `baseline` 记录旧项但不执行；`enqueue` 执行符合条件的当前项。后续完整有界扫描从头分页，checkpoint 仅代表事实已原子入库；超 maxPages/maxItems、限流、分页／详情失败不推进。maxPages 同时约束评论、review、线程及 head push 证明的各分页连接；累计每页／线程立即检查全工作项 1000 事实及 256 KiB 字节预算，超限停止后续读取。可选 push 证明不可用时仅未归因 head 作为上下文，独立可信正文／评论仍可触发；仓库超预算需本人调整，不会静默只处理第一页。
+
+PR inspect 由来源提供固定 base/head/merge-base 的完整变更文件前后全文和 mode/SHA，Agent 无须联网取差异。完整树、blob 长度和 Git SHA 均核验；截断、二进制、子模块或全文总计超 192 KiB 标 `evidence_incomplete`，阻止 inspect 提交。源对象总计上限 256 KiB。PR write 还要求配置原目录实际 HEAD 等于目标 head，不自动 checkout/fetch。head push 证明只从该 PR 的真实 headRepository/ref 读取，fork 不成为另一个监听来源；缺少证明不能凭 commit author 自动触发。
+
+write 沿用本机 full access，允许改代码与测试，不是 OS Git／网络沙箱。inspect 仅配置真实受限 Codex／Claude；Pi 不支持。god 的外部评论和状态动作需本人预览确认；Git 提交、推送、PR、合并、部署、通知另行授权。来源读取不发送平台动作，回写由本人确认入口执行。
+
+初扫 baseline 保存业务内容摘要；之后单纯补齐旧正文的 editor 身份、旧 head 的 push 证明或文件上下文不算新需求，不触发自动执行。新可信业务修改继续按紧邻已观察的内容／head SHA 比较；业务摘要保留在现有事实证据中，正文过期后也不把旧证明补齐当新变化。
+
+仅证明／上下文刷新保留同一业务 revision 与原处理状态，已有合法正文请求不会因可选 head 证明暂时不可用被吞掉；仍按原触发 fact ID 的当前真实 actor／own 复核，head-only 请求不能借其他旧可信正文代替证明。已完成业务不因证明刷新重跑，过期正文不复活、不续期。实际模型提交的 context／prompt 摘要、触发证明与固定版本对冻结在原 attempt，当前来源证明刷新不改写历史输入关联。
+
+工作项结果在本人私聊 `/dashboard` →“工作项与来源”→“查看工作项”管理。完成的原运行可“编辑平台回写草稿”：评论和 GitHub Issue／PR 的 close/reopen 分别列出；评论最多 6000 字节，超限需要编辑。完整预览包含实际 host、发布账号与 CLI profile、仓库、类型、对象 ID、源版本、运行与结果摘要、实际代码快照，以及将原样发布的动作标识。编辑、取消或任何版本变化会使旧确认失效。只有原本人、原卡片及逐卡确认的实际私聊回执可以确认；转发卡片不能执行。
+
+每个动作独立记账，按预览顺序提交。评论已成功但状态动作失败时不会回滚或重发评论，可为剩余动作重新预览确认。超时、断线、CLI 异常或发送后落盘失败保留为 unknown；本人通过“查看回写／核实”只读核实原对象和原身份，不能用 `/resend` 或重跑 Agent 补发平台动作。unknown 或 sending 会阻止同一真实远端对象的全部后续写入，更换来源、账号、草稿或重启不能绕过；其他对象不受此门禁影响。目标状态已满足只记 state_satisfied，不冒充原调用成功；评论缺失不能证明没有发送。
+
+平台确认只控制 god 管理的回写。write Agent 沿用已接受的本机 full access，可以改代码与测试；这不是 OS 级 Git／联网隔离。Git 提交、推送、创建 PR、review approve、merge、tag、部署及外部通知仍需另外授权。来源读取与写入之间存在远端并发和认证切换窗口，god 会核实写后证据，但不承诺跨平台事务或 exactly-once。缺少完整实际运行／输入／代码证据的旧结果无法回写；inspect 仍使用已有只读能力。
+
+
+### Meegle 来源与确认回写
+
+`provider` 为 `meegle`，`cliPath` 使用已安装 Meegle CLI 的绝对路径。`profile` 是固定的 CLI profile，`account` 是 `user me` 返回的稳定 `user_key`；它不同于飞书 IM 的 open_id。`container` 使用权威 projectKey，`types` 填该空间实际的工作项类型 key。不要把其他空间的 story/issue、状态名或人员字段直接套用过来。
+
+```json
+{"id":"meegle-demo","provider":"meegle","enabled":true,"operatorPaused":false,
+ "host":"project.feishu.cn","profile":"example-profile","account":"<user_key>",
+ "cliPath":"/absolute/path/to/meegle","container":"<projectKey>","types":["<typeKey>"],
+ "project":"demo","agent":"codex","mode":"inspect","initialSync":"baseline",
+ "trustedActors":["<trusted-user_key>"],"filters":{"states":["<actual-state-key>"]},
+ "pollIntervalSeconds":60,"maxPages":10,"maxItems":100}
+```
+
+当前支持状态 key 筛选；labels/assignees 非空时明确报告未支持的元数据映射。MQL 只查询匹配状态的集合，再按完整 session 分页读取，预算不因其他历史状态消耗。新建内容需要完整创建/字段历史证明，修改内容需要当前字段与最新操作者证据精确匹配；整体 updated_by 不替代字段编辑者。无法证明的内容仅作上下文。Meegle 评论不被轮询或送进模型，不触发自动执行。
+
+在已完成工作项的回写表单中，可编辑评论并从实际合法候选选择具体目标。状态流显示目标状态和 transition ID；节点流显示当前 doing 节点及 confirm，缺必填的候选只显示原因，不能选中。节点 rollback 不在当前支持范围。本人完整预览中列出每个选项、原目标、结果与代码版本；确认后逐项执行，不会按同类动作自动选择第一个目标。
+
+Meegle 评论带可见 `[god-action:UUID]` 标识，完整显示在预览中。发布成功响应没有评论 ID，系统会单独完整分页读回，核对原对象、真实作者、完整正文和唯一标识后保存远端 ID；只接受原正文或平台多加一个末尾换行，不会任意清理空白或忽略 Markdown 变化。核实读取只服务动作账本，不进入来源或模型。无法精确核实时保留 unknown，禁止自动补发。状态/节点读回若只能证明目标已满足，记为 state_satisfied，表示目标已满足，不声称原调用成功。

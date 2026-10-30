@@ -19,14 +19,14 @@ export async function verifyNativeHandoff({ source, sourceId, store, config }) {
   let n = 0;
   const gateway = new Gateway({ config: { ...config, ownerOpenId: config.ownerOpenId ?? 'fixture' }, store, agents: [source, target], log: () => {}, messenger: {
     send: async () => ({ messageId: `handoff-${++n}` }),
-    card: async (destination, card) => { cards.push({ destination, card }); return { messageId: `handoff-${++n}` }; },
+    card: async (destination, card) => { cards.push({ destination, card }); return { messageId: `handoff-${++n}`, receiptTarget: store.target(destination) }; },
     progress: async () => {}, finish: async () => {},
   } });
   try {
-    const chat = store.route(sourceId) ?? 'dm-native-handoff'; assert.equal(typeof chat, 'string');
+    const chat = store.route(sourceId) ?? store.target('dm-native-handoff'); assert.equal(chat.scope, 'private');
     store.select(chat, source.id); store.bind(chat, sourceId);
     await gateway.resume(sourceId); await gateway.read(sourceId);
-    const scope = { type: 'private', chatId: chat, target: chat };
+    const scope = { type: 'private', chatId: chat.chatId, target: chat };
     await gateway.handoffs.prepare(scope, { sourceId, bindingRevision: store.sessionMetadata(sourceId).binding_revision }, { agent: targetId, task: '审查原会话的工作' });
     let row = store.handoffRecords()[0];
     const deadline = Date.now() + 15000;

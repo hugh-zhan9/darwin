@@ -27,7 +27,7 @@ function fixture(t) {
   const group = { type: 'group', chatId: 'group', target: 'group' }, dm = { type: 'private', chatId: 'dm', target: 'dm' };
   store.bindGroup('group', 'p'); store.bindGroup('another', 'p');
   const bind = (row, chatId = 'group', mode = 'write') => {
-    const target = { chatId, topicId: randomUUID(), rootMessageId: randomUUID() };
+    const target = { ...(typeof chatId === 'object' ? chatId : {}), chatId: typeof chatId === 'string' ? chatId : chatId.chatId, topicId: randomUUID(), rootMessageId: randomUUID() };
     store.createTopic(target, mode, row.backend); store.bind(target, row.id); return target;
   };
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -96,7 +96,7 @@ test('binding generation defeats detach/rebind ABA and route/metadata changes ro
 
 test('upgrade backfills only current routes, never stale run destinations, and preserves metadata on repeated open', t => {
   const f = fixture(t), bound = f.add(), detached = f.add(); f.bind(bound);
-  f.store.createRun({ id: 'old', sessionId: detached.id, target: { chatId: 'group', topicId: 'old' }, state: 'completed', startedAt: 1 });
+  f.store.createRun({ id: 'old', sessionId: detached.id, target: { chatId: 'group', topicId: 'old', rootMessageId: 'old-root' }, state: 'completed', startedAt: 1 });
   f.store.db.exec('DROP TABLE session_metadata');
   const reopened = new Store(join(f.dir, 'state'), f.config); t.after(() => reopened.close());
   assert.equal(reopened.sessionMetadata(bound.id).scope_type, 'group');
@@ -139,4 +139,14 @@ test('Codex latest-reply search reads the actual assistant item rather than the 
   assert.deepEqual(found.rows.map(item => item.id), [row.id]);
   assert.equal(found.rows[0].preview, '最后确认的并发修复');
   assert.equal(row.preview, '最早的问题');
+});
+
+test('workitem sessions stay out of ordinary discovery before native reads and error collection',async t=>{
+ const f=fixture(t),owned=f.add('codex'),plain=f.add('codex');
+ f.store.addWorkSession(owned.id,'work-attempt','write');
+ const result=await f.sessions.list(f.dm);
+ assert.deepEqual(result.rows.map(row=>row.id),[plain.id]);
+ assert.ok(!f.calls.some(call=>call[0]==='read' && call[1]===owned.id));assert.deepEqual(result.errors,[]);
+ await assert.rejects(f.sessions.get(f.dm,owned.id),/管理范围/);
+ assert.throws(()=>f.store.bind('dm',owned.id),/协作/);
 });

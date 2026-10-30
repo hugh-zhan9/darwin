@@ -1,6 +1,6 @@
 import { randomUUID, randomBytes } from 'node:crypto';
 import { backendOf } from './agents/identity.mjs';
-import { chatOf, sameTarget } from './target.mjs';
+import { sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
 import { workspaceSnapshot, workspaceChanges } from './workspace.mjs';
 import { fileInstructions } from './artifacts.mjs';
 import { buttonRow, cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
@@ -93,9 +93,9 @@ export class Collaborations {
   change(id, patch) { const row = this.row(id); return this.store.updateCollaboration(id, row.revision, patch); }
   member(id) { return this.store.collaborationMember(id); }
   target(id) { const member = this.member(id); return member && this.row(member.collaboration_id).target; }
-  visible(scope, row) { return !!row && (scope.type === 'private' || (row.scope.type === 'group' && row.scope.chatId === scope.chatId && row.project === this.store.group(scope.chatId))); }
+  visible(scope, row) { return !!row && ((scope.type === 'private' && sameAccount(this.store.target(scope.target ?? scope.chatId,scope.type),row.scope.target)) || (row.scope.type === 'group' && sameChat(this.store.target(scope.target ?? scope.chatId,scope.type),row.scope.target) && row.project === this.store.group(scope.target ?? scope.chatId))); }
   check(scope, id, revision) { const row = this.row(id); if (!this.visible(scope, row) || (revision !== undefined && row.revision !== revision)) throw new Error('协作范围或状态已变化，请刷新。'); return row; }
-  valid(id, generation, runId) { const row = this.row(id); return !this.g.stopped && row.generation === generation && row.activeRunId === runId && !['paused', 'pausing', 'unknown', 'completed'].includes(row.state) && (row.scope.type === 'private' || this.store.group(row.scope.chatId) === row.project); }
+  valid(id, generation, runId) { const row = this.row(id); return !this.g.stopped && row.generation === generation && row.activeRunId === runId && !['paused', 'pausing', 'unknown', 'completed'].includes(row.state) && (row.scope.type === 'private' || this.store.group(row.scope.target) === row.project); }
   active(sessionId) {
     const member = this.member(sessionId); if (!member) return false;
     const row = this.row(member.collaboration_id), run = this.store.runRecord(row.activeRunId);
@@ -147,7 +147,7 @@ export class Collaborations {
       catch (error) {
         this.g.diagnostic('collaboration.observation_failed', { backend: agent?.id, sessionId: binding.thread_id, project }, error);
         const known = this.store.runRecords().find(run => run.sessionId === binding.thread_id)?.project;
-        const native = known ?? (binding.topic_id ? this.store.group(binding.chat_id) : null);
+        const native = known ?? (binding.topic_id ? this.store.group(binding.target) : null);
         if (native && !this.runs.overlaps(native, project)) continue;
         const old = this.store.runRecords().find(run => run.sessionId === binding.thread_id && run.observation && !run.executionEnded);
         if (!old) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: binding.thread_id, project: native ?? project, backend: agent.id, state: 'unknown', target: binding.target });
@@ -168,17 +168,18 @@ export class Collaborations {
     }
   }
   async create(scope, project, requirement, options = {}) {
-    if (scope.type === 'group') project = this.store.group(scope.chatId);
+    if (scope.type === 'group') project = this.store.group(scope.target ?? scope.chatId);
     this.g.project(project); requirement = text(requirement, 16000);
     const settings = discussionSettings(options);
     for (const backend of ['codex', 'claude']) if (!this.g.agents.get(backend)?.available || !this.g.agents.get(backend).capabilities.inspect) throw new Error(`${backend} 的协作只读能力不可用。`);
     const row = this.store.createCollaboration({ id: randomUUID(), project, scope, requirement, ...settings, requirementRevision: 1, generation: 0, cursor: 0, repairCount: 0, transcript: [], createdAt: Date.now() });
     try {
-      const root = await this.g.messenger.send(scope.chatId, `协作任务 · ${project}\n${requirement.slice(0, 300)}`);
+      const root = await this.g.messenger.send(this.store.target(scope.target ?? scope.chatId,scope.type), `协作任务 · ${project}\n${requirement.slice(0, 300)}`);
       if (!root?.messageId) throw new Error('协作根消息未确认。');
       this.change(row.id, { rootMessageId: root.messageId });
-      const target = await this.g.messenger.openTopic(scope.chatId, root.messageId, 'Codex 和 Claude 将在此讨论；确认方案后才执行。');
-      if (target?.chatId !== scope.chatId || target.rootMessageId !== root.messageId || !target.topicId) throw new Error('协作话题身份未确认。');
+      const destination = root.receiptTarget ?? this.store.target(scope.target ?? scope.chatId,scope.type);
+      const target = this.store.target(await this.g.messenger.openTopic(destination, root.messageId, 'Codex 和 Claude 将在此讨论；确认方案后才执行。'));
+      if (!sameChat(target,destination) || target.rootMessageId !== root.messageId || !target.topicId) throw new Error('协作话题身份未确认。');
       this.change(row.id, { target, state: 'discussing' });
       this.discuss(row.id); await this.panel(row.id); return this.row(row.id);
     } catch (error) { this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); throw error; }
@@ -242,7 +243,7 @@ export class Collaborations {
     await this.g.submitTurn(session.id, accepted => agent.start(session.id, input, turnId => {
       accepted(turnId);
       if (!valid()) this.track(this.stopRecord(this.store.runRecord(record.id)).then(() => this.settlePause(id)));
-    }, this.store.modelDefault(row.scope.type === 'private' ? row.scope.chatId : row.target, record.backend)), publication, record);
+    }, this.store.modelDefault(row.scope.type === 'private' ? row.scope.target : row.target, record.backend)), publication, record);
     void this.panel(id);
   }
   async failed(runId, error) {
@@ -438,7 +439,7 @@ export class Collaborations {
     const current = this.store.collaborationTopic(target);
     if (!current) {
       const scope = this.g.management.scope(target, context), parts = input.split(/\s+/);
-      if (parts.length > 1) { const project = scope.type === 'group' ? this.store.group(scope.chatId) : parts[1]; return this.create(scope, project, parts.slice(scope.type === 'group' ? 1 : 2).join(' ')); }
+      if (parts.length > 1) { const project = scope.type === 'group' ? this.store.group(scope.target ?? scope.chatId) : parts[1]; return this.create(scope, project, parts.slice(scope.type === 'group' ? 1 : 2).join(' ')); }
       return this.list(scope);
     }
     if (target.rootMessageId !== current.target.rootMessageId) throw new Error('协作话题根消息不匹配。');
@@ -468,7 +469,7 @@ export class Collaborations {
     const selected = rows.slice(page * 10, (page + 1) * 10).map(row => this.validateReview(row.id));
     return this.g.management.send(scope, 'Agent 协作', button => [
       md(`第 ${page + 1}/${pages} 页 · ${rows.length} 个协作`),
-      cardForm('collab_create', [cardSelect('project', '项目', (scope.type === 'private' ? Object.keys(this.g.config.projects) : [this.store.group(scope.chatId)]).map(name => [name, name]), scope.type === 'private' ? Object.keys(this.g.config.projects)[0] : this.store.group(scope.chatId)), ...discussionFields(), cardInput('requirement', '给 Codex 和 Claude 的需求', '', { multiline: true, required: true }), button('开始讨论', 'collabCreate', {}, { submit: true, primary: true, name: 'collab_create_submit' })]),
+      cardForm('collab_create', [cardSelect('project', '项目', (scope.type === 'private' ? Object.keys(this.g.config.projects) : [this.store.group(scope.target ?? scope.chatId)]).map(name => [name, name]), scope.type === 'private' ? Object.keys(this.g.config.projects)[0] : this.store.group(scope.target ?? scope.chatId)), ...discussionFields(), cardInput('requirement', '给 Codex 和 Claude 的需求', '', { multiline: true, required: true }), button('开始讨论', 'collabCreate', {}, { submit: true, primary: true, name: 'collab_create_submit' })]),
       ...selected.flatMap(row => [md(`${esc(row.project)} · ${STATES[row.state]}\n${esc(row.requirement.slice(0, 180))}`), button('查看协作', 'collabOpen', { id: row.id })]),
       ...(!rows.length ? [md('暂无协作任务。')] : []),
       ...(page ? [button('上一页', 'collabList', { page: page - 1 })] : []),

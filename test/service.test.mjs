@@ -239,3 +239,10 @@ test('stale instance cleanup refuses symlinked directories or marker files and k
   assert.throws(() => acquireInstance(f.stateDir), /结构不符合/);
   assert.equal(readFileSync(join(outside, 'pid'), 'utf8'), '2147483647');
 });
+
+test('source absolute CLI paths and profiles survive reinstall independently of shell PATH',async t=>{
+ const f=fixture(t);const path=join(f.root,'config.json'),raw=JSON.parse(readFileSync(path,'utf8'));
+ raw.sources=[{id:'external',provider:'github',enabled:true,host:'github.com',account:'U_fixture',profile:'fixture-login',cliPath:'/opt/tools/gh',container:'org/repo',types:['issue'],project:'test',agent:'codex',mode:'inspect',initialSync:'baseline',trustedActors:['U_fixture'],filters:{states:['open']},pollIntervalSeconds:60,maxPages:1,maxItems:1}];writeFileSync(path,JSON.stringify(raw));
+ await f.service.mutate('install');f.service.env.PATH='/new/tools:/usr/bin';await f.service.mutate('install');
+ assert.equal(f.service.config().sources[0].cliPath,'/opt/tools/gh');assert.equal(f.service.config().sources[0].profile,'fixture-login');assert.deepEqual(JSON.parse(readFileSync(path,'utf8')),raw);assert.doesNotMatch(f.service.descriptor().EnvironmentVariables.PATH,/\/tmp\/|\/private\/tmp\//);
+});

@@ -21,10 +21,10 @@ export async function verifyNativeCollaboration({ source, store, config, execute
   };
   let sequence = 0; const cards = [], updates = [];
   const gateway = new Gateway({ config: { ...config, ownerOpenId: config.ownerOpenId ?? 'fixture' }, store, agents: [source, peer], log() {}, messenger: {
-    async send() { return { messageId: `om_collab_${++sequence}` }; },
-    async openTopic(chatId, rootMessageId) { return { chatId, rootMessageId, topicId: `topic_${rootMessageId}` }; },
-    async card(target, card) { const result = { messageId: `om_collab_${++sequence}` }; cards.push({ target, card, ...result }); return result; },
-    async updateCard(target, messageId, card) { updates.push({ target, messageId, card }); return { messageId }; }, async progress() {}, async finish() {},
+    async send(target) { return { messageId: `om_collab_${++sequence}`, receiptTarget: store.target(target) }; },
+    async openTopic(chatId, rootMessageId) { return { ...(typeof chatId === 'object' ? chatId : {}), chatId: typeof chatId === 'string' ? chatId : chatId.chatId, rootMessageId, topicId: `topic_${rootMessageId}` }; },
+    async card(target, card) { const result = { messageId: `om_collab_${++sequence}`, receiptTarget: store.target(target) }; cards.push({ target, card, ...result }); return result; },
+    async updateCard(target, messageId, card) { updates.push({ target, messageId, card }); return { messageId, receiptTarget: store.target(target) }; }, async progress() {}, async finish() {},
   } });
   const until = async check => { const end = Date.now() + 20000; while (Date.now() < end) { if (await check()) return; await delay(25); } throw new Error('native collaboration timed out: ' + JSON.stringify(store.collaborationRecords().map(row => ({ state: row.state, stage: row.stage, error: row.error })))); };
   try {

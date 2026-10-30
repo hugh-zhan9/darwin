@@ -1,3 +1,4 @@
+import { sameTarget } from './target.mjs';
 // Scheduled tasks: cron-driven headless agent runs with Feishu card delivery.
 // Users implement task definitions as *.mjs modules in the tasks directory;
 // see examples/tasks/yayarun-daily.mjs for an opt-in example.
@@ -278,7 +279,7 @@ export class Scheduler {
     this.saveState(id, { ...this.state[id], paused, nextRunAt: nextCronDate(task.cron, new Date(this.now()))?.toISOString() ?? null });
   }
   neverSubmittedPi(task, row) {
-    if (row.source !== 'task' || row.taskId !== task.id || row.backend !== 'pi' || task.agent !== 'pi' || row.project !== task.project || row.target !== this.config.ownerOpenId || row.turnId || !['preparing', 'starting'].includes(row.phase) || !/^pi:[a-f0-9-]{36}$/i.test(row.sessionId ?? '')) return false;
+    if (row.source !== 'task' || row.taskId !== task.id || row.backend !== 'pi' || task.agent !== 'pi' || row.project !== task.project || !sameTarget(row.target,this.store.target(this.config.ownerOpenId)) || row.turnId || !['preparing', 'starting'].includes(row.phase) || !/^pi:[a-f0-9-]{36}$/i.test(row.sessionId ?? '')) return false;
     const session = this.store.piSession(row.sessionId.slice(3));
     return session?.cwd === this.config.projects[task.project] && session.state === 'idle' && !session.pid && !session.run_id && session.materialized === 0 && !session.session_file;
   }
@@ -306,7 +307,7 @@ export class Scheduler {
     if (this.running.has(id) || this.current.has(id)) throw new Error(`任务仍在执行，请先 /tasks stop ${id}。`);
     if (state?.lastStatus !== 'unknown') return `任务 ${id} 无需恢复。`;
     const row = this.store.runRecord(state.activeRunId);
-    if (!row || row.state !== 'unknown' || row.source !== 'task' || row.taskId !== id || row.project !== task.project || row.backend !== task.agent || row.target !== this.config.ownerOpenId) throw new Error('原运行身份未确认，无法恢复。');
+    if (!row || row.state !== 'unknown' || row.source !== 'task' || row.taskId !== id || row.project !== task.project || row.backend !== task.agent || !sameTarget(row.target,this.store.target(this.config.ownerOpenId))) throw new Error('原运行身份未确认，无法恢复。');
     if (this.neverSubmittedPi(task, row)) return this.resolveRecovery(task, state, row, 'failed', 'never_submitted');
     if (!row.sessionId || !row.turnId) throw new Error(`原提交没有可靠轮次，执行结果仍未确认；请核实后端。运行：${row.id}；/tasks history ${id}。`);
     const agent = await this.agentFor(task);
@@ -328,7 +329,7 @@ export class Scheduler {
       const row = this.store.runRecord(state.activeRunId), task = this.tasks.get(id);
       if (!task || !row?.sessionId) throw new Error('上次启动结果未确认，请在对应 Agent 核实，不能自动重跑。');
       if (this.neverSubmittedPi(task, row)) return this.resolveRecovery(task, state, row, 'failed', 'never_submitted');
-      if (row.source !== 'task' || row.taskId !== id || row.project !== task.project || row.backend !== task.agent || row.target !== this.config.ownerOpenId || !row.turnId) throw new Error('原运行身份或轮次未确认，未停止。');
+      if (row.source !== 'task' || row.taskId !== id || row.project !== task.project || row.backend !== task.agent || !sameTarget(row.target,this.store.target(this.config.ownerOpenId)) || !row.turnId) throw new Error('原运行身份或轮次未确认，未停止。');
       const agent = this.agents.get(id)?.agent ?? await this.agentFor(task); this.active.add(row.sessionId);
       try {
         const session = await agent.read(row.sessionId, true);
@@ -352,7 +353,7 @@ export class Scheduler {
     try {
       const startedAt = new Date(this.now());
       const previous = this.state[task.id] ?? {};
-      const record = this.runs.create({ source: 'task', taskId: task.id, target: this.config.ownerOpenId, project: task.project, backend: task.agent, model: task.piModel ?? (task.agent === 'pi' ? this.config.piModel ?? null : null) });
+      const record = this.runs.create({ source: 'task', taskId: task.id, target: this.store.target(this.config.ownerOpenId), project: task.project, backend: task.agent, model: task.piModel ?? (task.agent === 'pi' ? this.config.piModel ?? null : null) });
       this.saveState(task.id, { ...previous, activeRunId: record.id, lastStatus: 'starting', lastRunAt: startedAt.toISOString(), nextRunAt: nextCronDate(task.cron, startedAt)?.toISOString() ?? null });
       let outcome;
       try { outcome = await this.runs.schedule(record, () => this.execute(task, previous, startedAt, record), () => !this.stopped && this.tasks.has(task.id)).done; }

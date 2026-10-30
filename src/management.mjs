@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { Sessions } from './sessions.mjs';
 import { backendOf } from './agents/identity.mjs';
-import { chatOf, keyOf, sameTarget } from './target.mjs';
+import { chatOf, keyOf, sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
 import { sessionStatus } from './presentation.mjs';
 import { extractFiles } from './artifacts.mjs';
 import { managementCard, actionButton, buttonRow, cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
@@ -16,21 +16,22 @@ export class Management {
     this.sessions = new Sessions(gateway);
   }
   scope(target, context) {
+    target = this.g.store.target(target, context.chatType === 'group' ? 'group' : undefined);
     if (context.senderId !== this.g.config.ownerOpenId) throw new Error('管理界面仅配置的本人可操作。');
     const chatId = chatOf(target);
-    if (context.chatType === 'group' || (context.chatType !== 'p2p' && typeof target !== 'string')) {
-      if (!this.g.store.group(chatId)) throw new Error('请先在本群 /bind 项目名。');
-      return { type: 'group', chatId, target };
-    }
-    if (context.chatType !== 'p2p') throw new Error('无法确认管理入口。');
-    return { type: 'private', chatId, target };
+    const type = isPrivateTarget(target) ? 'private' : 'group';
+    if (context.chatType && (context.chatType === 'p2p') !== (type === 'private')) throw new Error('入口会话类型不一致。');
+    if (type === 'group' && !this.g.store.group(target)) throw new Error('请先在本群 /bind 项目名。');
+    if (!context.chatType) throw new Error('无法确认管理入口。');
+    return { type, chatId, target };
   }
-  validScope(scope) { return !this.g.stopped && (scope.type === 'private' || !!this.g.store.group(scope.chatId)); }
+  validScope(scope) { return !this.g.stopped && (scope.type === 'private' || !!this.g.store.group(scope.target ?? scope.chatId)); }
   prune() {
     for (const [token, row] of this.actions) if (row.expiresAt <= this.now()) this.actions.delete(token);
     while (this.actions.size > 2000) this.actions.delete(this.actions.keys().next().value);
   }
   async send(scope, title, build, valid = () => true, { view, messageId } = {}) {
+    scope = { ...scope, target: this.g.store.target(scope.target ?? scope.chatId,scope.type) };
     if (!this.validScope(scope) || !valid()) throw new Error('管理范围已变化，请重新打开。');
     this.prune();
     const pending = [];
@@ -41,7 +42,7 @@ export class Management {
     };
     const card = managementCard(title, build(button));
     if (['dashboard', 'collaboration', 'collaborationList'].includes(view)) card.config.update_multi = true;
-    if (['collaboration', 'collaborationList'].includes(view) && messageId) for (const [key, row] of this.actions) if (row.messageId === messageId && row.scope.chatId === scope.chatId) this.actions.delete(key);
+    if (['collaboration', 'collaborationList'].includes(view) && messageId) for (const [key, row] of this.actions) if (row.messageId === messageId && sameChat(row.receiptTarget,scope.target)) this.actions.delete(key);
     const allowed = () => this.validScope(scope) && valid();
     const result = messageId
       ? await this.g.messenger.updateCard(scope.target, messageId, card, allowed)
@@ -49,23 +50,29 @@ export class Management {
     if (!result?.messageId) throw new Error('未确认管理卡片消息 ID，请重新打开。');
     if (messageId && result.messageId !== messageId) throw new Error('卡片更新结果未确认，请重新发送 /dashboard。');
     if (!valid() || !this.validScope(scope)) return result;
-    for (const [token, row] of pending) this.actions.set(token, { ...row, messageId: result.messageId });
+    const deliveryTarget = scope.target;
+    const receiptTarget = result.receiptTarget;
+    if (!receiptTarget || receiptTarget.channel !== deliveryTarget.channel || receiptTarget.accountId !== deliveryTarget.accountId || receiptTarget.scope !== deliveryTarget.scope) throw new Error('管理卡片的实际会话回执未确认；未激活动作，不会重发。');
+    const executionScope = { ...scope, chatId: chatOf(receiptTarget), target: receiptTarget };
+    for (const [token, row] of pending) this.actions.set(token, { ...row, scope: executionScope, deliveryTarget, receiptTarget, messageId: result.messageId });
     this.prune(); this.g.touchReadTopic(scope.target);
     return result;
   }
   receive(event) {
-    if (event?.operator?.open_id !== this.g.config.ownerOpenId || this.g.stopped) return;
+    if (event?.origin?.actorId !== this.g.config.ownerOpenId || this.g.stopped) return;
     const token = event.action?.value?.token;
     if (typeof token !== 'string') return;
     this.prune();
     const row = this.actions.get(token);
-    if (!row || row.scope.chatId !== event.context?.open_chat_id || row.messageId !== event.context?.open_message_id) return;
+    if (!row || row.receiptTarget.chatId !== event.origin?.chatId || row.messageId !== event.origin?.messageId ||
+        row.receiptTarget.channel !== (event.origin.channel) || row.receiptTarget.accountId !== (event.origin.accountId) ||
+        (event.origin?.scope && event.origin.scope !== row.receiptTarget.scope) || (event.origin?.topicId && event.origin.topicId !== row.receiptTarget.topicId)) return;
     if (row.view === 'collaborationList' && row.operation === 'collabList' || row.view === 'collaboration' && row.operation !== 'collabText' || row.view === 'dashboard' && ['dashboard', 'dashboardFilter'].includes(row.operation)) {
       // Invalidate this rendered page before IO; stale siblings cannot overwrite its replacement.
-      for (const [key, action] of this.actions) if (action.messageId === row.messageId && action.scope.chatId === row.scope.chatId) this.actions.delete(key);
+      for (const [key, action] of this.actions) if (action.messageId === row.messageId && sameTarget(action.receiptTarget,row.receiptTarget)) this.actions.delete(key);
     } else this.actions.delete(token);
     // A switch drains agent output; it must not await its own control operation.
-    const work = this.g.enqueue(row.scope.target, () => this.handle(row, event.action?.form_value ?? {}), undefined, true, false);
+    const work = this.g.enqueue(row.scope.target, () => this.handle(row, event.form ?? {}), undefined, true, false);
     this.operations.add(work);
     void work.finally(() => this.operations.delete(work)).catch(() => {});
     return work;
@@ -120,9 +127,9 @@ export class Management {
     ], () => this.sessions.allowed(scope, id));
   }
   async newForm(scope) {
-    return this.send(scope, '新建会话', button => [md(scope.type === 'group' ? `在本群新建独立可写话题 · 项目 ${esc(this.g.store.group(scope.chatId))}` : '选择项目和 Agent，新建独立会话。原历史保留。'), cardForm('new_session', [
+    return this.send(scope, '新建会话', button => [md(scope.type === 'group' ? `在本群新建独立可写话题 · 项目 ${esc(this.g.store.group(scope.target ?? scope.chatId))}` : '选择项目和 Agent，新建独立会话。原历史保留。'), cardForm('new_session', [
       ...(scope.type === 'private' ? [cardSelect('project', '项目', Object.keys(this.g.config.projects).map(key => [key, key]), Object.keys(this.g.config.projects)[0])] : []),
-      cardSelect('agent', 'Agent', [...this.g.agents].filter(([id]) => scope.type === 'private' || id !== 'claude').map(([id, a]) => [id, a.label]), scope.type === 'group' ? this.g.store.groupAgent(scope.chatId) : this.g.store.selected(scope.target)),
+      cardSelect('agent', 'Agent', [...this.g.agents].filter(([id]) => scope.type === 'private' || id !== 'claude').map(([id, a]) => [id, a.label]), scope.type === 'group' ? this.g.store.groupAgent(scope.target) : this.g.store.selected(scope.target)),
       button('创建', 'new', {}, { name: 'new_submit', submit: true, primary: true }),
     ])]);
   }
@@ -173,17 +180,17 @@ export class Management {
       await g.notice(scope.target, `已新建 ${agent.label} 会话 ${thread.id}\n项目：${project}\n直接发送任务即可继续。`);
       return { thread, target: scope.target };
     }
-    if (project !== g.store.group(scope.chatId)) throw new Error('只能在本群项目创建会话。');
-    const root = await g.messenger.send(scope.chatId, `${agent.label} · ${project} · 新会话`, valid);
+    if (project !== g.store.group(scope.target ?? scope.chatId)) throw new Error('只能在本群项目创建会话。');
+    const root = await g.messenger.send(this.g.store.target(scope.target ?? scope.chatId,scope.type), `${agent.label} · ${project} · 新会话`, valid);
     if (!root?.messageId) throw new Error('新话题根消息结果未确认，未创建 Agent 会话。');
-    onTarget({ chatId: scope.chatId, rootMessageId: root.messageId });
-    const thread = await g.createGroupTopic(scope.chatId, { messageId: root.messageId }, project, undefined, mode, '', { backend, valid, onTarget, onCreated });
+    onTarget({ ...this.g.store.target(scope.target ?? scope.chatId,scope.type), rootMessageId: root.messageId, pendingTopic: true });
+    const thread = await g.createGroupTopic(this.g.store.target(scope.target ?? scope.chatId,scope.type), { messageId: root.messageId }, project, undefined, mode, '', { backend, valid, onTarget, onCreated });
     return { thread, target: g.store.route(thread.id) };
   }
   async resume(scope, data) {
     const row = await this.sessions.get(scope, data.id);
     if (row.meta.binding_revision !== data.bindingRevision) throw new Error('会话绑定已变化，请刷新。');
-    if (row.route && typeof row.route !== 'string') {
+    if (row.route && !isPrivateTarget(row.route)) {
       this.g.checkGroupProject(row.route.chatId, row);
       if (this.g.store.readWake(row.id)) {
         await this.g.notice(row.route, row.nativeTitle);
@@ -193,38 +200,115 @@ export class Management {
       await this.g.notice(row.route, `已接入原会话 ${row.id}，请在本话题继续。`);
       return this.g.notice(scope.target, '已在原话题回复，请回原话题继续。');
     }
-    if (row.route && row.route !== scope.target) throw new Error('会话已绑定其他入口，请从原入口继续。');
+    if (row.route && !sameTarget(row.route,this.g.store.target(scope.target ?? scope.chatId,scope.type))) throw new Error('会话已绑定其他入口，请从原入口继续。');
     if (scope.type === 'group') {
-      const root = await this.g.messenger.send(scope.chatId, `恢复会话 ${row.id}`);
+      const root = await this.g.messenger.send(this.g.store.target(scope.target ?? scope.chatId,scope.type), `恢复会话 ${row.id}`);
       if (!root?.messageId) throw new Error('话题根消息未确认，未恢复。');
-      return this.g.createGroupTopic(scope.chatId, { messageId: root.messageId }, row.project, row, row.mode);
+      return this.g.createGroupTopic(this.g.store.target(scope.target ?? scope.chatId,scope.type), { messageId: root.messageId }, row.project, row, row.mode);
     }
     for (const id of [this.g.store.binding(scope.target), this.g.store.binding(scope.target, row.backend)]) if (this.busy(id)) throw new Error('当前或目标会话正在排队或执行。');
     if (this.g.store.selected(scope.target) !== row.backend) await this.g.switchAgent(scope.target, [row.backend]);
     return this.g.dispatch(scope.target, `/resume ${row.id}`, { senderId: this.g.config.ownerOpenId, chatType: 'p2p' });
   }
   visibleRun(scope, row) {
-    return !!row && Object.hasOwn(this.g.config.projects, row.project) && (scope.type === 'private' ||
-      (row.source !== 'task' && typeof row.target === 'object' && row.target?.chatId === scope.chatId && row.project === this.g.store.group(scope.chatId)));
+    return !!row && Object.hasOwn(this.g.config.projects, row.project) && ((scope.type === 'private' && sameAccount(row.target,this.g.store.target(scope.target ?? scope.chatId,scope.type))) ||
+      (row.source !== 'task' && !isPrivateTarget(row.target) && sameChat(row.target,this.g.store.target(scope.target ?? scope.chatId,scope.type)) && row.project === this.g.store.group(scope.target ?? scope.chatId)));
   }
   run(scope, id) {
     const row = this.g.store.runRecord(id);
     if (!this.visibleRun(scope, row)) throw new Error('运行不在本入口的管理范围。');
     return row;
   }
+  visibleInput(scope, row) {
+    if (!row || row.inputKind !== 'model' || !row.sessionId) return false;
+    return (scope.type === 'private' && sameAccount(row.target,this.g.store.target(scope.target ?? scope.chatId,scope.type))) || (!isPrivateTarget(row.target) && sameChat(row.target,this.g.store.target(scope.target ?? scope.chatId,scope.type)) && (!row.project || row.project === this.g.store.group(scope.target ?? scope.chatId)));
+  }
+  input(scope, id) {
+    this.g.inputs.prune(); const row = this.g.store.input(id);
+    if (!this.visibleInput(scope, row)) throw new Error('输入不在本入口管理范围。');
+    return row;
+  }
+  async inputDetail(scope, id) {
+    const row = this.input(scope, id);
+    return this.send(scope, '保存的输入', button => [
+      md(`输入消息：${esc(row.nativeMessageId ?? id)}\n状态：${esc(row.phase)}\n项目：${esc(row.project ?? '待核实')} · 会话：${esc(row.sessionId)}\n模型：${esc(row.model ?? '沿用原默认')} · 权限：${esc(row.mode)}\n到期：${time(row.expiresAt)}\n${esc(row.payload?.text?.slice(0, 1000) ?? '正文已清理')}\n图片 ${row.payload?.imageKeys?.length ?? 0} · 附件 ${row.payload?.files?.length ?? 0}`),
+      ...(row.phase === 'awaiting_resume' ? [md('继续会使用原会话、原输入和新运行；绑定、模型、权限、资源或会话状态变化将拒绝。'), button('确认继续原输入', 'resume_input', { id, revision: row.revision }), button('放弃此输入', 'discard_input', { id, revision: row.revision })] : []),
+      ...(['unknown', 'accepted'].includes(row.phase) ? [md('不会重发输入；仅查询准确原会话／轮次。'), button('核实原运行', 'inspect_input', { id, revision: row.revision })] : []),
+      ...(row.attemptHistory?.length ? [md(`保留 ${row.attemptHistory.length} 次历史执行关联。`)] : []),
+      button('返回待恢复输入', 'dashboard', { filter: 'inputs' }),
+    ], () => this.visibleInput(scope, this.g.store.input(id)));
+  }
+  workScope(scope) { if(scope.type!=='private' || !sameAccount(scope.target,this.g.store.target(this.g.config.ownerOpenId)))throw new Error('工作项仅在本人私聊管理。'); }
+  async workitems(scope,id) {
+    this.workScope(scope);
+    const item=id && this.g.store.workItem(id);
+    if(id && !item)throw new Error('工作项不存在。');
+    return this.send(scope,id?'工作项详情':'工作项与来源',button=>[
+      md('write 沿用本机 full access，可改代码与测试；平台回写需本人确认。Git 提交、推送、PR、合并与部署另行授权。'),
+      ...(item ? [md(`${esc(item.id)} · ${esc(item.project)}\n外部状态 ${esc(item.externalState)} · 本地 ${esc(item.state)}\n修订 ${esc(item.latestRevisionId)}\n${esc(item.error??'')}`),
+        ...this.g.store.workRevisions(id).slice(-5).map(row=>md(`${esc(row.id)} · ${row.eligible?'可触发':'仅上下文'}\n${esc(row.fact?.title??'正文已过期')}`)),
+        ...this.g.store.workAttempts().filter(a=>a.itemId===id).slice(-5).flatMap(a=>[md(`Attempt ${esc(a.id)} · ${esc(a.state)}\nSession ${esc(a.sessionId??'未创建')} · Turn ${esc(a.turnId??'未提交')}`),...(a.runId?[button('查看运行','run',{id:a.runId})]:[])]),
+        ...this.g.store.workAttempts().filter(a=>a.itemId===id&&a.state==='completed'&&a.runId).slice(-1).map(a=>button('编辑平台回写草稿','action_form',{id,runId:a.runId})),
+        ...this.g.store.externalDrafts().filter(d=>d.workItemId===id).slice(-5).flatMap(d=>[md(`回写 ${esc(d.state)} · ${esc(d.id)}`),button('查看回写／核实','action_preview',{id:d.id})]),
+        ...(item.state==='awaiting_resume'?[button('本人确认恢复','resume_workitem',{id,revision:item.revision})]:[]),
+        button('核实原轮次','inspect_workitem',{id,revision:item.revision}),button('停止工作项','stop_workitem',{id,revision:item.revision}),button('返回工作项','workitems')]
+      : [...this.g.store.sourceBindings().flatMap(source=>[md(`${esc(source.id)} · 策略 ${source.policyRevision} · 认证 ${source.authGeneration}\n${!source.config.enabled?'来源停用':source.config.operatorPaused?'本人暂停':source.scanBackpressured?'扫描背压':source.scanUnavailable?'读取不可用':'就绪'}`),button(source.config.operatorPaused?'恢复来源':'暂停来源',source.config.operatorPaused?'resume_source':'pause_source',{id:source.id,revision:source.revision})]),
+        ...this.g.store.workItemRecords().slice(-20).flatMap(row=>[md(`${esc(row.project)} · ${esc(row.state)} · ${esc(row.objectId)}`),button('查看工作项','workitems',{id:row.id})])]),
+      button('返回运行面板','dashboard'),
+    ],()=>scope.type==='private');
+  }
+  async actionForm(scope,itemId,runId,draftId) {
+    this.workScope(scope);const draft=draftId&&this.g.store.externalDraft(draftId),e=this.g.workitems.resultEvidence(itemId,runId);
+    if(draft&&draft.workItemId!==itemId)throw new Error('草稿对象不匹配。');
+    const body=draft?.specs?.find(a=>a.kind==='comment')?.body??(Buffer.byteLength(e.run.result)<=6000?e.run.result:'');
+    const options=await this.g.workitems.actionOptions(itemId,runId),stateOptions=options.filter(o=>o.kind!=='comment');
+    const label=o=>o.kind==='close'?'关闭':o.kind==='reopen'?'重新打开':o.kind==='state-transition'?`状态：${o.stateName??o.stateKey} · ${o.transitionId}`:`节点：${o.nodeName??o.nodeId} · ${o.action}`;
+    const selected=draft?.specs?.find(a=>a.kind!=='comment');
+    return this.send(scope,'编辑平台回写草稿',button=>[
+      md('评论与状态逐项记账。只会执行预览的具体动作；Git、PR 创建、合并、部署及通知另行授权。评论上限 6000 字节，超限请自行编辑，确认内容不会截断。'),
+      ...stateOptions.filter(o=>o.available===false).map(o=>md(`${esc(label(o))}：必填未完成 ${esc(JSON.stringify(o.missingRequired??[]))}`)),
+      cardForm('platform_draft',[cardInput('body','完整评论（留空则不评论）',body,{max:6000,multiline:true}),cardSelect('stateAction','状态动作',[['none','不修改状态'],...stateOptions.filter(o=>o.available!==false).map(o=>[o.optionId,label(o)])],selected?.optionId??selected?.kind??'none'),button('生成完整预览',draft?'edit_action':'preview_action',{id:itemId,runId,draftId,revision:draft?.revision,actionOptions:stateOptions.filter(o=>o.available!==false).map(o=>({kind:o.kind,optionId:o.optionId}))},{name:'platform_preview_submit',submit:true})]),
+      button('返回工作项','workitems',{id:itemId}),
+    ]);
+  }
+  async actionPreview(scope,id) {
+    this.workScope(scope);const draft=this.g.store.externalDraft(id);if(!draft)throw new Error('草稿不存在。');
+    const source=draft.sourceConfig,actions=draft.actionIds.map(a=>this.g.store.externalAction(a));
+    return this.send(scope,'平台回写完整预览',button=>[
+      md(`平台 ${esc(source.provider)} · Host ${esc(source.host)}\n发布账号 ${esc(source.account)} · CLI profile ${esc(source.profile)}\n容器 ${esc(source.container)} · 类型 ${esc(actions[0]?.objectType)} · ID ${esc(actions[0]?.objectId)}\n源版本 ${esc(draft.sourceRevision)} · 绑定 ${draft.bindingRevision} / 策略 ${draft.policyRevision} / 认证 ${draft.authGeneration}\n实际运行 ${esc(draft.resultRunId)}\n结果摘要 ${esc(draft.resultHash)}\n代码快照 ${esc(draft.snapshotId)}\n草稿 ${esc(draft.id)} / ${draft.revision} · ${esc(draft.state)}`),
+      ...actions.flatMap(a=>[md(`动作 ${a.order+1}：${esc(a.kind)} · ${esc(a.state)}\n预期旧状态 ${esc(a.expectedRemoteState)}\n${esc(a.payload?.body??(a.kind==='comment'?'评论正文已过期':a.kind==='close'?'目标：closed':a.kind==='reopen'?'目标：open':a.kind==='state-transition'?`目标状态：${a.providerData.stateName??a.providerData.stateKey} · transition ${a.providerData.transitionId}`:`目标节点：${a.providerData.nodeName??a.providerData.nodeId} · ${a.providerData.action}`))}\n${esc(a.errorCode??'')}`),...(['unknown','sending'].includes(a.state)?[button('只读核实此动作','reconcile_action',{id:a.id,revision:a.revision,draftId:id})]:[])]),
+      md('按上列顺序执行；当前动作未核实成功时停止。评论中的 god-action 标识也会原样发布，用于核实与抑制自身回复循环。平台读写之间存在并发窗口，无法保证跨平台事务。'),
+      ...(draft.state==='draft'?[button('本人确认执行以上动作','confirm_action',{id,revision:draft.revision}),button('编辑并重新预览','action_form',{id:draft.workItemId,runId:draft.resultRunId,draftId:id}),button('取消草稿','cancel_action',{id,revision:draft.revision})]:[]),
+      ...(['failed','partially_failed'].includes(draft.state)?[button('为剩余动作重新编辑预览','remaining_actions',{id})]:[]),
+      button('返回工作项','workitems',{id:draft.workItemId}),
+    ],()=>!!this.g.store.externalDraft(id));
+  }
   async dashboard(scope, filter = 'all', page = 0, messageId) {
-    if (!['all', 'active', 'queued', 'waiting', 'ended', 'delivery'].includes(filter)) throw new Error('未知任务筛选。');
+    if(filter==='workitems')return this.workitems(scope);
+    if (!['all', 'active', 'queued', 'waiting', 'ended', 'delivery', 'inputs'].includes(filter)) throw new Error('未知任务筛选。');
+    if (filter === 'inputs') {
+      this.g.inputs.prune();
+      const inputs = this.g.store.inputs().filter(row => this.visibleInput(scope, row) && ['awaiting_resume', 'unknown', 'expired', 'failed', 'cancelled'].includes(row.phase));
+      const pages = Math.max(1, Math.ceil(inputs.length / PAGE)); page = Math.min(Math.max(0, page), pages - 1);
+      return this.send(scope, '待恢复输入', button => [md(`${inputs.length} 条保存的输入 · 第 ${page + 1}/${pages} 页 · 不会自动执行`),
+        ...inputs.slice(page * PAGE, (page + 1) * PAGE).flatMap(row => [md(`${esc(row.project ?? '待核实项目')} · ${esc(row.phase)} · ${esc(row.payload?.text?.slice(0, 100) ?? '正文已过期')}`), button('查看输入', 'input', { id: row.messageId })]),
+        ...(!inputs.length ? [md('暂无待处理输入。')] : []),
+        ...(page ? [button('上一页', 'dashboard', { filter, page: page - 1 })] : []),
+        ...(page + 1 < pages ? [button('下一页', 'dashboard', { filter, page: page + 1 })] : []),
+        button('刷新', 'dashboard', { filter, page }), button('返回运行面板', 'dashboard'),
+      ], () => true, { view: 'dashboard', messageId });
+    }
     const rows = this.g.store.runRecords().filter(row => this.visibleRun(scope, row)).filter(row => filter === 'all' ||
       (filter === 'active' ? ['starting', 'running', 'unknown'].includes(row.state) : filter === 'ended' ? !!row.endedAt : filter === 'delivery' ? this.g.store.deliveries(row.id).some(item => ['failed', 'unknown'].includes(item.state)) : row.state === filter));
     const pages = Math.max(1, Math.ceil(rows.length / PAGE)); page = Math.min(Math.max(0, page), pages - 1);
     return this.send(scope, '任务面板', button => [
       md(`${scope.type === 'private' ? '全部授权入口' : '仅本群运行'} · ${rows.length} 次运行 · 第 ${page + 1}/${pages} 页`),
-      cardForm('run_filter', [cardSelect('filter', '状态', [['all', '全部'], ['active', '执行中 / 未确认'], ['queued', '排队'], ['waiting', '待回答'], ['ended', '已结束'], ['delivery', '交付异常']], filter), button('筛选', 'dashboardFilter', {}, { name: 'run_filter_submit', submit: true })]),
+      cardForm('run_filter', [cardSelect('filter', '状态', [['inputs', '待恢复输入'], ['all', '全部'], ['active', '执行中 / 未确认'], ['queued', '排队'], ['waiting', '待回答'], ['ended', '已结束'], ['delivery', '交付异常']], filter), button('筛选', 'dashboardFilter', {}, { name: 'run_filter_submit', submit: true })]),
       ...rows.slice(page * PAGE, (page + 1) * PAGE).flatMap(row => [md(`**${esc(row.project)} · ${esc(row.backend)}** · ${runStates[row.state] ?? '未知'}\n${row.source === 'task' ? '定时任务' : '聊天任务'}${row.purpose === 'handoff-summary' ? ' · 交接摘要' : ''} · ${time(row.startedAt)}\n交付：${esc(this.g.store.deliveries(row.id).map(item => item.state).join('、') || '暂无')}\n${esc(row.id)}`), button('查看运行', 'run', { id: row.id })]),
       ...(!rows.length ? [md('暂无匹配运行。')] : []),
       ...(page ? [button('上一页', 'dashboard', { filter, page: page - 1 })] : []),
       ...(page + 1 < pages ? [button('下一页', 'dashboard', { filter, page: page + 1 })] : []),
-      button('刷新', 'dashboard', { filter, page }), button('会话中心', 'center'),
+      ...(scope.type==='private'?[button('工作项与来源','workitems')]:[]),button('待恢复输入', 'dashboard', { filter: 'inputs' }), button('刷新', 'dashboard', { filter, page }), button('会话中心', 'center'),
     ], () => true, { view: 'dashboard', messageId });
   }
   async runDetail(scope, id) {
@@ -234,6 +318,7 @@ export class Management {
       md(`**${esc(row.project)} · ${esc(row.backend)} · ${runStates[row.state] ?? '未知'}**\n运行：${esc(id)}\n会话：${esc(row.sessionId ?? '尚未确认')}\n模型：${esc(row.model ?? '未知')}\n开始：${time(row.startedAt)}\n交付：${esc(items.map(item => item.state).join('、') || '暂无')}${row.handoffId ? `\n交接：${esc(row.handoffId)}` : ''}${row.collaborationId ? `\n协作：${esc(row.collaborationId)} · ${esc(row.label)}` : ''}`),
       ...requests.map(([token, request]) => md(`待回答：${esc(JSON.stringify(request.details).slice(0, 900))}\n请在原会话按原提示使用 ${request.kind === 'question' ? '/answer' : '/approve 或 /deny'} ${esc(token)}`)),
       button('查看完整结果与交互', 'runText', { id }),
+      ...(row.inputId && this.visibleInput(scope, this.g.store.input(row.inputId)) ? [button('查看原输入', 'input', { id: row.inputId })] : []),
       ...(row.state === 'queued' ? [button('取消排队', 'cancelRun', { id })] : []),
       ...(['running', 'waiting', 'starting', 'unknown'].includes(row.state) && !row.executionEnded ? [button('停止此运行', 'stopRun', { id, turnId: row.turnId, bindingRevision: row.sessionId ? this.g.store.sessionMetadata(row.sessionId)?.binding_revision : undefined })] : []),
       ...(row.endedAt && items.length ? [button('补发到原目标', 'resend', { id })] : []),
@@ -243,6 +328,7 @@ export class Management {
   async stopRun(scope, data) {
     const row = this.run(scope, data.id);
     if (row.executionEnded || (row.endedAt && row.state !== 'unknown')) throw new Error('此运行已结束，未停止其他任务。');
+    if (row.source === 'workitem') return this.g.workitems.stop(row.workItemId,'从运行面板停止工作项。',row.attemptId);
     if (row.source === 'collaboration') return this.g.collaborations.pauseRun(row.id, '从任务面板停止协作运行。');
     if (row.source === 'task') {
       if (!this.g.scheduler) throw new Error('定时任务调度器不可用。');
@@ -263,6 +349,37 @@ export class Management {
   }
   async handle({ scope, operation, data, view, messageId }, form) {
     if (!this.validScope(scope) || !form || typeof form !== 'object' || Array.isArray(form)) throw new Error('管理入口或表单已失效。');
+    if(['action_form','action_preview','preview_action','edit_action','confirm_action','cancel_action','reconcile_action','remaining_actions'].includes(operation)) {
+      this.workScope(scope);
+      if(operation==='action_form')return this.actionForm(scope,data.id,data.runId,data.draftId);
+      if(operation==='action_preview')return this.actionPreview(scope,data.id);
+      if(operation==='preview_action'||operation==='edit_action') {
+        if(typeof form.body!=='string'||typeof form.stateAction!=='string')throw new Error('草稿表单不完整。');
+        const selected=form.stateAction==='none'?null:data.actionOptions?.find(o=>o.optionId===form.stateAction);
+        if(form.stateAction!=='none'&&!selected)throw new Error('动作选项与原表单不匹配。');
+        const specs=[...(form.body.trim()?[{kind:'comment',body:form.body}]:[]),...(selected?[{kind:selected.kind,optionId:selected.optionId}]:[])];
+        const draft=operation==='edit_action'?await this.g.workitems.editAction(data.draftId,data.revision,specs):await this.g.workitems.previewAction(data.id,data.runId,specs);
+        return this.actionPreview(scope,draft.id);
+      }
+      if(operation==='confirm_action')await this.g.workitems.confirmAction(data.id,data.revision);
+      if(operation==='cancel_action')this.g.workitems.cancelAction(data.id,data.revision);
+      if(operation==='reconcile_action'){await this.g.workitems.reconcileAction(data.id,data.revision);return this.actionPreview(scope,data.draftId);}
+      if(operation==='remaining_actions') {
+        const draft=this.g.store.externalDraft(data.id);if(!draft||!['failed','partially_failed'].includes(draft.state))throw new Error('草稿状态已变化。');
+        const remaining=draft.actionIds.map(a=>this.g.store.externalAction(a)).filter(a=>!['delivered','state_satisfied'].includes(a.state));
+        const specs=remaining.map(a=>({kind:a.kind,...(a.kind==='comment'?{body:draft.specs.find(s=>s.kind==='comment').body}:{}),...(a.providerData?.optionId?{optionId:a.providerData.optionId}:{})}));
+        const next=await this.g.workitems.previewAction(draft.workItemId,draft.resultRunId,specs);return this.actionPreview(scope,next.id);
+      }
+      return this.actionPreview(scope,data.id);
+    }
+    if(['workitems','inspect_workitem','resume_workitem','stop_workitem','pause_source','resume_source'].includes(operation)) {
+      this.workScope(scope);
+      if(operation==='inspect_workitem'){const row=this.g.store.workItem(data.id);if(!row || row.revision!==data.revision)throw new Error('工作项已变化。');await this.g.workitems.reconcile(data.id);}
+      if(operation==='resume_workitem')await this.g.workitems.resume(data.id,data.revision);
+      if(operation==='stop_workitem') { const row=this.g.store.workItem(data.id);if(!row || row.revision!==data.revision)throw new Error('工作项已变化。');await this.g.workitems.stop(data.id); }
+      if(['pause_source','resume_source'].includes(operation))this.g.workitems.pauseSource(data.id,data.revision,operation==='pause_source');
+      return this.workitems(scope,['pause_source','resume_source'].includes(operation)?undefined:data.id);
+    }
     if (operation === 'collabList') return this.g.collaborations.list(scope, data.page, view === 'collaborationList' ? messageId : undefined);
     if (operation.startsWith('collab')) return this.g.collaborations.handle(scope, operation, data, form);
     switch (operation) {
@@ -270,13 +387,17 @@ export class Management {
       case 'centerFilter': return this.center(scope, { ...data.filters, ...Object.fromEntries(['project', 'agent', 'query', 'favorite', 'archive'].filter(key => Object.hasOwn(form, key)).map(key => [key, form[key]])) });
       case 'session': return this.session(scope, data.id);
       case 'newForm': return this.newForm(scope);
-      case 'new': return this.g.serialize(scope.target, () => this.create(scope, scope.type === 'group' ? this.g.store.group(scope.chatId) : form.project, form.agent));
+      case 'new': return this.g.serialize(scope.target, () => this.create(scope, scope.type === 'group' ? this.g.store.group(scope.target ?? scope.chatId) : form.project, form.agent));
       case 'resume': return this.g.serialize(this.g.store.route(data.id) ?? scope.target, () => this.resume(scope, data));
       case 'status': { const row = await this.sessions.get(scope, data.id); return this.g.say(scope.target, `${row.backend} · ${row.id}\n${sessionStatus(row.status)}\n${row.turns?.at(-1)?.items?.filter(item => item.type === 'agentMessage').map(item => extractFiles(item.text).text).join('\n') || row.preview || '暂无回复。'}`); }
       case 'organize': return this.g.serialize(this.g.store.route(data.id) ?? scope.target, async () => {
         await this.sessions.organize(scope, data.id, data.revision, data.field === 'title' ? { title: form.title ?? '' } : data.patch);
         return this.session(scope, data.id);
       });
+      case 'input': return this.inputDetail(scope, data.id);
+      case 'resume_input': { const row = this.input(scope, data.id); await this.g.resumeInput(row.messageId, data.revision, this.g.config.ownerOpenId); return this.inputDetail(scope, data.id); }
+      case 'discard_input': this.input(scope, data.id); this.g.inputs.discard(data.id, data.revision); return this.inputDetail(scope, data.id);
+      case 'inspect_input': { const row = this.input(scope, data.id); if (row.revision !== data.revision) throw new Error('输入已变化，请刷新。'); const session = await this.g.read(row.sessionId); const turn = session.turns?.find(turn => turn.id === row.turnId); return this.g.notice(scope.target, turn ? `原轮次 ${turn.id}：${turn.status}` : '未找到可确认的准确原轮次；保留未知状态，不重发。'); }
       case 'dashboard': return this.dashboard(scope, data.filter, data.page, view === 'dashboard' ? messageId : undefined);
       case 'dashboardFilter': return this.dashboard(scope, form.filter, 0, view === 'dashboard' ? messageId : undefined);
       case 'run': return this.runDetail(scope, data.id);
@@ -286,7 +407,7 @@ export class Management {
         for (const [token, request] of this.g.pending) if (request.sessionId === row.sessionId && request.runId === row.turnId) await this.g.say(scope.target, `请在原会话回答请求 ${token}\n${JSON.stringify(request.details, null, 2)}`);
         return;
       }
-      case 'cancelRun': { const row = this.run(scope, data.id); if (row.source === 'collaboration') return this.g.collaborations.pauseRun(row.id, '从任务面板取消协作排队。', true); } this.g.runs.cancel(data.id); return this.runDetail(scope, data.id);
+      case 'cancelRun': { const row = this.run(scope, data.id);if(row.source==='workitem')return this.g.workitems.stop(row.workItemId,'从运行面板停止工作项。',row.attemptId); if (row.source === 'collaboration') return this.g.collaborations.pauseRun(row.id, '从任务面板取消协作排队。', true); } this.g.runs.cancel(data.id); return this.runDetail(scope, data.id);
       case 'stopRun': return this.stopRun(scope, data);
       case 'resend': this.run(scope, data.id); return this.g.notice(scope.target, await this.g.runs.resend(data.id));
       case 'handoffs': return this.g.handoffs.list(scope);

@@ -45,7 +45,7 @@ export class CodexAgent extends EventEmitter {
   async start(id, input, onAccepted = () => {}, model) {
     if (this.pendingSubscriptions.has(id)) this.catchups.set(id, { turnId: null, items: new Set(), completed: new Set() });
     const result = await this.rpc.request('turn/start', { threadId: id, input, ...(model ? { model: modelName(model) } : {}), ...(['read', 'inspect'].includes(this.context(id).mode) ? READ_TURN : {}) });
-    onAccepted(result.turn.id);
+    onAccepted(result.turn.id, 'input-accepted');
     if (this.pendingSubscriptions.has(id)) await this.attachStarted(id, result.turn.id);
     return result.turn;
   }

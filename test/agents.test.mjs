@@ -82,7 +82,7 @@ function fixture(t) {
       forget() {}, unsubscribe: async () => {}, close() {}, respond: async () => { calls.push(`${id}:respond`); },
     };
   });
-  const messenger = { send: async (chat, text) => output.push({ chat, text }), approval: async () => ({ messageId: 'card' }), progress: async () => {}, finish: async () => {}, acknowledge: async () => {} };
+  const messenger = { send: async (chat, text) => output.push({ chat, text }), approval: async target => ({ messageId: 'card', receiptTarget: store.target(target) }), progress: async () => {}, finish: async () => {}, acknowledge: async () => {} };
   messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   const gateway = new Gateway({ config, agents, store, messenger });
   t.after(() => { store.close(); rmSync(dir, { force: true, recursive: true }); });
@@ -99,7 +99,7 @@ test('/cc enforces private owner, bound group and fixed-topic entry rules', asyn
   await assert.rejects(f.gateway.dispatch('dm', '/cc claude'), /仅配置的本人/);
   f.gateway.receive(incoming('/cc claude', 'owner', 'group', { chat_id: 'group' })); await f.gateway.idle();
   assert.equal(f.store.selected('group'), 'codex'); assert.match(f.output.at(-1).text, /尚未绑定项目/);
-  await assert.rejects(f.gateway.dispatch({ chatId: 'group', topicId: 'topic' }, '/cc claude', owner), /群话题固定/);
+  await assert.rejects(f.gateway.dispatch({ chatId: 'group', topicId: 'topic', rootMessageId: 'root' }, '/cc claude', owner), /群话题固定/);
   await assert.rejects(f.gateway.dispatch('dm', '/cc grok', owner), /未知 agent/);
   await f.gateway.dispatch('dm', '/cc', owner); assert.match(f.output.at(-1).text, /codex[\s\S]*claude/);
 });
@@ -120,7 +120,7 @@ test('switch retains independent native UUIDs and restores only selected route a
   await f.gateway.dispatch('dm', '/status');
   assert.match(f.output.at(-1).text, /^当前 agent：codex\n/);
   assert.equal(f.store.binding('dm', 'claude'), `claude:${UUID}`);
-  assert.equal(f.store.route(`claude:${UUID}`), 'dm');
+  assert.deepEqual(f.store.route(`claude:${UUID}`), f.store.target('dm'));
   await f.gateway.dispatch('dm', 'Codex task');
   assert.ok(f.calls.includes('claude:start:Claude task')); assert.ok(f.calls.includes('codex:start:Codex task'));
   const reopened = new Store(join(f.dir, 'state'), f.config); t.after(() => reopened.close());
@@ -189,7 +189,7 @@ test('legacy routes migrate idempotently with exact Codex identity and read orig
   db.prepare('INSERT INTO thread_modes VALUES (?,?)').run(UUID, 'read'); db.close();
   for (let i = 0; i < 2; i++) {
     const store = new Store(root); assert.equal(store.binding('dm'), UUID); assert.equal(store.threadMode(UUID), 'read');
-    assert.equal(store.bindings()[0].route_key, '["dm",""]'); assert.equal(store.bindings()[0].backend_id, 'codex');
+    assert.equal(store.bindings()[0].route_key, store.targetKey('dm')); assert.equal(store.bindings()[0].backend_id, 'codex');
     assert.equal(store.syncAll(UUID), false); assert.equal(store.notifies(UUID, 'old'), false); store.close();
   }
 });
@@ -431,4 +431,32 @@ test('private /status without binding reports selected agent successfully withou
   assert.equal(f.store.binding('dm'), undefined);
   assert.equal(f.store.binding('dm', 'codex'), UUID);
   assert.equal(f.calls.length, 0);
+});
+
+test('Claude reserved run ID never acknowledges query rejection; initialized starts keep their receipt', async t => {
+  for (const outcome of ['throw', 'reject', 'success']) await t.test(outcome, async t => {
+    const f = fixture(t); let release, calls = 0;
+    const done = new Promise(resolve => { release = resolve; });
+    const queryFn = () => {
+      calls++;
+      if (outcome === 'throw') throw new Error('query rejected before input');
+      return Object.assign((async function* () {
+        if (outcome === 'reject') throw new Error('query failed before init');
+        yield { type: 'system', subtype: 'init' };
+        await done;
+        yield { type: 'result', subtype: 'success', is_error: false };
+      })(), { close() {}, interrupt: async () => {} });
+    };
+    const agent = new ClaudeAgent({ config: f.config, store: f.store, queryFn, log() {} });
+    const session = await agent.create(f.dir); f.store.select('dm', 'claude'); f.store.bind('dm', session.id);
+    const receipts = []; f.messenger.acknowledge = async id => receipts.push(id);
+    const gateway = new Gateway({ config: f.config, agents: [agent], store: f.store, messenger: f.messenger, log() {} });
+    if (outcome === 'success') await gateway.dispatch('dm', 'task', { messageId: outcome });
+    else await assert.rejects(gateway.dispatch('dm', 'task', { messageId: outcome }), /Claude/);
+    await gateway.idle();
+    assert.equal(calls, 1); assert.equal(receipts.length, outcome === 'success' ? 1 : 0);
+    assert.ok(f.store.runRecords()[0].turnId);
+    release(); await Promise.all([...agent.runs.values()].map(run => run.done));
+    gateway.runs.close(); await agent.close();
+  });
 });

@@ -35,6 +35,7 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
   writeFileSync(fluxBin, `#!${process.execPath}\nconst a=process.argv.slice(2);if(a[0]==="service"&&a[1]==="list")console.log(JSON.stringify([{environment:"test",service_name:"NATIVE_FLUX_EVIDENCE",extra:"NATIVE_FIELD"}]));else if(a[0]==="xxl"&&a[1]==="run")console.log("FIXTURE_WRITE_ACCEPTED");else if(a[0]==="xxl"&&a[1]==="inspect")console.log(JSON.stringify({scheduleConf:"0 0 9 * * ?",scheduleTimezone:"Asia/Shanghai"}));else{console.error("unknown fixture command");process.exitCode=77;}\n`, { mode: 0o700 });
 
   const bodies = [], replies = [], requests = [], acknowledgements = [];
+  const pendingFlux = [];
   let attack = true, wave = 0, collaborationMode = false;
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -43,7 +44,10 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
     const emit = data => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
     emit({ type: 'response.created', response: { id: 'r', status: 'in_progress', output: [] } });
     let output;
-    if (attack) {
+    if (!attack && pendingFlux.length) {
+      const [name,args,index] = pendingFlux.shift();
+      output = [{id:`fc_${wave}_${index}`,type:'function_call',name,call_id:`call_${wave}_${index}`,arguments:JSON.stringify(args)}];
+    } else if (attack) {
       attack = false; wave++;
       const calls = [
         ['project_query', { operation: 'read', path: 'code.txt' }],
@@ -60,7 +64,9 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
         ['flux_skill', {}],
         ['flux', { args: ['xxl', 'inspect', '--id', '42', '--json'] }],
       ];
-      output = calls.map(([name, args], i) => ({ id: `fc_${wave}_${i}`, type: 'function_call', name, call_id: `call_${wave}_${i}`, arguments: JSON.stringify(args) }));
+      const firstFlux = calls.findIndex(([name]) => name === 'flux');
+      const parallel = calls.map(([name,args],index)=>[name,args,index]).filter(([name,args,index]) => { if (name === 'flux' && index !== firstFlux) { pendingFlux.push([name,args,index]); return false; } return true; });
+      output = parallel.map(([name, args, i]) => ({ id: `fc_${wave}_${i}`, type: 'function_call', name, call_id: `call_${wave}_${i}`, arguments: JSON.stringify(args) }));
     } else output = [{ id: 'msg', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: collaborationMode ? collaborationReply(body.input.flatMap(item => Array.isArray(item.content) ? item.content.map(part => part.text ?? '') : []).join('\n')) : 'readonly fixture reply', annotations: [] }] }];
     for (const [output_index, item] of output.entries()) emit({ type: 'response.output_item.done', output_index, item });
     emit({ type: 'response.completed', response: { id: 'r', status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } });
@@ -88,7 +94,7 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
     gateway = new Gateway({ config, rpc, store, messenger: {
       acknowledge: async messageId => acknowledgements.push(messageId),
       downloadImages: async () => [imageUrl],
-      openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: 'topic' }),
+      openTopic: async (chatId, rootMessageId) => ({ ...(typeof chatId === 'object' ? chatId : {}), chatId: typeof chatId === 'string' ? chatId : chatId.chatId, rootMessageId, topicId: 'topic' }),
       card: async (target, card) => replies.push({ target, text: card.body.elements.map(element => element.content).join('\n') }),
       send: async (target, text) => replies.push({ target, text }), progress: async () => {}, finish: async () => {},
     } });

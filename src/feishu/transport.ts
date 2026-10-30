@@ -96,7 +96,7 @@ export class Transport extends EventEmitter {
     if (result?.code !== 0) throw new Error('Feishu request failed');
     return result.data ?? {};
   }
-  private async rawSend(p: Params, payload: { msg_type: string; content: string }): Promise<string> {
+  private async rawSend(p: Params, payload: { msg_type: string; content: string }): Promise<{ messageId: string; chatId?: string }> {
     this.signals.getStore()?.throwIfAborted(); this.shutdown.signal.throwIfAborted();
     if (p.valid && !p.valid()) throw new Error('Destination authorization changed');
     if (Boolean(p.topicId) !== Boolean(p.rootMessageId)) throw new Error('Incomplete topic destination');
@@ -106,7 +106,8 @@ export class Transport extends EventEmitter {
       : await this.client.im.v1.message.create({ params: { receive_id_type: required(p.chatId).startsWith('ou_') ? 'open_id' : 'chat_id' }, data: { ...data, receive_id: required(p.chatId) } });
     const response = this.checked(result);
     if (p.topicId && response.thread_id !== p.topicId) throw new Error('Unexpected topic destination');
-    return required(response.message_id);
+    if (response.chat_id && !p.chatId?.startsWith('ou_') && response.chat_id !== p.chatId) throw new Error('Unexpected conversation receipt');
+    return { messageId: required(response.message_id), chatId: response.chat_id };
   }
   execute(method: string, p: Params, signal: AbortSignal): Promise<unknown> {
     return this.signals.run(signal, async () => {
@@ -129,15 +130,15 @@ export class Transport extends EventEmitter {
         const uploaded = await this.client.im.v1.file.create({ data: { file_type: 'stream', file_name: file.name, file: file.bytes } });
         check();
         const fileKey = required(uploaded?.file_key);
-        return { messageId: await this.rawSend(p, { msg_type: 'file', content: JSON.stringify({ file_key: fileKey }) }) };
+        return this.rawSend(p, { msg_type: 'file', content: JSON.stringify({ file_key: fileKey }) });
       }
       if (method === 'send') {
         const text = p.text || '(空消息)', preferPost = markdownHint.test(text);
-        let messageId: string | undefined;
-        for (const chunk of splitMessage(text)) messageId = await this.rawSend(p, outbound(chunk, preferPost));
-        return { messageId };
+        let receipt: { messageId: string; chatId?: string } | undefined;
+        for (const chunk of splitMessage(text)) receipt = await this.rawSend(p, outbound(chunk, preferPost));
+        return receipt;
       }
-      if (method === 'approval') return { messageId: await this.rawSend(p, { msg_type: 'interactive', content: JSON.stringify(approvalCard(required(p.token), p.text ?? '')) }) };
+      if (method === 'approval') return this.rawSend(p, { msg_type: 'interactive', content: JSON.stringify(approvalCard(required(p.token), p.text ?? '')) });
       if (method === 'card' || method === 'updateCard') {
         const card = p.card;
         if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('Invalid card');
@@ -152,7 +153,7 @@ export class Transport extends EventEmitter {
           this.checked(await this.client.im.v1.message.patch({ path: { message_id: messageId }, data: { content } }));
           return { messageId };
         }
-        return { messageId: await this.rawSend(p, { msg_type: 'interactive', content }) };
+        return this.rawSend(p, { msg_type: 'interactive', content });
       }
       if (method === 'edit') {
         this.checked(await this.client.im.v1.message.update({ path: { message_id: required(p.messageId) }, data: outbound(p.text ?? '') }));

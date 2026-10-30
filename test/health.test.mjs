@@ -40,3 +40,27 @@ test('runtime snapshot is private and stale/mismatched process data is not healt
   writeFileSync(join(dir, '.health.json'), '{broken');
   assert.equal(readHealth(dir).state, 'unknown');
 });
+
+
+test('doctor reports waiting input confirmation without exposing input content', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'god-input-health-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = await doctor({ stateDir: dir, projects: { demo: dir } }, {
+    env: { HOME: dir, PATH: '/missing' }, rpcFactory: () => ({ initialize: async () => {}, close() {} }), probeFeishu: async () => {},
+    snapshot: () => ({ state: 'current', feishu: 'connected', inputs: { awaitingResume: 2 } }),
+  });
+  const check = report.checks.find(row => row.name === '待恢复输入'); assert.equal(check.state, 'warning');
+  assert.match(check.detail, /2.*dashboard/); assert.match(check.detail, /不会自动执行/);
+});
+test('platform action health exposes aggregate unknown and partial counts with read-only reconciliation entry',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'god-action-health-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const gateway={store:{runRecords:()=>[],externalDrafts:()=>[{state:'draft',specs:'secret'},{state:'partially_failed'}],externalActions:()=>[{state:'sending',payload:'secret'},{state:'unknown'}]},agents:new Map(),runs:{slots:new Set(),queue:[]}};
+ const row=writeHealth({stateDir:dir},gateway,{connectionStatus:()=> 'connected'},{tasks:new Map(),running:new Set()});assert.deepEqual(row.workitems.actions,{pending:1,partiallyFailed:1,unknown:2});assert.doesNotMatch(JSON.stringify(row),/secret|payload|specs/);
+ const report=await doctor({stateDir:dir,projects:{}},{env:{HOME:dir,PATH:'/missing'},rpcFactory:()=>({initialize:async()=>{},close(){}}),probeFeishu:async()=>{},snapshot:()=>({...row,state:'current'})});assert.match(report.checks.find(r=>r.name==='平台回写未知').detail,/dashboard.*核实/);
+});
+
+test('doctor only checks enabled source dependencies and distinguishes absent program and unwired business adapter',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'god-source-doctor-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const sources=[{id:'off',enabled:false,cliPath:'/missing'},{id:'missing',enabled:true,provider:'github',cliPath:join(dir,'missing')},{id:'denied',enabled:true,provider:'github',cliPath:join(dir,'denied')},{id:'meegle',enabled:true,provider:'meegle',cliPath:process.execPath},{id:'gh',enabled:true,provider:'github',cliPath:process.execPath}];writeFileSync(join(dir,'denied'),'x',{mode:0o600});
+ const report=await doctor({stateDir:dir,projects:{},sources},{env:{HOME:dir,PATH:'/missing'},rpcFactory:()=>({initialize:async()=>{},close(){}}),probeFeishu:async()=>{},snapshot:()=>({state:'unknown'})});
+ const row=id=>report.checks.find(c=>c.name===`来源 ${id}`);assert.equal(row('off'),undefined);assert.match(row('missing').detail,/不存在/);assert.match(row('denied').detail,/执行权限/);assert.equal(row('meegle').state,'unverified');assert.equal(row('gh').state,'unverified');
+});

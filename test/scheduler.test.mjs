@@ -244,7 +244,7 @@ test('runNow 无头执行并推送卡片，状态落盘', async () => {
   const { scheduler, messenger, dir } = makeScheduler();
   await scheduler.runNow('demo');
   assert.equal(messenger.cards.length, 1);
-  assert.equal(messenger.cards[0].target, 'ou_owner');
+  assert.deepEqual(messenger.cards[0].target, scheduler.store.target('ou_owner'));
   assert.match(messenger.cards[0].content.header.title.content, /demo/);
   assert.match(messenger.cards[0].content.body.elements[0].content, /一切正常/);
   const state = scheduler.store.taskRecords();

@@ -1,7 +1,6 @@
 import { constants, readdirSync, mkdirSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, readSync, writeFileSync, fsyncSync, unlinkSync } from 'node:fs';
 import { join, relative, isAbsolute, sep } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { keyOf } from './target.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export class FileCache {
@@ -31,8 +30,8 @@ export class FileCache {
   put({ name, bytes }, target, runId = null) {
     this.check(); this.prune();
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > 30_000_000 || typeof name !== 'string' || !name || /[/\\\x00-\x1f\x7f]/.test(name) || Buffer.byteLength(name) > 240) throw new Error('附件无效。');
-    if (this.store.cachedFiles().reduce((sum, file) => sum + file.size, 0) + bytes.length > (this.config.cacheMaxBytes ?? 1073741824)) throw new Error('附件缓存容量不足，未保存新文件。');
-    const row = { id: randomUUID(), name, size: bytes.length, hash: digest(bytes), target: keyOf(target), runId, expiresAt: this.now() + (this.config.retentionDays ?? 7) * 86400000 };
+    if (this.store.cachedFiles().reduce((sum, file) => sum + file.size, 0) + this.store.inputBytes() + bytes.length > (this.config.cacheMaxBytes ?? 1073741824)) throw new Error('附件缓存容量不足，未保存新文件。');
+    const row = { id: randomUUID(), name, size: bytes.length, hash: digest(bytes), target: this.store.targetKey(target), runId, expiresAt: this.now() + (this.config.retentionDays ?? 7) * 86400000 };
     const path = join(this.root, row.id);
     const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     try {
@@ -46,7 +45,7 @@ export class FileCache {
     this.check();
     const row = this.store.cachedFile(id);
     const run = row?.runId && this.store.runRecord(row.runId);
-    if (!row || row.target !== keyOf(target) || (row.expiresAt <= this.now() && !(run && !run.endedAt))) throw new Error('附件已过期或不属于当前会话。');
+    if (!row || row.target !== this.store.targetKey(target) || (row.expiresAt <= this.now() && !(run && !run.endedAt))) throw new Error('附件已过期或不属于当前会话。');
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('缓存标识无效。');
     const fd = openSync(join(this.root, id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {

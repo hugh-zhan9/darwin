@@ -12,7 +12,7 @@ import { Gateway } from '../src/gateway.mjs';
 function fixture(t, overrides = {}) {
   const dir = realpathSync(mkdtempSync('/tmp/god-pi-unit-'));
   const config = { projects: { p: dir }, ownerOpenId: 'owner', botOpenId: 'bot' };
-  const store = new Store(dir, config), calls = [], clients = [], events = [];
+  const store = new Store(dir, config), calls = [], clients = [], events = [], beforeStoreClose = [];
   const rpcFactory = (args, handlers) => {
     const options = JSON.parse(args[1]);
     const client = { child: { pid: process.pid }, handlers, options, closed: false, model: { provider: 'fixture', id: 'original' },
@@ -36,8 +36,8 @@ function fixture(t, overrides = {}) {
   agent.markRead = id => store.markReadThread(id);
   agent.context = id => ({ active: true, mode: store.piSession(id.slice(3)).mode });
   agent.eventHandler = async e => events.push(e);
-  t.after(async () => { await agent.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { dir, config, store, agent, calls, clients, events };
+  t.after(async () => { for (const close of beforeStoreClose) await close(); await agent.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  return { dir, config, store, agent, calls, clients, events, beforeStoreClose };
 }
 
 test('pi environment excludes bot secrets, node injection and arbitrary variables', () => {
@@ -217,12 +217,12 @@ function gatewayFixture(t) {
     interrupt: async key => { sessions.get(key).status.type = 'idle'; sessions.get(key).turns.at(-1).status = 'interrupted'; },
     unsubscribe: async () => {}, close() {}, forget() {},
   }));
-  const messenger = { openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: rootMessageId }), send: async (target, text) => output.push({ target, text }), progress: async () => {}, finish: async () => {}, acknowledge: async () => {} };
+  const messenger = { openTopic: async (chatId, rootMessageId) => ({ ...(typeof chatId === 'object' ? chatId : {}), chatId: typeof chatId === 'string' ? chatId : chatId.chatId, rootMessageId, topicId: rootMessageId }), send: async (target, text) => output.push({ target, text }), progress: async () => {}, finish: async () => {}, acknowledge: async () => {} };
   messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   const gateway = new Gateway({ config: f.config, store: f.store, agents, messenger });
   const incoming = (text, { owner = 'owner', topic, group = 'group', mention = true } = {}) => ({ sender: { sender_type: 'user', sender_id: { open_id: owner } }, message: { message_id: randomUUID(), chat_id: group, chat_type: 'group', thread_id: topic, message_type: 'text', content: JSON.stringify({ text }), mentions: mention ? [{ id: { open_id: 'bot' }, key: '@bot' }] : [] } });
   const input = async (text, options) => { gateway.receive(incoming(text, options)); await gateway.idle(); };
-  t.after(() => gateway.close());
+  f.beforeStoreClose.push(() => gateway.close());
   return { ...f, sessions, agents, gateway, messenger, input, output, starts };
 }
 
@@ -292,4 +292,72 @@ test('rejected prompt with unconfirmed token release stays unknown and stoppable
   rejectRelease = false;
   await f.agent.interruptAndWait(session.id, (await f.agent.read(session.id)).turns[0].id);
   assert.equal((await f.agent.read(session.id)).status.type, 'idle');
+});
+
+test('Gateway preserves known-unsubmitted evidence for rejected and uncertain set_model preparation', async t => {
+  for (const rejected of [true, false]) await t.test(rejected ? 'set_model rejected' : 'set_model failed before prompt', async t => {
+    const f = fixture(t, { setModel: () => { throw Object.assign(new Error('model preparation failed'), { rejected }); } });
+    const session = await f.agent.create(f.dir);
+    await f.agent.resume(session.id);
+    f.clients[0].fail = () => {};
+    f.store.select('owner', 'pi'); f.store.bind('owner', session.id);
+    f.store.setSessionModel(session.id, 'fixture/chosen');
+    const output = [];
+    const gateway = new Gateway({ config: f.config, store: f.store, agents: [f.agent], log() {}, messenger: {
+      async send(target, text) { output.push(text); },
+      async card(target, card) { output.push(JSON.stringify(card)); },
+    } });
+    const messageId = `model-preparation-${rejected}`;
+    gateway.receive({ sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: {
+      message_id: messageId, chat_id: 'owner', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text: 'run this task' }),
+    } });
+    await gateway.idle();
+    const input = f.store.input(messageId), run = f.store.runRecord(input.runId);
+    assert.equal(input.phase, 'failed'); assert.equal(input.submissionPhase, 'not_submitted');
+    assert.equal(input.failureCode, 'preparation_failed'); assert.equal(input.turnId, undefined);
+    assert.equal(run.state, 'failed'); assert.equal(gateway.runs.slots.size, 0);
+    assert.ok(!f.calls.some(call => ['god_begin', 'prompt'].includes(call.type)));
+    assert.ok(output.some(text => text.includes('本条输入未提交给模型')));
+    gateway.runs.close();
+  });
+});
+
+test('Gateway does not classify a post-god_begin prompt timeout as unsubmitted preparation', async t => {
+  const f = fixture(t, { prompt: () => { throw new Error('prompt response lost'); } });
+  const session = await f.agent.create(f.dir); f.store.select('owner', 'pi'); f.store.bind('owner', session.id);
+  const output = [];
+  const gateway = new Gateway({ config: f.config, store: f.store, agents: [f.agent], log() {}, messenger: {
+    async send(target, text) { output.push(text); }, async card(target, card) { output.push(JSON.stringify(card)); },
+  } });
+  gateway.receive({ sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: {
+    message_id: 'post-begin-lost', chat_id: 'owner', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text: 'run this task' }),
+  } });
+  await gateway.idle();
+  const input = f.store.input('post-begin-lost'), run = f.store.runRecord(input.runId);
+  assert.equal(input.phase, 'accepted'); assert.equal(run.state, 'unknown');
+  assert.equal(gateway.runs.slots.has(run.id), true);
+  assert.ok(f.calls.some(call => call.type === 'god_begin')); assert.ok(f.calls.some(call => call.type === 'prompt'));
+  assert.ok(!output.some(text => text.includes('本条输入未提交给模型')));
+  gateway.runs.close();
+});
+
+test('Pi reserved ID does not acknowledge rejected or failed prompt; successful prompt retains receipt', async t => {
+  for (const outcome of ['rejected', 'failed', 'success']) await t.test(outcome, async t => {
+    const f = fixture(t, { prompt: () => {
+      if (outcome !== 'success') throw Object.assign(new Error('prompt failed'), { rejected: outcome === 'rejected' });
+    } });
+    const session = await f.agent.create(f.dir); f.store.select('owner', 'pi'); f.store.bind('owner', session.id);
+    const receipts = [];
+    const gateway = new Gateway({ config: f.config, store: f.store, agents: [f.agent], log() {}, messenger: {
+      async send() {}, async card() {}, async acknowledge(id) { receipts.push(id); },
+    } });
+    gateway.receive({ sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: {
+      message_id: outcome, chat_id: 'owner', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text: 'task' }),
+    } });
+    await gateway.idle();
+    assert.ok(f.store.input(outcome).turnId);
+    assert.equal(f.calls.filter(call => call.type === 'prompt').length, 1);
+    assert.equal(receipts.length, outcome === 'success' ? 1 : 0);
+    gateway.runs.close();
+  });
 });

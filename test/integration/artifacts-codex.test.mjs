@@ -101,7 +101,7 @@ test('real Codex exports a file through Gateway and delivers original bytes', { 
   assert.ok(threadId);
   await gateway.dispatch('dm', '导出 CSV 发给我');
   await until(() => files.length === 1); await gateway.idle();
-  assert.equal(files[0].target, 'dm'); assert.equal(files[0].file.name, 'export.csv');
+  assert.deepEqual(files[0].target, store.target('dm')); assert.equal(files[0].file.name, 'export.csv');
   assert.equal(files[0].file.bytes.toString(), 'amount\n42\n');
   assert.ok(replies.some(reply => reply.text === '导出完成'));
   assert.ok(!replies.some(reply => reply.text.includes('god-file')));

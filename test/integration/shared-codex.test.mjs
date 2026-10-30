@@ -98,7 +98,7 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   const replies = [], acknowledgements = [], approvals = [];
   gatewayRpc.on('request', request => approvals.push(request.method));
   let topicSequence = 0;
-  const messenger = { acknowledge: async messageId => acknowledgements.push(messageId), downloadImages: async () => ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='], openTopic: async (chatId, rootMessageId) => ({ chatId, rootMessageId, topicId: `omt_fixture_${++topicSequence}` }), approval: async () => ({ messageId: 'card1' }), send: async (chat, text) => replies.push({ chat, text }), progress: async () => {}, finish: async () => {} };
+  const messenger = { acknowledge: async messageId => acknowledgements.push(messageId), downloadImages: async () => ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='], openTopic: async (chatId, rootMessageId) => ({ ...(typeof chatId === 'object' ? chatId : {}), chatId: typeof chatId === 'string' ? chatId : chatId.chatId, rootMessageId, topicId: `omt_fixture_${++topicSequence}` }), approval: async target => ({ messageId: 'card1', receiptTarget: store.target(target) }), send: async (chat, text) => replies.push({ chat, text }), progress: async () => {}, finish: async () => {} };
   messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   let gateway = new Gateway({ config, rpc: gatewayRpc, store, messenger });
   await gateway.dispatch('dm', '/new test');

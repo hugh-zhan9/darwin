@@ -123,7 +123,24 @@ test('collaboration schema migration rolls back atomically and preserves ordinar
   db.exec('DROP TABLE collaboration_members; DROP TABLE collaborations; DROP TABLE inspection_sessions; CREATE VIEW collaboration_members AS SELECT 1 AS collaboration_id;');
   assert.throws(() => new Store(join(root, 'state'), config));
   assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='collaborations'").get(), undefined);
-  assert.equal(db.prepare('SELECT thread_id FROM routes WHERE chat_id=?').get('dm').thread_id, 'ordinary');
+  assert.equal(db.prepare('SELECT thread_id FROM routes WHERE chat_id=?').get(JSON.stringify(['feishu','legacy','private','dm',''])).thread_id, 'ordinary');
   db.exec('DROP VIEW collaboration_members');
   store = new Store(join(root, 'state'), config); assert.equal(store.binding('dm'), 'ordinary'); assert.deepEqual(store.collaborationRecords(), []); store.close();
+});
+
+test('failed group observation uses its canonical project and never blocks an unrelated project',async t=>{
+  const {managementFixture}=await import('./fixtures/management.mjs');const f=managementFixture(t);
+  const aDir=join(f.dir,'project-a'),bDir=join(f.dir,'project-b');mkdirSync(aDir);mkdirSync(bDir);f.config.projects.p=aDir;f.config.projects.q=bDir;
+  const a=await f.add('codex','p'),aTarget=f.bindTopic(a,'a-group');
+  f.gateway.agentFor(a.id).read=async()=>{throw new Error('unavailable A session');};
+  f.store.createCollaboration({id:'b-owner',project:'q',scope:f.dmScope,state:'waiting_project',projectTicket:f.store.collaborationTicket()});
+  await f.gateway.collaborations.observeProject('q');
+  assert.equal(f.store.runRecords().some(row=>row.sessionId===a.id&&row.project==='q'),false);
+  const b=f.gateway.runs.create({source:'collaboration',collaborationId:'b-owner',project:'q',backend:'codex',target:f.dmScope.target,protected:true});
+  assert.equal(f.gateway.runs.projectAllowed(b),true);let ran=false;await f.gateway.runs.schedule(b,async()=>{ran=true;}).done;assert.equal(ran,true);f.gateway.runs.finish(b.id,'completed');
+  f.store.createCollaboration({id:'a-owner',project:'p',scope:{type:'group',chatId:aTarget.chatId,target:aTarget},state:'waiting_project',projectTicket:f.store.collaborationTicket()});
+  await f.gateway.collaborations.observeProject('p');
+  const unknown=f.store.runRecords().find(row=>row.sessionId===a.id&&row.observation&&!row.executionEnded);
+  assert.equal(unknown.project,'p');assert.equal(unknown.state,'unknown');
+  assert.equal(f.gateway.runs.projectAllowed({source:'collaboration',collaborationId:'a-owner',project:'p',protected:true}),false);
 });

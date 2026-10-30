@@ -31,12 +31,15 @@ try {
   copyFileSync(join(root, 'package.json'), join(code, 'package.json'));
   copyFileSync(join(root, 'package-lock.json'), join(code, 'package-lock.json'));
   run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
-  await build({ absWorkingDir: root, entryPoints: {
+  const bundle = await build({ metafile: true, absWorkingDir: root, entryPoints: {
     'bin/god': 'bin/god.mjs', 'bin/cli': 'src/cli.mjs',
     'bin/pi-worker': 'src/agents/pi-worker.mjs', 'bin/attachment-worker': 'src/attachment-worker.mjs',
   }, outdir: code, outExtension: { '.js': '.mjs' }, bundle: true, packages: 'external',
   platform: 'node', format: 'esm', target: 'node24', minify: true, keepNames: true,
   sourcemap: false, legalComments: 'eof', define: { GOD_BUNDLED: 'true' } });
+  for (const path of ['src/workitems.mjs', 'src/sources/github.mjs', 'src/sources/meegle.mjs', 'src/sources/index.mjs', 'src/sources/cli.mjs', 'src/sources/contract.ts']) {
+    if (!Object.hasOwn(bundle.metafile.inputs, path)) throw new Error(`Missing bundled runtime module: ${path}`);
+  }
   mkdirSync(join(code, 'licenses'));
   copyFileSync(join(root, 'src/feishu/HERMES-LICENSE'), join(code, 'licenses/HERMES-LICENSE'));
   copyFileSync(join(root, 'src/feishu/SOURCE.md'), join(code, 'licenses/HERMES-SOURCE.md'));

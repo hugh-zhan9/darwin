@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { Gateway, normalizeMessage } from '../src/gateway.mjs';
 import { Store } from '../src/store.mjs';
 
@@ -54,7 +55,7 @@ test('private unbound input is a known failure with recovery commands, not unkno
   const f = fixture(t);
   f.gateway.receive(event('hello', { message_id: 'unbound-input' }));
   await f.gateway.idle();
-  assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get('unbound-input').state, 'failed');
+  assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get(f.store.messageKey('unbound-input')).state, 'failed');
   assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
   assert.match(f.output.at(-1).text, /\/tasks/);
 });
@@ -83,7 +84,7 @@ function fixture(t) {
   };
   rpc.respond = (id, result) => replies.push({ id, result });
   rpc.reject = id => replies.push({ id, error: true });
-  const messenger = { acknowledge: async messageId => acknowledgements.push(messageId), approval: async () => ({ messageId: 'card1' }), send: async (chat, text) => output.push({ chat, text }), progress: async () => {}, finish: async () => {} };
+  const messenger = { acknowledge: async messageId => acknowledgements.push(messageId.startsWith('message:') ? JSON.parse(messageId.slice(8))[2] : messageId), approval: async target => ({ messageId: 'card1', receiptTarget: store.target(target) }), send: async (chat, text) => output.push({ chat, text }), progress: async () => {}, finish: async () => {} };
   const store = new Store(dir, config);
   messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
   const gateway = new Gateway({ config, rpc, store, messenger, log() {} });
@@ -377,7 +378,7 @@ test('foreign child events do not leak into bound chats', async t => {
   await gateway.agents.get('codex').notification({ method: 'item/completed', params: { threadId: ID2, item: { type: 'agentMessage', text: 'private' } } });
   assert.equal(output.length, 0);
   await gateway.agents.get('codex').notification({ method: 'item/completed', params: { threadId: ID, item: { type: 'agentMessage', text: 'own reply' } } });
-  assert.deepEqual(output, [{ chat: 'dm', text: 'own reply' }]);
+  assert.deepEqual(output, [{ chat: store.target('dm'), text: 'own reply' }]);
 });
 
 test('empty session listing and idle interruption are observable', async t => {
@@ -454,7 +455,7 @@ test('queued input after shutdown remains unconfirmed and never reaches Codex', 
   gateway.stopped = true;
   await gateway.idle();
   assert.equal(calls.length, 0);
-  assert.equal(store.incomplete()[0].message_id, 'shutdown-msg');
+  assert.equal(store.incomplete()[0].message_id, store.messageKey('shutdown-msg'));
 });
 
 test('concurrent chats cannot bind one thread twice', async t => {
@@ -507,7 +508,7 @@ test('resumed file approvals load their item; commands expose stdin and network 
 test('images download after authorization/binding/dedup and enter start or steer as real image input', async t => {
   const { gateway, store, calls, thread } = fixture(t);
   const downloads = [], url = 'data:image/png;base64,iVBORw0KGgo=';
-  gateway.messenger.downloadImages = async (messageId, keys) => { downloads.push({ messageId, keys }); return keys.map(() => url); };
+  gateway.messenger.downloadImages = async (messageId, keys) => { downloads.push({ messageId: messageId.startsWith('message:') ? JSON.parse(messageId.slice(8))[2] : messageId, keys }); return keys.map(() => url); };
   const picture = event('', { message_id: 'om_picture', content: JSON.stringify({ text: '', image_keys: ['img_a'] }) });
   const forbidden = structuredClone(picture); forbidden.sender.sender_id.open_id = 'member';
   gateway.receive(forbidden); await gateway.idle();
@@ -746,7 +747,7 @@ test('reaction failure cannot mark an accepted task unknown, send a start fallba
   assert.equal(attempts, 1);
   assert.equal(calls.filter(c => c.method === 'turn/start').length, 1);
   assert.deepEqual(output, []);
-  assert.equal(store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get('om_reaction_failed').state, 'handled');
+  assert.equal(store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get(store.messageKey('om_reaction_failed')).state, 'handled');
   assert.equal(logs.length, 1); assert.doesNotMatch(logs[0], /sensitive/);
 });
 
@@ -779,7 +780,7 @@ test('generated files go to exact private binding once; completion waits for pen
   await new Promise(resolve => setImmediate(resolve)); assert.equal(completed, false);
   await agent.eventHandler(artifactEvent(attachment(token, 'report.xlsx')));
   release(); await Promise.all([message, completion]);
-  assert.equal(sent.length, 1); assert.equal(sent[0].target, 'dm'); assert.equal(sent[0].file.name, 'report.xlsx'); assert.deepEqual(sent[0].file.bytes, Buffer.from([0, 255, 23]));
+  assert.equal(sent.length, 1); assert.deepEqual(sent[0].target, f.store.target('dm')); assert.equal(sent[0].file.name, 'report.xlsx'); assert.deepEqual(sent[0].file.bytes, Buffer.from([0, 255, 23]));
   assert.deepEqual(f.output.map(m => m.text), ['这是报告']); assert.equal(f.gateway.artifacts.size, 0);
 });
 
@@ -791,7 +792,7 @@ test('sibling topics, stale tokens, readonly and sync-all local turns cannot bor
   writeFileSync(join(f.dir, 'report.pdf'), 'pdf');
   await f.gateway.submitInput(target, '导出报告'); const token = attachmentToken(f);
   await agent.eventHandler(artifactEvent(attachment(token, 'report.pdf')));
-  assert.deepEqual(sent[0][0], target);
+  assert.deepEqual(sent[0][0], f.store.target(target));
   f.store.setSyncAll(ID, true);
   await agent.eventHandler(artifactEvent(attachment(token, 'report.pdf'), 'local-other'));
   await agent.eventHandler(artifactEvent(attachment('b'.repeat(32), 'report.pdf')));
@@ -941,7 +942,7 @@ test('help and bounded system notices use JSON 2.0 cards with exact destinations
   const f = fixture(t), cards = [];
   f.gateway.messenger.card = async (target, card) => { cards.push({ target, card }); };
   f.gateway.receive(event('/help')); await f.gateway.idle();
-  assert.equal(cards[0].target, 'dm'); assert.equal(cards[0].card.schema, '2.0');
+  assert.deepEqual(cards[0].target, f.store.target('dm')); assert.equal(cards[0].card.schema, '2.0');
   assert.equal(cards[0].card.header.title.content, '私聊使用帮助');
   assert.match(cards[0].card.body.elements[0].content, /\/resend/); assert.equal(f.output.length, 0);
   await f.gateway.dispatch('group', '/help', { chatType: 'group', senderId: 'owner' });
@@ -951,7 +952,7 @@ test('help and bounded system notices use JSON 2.0 cards with exact destinations
   const target = { chatId: 'group', topicId: 'topic-help', rootMessageId: 'root-help' };
   f.store.bind(target, ID2);
   await f.gateway.dispatch(target, '/help');
-  assert.deepEqual(cards.at(-1).target, target); assert.equal(cards.at(-1).card.header.title.content, '话题使用帮助');
+  assert.deepEqual(cards.at(-1).target, f.store.target(target)); assert.equal(cards.at(-1).card.header.title.content, '话题使用帮助');
   f.store.markReadThread(ID2); f.store.bind(target, ID2); await f.gateway.dispatch(target, '/help');
   assert.match(cards.at(-1).card.body.elements[0].content, /只读问答话题/);
   f.gateway.receive(event('/invalid')); await f.gateway.idle();
@@ -970,4 +971,367 @@ test('failed help card is not retried or downgraded to text', async t => {
   f.gateway.messenger.card = async () => { attempts++; throw new Error('card failed'); };
   await assert.rejects(f.gateway.dispatch('dm', '/help'), /card failed/);
   assert.equal(attempts, 1); assert.equal(f.output.length, 0);
+});
+
+test('input body is durable before scheduling and native acceptance is atomic with exact run attribution', async t => {
+  const f = fixture(t); f.store.bind('dm', ID);
+  let durableAtSubmission;
+  const request = f.rpc.request;
+  f.rpc.request = async (method, params) => {
+    if (method === 'turn/start') {
+      durableAtSubmission = f.store.input('durable-message');
+      assert.equal(durableAtSubmission.submissionPhase, 'submitting');
+      assert.equal(f.store.runRecord(durableAtSubmission.runId).inputId, f.store.messageKey('durable-message'));
+      assert.equal(durableAtSubmission.payload.text, 'remember this exact input');
+    }
+    return request(method, params);
+  };
+  const message = event('remember this exact input', { message_id: 'durable-message' });
+  f.gateway.receive(message);
+  assert.equal(f.store.input('durable-message').phase, 'received');
+  assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
+  f.gateway.receive(message); await f.gateway.idle();
+  const row = f.store.input('durable-message');
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+  assert.equal(row.submissionPhase, 'accepted'); assert.equal(row.turnId, 'turn1');
+  assert.equal(f.store.runForTurn(ID, row.turnId).id, row.runId);
+});
+
+test('input submission persistence failure prevents invocation and uncertain response cannot claim another turn', async t => {
+  for (const scenario of ['before-submit', 'response-lost', 'accepted-write-fails']) await t.test(scenario, async t => {
+    const f = fixture(t); f.store.bind('dm', ID);
+    const update = f.store.updateInput.bind(f.store), request = f.rpc.request;
+    f.store.updateInput = (id, revision, patch, phases) => {
+      if ((scenario === 'before-submit' && patch.phase === 'submitting') || (scenario === 'accepted-write-fails' && patch.phase === 'accepted')) throw new Error('disk full');
+      return update(id, revision, patch, phases);
+    };
+    f.rpc.request = async (method, params) => {
+      if (method === 'turn/start' && scenario === 'response-lost') throw new Error('response lost');
+      return request(method, params);
+    };
+    f.gateway.receive(event('task', { message_id: scenario })); await f.gateway.idle();
+    const row = f.store.input(scenario);
+    if (scenario === 'before-submit') {
+      assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
+      assert.equal(row.submissionPhase, 'not_submitted');
+      assert.equal(f.store.runRecord(row.runId).state, 'failed');
+      assert.equal(f.gateway.runs.slots.size, 0);
+    } else {
+      assert.equal(row.phase, 'unknown'); assert.equal(row.turnId, undefined);
+      assert.equal(f.store.notifies(ID, 'unrelated-local'), false);
+      if (scenario === 'accepted-write-fails') assert.equal(f.store.notifies(ID, 'turn1'), false);
+      assert.deepEqual(f.acknowledgements, []);
+    }
+  });
+});
+
+test('image and document snapshots are persisted before acceptance without embedding image bytes in SQLite', async t => {
+  for (const kind of ['image', 'document']) await t.test(kind, async t => {
+    const f = fixture(t); f.store.bind('dm', ID);
+    const bytes = Buffer.from(kind === 'document' ? 'document body' : 'image bytes');
+    f.gateway.messenger.downloadFiles = async () => [{ name: 'log.txt', bytes }];
+    f.gateway.messenger.downloadImages = async () => ['data:image/png;base64,' + bytes.toString('base64')];
+    const content = kind === 'document' ? { text: 'look', files: [{ key: 'file_one', name: 'log.txt' }] } : { text: 'look', image_keys: ['img_one'] };
+    f.gateway.receive(event('look', { message_id: kind, content: JSON.stringify(content) })); await f.gateway.idle();
+    const row = f.store.input(kind);
+    assert.equal(row.phase, 'accepted'); assert.equal(row.preparedRefs.length, 1);
+    assert.deepEqual(f.gateway.runs.cache.read(row.preparedRefs[0], 'dm').bytes, bytes);
+    if (kind === 'image') {
+      assert.equal(row.preparedInput.at(-1).fileId, row.preparedRefs[0]);
+      assert.ok(!JSON.stringify(row).includes(bytes.toString('base64')));
+    } else assert.ok(row.preparedInput.some(item => item.text.includes('document body')));
+  });
+});
+
+test('full and nearly full input cache cannot block status, stop or queued-run cancellation', async t => {
+  for (const spare of [0, 8]) for (const command of ['status', 'stop', 'cancel']) await t.test(`${command} with ${spare} spare bytes`, async t => {
+    const f = fixture(t); f.store.bind('dm', ID);
+    f.gateway.runs.cache.put({ name: 'fills-cache', bytes: Buffer.alloc(100) }, 'dm');
+    f.config.cacheMaxBytes = 100 + spare;
+    const turn = { id: 'control-turn', status: 'inProgress', items: [] };
+    const request = f.rpc.request;
+    if (command === 'stop') {
+      f.thread.status.type = 'active'; f.thread.turns = [turn];
+      f.rpc.request = async (method, params) => {
+        if (method === 'turn/interrupt') { f.thread.status.type = 'idle'; turn.status = 'interrupted'; }
+        return request(method, params);
+      };
+    }
+    let queued;
+    if (command === 'cancel') {
+      f.config.maxConcurrentRuns = 1;
+      const active = f.gateway.runs.create({ sessionId: 'active', backend: 'codex', project: 'project' });
+      await f.gateway.runs.schedule(active, async () => {}).done;
+      queued = f.gateway.runs.create({ sessionId: 'queued', backend: 'codex', project: 'project' });
+      const pending = f.gateway.runs.schedule(queued, async () => assert.fail('cancelled run launched'));
+      pending.done.catch(() => {});
+    }
+    f.gateway.serialize = () => assert.fail('control entered ordinary input queue');
+    const text = command === 'cancel' ? `/queue cancel ${queued.id}` : `/${command}`;
+    const messageId = `cache-control-${command}-${spare}`;
+    assert.doesNotThrow(() => f.gateway.receive(event(text, { message_id: messageId })));
+    await f.gateway.idle();
+    assert.equal(f.store.input(messageId), undefined, 'commands retain ID-only dedup, not quota-exempt bodies');
+    assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get(f.store.messageKey(messageId)).state, 'handled');
+    if (command === 'stop') assert.ok(f.calls.some(call => call.method === 'turn/interrupt'));
+    if (command === 'cancel') assert.equal(f.store.runRecord(queued.id).state, 'cancelled');
+    if (command === 'status') assert.ok(f.output.length > 0);
+    assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
+  });
+});
+
+test('acceptance and unknown bookkeeping remain truthful when quota fills after submission', async t => {
+  for (const outcome of ['accepted', 'response-lost']) await t.test(outcome, async t => {
+    const f = fixture(t); f.store.bind('dm', ID);
+    f.config.cacheMaxBytes = 10000;
+    const request = f.rpc.request;
+    f.rpc.request = async (method, params) => {
+      if (method !== 'turn/start') return request(method, params);
+      const available = f.config.cacheMaxBytes - f.store.inputBytes();
+      f.gateway.runs.cache.put({ name: 'concurrent-resource', bytes: Buffer.alloc(available - 1) }, 'dm');
+      if (outcome === 'response-lost') throw new Error('response lost after request');
+      return request(method, params);
+    };
+    f.gateway.receive(event('persisted task', { message_id: outcome }));
+    await f.gateway.idle();
+    const row = f.store.input(outcome), run = f.store.runRecord(row.runId);
+    if (outcome === 'accepted') {
+      assert.equal(row.phase, 'accepted'); assert.equal(row.turnId, 'turn1');
+      assert.equal(run.turnId, 'turn1'); assert.equal(run.state, 'running');
+      assert.deepEqual(f.acknowledgements, [outcome]);
+    } else {
+      assert.equal(row.phase, 'unknown'); assert.equal(run.state, 'unknown');
+      assert.equal(f.gateway.runs.slots.has(run.id), true);
+    }
+    assert.ok(!f.output.some(item => /本条输入未提交给模型/.test(item.text)));
+  });
+});
+
+test('Pi client preparation failure preserves known-unsubmitted evidence through real Gateway submission', async t => {
+  const f = fixture(t);
+  const { PiAgent } = await import('../src/agents/pi.mjs');
+  const pi = new PiAgent({ config: f.config, store: f.store, env: { HOME: f.dir } });
+  const session = await pi.create(f.dir);
+  f.store.select('dm', 'pi'); f.store.bind('dm', session.id);
+  pi.context = id => ({ active: f.gateway.isActive(id), mode: f.store.threadMode(id) });
+  let clientCalls = 0;
+  pi.client = async () => { clientCalls++; throw new Error('MCP client preparation failed'); };
+  f.gateway.agents.set('pi', pi);
+  f.gateway.receive(event('prepare a task', { message_id: 'pi-preparation-failed' }));
+  await f.gateway.idle();
+  const input = f.store.input('pi-preparation-failed'), run = f.store.runRecord(input.runId);
+  assert.equal(clientCalls, 1); assert.equal(input.phase, 'failed');
+  assert.equal(input.submissionPhase, 'not_submitted');
+  assert.equal(input.failureCode, 'preparation_failed');
+  assert.equal(run.state, 'failed'); assert.equal(f.gateway.runs.slots.size, 0);
+  assert.match(f.output.at(-1).text, /本条输入未提交给模型/);
+  assert.equal(input.turnId, undefined);
+});
+
+test('post-native-acceptance errors cannot reuse preparation flags to claim non-submission or release capacity', async t => {
+  const f = fixture(t); f.store.bind('dm', ID);
+  const update = f.store.updateInput.bind(f.store);
+  f.store.updateInput = (id, revision, patch, phases) => {
+    if (patch.phase === 'accepted') throw Object.assign(new Error('acceptance persistence failed'), { status: 'failed', submitted: false, failureCode: 'preparation_failed' });
+    return update(id, revision, patch, phases);
+  };
+  f.gateway.receive(event('accepted task', { message_id: 'native-accepted-flags' })); await f.gateway.idle();
+  const input = f.store.input('native-accepted-flags'), run = f.store.runRecord(input.runId);
+  assert.equal(input.phase, 'unknown'); assert.equal(run.state, 'unknown');
+  assert.equal(f.gateway.runs.slots.has(run.id), true);
+  assert.ok(!f.output.some(item => /本条输入未提交给模型/.test(item.text)));
+});
+
+
+test('two real Node processes preserve queued input and snapshot until explicit owner confirmation', t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'god-input-processes-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const imports = `import { Store } from ${JSON.stringify(new URL('../src/store.mjs', import.meta.url).href)};
+import { Runs } from ${JSON.stringify(new URL('../src/runs.mjs', import.meta.url).href)};
+import { Inputs } from ${JSON.stringify(new URL('../src/inputs.mjs', import.meta.url).href)};
+import { Gateway } from ${JSON.stringify(new URL('../src/gateway.mjs', import.meta.url).href)};
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+const root = process.argv[1], config = { ownerOpenId: 'owner', appId: 'app', projects: { p: root } };
+const store = new Store(join(root, 'state'), config), thread = { id: 'process-session', cwd: root, status: { type: 'idle' }, turns: [] };
+`;
+  const produce = imports + `
+    store.bind('dm', thread.id);
+    const runs = new Runs({ store, config, messenger: {}, log() {} });
+    const inputs = new Inputs({ store, config, runs });
+    inputs.claim({ messageId: 'process-input', senderId: 'owner', text: 'saved task', files: [{ key: 'original', name: 'log.txt' }] }, 'dm');
+    inputs.begin('process-input', 'dm', thread);
+    const file = runs.cache.put({ name: 'log.txt', bytes: Buffer.from('process snapshot') }, 'dm');
+    inputs.prepared('process-input', [{ type: 'text', text: 'saved task: process snapshot' }], [file.id]);
+    const run = inputs.createRun('process-input', { sessionId: thread.id, project: 'p', source: 'chat', backend: 'codex', target: 'dm' }, [file.id]);
+    store.updateRun(run.id, { state: 'queued' }); store.finish('process-input', 'handled');
+    console.log(JSON.stringify({ phase: store.input('process-input').phase, runId: run.id })); store.close();
+  `;
+  const first = spawnSync(process.execPath, ['--input-type=module', '-e', produce, dir], { encoding: 'utf8' });
+  assert.equal(first.status, 0, first.stderr); const before = JSON.parse(first.stdout.trim()); assert.equal(before.phase, 'queued');
+  const consume = imports + `
+    let starts = 0;
+    const runs = new Runs({ store, config, messenger: {}, log() {} }); runs.recover();
+    const held = store.input('process-input'); assert.equal(held.phase, 'awaiting_resume');
+    assert.equal(store.runRecord(held.runId).state, 'cancelled');
+    const agent = { id: 'codex', available: true, capabilities: { steer: true }, read: async () => thread, resume: async () => thread,
+      start: async (id, input, accepted) => { starts++; thread.status.type = 'active'; thread.turns = [{ id: 'process-turn', status: 'inProgress', items: [] }]; assert.ok(input.some(item => item.text?.includes('process snapshot'))); accepted('process-turn'); return { id: 'process-turn' }; },
+      close() {}, forget() {}, unsubscribe() {} };
+    const messenger = { send: async () => ({ messageId: 'notice' }), card: async () => ({ messageId: 'card' }), acknowledge: async () => {},
+      downloadFiles: async () => { throw new Error('must use persisted snapshot'); } };
+    const gateway = new Gateway({ config, store, runs, agents: [agent], messenger, log() {} });
+    await gateway.restore(); assert.equal(starts, 0);
+    await gateway.resumeInput('process-input', held.revision, 'owner'); assert.equal(starts, 1);
+    assert.equal(store.input('process-input').phase, 'accepted');
+    assert.notEqual(store.input('process-input').runId, held.runId);
+    assert.equal(store.input('process-input').attemptHistory[0].runId, held.runId);
+    await assert.rejects(gateway.resumeInput('process-input', held.revision, 'owner')); assert.equal(starts, 1);
+    console.log(JSON.stringify({ starts, phase: store.input('process-input').phase })); store.close();
+  `;
+  const second = spawnSync(process.execPath, ['--input-type=module', '-e', consume, dir], { encoding: 'utf8' });
+  assert.equal(second.status, 0, second.stderr); assert.deepEqual(JSON.parse(second.stdout.trim()), { starts: 1, phase: 'accepted' });
+});
+
+test('background workitem uses dedicated Codex ownership through native events and private questions',async t=>{
+ const f=fixture(t),g=f.gateway,source={id:'fake-github',provider:'github',enabled:true,host:'example.test',account:'me',profile:'fixture',cliPath:'/fake/gh',container:'org/repo',types:['issue'],project:'project',agent:'codex',mode:'write',initialSync:'enqueue',trustedActors:['trusted'],filters:{states:['open']},pollIntervalSeconds:60,maxPages:1,maxItems:5};
+ const fact={id:'1',type:'issue',version:1,state:'open',title:'Fix',body:'details',facts:[{id:'body',version:1,actor:'trusted',kind:'body',text:'details'}]};
+ g.workitems.providers.github={authenticate:async()=>({host:source.host,account:source.account}),scan:async()=>({complete:true,items:[fact]}),read:async()=>fact};g.workitems.configure([source]);
+ const original=f.rpc.request;f.rpc.request=async(method,params)=>{const result=await original(method,params);if(result.thread && params.threadId===ID2)result.thread={...result.thread,id:ID2};return result;};
+ await g.workitems.scan(source.id);const item=f.store.workItemRecords()[0];await g.workitems.dispatch(item.id);await g.workitems.idle();
+ const a=f.store.workAttempt(f.store.workItem(item.id).activeAttemptId);assert.equal(a.sessionId,ID2);assert.ok(a.turnId);assert.equal(g.isActive(ID2),true);assert.equal(f.store.route(ID2),undefined);assert.equal(g.runs.validTarget(f.store.runRecord(a.runId)),true);
+ const agent=g.agents.get('codex');
+ await agent.eventHandler({type:'completed',sessionId:ID2,runId:'stale',status:'completed'});assert.equal(f.store.workAttempt(a.id).active,true);
+ const send=g.messenger.send;g.messenger.send=async(...args)=>{await send(...args);return {messageId:'question',receiptTarget:f.store.target('owner-chat')};};
+ const request={id:'q',sessionId:ID2,runId:a.turnId,kind:'question',canApprove:false,questions:[{id:'choice'}],details:{question:'Which?'}};
+ await agent.handleRequest({id:request.id,method:'item/tool/requestUserInput',params:{threadId:ID2,turnId:a.turnId,questions:[{id:'choice',question:'Which?'}]}});const token=[...g.pending.keys()][0];assert.ok(token);
+ await assert.rejects(g.answer('other','/answer',[token,'{"choice":["one"]}']),/不属于/);
+ await g.answer(f.store.target('owner-chat'),'/answer',[token,'{"choice":["one"]}']);assert.equal(g.pending.size,0);
+ await agent.eventHandler({type:'message',sessionId:ID2,runId:a.turnId,text:'finished'});
+ await agent.eventHandler({type:'completed',sessionId:ID2,runId:a.turnId,status:'completed'});
+ assert.equal(f.store.workItem(item.id).state,'result_pending_confirmation');assert.equal(f.store.workItem(item.id).externalState,'open');assert.equal(g.runs.projectOwner('project'),undefined);
+ await assert.rejects(g.management.workitems({type:'group',target:f.store.target('group','group')},item.id),/私聊/);
+});
+function ownedSubmission(f) {
+ const g=f.gateway;f.store.saveWorkItem({id:'owned-item',project:'project',projectTicket:1,activeAttemptId:'owned-attempt'});
+ const record=g.runs.create({source:'workitem',workItemId:'owned-item',attemptId:'owned-attempt',sessionId:ID2,project:'project',backend:'codex',target:f.store.target('owner')});
+ f.store.saveWorkAttempt({id:'owned-attempt',itemId:'owned-item',sessionId:ID2,runId:record.id,backend:'codex',active:true,submitted:true,state:'submitting'});f.store.addWorkSession(ID2,'owned-attempt','write');g.runs.slots.add(record.id);return record;
+}
+test('workitem native acceptance is atomic across run and attempt, with exact unknown evidence after write faults',async t=>{
+ for(const side of ['run','attempt'])await t.test(side,async t=>{
+  const f=fixture(t),g=f.gateway,record=ownedSubmission(f);let once=true,error;
+  const method=side==='run'?'updateRun':'saveWorkAttempt',original=f.store[method].bind(f.store);
+  f.store[method]=(...args)=>{const data=side==='run'?args[1]:args[0];if(data.turnId==='native-owned' && once){once=false;throw new Error('injected acceptance write');}return original(...args);};
+  try{await g.submitTurn(ID2,async accept=>{accept('native-owned');},null,record);}catch(value){error=value;}
+  assert.match(error?.message??'',/injected/);assert.equal(error.nativeAccepted,true);assert.equal(error.submitted,true);
+  assert.equal(f.store.runRecord(record.id).turnId,undefined);assert.equal(f.store.workAttempt('owned-attempt').turnId,undefined);
+  await g.workitems.failed('owned-attempt',error);assert.equal(f.store.runRecord(record.id).turnId,'native-owned');assert.equal(f.store.workAttempt('owned-attempt').turnId,'native-owned');assert.equal(f.store.workAttempt('owned-attempt').state,'unknown');assert.ok(g.runs.projectOwner('project'));assert.ok(g.runs.slots.has(record.id));
+ });
+});
+test('accepted workitem cannot be reclassified unsubmitted by later adapter preparation flags',async t=>{
+ const f=fixture(t),g=f.gateway,record=ownedSubmission(f);let error;
+ try{await g.submitTurn(ID2,async accept=>{accept('native-owned');throw Object.assign(new Error('post acceptance'),{status:'failed',submitted:false,failureCode:'preparation_failed'});},null,record);}catch(value){error=value;}
+ await g.workitems.failed('owned-attempt',error);assert.equal(f.store.workAttempt('owned-attempt').state,'unknown');assert.ok(g.runs.projectOwner('project'));
+});
+test('real Pi preparation failure in a workitem is known unsubmitted and releases project ownership',async t=>{
+ const {PiAgent}=await import('../src/agents/pi.mjs'),f=fixture(t),pi=new PiAgent({config:f.config,store:f.store,env:{HOME:f.dir}});
+ pi.resume=async id=>pi.snapshot(pi.row(id));let clients=0;pi.client=async()=>{clients++;throw new Error('fixture client preparation failed');};
+ const g=new Gateway({config:f.config,store:f.store,agents:[pi],messenger:f.gateway.messenger,log(){}});
+ const source={id:'pi-source',provider:'github',enabled:true,host:'fake.test',account:'actor',profile:'fake',container:'org/repo',types:['issue'],cliPath:'/fake/gh',project:'project',agent:'pi',mode:'write',initialSync:'enqueue',trustedActors:['trusted'],filters:{states:['open']},pollIntervalSeconds:60,maxPages:1,maxItems:2};
+ const fact={id:'1',type:'issue',state:'open',title:'fix',body:'details',facts:[{id:'body',actor:'trusted',version:'a',kind:'body',text:'details'}]};
+ g.workitems.providers.github={authenticate:async()=>({host:source.host,account:source.account}),scan:async()=>({complete:true,items:[fact]}),read:async()=>fact};g.workitems.configure([source]);await g.workitems.scan(source.id);await g.workitems.dispatch(f.store.workItemRecords()[0].id);await g.workitems.idle();
+ assert.equal(clients,1);const a=f.store.workAttempts()[0];assert.equal(a.state,'failed');assert.equal(a.active,false);assert.equal(a.submitted,false);assert.equal(g.runs.projectOwner('project'),undefined);await g.close();
+});
+test('actual shutdown order preserves queued work through reopen and requires owner confirmation for a new attempt',async t=>{
+ const f=fixture(t),g=f.gateway;f.rpc.close=()=>{};
+ const source={id:'shutdown-source',provider:'github',enabled:true,host:'fake.test',account:'actor',profile:'fake',container:'org/repo',types:['issue'],cliPath:'/fake/gh',project:'project',agent:'codex',mode:'write',initialSync:'enqueue',trustedActors:['trusted'],filters:{states:['open']},pollIntervalSeconds:60,maxPages:1,maxItems:2};
+ const fact={id:'1',type:'issue',state:'open',title:'fix',body:'details',facts:[{id:'body',actor:'trusted',version:'a',kind:'body',text:'details'}]},provider={authenticate:async()=>({host:source.host,account:source.account}),scan:async()=>({complete:true,items:[fact]}),read:async()=>fact};
+ f.config.sources=[source];g.workitems.providers.github=provider;g.workitems.configure([source]);
+ const blocker=g.runs.create({source:'chat',external:true,project:'project',backend:'codex',state:'unknown'});
+ await g.workitems.scan(source.id);const item=f.store.workItemRecords()[0];await g.workitems.dispatch(item.id);const old=f.store.workAttempt(f.store.workItem(item.id).activeAttemptId);assert.equal(f.store.runRecord(old.runId).state,'queued');
+ g.stopped=true;g.runs.close();await g.close();await g.workitems.idle();assert.equal(f.store.workAttempt(old.id).state,'awaiting_resume');assert.equal(f.calls.some(call=>call.method==='turn/start'),false);
+ const reopened=new Store(f.dir,f.config);
+ // The fixture's external blocker has now been independently confirmed ended.
+ reopened.updateRun(blocker.id,{executionEnded:true,state:'completed'});
+ const g2=new Gateway({config:f.config,store:reopened,rpc:f.rpc,messenger:g.messenger,sourceProviders:{github:provider},log(){}});t.after(()=>{g2.workitems.close();reopened.close();});g2.runs.recover();await g2.restore();await g2.workitems.idle();
+ assert.equal(f.calls.some(call=>call.method==='turn/start'),false);assert.equal(reopened.workAttempt(old.id).state,'awaiting_resume');
+ const request=f.rpc.request;f.rpc.request=async(method,params)=>{const result=await request(method,params);if(result.thread && params.threadId===ID2)result.thread={...result.thread,id:ID2};return result;};
+ const held=reopened.workItem(item.id);await g2.workitems.resume(held.id,held.revision);await g2.workitems.idle();assert.equal(f.calls.filter(call=>call.method==='turn/start').length,1);assert.equal(reopened.workAttempts().length,2);assert.notEqual(reopened.workItem(item.id).activeAttemptId,old.id);
+});
+
+test('persisted Codex input acceptance acknowledges once before a failing subscription and preserves exact unknown turn', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex');
+  f.store.bind('dm', ID); agent.pendingSubscriptions.add(ID);
+  let releaseReceipt, receiptStarted = false;
+  f.gateway.messenger.acknowledge = async () => {
+    receiptStarted = true;
+    assert.equal(f.store.input('accepted-attach-failed').turnId, 'turn1');
+    await new Promise(resolve => { releaseReceipt = resolve; });
+    f.acknowledgements.push('accepted-attach-failed');
+  };
+  agent.attachStarted = async () => { throw new Error('list_turns is not supported yet (-32601)'); };
+  f.gateway.receive(event('task', { message_id: 'accepted-attach-failed' }));
+  let idle = false; const waiting = f.gateway.idle().then(() => { idle = true; });
+  for (let i = 0; i < 100 && !receiptStarted; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(receiptStarted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(idle, false); releaseReceipt(); await waiting;
+  const row = f.store.input('accepted-attach-failed'), run = f.store.runRecord(row.runId);
+  assert.equal(run.state, 'unknown'); assert.equal(run.turnId, 'turn1');
+  assert.equal(f.store.notifies(ID, 'turn1'), true);
+  f.gateway.receive(event('task', { message_id: 'accepted-attach-failed' })); await f.gateway.idle();
+  assert.deepEqual(f.acknowledgements, ['accepted-attach-failed']);
+  assert.equal(f.calls.filter(call => call.method === 'turn/start').length, 1);
+  await agent.eventHandler({ type: 'message', sessionId: ID, runId: 'turn1', text: 'exact accepted output' });
+  assert.ok(f.output.some(item => item.text === 'exact accepted output'));
+});
+
+test('start receipts require persisted exact identity, and reserved IDs do not acknowledge failed starts', async t => {
+  for (const scenario of ['missing-callback', 'empty-id', 'wrong-result', 'reserved-failed', 'swallowed-write-failure', 'duplicate', 'late-after-failure']) await t.test(scenario, async t => {
+    const f = fixture(t), agent = f.gateway.agents.get('codex'); f.store.bind('dm', ID);
+    let late;
+    if (scenario === 'swallowed-write-failure') f.store.trackTurn = () => { throw new Error('acceptance write failed'); };
+    agent.start = async (_id, _input, accepted) => {
+      if (scenario === 'late-after-failure') { late = accepted; throw new Error('start failed'); }
+      if (scenario === 'swallowed-write-failure') { try { accepted('exact', 'input-accepted'); } catch { /* Simulate an adapter hiding a callback fault. */ } }
+      else if (scenario !== 'missing-callback') accepted(scenario === 'empty-id' ? '' : 'exact');
+      if (scenario === 'reserved-failed') throw new Error('prompt failed');
+      if (scenario === 'duplicate') { accepted('exact', 'input-accepted'); accepted('exact', 'input-accepted'); }
+      return { id: scenario === 'wrong-result' ? 'other' : 'exact' };
+    };
+    f.gateway.receive(event('task', { message_id: scenario })); await f.gateway.idle();
+    if (late) { late('late', 'input-accepted'); await f.gateway.idle(); assert.equal(f.store.notifies(ID, 'late'), false); }
+    assert.deepEqual(f.acknowledgements, scenario === 'duplicate' ? [scenario] : []);
+  });
+});
+
+test('receipt failure preserves original post-acceptance error and never retries duplicate acceptance', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex'); f.store.bind('dm', ID);
+  let receipts = 0, starts = 0; const logs = [];
+  f.gateway.log = value => logs.push(value);
+  f.gateway.messenger.acknowledge = async () => { receipts++; throw new Error('receipt network failure'); };
+  agent.start = async (_id, _input, accepted) => {
+    starts++; accepted('exact', 'input-accepted'); accepted('exact', 'input-accepted');
+    throw new Error('original subscription error');
+  };
+  await assert.rejects(f.gateway.dispatch('dm', 'task', { messageId: 'receipt-failure' }), error =>
+    error.message === 'original subscription error' && error.status === 'unknown' && error.submitted === true);
+  await f.gateway.idle();
+  assert.equal(receipts, 1); assert.equal(starts, 1); assert.equal(logs.length, 1);
+  assert.equal(f.store.runRecords()[0].turnId, 'exact');
+});
+
+test('delayed acceptance during pending start remains tracked with the original message identity', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex'); f.store.bind('dm', ID);
+  let accept, finish, finishReceipt;
+  agent.start = (_id, _input, callback) => { accept = callback; return new Promise(resolve => { finish = resolve; }); };
+  f.gateway.messenger.acknowledge = async id => { f.acknowledgements.push(id); await new Promise(resolve => { finishReceipt = resolve; }); };
+  const submission = f.gateway.dispatch('dm', 'task', { messageId: 'original-message' });
+  while (!accept) await new Promise(resolve => setImmediate(resolve));
+  accept('delayed', 'input-accepted');
+  while (!finishReceipt) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.acknowledgements, ['original-message']);
+  assert.equal(f.gateway.submissions.size, 0);
+  assert.equal(f.gateway.outputs.size, 1);
+  finish({ id: 'delayed' }); finishReceipt(); await submission; await f.gateway.idle();
+  assert.equal(f.gateway.outputs.size, 0);
 });

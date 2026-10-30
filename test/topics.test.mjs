@@ -58,13 +58,13 @@ function fixture(t) {
   rpc.close = () => {};
   rpc.reject = id => replies.push({ id, error: true });
   const messenger = {
-    acknowledge: async messageId => acknowledgements.push(messageId),
+    acknowledge: async messageId => acknowledgements.push(messageId.startsWith('message:') ? JSON.parse(messageId.slice(8))[2] : messageId),
     openTopic: async (chatId, rootMessageId, text) => {
-      const target = { chatId, topicId: `omt_${++nextTopic}`, rootMessageId };
+      const target = { ...(typeof chatId === 'object' ? chatId : {}), chatId: typeof chatId === 'string' ? chatId : chatId.chatId, topicId: `omt_${++nextTopic}`, rootMessageId };
       output.push({ kind: 'open', target, text }); return target;
     },
     send: async (target, text) => { output.push({ kind: 'text', target, text }); return { messageId: `reply${++nextMessage}` }; },
-    approval: async (target, token, text) => { const messageId = `card${++nextMessage}`; output.push({ kind: 'card', target, token, text, messageId }); return { messageId }; },
+    approval: async (target, token, text) => { const messageId = `card${++nextMessage}`; output.push({ kind: 'card', target, token, text, messageId }); return { messageId, receiptTarget: store.target(target) }; },
     progress: async (target, key, text) => output.push({ kind: 'progress', target, key, text }),
     finish: async (target, key, text) => output.push({ kind: 'finish', target, key, text }),
   };
@@ -434,7 +434,7 @@ test('legacy database migration preserves private routes and records, suspends o
   let store = new Store(dir, config);
   assert.equal(store.binding('dm'), uuid(1));
   assert.equal(store.route(uuid(2)), undefined);
-  assert.equal(store.messageTarget('old-message'), 'dm');
+  assert.deepEqual(store.messageTarget('old-message'), store.target('dm'));
   assert.equal(store.claim('old-message', 'dm'), false);
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM bindings').get().n, 2);
   store.detach('dm'); store.close();
@@ -528,7 +528,7 @@ test('ask permission setup fails closed, keeps read origin and never falls back 
 
 test('topic images obey write-owner/read-member permissions before any resource download', async t => {
   const f = fixture(t), downloads = [];
-  f.messenger.downloadImages = async (messageId, keys) => { downloads.push({ messageId, keys }); return keys.map(() => 'data:image/png;base64,iVBORw0KGgo='); };
+  f.messenger.downloadImages = async (messageId, keys) => { downloads.push({ messageId: messageId.startsWith('message:') ? JSON.parse(messageId.slice(8))[2] : messageId, keys }); return keys.map(() => 'data:image/png;base64,iVBORw0KGgo='); };
   await f.input('/bind p', { mention: true }); const write = await f.create();
   await f.input('/ask', { owner: 'member', mention: true }); const read = f.store.bindings().at(-1);
   await f.input('', { owner: 'member', topic: write.topic_id, images: ['img_a'] });
@@ -686,7 +686,7 @@ test('ask question failures preserve dedup and known topic without automatic sub
     assert.equal(f.calls.filter(c => c.method === 'thread/start').length, stage === 'topic' ? 0 : 1);
     assert.equal(f.calls.filter(c => c.method === 'turn/start').length, stage === 'turn' ? 1 : 0);
     assert.deepEqual(f.acknowledgements, []);
-    assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get('failed-question').state, 'unknown');
+    assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get(f.store.messageKey('failed-question')).state, 'unknown');
     if (stage !== 'topic') {
       const row = f.store.bindings()[0]; assert.equal(row.mode, 'read');
       assert.ok(sameTarget(f.output.at(-1).target, row.target));

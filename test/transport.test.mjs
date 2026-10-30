@@ -259,7 +259,7 @@ test('files upload once then reply to exact topic; invalid target, failed upload
   const uploads = [];
   client.im.v1.file = { create: async args => { uploads.push(args); return { file_key: 'file_export' }; } };
   const file = { name: '报告.xlsx', bytes: Buffer.from([0, 255, 23]) };
-  assert.deepEqual(await run('sendFile', { ...target, file, valid: () => true }), { messageId: 'om_reply' });
+  assert.deepEqual(await run('sendFile', { ...target, file, valid: () => true }), { messageId: 'om_reply', chatId: 'oc_chat' });
   assert.deepEqual(uploads[0], { data: { file_type: 'stream', file_name: '报告.xlsx', file: file.bytes } });
   assert.equal(calls[0].data.msg_type, 'file'); assert.equal(calls[0].data.content, '{"file_key":"file_export"}');
   assert.equal(calls[0].path.message_id, target.rootMessageId); assert.equal(calls[0].data.reply_in_thread, true);

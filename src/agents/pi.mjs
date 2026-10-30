@@ -205,8 +205,8 @@ export class PiAgent {
         entry.rpc.fail();
         await entry.rpc.close();
       }
-      error.status = 'failed'; // No prompt or begin token was sent.
-      throw error;
+      // No prompt or begin token was sent; preserve that evidence for every caller.
+      throw Object.assign(error, { status: 'failed', submitted: false, failureCode: 'preparation_failed' });
     }
     finally { entry.preparing = false; }
     const run = { id: randomUUID() }; entry.run = run;

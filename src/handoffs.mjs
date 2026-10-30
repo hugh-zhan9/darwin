@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { backendOf } from './agents/identity.mjs';
-import { chatOf, sameTarget } from './target.mjs';
+import { chatOf, sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
 import { boundedText } from './sessions.mjs';
 import { cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
 
 export const SUMMARY_FIELDS = [['goal', '目标'], ['progress', '进展'], ['changes', '修改'], ['verification', '验证'], ['remaining', '遗留事项']];
 const statuses = { preparing: '正在生成摘要', ready: '待确认', starting: '正在创建目标', started: '已开始交接', cancelled: '已取消', failed: '失败', unknown: '结果未确认', expired: '草稿已过期' };
-const sameRoute = (a, b) => sameTarget(a, b) && (typeof a === 'string' || a.rootMessageId === b.rootMessageId);
+const sameRoute = (a, b) => sameTarget(a, b) && (isPrivateTarget(a) || a.rootMessageId === b.rootMessageId);
 export function parseSummary(raw) {
   let value;
   try { value = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, '$1')); }
@@ -21,11 +21,11 @@ export class Handoffs {
   get store() { return this.g.store; }
   get management() { return this.g.management; }
   preview(row) { return { type: row.previewType, chatId: chatOf(row.previewTarget), target: row.previewTarget }; }
-  executionScope(row) { return { type: typeof row.sourceTarget === 'string' ? 'private' : 'group', chatId: chatOf(row.sourceTarget), target: row.sourceTarget }; }
-  destination(row) { return typeof row.sourceTarget === 'string' ? '来源所在私聊 · 新独立会话' : `来源群 ${row.sourceTarget.chatId} · 新独立话题`; }
+  executionScope(row) { return { type: isPrivateTarget(row.sourceTarget) ? 'private' : 'group', chatId: chatOf(row.sourceTarget), target: row.sourceTarget }; }
+  destination(row) { return isPrivateTarget(row.sourceTarget) ? '来源所在私聊 · 新独立会话' : `来源群 ${row.sourceTarget.chatId} · 新独立话题`; }
   visible(scope, row) {
     return !!row && Object.hasOwn(this.g.config.projects, row.project) && this.management.sessions.allowed(scope, row.sourceId) &&
-      (scope.type === 'private' || (typeof row.sourceTarget !== 'string' && row.sourceTarget.chatId === scope.chatId && row.project === this.store.group(scope.chatId)));
+      ((scope.type === 'private' && sameAccount(this.store.target(scope.target ?? scope.chatId,scope.type),row.sourceTarget)) || (!isPrivateTarget(row.sourceTarget) && sameChat(row.sourceTarget,this.store.target(scope.target ?? scope.chatId,scope.type)) && row.project === this.store.group(scope.target ?? scope.chatId)));
   }
   row(scope, id) {
     this.prune();
@@ -70,7 +70,7 @@ export class Handoffs {
   }
   targets(source) {
     return [...this.g.agents].filter(([id, agent]) => id !== source.backend && agent.available &&
-      (typeof source.route === 'string' || id !== 'claude') && (source.mode !== 'read' || agent.capabilities.readOnly));
+      (isPrivateTarget(source.route) || id !== 'claude') && (source.mode !== 'read' || agent.capabilities.readOnly));
   }
   async setup(scope, id) {
     const source = await this.source(scope, id), choices = this.targets(source);
@@ -143,7 +143,7 @@ export class Handoffs {
   sameSource(row) {
     const meta = this.store.sessionMetadata(row.sourceId), route = this.store.route(row.sourceId);
     return !this.g.stopped && meta?.binding_revision === row.sourceBindingRevision && sameRoute(route, row.sourceTarget) &&
-      this.store.threadMode(row.sourceId) === row.mode && (typeof route === 'string' || this.store.group(route.chatId) === row.project);
+      this.store.threadMode(row.sourceId) === row.mode && (isPrivateTarget(route) || this.store.group(route) === row.project);
   }
   async checkStart(scope, row, requireCurrent = true) {
     if (!this.sameSource(row)) throw new Error('来源绑定、项目或权限已变化，请重新准备交接。');
@@ -159,7 +159,7 @@ export class Handoffs {
       if (row.state !== 'ready' || row.revision !== revision) throw new Error('交接已处理或草稿变化，请重新打开。');
       const edits = this.edits(row, form);
       await this.checkStart(scope, row);
-      if (typeof row.sourceTarget === 'string') {
+      if (isPrivateTarget(row.sourceTarget)) {
         const parked = this.store.binding(row.sourceTarget, row.backend);
         if (this.management.busy(parked)) throw new Error('目标 Agent 原会话仍在执行或排队。');
         if (parked) {

@@ -6,6 +6,7 @@
   "projects": {
     "god": "~/project/god"
   },
+  "sources": [],
   "socketPath": "~/.codex/app-server-control/app-server-control.sock",
   "stateDir": "~/.local/state/feishu-codex-gateway",
   "tasksDir": "tasks",

@@ -195,7 +195,7 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
   mode = 'export'; toolSent = false;
   await gateway.dispatch('dm-export', '导出 CSV 并发给我');
   await finished(write.id); await until(() => delivered.length === 1); await gateway.idle();
-  assert.equal(delivered[0].target, 'dm-export'); assert.equal(delivered[0].file.name, 'export.csv');
+  assert.deepEqual(delivered[0].target, store.target('dm-export')); assert.equal(delivered[0].file.name, 'export.csv');
   assert.equal(delivered[0].file.bytes.toString(), 'approved content');
   assert.ok(shown.includes('导出完成')); assert.ok(!shown.some(text => text.includes('god-file')));
   agent.context = previousContext; agent.eventHandler = previousHandler;

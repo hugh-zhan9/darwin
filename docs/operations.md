@@ -266,3 +266,41 @@ pi 任务的 MCP 当前支持 Streamable HTTP：`{ type: 'http', url: 'https://e
 代码快照用于版本比较与审查材料：最多 4000 文件、8000 非 Git 目录项、单文件 1 MiB、快照总字节 32 MiB、单次完整差异材料 1 MiB。Git 清单使用固定参数，不执行仓库 diff/textconv/fsmonitor 工具。敏感文件和二进制文件只保存摘要，其变化无法形成完整审查材料时阻止通过。快照与公开讨论保存于协作记录，模型原生历史仍由各后端拥有；stateDir 按原规则只限本机用户访问。
 
 原位卡片更新失败只记诊断，不自动补发替代面板；原消息 ID 保留，可显式刷新。阶段回复通过 Runs 保存交付状态，可在任务面板查看或补发原结果，不重新执行模型。真实 Feishu 账号权限和 UI 仍需部署后人工验收，本地协议测试不能代替。
+
+### 输入恢复与启动分类
+
+启动时先按输入的持久提交证据分类，再收敛旧运行。明确未提交的新格式输入进入 `awaiting_resume`，旧未提交运行结束但不丢弃输入；`submitting` 无确认记录进入 `unknown`，不会重发；`accepted` 保留原生会话和轮次身份。入口曾标为 handled 的排队输入同样参与恢复，不只查询 inbound 的 received 记录。
+
+本人从 `/dashboard` 的待恢复输入确认继续，创建新的 attempt/run，旧关联保留。绑定 revision、模型 revision（包括改回原值）、权限和资源检查必须通过。停止准备中的恢复会取消该输入，不能在资源下载返回后再启动。doctor 的「待恢复输入」仅报告数量及入口，不输出正文。正文保留期不因等待确认延长；回滚仍先停止实例、核实活动执行并使用升级前完整状态备份。
+
+### 渠道目标升级
+
+目标状态采用独立的渠道、账号、private/group 与话题标识。现有字符串和旧话题只在兼容入口或迁移时按本实例飞书 appId 解释，身份不通过进程全局变量传递。Store 在事务中迁移绑定、偏好、入站去重、整理作用域、输入及观察绑定、交接、协作、运行、交付和资源缓存键；私聊协作由原 scope 与归属记录识别，不能按有无 topic 推断成群聊。旧群未确认指令继续静默处理，不新增群授权。
+
+`target_schema=1` 与升级后的身份指纹同时提交；旧二进制的原身份校验会拒绝升级库。迁移异常回滚，归属冲突拒绝猜测。更新前停止旧实例并备份整个配置、SQLite 和缓存；回滚必须使用升级前备份，先核实外部执行已经结束，不能让旧程序直接读取新库。
+
+发送给 open_id 收件者的地址与实际 chat_id 不做全局互换。飞书适配器保留 SDK 返回的实际会话回执；管理卡片逐消息绑定渠道、账号、实际会话、原消息和本人，回调后续操作也在该实际会话执行。缺少 open_id 卡片实际会话回执时不注册动作、不重发；PATCH 沿原卡片已确认的会话。后台运行保留原收件者地址，不借一次回执批量重绑其他记录。
+
+### GitHub 来源证据与故障
+
+gh 是宿主外部依赖，配置保存绝对 `cliPath`；应用包经 CLI 显式导入包含来源模块，不包含 gh 或用户凭据。doctor 区分已启用来源的程序缺失、执行权限、业务适配器未就绪及最近运行态故障，不调用真实平台业务接口；真实主体与目标权限在来源读取时检查。未启用来源不会增加 CLI 依赖检查。当前构建通过同一注册工厂包含 GitHub 与 Meegle；CLI 存在仍不代表目标空间、类型与账号权限已经验证。来源错误不影响聊天或其他来源，scanUnavailable 不撤销策略；积压预算满只标 scanBackpressured。认证冲突则单调失效 authGeneration，旧 attempt 不得继续。
+
+CLI 使用 argv 数组与结构化 JSON；每请求 15 秒、stdout+stderr 合计 1 MiB 预算，POSIX 专有进程组只终止本次调用派生的 CLI 树，超时／取消／超输出会关闭本次管道并有界结束，无自动重试／登录。超时、退出、取消、输出预算或 JSON 错误仅记录分类，不输出原始 stderr、header、token。PR 检查本地 HEAD 使用只读 git rev-parse；没有拉代码或执行不可信分支的预检。
+
+协议依据（2026-10-29，只读核实官方文档及本机 gh --help）：[gh api](https://cli.github.com/manual/gh_api) 支持固定 hostname／结构化请求；[Issue GraphQL](https://docs.github.com/en/graphql/reference/issues) 与 [PR GraphQL](https://docs.github.com/en/graphql/reference/pulls) 的 editor、lastEditedAt 区分原作者与编辑者；[repository activities](https://docs.github.com/en/rest/repos/repos#list-repository-activities) 提供 ref／before／after 与 Link 游标；当前[官方 OpenAPI schema](https://github.com/github/rest-api-description/blob/main/descriptions/api.github.com/api.github.com.json) 的 activity 合同使用 actor／activity_type／timestamp（页面历史示例中的 pusher／push_type 与该 schema 不同，实现严格使用 schema，不猜测兼容形状）；[compare](https://docs.github.com/en/rest/commits/commits#compare-two-commits) 提供 merge-base；[trees](https://docs.github.com/en/rest/git/trees#get-a-tree) 的 truncated 必须为 false；[blobs](https://docs.github.com/en/rest/git/blobs#get-a-blob) 读取固定对象内容。不会把 compare/files 的可截断 patch 当完整审查证据。push 证明缺失、接口不可用或可选归因分页未完成时仅保留未归因上下文，不借旧 pusher，也不阻止独立可信正文／评论与完整 diff 的处理；已确证的身份冲突仍失效认证代次，可选证明遇到 scope／仓库身份不符时拒绝该证明且不跟随其目标；必需事实／diff 请求失败仍拒绝该批读取。
+
+测试仅 fake provider／CLI 和临时文件，未访问真实 GitHub／Meegle／飞书业务数据、未请求付费模型。启用目标账号仍需只读核实 CLI 版本、GraphQL 字段、权限与实际 repository activity 能力；本文与夹具不构成真实联调成功证据。
+
+GitHub 每轮扫描包含配置仓库的历史集合，checkpoint 只是完整批次入库标记，不是增量时间水位；超预算后需本人显式调整配置。全工作项累计 1000 事实／256 KiB 上限在每页、每个事实和上下文追加时检查，超限立即停止该项后续分页／线程；预算只属于当前 read，失败不阻塞其他来源或聊天。业务内容摘要与 editor／push 归因和文件证据分开保存，baseline 中的旧正文或旧 head 不因后续补齐证明而触发；真正的新可信内容、head 改变和有序 A→B→A 仍可形成新处理代次。
+
+工作项平台动作账本使用 `workitem_schema=2`。Store 打开已知 v1 库时先验证 v1 的稳定身份指纹，再在同一 SQLite 事务中建立 `external_drafts`／`external_actions`、更新 schema 和指纹；未知未来版本拒绝打开，旧 P005 运行时拒读 v2 库。可变 sources 配置不加入全局身份指纹。升级前需保留完整状态库备份；回滚先核实外部原生执行及平台写动作，再恢复整个备份，不让新旧版本共用已升级数据库。
+
+`external_actions` 的 sending／unknown 使用真实 provider、规范 host、容器、类型及对象 ID 唯一门禁。GitHub 仓库大小写归为同对象；Meegle 项目 key 保留权威大小写。正文按原期限清理，门禁、目标、原认证引用、动作摘要和远端 ID 不随正文清理。进程在发送后退出而没有远端回执时，持久 sending 在启动恢复时转为 unknown，保留同一对象门禁与原草稿核实入口；只有本人显式只读核实，不自动重放。核实使用动作原持久目标／认证身份，即使来源已暂停，也不能偷偷换当前账号。准确评论 ID、作者及完整内容摘要关联才能核实为 delivered；源轮询在回执落盘前通过已确认完整动作标识、真实作者、对象和内容记录观察到的远端 ID，这只是核实线索，不自动消除 unknown。
+
+健康快照仅包含草稿待确认、局部失败、unknown／sending 数量，正文与凭据不会进入健康诊断。本人私聊 `/dashboard` 的回写详情显示具体动作状态和核实入口；普通 `/resend` 只补发原聊天结果。GitHub 写入协议采用固定 hostname 和稳定 GraphQL viewer ID；评论通过 [Issue comments API](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment)，Issue／PR 的关闭重开通过对应 GraphQL mutation，核对新的 [ClosedEvent／ReopenedEvent](https://docs.github.com/en/graphql/reference/issues#closedevent) 真实 actor 和准确节点读回。对象创建者不是状态动作作者。
+
+Sources 在真正 writer 调用前的本地认证、对象／状态检查或读取失败，通过运行时品牌错误提供确定未执行证据，动作记 failed；原始 CLI/API 返回的 submitted:false 不作为证明。真正 POST／mutation 调用开始后的超时、坏响应、退出码或落盘失败仍为 unknown。实际模型输入的业务身份、context／prompt 摘要和版本证明在提交 fence 冻结；同一业务后续补齐证明不会改写原输入或使其实际结果失效。新平台预览绑定当前证明，证明变化使旧预览失效；业务正文或 PR SHA 对改变不能借旧结果回写。
+
+服务关闭先停止 WorkItems 发现／调度并取消来源 CLI 进程组；晚到扫描不入库、不推进水位，已登记未提交工作仍等待本人恢复。平台写调用已经开始时取消仍保留 unknown 门禁，须核实，不能自动重发。来源 `cliPath` 和 `profile` 保存在持久 config.json，选择稳定的绝对程序路径，避免临时 shell 目录；更换外部工具路径后更新配置并重新安装服务。App 不携带 gh/meegle、用户配置、凭据或来源快照。
+
+Meegle 的只读适配器使用固定 profile 的 auth status 与 user me 校验真实 host/user_key，并按真实类型及字段元数据读取详情、完整 MQL 集合和工作流动作。MQL 采用 session_id/group_pagination_list，扫描未完整时不提交批次。仅对完整字段操作记录中唯一最新且精确匹配的标题或描述字段修改归因；缺少匹配证明或富文本转换不明确时只作上下文。新建内容仅在完整操作记录中有唯一创建事件、对象与创建者一致、创建时间按明确时区及原始精度相符，且该字段无后续修改时归因。按本轮裁定不读取或监听 Meegle 评论，评论变化本身不触发处理。GitHub 评论规则保持。Meegle 的 labels/assignees 筛选映射尚未验证，配置这些非空筛选时来源明确不可用；节点仅发现当前 doing 节点的 confirm 动作，rollback 未声明支持。来源默认不启用；显式配置后支持本人确认的评论、状态流 transition-state 和节点 confirm。评论发布后或 unknown 核实时单独读回，只有原对象、实际 creator、完整正文摘要及可见动作标识唯一匹配才登记评论 ID；add 的 success 本身不是投递证据。一个末尾 LF 是唯一允许的传输归一化。状态/节点没有准确调用事件时只登记 state_satisfied，不冒充原调用 delivered。

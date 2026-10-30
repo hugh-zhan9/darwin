@@ -49,9 +49,33 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
   }
   config.taskMissedPolicy ??= 'skip';
   if (!['skip', 'once'].includes(config.taskMissedPolicy)) throw new Error('taskMissedPolicy 必须为 skip 或 once。');
+  config.sources ??= [];
+  if (!Array.isArray(config.sources)) throw new Error('sources 必须是数组。');
+  const ids=new Set();
+  config.sources=config.sources.map(source=>{
+    if (!source?.id || ids.has(source.id)) throw new Error('来源 ID 必须唯一且非空。');
+    ids.add(source.id);
+    try { return sourceConfig(source,config.projects); }
+    catch (error) { return {id:source.id,enabled:false,configError:error.message}; }
+  });
   return config;
 }
 
 export function isAllowedCwd(config, cwd) {
   try { return Object.values(config.projects).includes(realpathSync(cwd)); } catch { return false; }
+}
+
+export function sourceConfig(source, projects) {
+  const keys=['id','provider','enabled','operatorPaused','host','account','profile','cliPath','container','types','project','agent','mode','initialSync','trustedActors','filters','pollIntervalSeconds','maxPages','maxItems'];
+  if (!source || typeof source!=='object' || Array.isArray(source) || Object.keys(source).some(key=>!keys.includes(key))) throw new Error('来源含未知配置字段。');
+  for (const key of ['id','host','account','profile','cliPath','container','project']) if (typeof source[key]!=='string' || !source[key].trim()) throw new Error(`来源缺少 ${key}。`);
+  if (!/^[\w-]+$/.test(source.id) || !['github','meegle'].includes(source.provider) || typeof source.enabled!=='boolean' || (source.operatorPaused!==undefined && typeof source.operatorPaused!=='boolean')) throw new Error('来源身份或启用策略无效。');
+  if (!isAbsolute(source.cliPath) || !projects[source.project] || !['codex','claude','pi'].includes(source.agent) || !['write','inspect'].includes(source.mode) || (source.mode==='inspect' && source.agent==='pi')) throw new Error('来源项目、程序路径或 Agent 权限无效。');
+  if (source.provider==='github' && (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(source.host) || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(source.container) || source.container.split('/').some(v=>v==='.'||v==='..') || source.types?.some(v=>!['issue','pr'].includes(v)) || source.trustedActors?.includes('github:unattributed'))) throw new Error('GitHub host、repo、类型或信任主体无效。');
+  if (source.provider==='meegle' && source.trustedActors?.includes('meegle:unattributed')) throw new Error('Meegle 信任主体无效。');
+  if (!['baseline','enqueue'].includes(source.initialSync)) throw new Error('来源必须明确 initialSync。');
+  for (const key of ['trustedActors','types']) if (!Array.isArray(source[key]) || !source[key].length || source[key].some(v=>typeof v!=='string' || !v.trim())) throw new Error(`来源 ${key} 必须明确。`);
+  if (!source.filters || Array.isArray(source.filters) || Object.keys(source.filters).some(k=>!['states','labels','assignees'].includes(k)) || !Array.isArray(source.filters.states) || !source.filters.states.length || Object.values(source.filters).some(v=>!Array.isArray(v) || v.some(x=>typeof x!=='string' || !x))) throw new Error('来源 filters 无效。');
+  for (const key of ['pollIntervalSeconds','maxPages','maxItems']) if (!Number.isSafeInteger(source[key]) || source[key]<1 || source[key]>100000) throw new Error(`来源 ${key} 必须为有界正整数。`);
+  return {...source,operatorPaused:source.operatorPaused??false};
 }
