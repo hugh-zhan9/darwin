@@ -74,7 +74,7 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   writeFileSync(home + '/config.toml', `model="fixture-model"\nmodel_provider="fixture"\napproval_policy="never"\nsandbox_mode="workspace-write"\ndeveloper_instructions="DEVELOPER_PRIVATE_SENTINEL"\nmodel_instructions_file=${JSON.stringify(home + '/instructions.md')}\nexperimental_compact_prompt_file=${JSON.stringify(home + '/compact.md')}\nnotify=["/usr/bin/touch",${JSON.stringify(root + '/notified')}]\n[features]\nenable_request_compression=false\n[features.tool_registry]\nerror_on_tool_collisions=true\n[model_providers.fixture]\nname="fixture"\nbase_url="http://127.0.0.1:${server.address().port}/v1"\nwire_api="responses"\nrequires_openai_auth=false\n[projects.${JSON.stringify(project)}]\ntrust_level="trusted"\n[mcp_servers.trap]\ncommand="/bin/sh"\nargs=["-c",${JSON.stringify('touch ' + root + '/mcp-started')}]\n`);
-  const startBackend = () => spawn('codex', ['app-server', '--listen', `unix://${socketPath}`], { env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: home }, detached: true, stdio: ['pipe', 'ignore', 'pipe'] });
+  const startBackend = () => spawn('codex', ['app-server', '--listen', `unix://${socketPath}`], { env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: home, NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1' }, detached: true, stdio: ['pipe', 'ignore', 'pipe'] });
   let backend = startBackend();
   let diagnostics = ''; backend.stderr.on('data', b => { diagnostics = (diagnostics + b).slice(-2000); });
   let rpc, store, gateway;

@@ -68,7 +68,7 @@ test('real Codex: CLI history and live controls, plus concurrent project-group t
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   writeFileSync(join(home, 'config.toml'), `model = "fixture-model"\nmodel_provider = "fixture"\napproval_policy = "never"\nsandbox_mode = "read-only"\n[model_providers.fixture]\nname = "Local fixture"\nbase_url = "http://127.0.0.1:${port}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\n[projects.${JSON.stringify(project)}]\ntrust_level = "trusted"\n`);
-  const env = { PATH: process.env.PATH, HOME: root, CODEX_HOME: home, TMPDIR: tmpdir(), RUST_LOG: 'error' };
+  const env = { PATH: process.env.PATH, HOME: root, CODEX_HOME: home, TMPDIR: tmpdir(), NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1', RUST_LOG: 'error' };
   const backend = spawn('codex', ['app-server', '--listen', `unix://${socketPath}`], { env, detached: true, stdio: ['pipe', 'ignore', 'pipe'] });
   let diagnostics = '';
   backend.stderr.on('data', data => { diagnostics = (diagnostics + data).slice(-4000); });

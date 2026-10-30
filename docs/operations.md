@@ -232,6 +232,7 @@ export default {
   missedPolicy: 'skip',      // 可选：skip 跳过错过排程；once 仅补一次
   // piProvider: 'codex',   // 可选，仅 pi：覆盖此任务的供应商，不修改聊天默认值
   // piModel: 'gpt-6-astra', // 可选，仅 pi：覆盖此任务的模型
+  // piModelFallbacks: ['magpie/provider/model'], // 可选，仅 pi：未产生工具调用时按顺序换模型重试，最多 3 个
   // requireMcpResult: true,// 可选，仅已配置 MCP 的 pi：至少一次成功调用才算任务完成
   async prompt(context) {    // 必填；context: { now, lastRunAt, state, config }
     return '要发给 agent 的完整指令';
@@ -243,6 +244,8 @@ export default {
 ```
 
 任务模块和 prompt 函数在网关进程中执行，只应加载可信代码；超时能停止异步等待，无法抢占死循环等同步 JavaScript。重载不改变本轮定义，后续运行使用新定义。任务以可写会话在 `project` 目录运行，拥有该项目完整文件权限，请仅添加自己编写的任务。凭证类信息写在项目 `.env` 并在任务模块中读取环境变量，不要提交到 Git。cron 无匹配时间（如 2 月 30 日）会在 `/tasks` 中显示无法计算，不会执行。
+
+pi 任务可声明 `piModelFallbacks`（1-3 个 `provider/model` 完整名称）做自动回退：当前模型在**明确未提交的准备阶段失败**或**首个工具调用之前已确认结束并报错**时，网关会新建会话按顺序改用下一个模型重试；一旦产生任何工具调用（包括 MCP 读取和 bash），即使失败也不再重试，避免重复写入或重复推送。`prompt()` 每个任务运行只生成一次，回退复用相同输入，函数失败不回退。切换时保存上一尝试的会话/轮次元数据并清空当前轮次，不能将新会话与旧turnId拼接。回退次数仍受任务总超时限制，全部失败时卡片会列出尝试过的模型。`unknown`、主动停止、任务总超时及模型接口超时都不回退；有明确未提交证明的准备失败仍可按配置换模型。
 
 pi 任务的 MCP 当前支持 Streamable HTTP：`{ type: 'http', url: 'https://example.com/mcp', headers: { Authorization: process.env.MCP_TOKEN } }`。必须显式配置 `tools`；连接和凭证保留在 god 进程，pi 子进程只收到工具定义和调用结果。普通聊天和只读会话不会获得这些任务专用工具；pi 的全局扩展仍不会加载。工具错误、没有成功读取 MCP 数据（启用 `requireMcpResult` 时）或模型失败都会生成失败卡片，避免把“准备调用工具”当作报告。HTTP 工具调用不自动重发。
 

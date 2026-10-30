@@ -127,6 +127,7 @@ test('pi timeout becomes a completed failure with an actionable, credential-free
   assert.equal((await f.agent.read(session.id)).turns[0].status, 'failed');
   assert.match(f.store.piSession(session.id.slice(3)).error, /接口响应超时/);
   assert.doesNotMatch(f.events.at(-1).error.message, /secret-provider-detail/);
+  assert.equal(f.events.at(-1).error.code, 'provider_timeout');
   assert.equal(f.calls.filter(call => call.type === 'prompt').length, 1);
 });
 

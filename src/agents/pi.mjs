@@ -151,7 +151,7 @@ export class PiAgent {
       const text = (event.message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
       if (['error', 'aborted'].includes(event.message.stopReason)) {
         run.status = event.message.stopReason === 'aborted' ? 'interrupted' : 'failed';
-        if (run.status === 'failed' && /timeout|timed out|超时/i.test(event.message.errorMessage ?? '')) run.error = 'pi 模型接口响应超时；未自动重试。请检查接口可用性，或切换后端。';
+        if (run.status === 'failed' && /timeout|timed out|超时/i.test(event.message.errorMessage ?? '')) { run.error = 'pi 模型接口响应超时；未自动重试。请检查接口可用性，或切换后端。'; run.failureCode = 'provider_timeout'; }
       }
       if (text) { this.store.savePi({ id: id.slice(3), last_text: text }); this.emit({ type: 'message', sessionId: id, runId: run.id, text }); }
     } else if (event.type === 'tool_execution_start') this.emit({ type: 'progress', sessionId: id, runId: run.id, text: `pi 正在执行：${event.toolName}` });
@@ -164,7 +164,7 @@ export class PiAgent {
     entry.run = null; this.forget(id, run.id);
     const row = this.store.piSession(id.slice(3));
     this.store.savePi({ id: row.id, state: 'idle', run_status: status, materialized: row.session_file && existsSync(row.session_file) ? 1 : row.materialized, error: error ?? (status === 'failed' ? 'pi 模型执行失败；请检查本机模型配置。' : null) });
-    this.emit({ type: 'completed', sessionId: id, runId: run.id, status, ...(error || status === 'failed' ? { error: { message: error ?? 'pi 模型执行失败；未重发任务。' } } : {}) });
+    this.emit({ type: 'completed', sessionId: id, runId: run.id, status, ...(error || status === 'failed' ? { error: { message: error ?? 'pi 模型执行失败；未重发任务。', ...(run.failureCode ? { code: run.failureCode } : {}) } } : {}) });
   }
   input(input) {
     if (!Array.isArray(input) || !input.length || input.some(p => p.type !== 'text' && p.type !== 'image')) throw new Error('无效 pi 输入。');

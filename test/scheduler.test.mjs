@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -464,4 +464,125 @@ test('恢复时任务摘要跟随持久运行终态，不残留取消前的 star
   scheduler.runs.finish(row.id, 'cancelled');
   const restored = new Scheduler({ config, store: scheduler.store, messenger: {}, log() {} });
   assert.equal(restored.state.demo.lastStatus, 'cancelled');
+});
+
+test('validateTask 校验 piModelFallbacks', () => {
+  const config = { projects: { demo: '/tmp/demo' } };
+  const base = { id: 'demo', agent: 'pi', project: 'demo', schedule: '0 7 * * *', prompt: async () => 'x' };
+  assert.deepEqual(validateTask({ ...base, piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] }, config).piModelFallbacks,
+    ['magpie/https-tokenhub-icu/deepseek-4.1-flash']);
+  assert.deepEqual(validateTask({ ...base, piModelFallbacks: ['a/b/c', ' a/b/c '] }, config).piModelFallbacks, ['a/b/c']);
+  assert.throws(() => validateTask({ ...base, agent: 'claude', piModelFallbacks: ['a/b'] }, config), /仅用于 pi/);
+  assert.throws(() => validateTask({ ...base, piModelFallbacks: [] }, config), /piModelFallbacks/);
+  assert.throws(() => validateTask({ ...base, piModelFallbacks: ['broken'] }, config), /piModelFallbacks/);
+  assert.throws(() => validateTask({ ...base, piModelFallbacks: ['a/b', 'c/d', 'e/f', 'g/h'] }, config), /piModelFallbacks/);
+});
+
+test('pi 任务在未产生工具调用时按 piModelFallbacks 回退并记录最终模型', async () => {
+  const starts = [];
+  const agent = fakeAgent();
+  agent.start = async (sessionId, input, accepted, model) => {
+    starts.push(model);
+    const turn = { id: randomUUID(), status: 'inProgress', items: [] };
+    const first = starts.length === 1;
+    setTimeout(() => {
+      if (first) agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'failed', error: { message: '403 blocked' } });
+      else {
+        agent.eventHandler({ type: 'message', sessionId, runId: turn.id, text: '回退后的报告' });
+        agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'completed' });
+      }
+    }, 5);
+    return turn;
+  };
+  const f = makeScheduler({ agent });
+  Object.assign(f.scheduler.tasks.get('demo'), { agent: 'pi', piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] });
+  await f.scheduler.runNow('demo');
+  assert.deepEqual(starts, [undefined, 'magpie/https-tokenhub-icu/deepseek-4.1-flash']);
+  const row = f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId);
+  assert.equal(row.state, 'completed');
+  assert.equal(row.modelFallback.to, 'magpie/https-tokenhub-icu/deepseek-4.1-flash');
+  assert.match(f.messenger.cards.at(-1).content.body.elements.at(-1).content, /已回退/);
+});
+
+test('pi 任务在准备阶段失败时也能回退，且使用显式 primary 模型', async () => {
+  const starts = [];
+  const agent = fakeAgent();
+  agent.start = async (sessionId, input, accepted, model) => {
+    starts.push(model);
+    if (starts.length === 1) throw Object.assign(new Error('pi 启动权限校验超时'), { status: 'failed', submitted: false, failureCode: 'preparation_failed' });
+    const turn = { id: randomUUID(), status: 'inProgress', items: [] };
+    setTimeout(() => {
+      agent.eventHandler({ type: 'message', sessionId, runId: turn.id, text: '报告' });
+      agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'completed' });
+    }, 5);
+    return turn;
+  };
+  const f = makeScheduler({ agent });
+  const task = f.scheduler.tasks.get('demo');
+  Object.assign(task, { agent: 'pi', piProvider: '黑白', piModel: 'z-ai/glm-5.3', piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] });
+  await f.scheduler.runNow('demo');
+  assert.deepEqual(starts, ['黑白/z-ai/glm-5.3', 'magpie/https-tokenhub-icu/deepseek-4.1-flash']);
+  assert.equal(f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId).state, 'completed');
+});
+
+test('pi 任务已产生工具调用后失败不回退', async () => {
+  const starts = [];
+  const agent = fakeAgent();
+  agent.start = async (sessionId, input, accepted, model) => {
+    starts.push(model);
+    const turn = { id: randomUUID(), status: 'inProgress', items: [] };
+    setTimeout(() => {
+      agent.eventHandler({ type: 'progress', sessionId, runId: turn.id, text: 'pi 正在执行：mcp__yayarun__runyay_push_training_plan' });
+      agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'failed', error: { message: '模型中断' } });
+    }, 5);
+    return turn;
+  };
+  const f = makeScheduler({ agent });
+  Object.assign(f.scheduler.tasks.get('demo'), { agent: 'pi', piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] });
+  await f.scheduler.runNow('demo');
+  assert.equal(starts.length, 1);
+  const row = f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId);
+  assert.equal(row.state, 'failed');
+  assert.match(f.messenger.cards.at(-1).content.body.elements[0].content, /已尝试模型/);
+});
+
+test('fallback errors redact known secrets and credential URLs even when the next model succeeds',async()=>{
+ const agent=fakeAgent(),logs=[];let starts=0;
+ agent.start=async id=>{if(++starts===1)throw Object.assign(new Error('app-secret-value bearer-value https://user:pass@example.com/?token=query-secret'),{status:'failed',submitted:false});const turn={id:randomUUID()};setTimeout(()=>agent.eventHandler({type:'completed',sessionId:id,runId:turn.id,status:'completed'}),1);return turn;};
+ const f=makeScheduler({agent});f.config.appSecret='app-secret-value';f.scheduler.log=x=>logs.push(x);Object.assign(f.scheduler.tasks.get('demo'),{agent:'pi',piModelFallbacks:['next/model'],mcpServers:{m:{headers:{Authorization:'bearer-value'}}}});
+ await f.scheduler.runNow('demo');assert.equal(starts,2);assert.equal(f.scheduler.state.demo.lastStatus,'completed');assert.equal(logs.some(x=>x.includes('改用')),true);for(const secret of ['app-secret-value','bearer-value','user:pass','query-secret'])assert.equal(logs.join('\n').includes(secret),false);
+});
+
+test('fallback generates the trusted prompt once and reuses identical input',async()=>{
+ const agent=fakeAgent();let prompts=0;const inputs=[];
+ agent.start=async(id,input)=>{inputs.push(JSON.stringify(input));const turn={id:randomUUID()};setTimeout(()=>agent.eventHandler({type:'completed',sessionId:id,runId:turn.id,status:inputs.length===1?'failed':'completed'}),1);return turn;};
+ const f=makeScheduler({agent});Object.assign(f.scheduler.tasks.get('demo'),{agent:'pi',piModelFallbacks:['next/model'],prompt:async()=>`side-effect ${++prompts}`});await f.scheduler.runNow('demo');assert.equal(prompts,1);assert.equal(inputs.length,2);assert.equal(inputs[0],inputs[1]);
+});
+
+test('provider timeout completion is terminal and never selects a fallback',async()=>{
+ const agent=fakeAgent();let starts=0;
+ agent.start=async id=>{starts++;const turn={id:randomUUID()};setTimeout(()=>agent.eventHandler({type:'completed',sessionId:id,runId:turn.id,status:'failed',error:{message:'pi 模型接口响应超时；未自动重试。',code:'provider_timeout'}}),1);return turn;};
+ const f=makeScheduler({agent});Object.assign(f.scheduler.tasks.get('demo'),{agent:'pi',piModelFallbacks:['next/model']});await f.scheduler.runNow('demo');assert.equal(starts,1);assert.equal(f.scheduler.state.demo.lastStatus,'failed');
+});
+
+test('an unknown completion remains unknown and never selects a fallback',async()=>{
+ const agent=fakeAgent();let starts=0;agent.start=async id=>{starts++;const turn={id:randomUUID()};setTimeout(()=>agent.eventHandler({type:'completed',sessionId:id,runId:turn.id,status:'unknown',error:{message:'unconfirmed input'}}),1);return turn;};
+ const f=makeScheduler({agent});Object.assign(f.scheduler.tasks.get('demo'),{agent:'pi',piModelFallbacks:['next/model']});await f.scheduler.runNow('demo');assert.equal(starts,1);assert.equal(f.scheduler.state.demo.lastStatus,'unknown');
+});
+
+test('a failing trusted prompt is not rerun and does not create fallback sessions',async()=>{
+ const agent=fakeAgent();let creates=0,prompts=0,starts=0;const create=agent.create;agent.create=async cwd=>{creates++;return create(cwd);};agent.start=async()=>{starts++;throw new Error('must not start');};
+ const f=makeScheduler({agent});Object.assign(f.scheduler.tasks.get('demo'),{agent:'pi',piModelFallbacks:['next/model'],prompt:async()=>{prompts++;throw new Error('prompt failed');}});await f.scheduler.runNow('demo');assert.equal(prompts,1);assert.equal(creates,1);assert.equal(starts,0);assert.equal(f.scheduler.state.demo.lastStatus,'failed');
+});
+
+test('fallback preparation stores no foreign turn and survives a real Store restart without replay',async()=>{
+ const agent=fakeAgent();let f,starts=0,secondReady,finishSecond;const ready=new Promise(r=>secondReady=r),blocked=new Promise(r=>finishSecond=r);const ids=[],firstTurn=randomUUID();
+ agent.create=async cwd=>{const id=randomUUID();ids.push(id);f.scheduler.store.savePi({id,cwd,mode:'write'});return{id:`pi:${id}`,cwd};};
+ agent.start=async(id,input,accepted)=>{if(++starts===1){accepted(firstTurn);f.scheduler.store.savePi({id:ids[0],run_id:firstTurn,run_status:'failed',state:'idle'});setTimeout(()=>agent.eventHandler({type:'completed',sessionId:id,runId:firstTurn,status:'failed'}),1);return{id:firstTurn};}secondReady();await blocked;throw Object.assign(new Error('known unsent preparation failure'),{status:'failed',submitted:false,failureCode:'preparation_failed'});};
+ f=makeScheduler({agent});Object.assign(f.scheduler.tasks.get('demo'),{agent:'pi',piModelFallbacks:['next/model']});const pending=f.scheduler.runNow('demo');await ready;
+ const row=f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId),copy=mkdtempSync(join(tmpdir(),'god-fallback-restart-'));copyFileSync(join(f.dir,'gateway.sqlite'),join(copy,'gateway.sqlite'));
+ try{assert.equal(row.sessionId,`pi:${ids[1]}`);assert.equal(row.turnId,null);assert.equal(row.modelAttempts[0].sessionId,`pi:${ids[0]}`);assert.equal(row.modelAttempts[0].turnId,firstTurn);assert.equal(row.modelAttempts[0].status,'failed');
+  mkdirSync(join(copy,'tasks'));writeFileSync(join(copy,'tasks/demo.mjs'),"export default {id:'demo',agent:'pi',project:'demo',schedule:'0 7 * * *',prompt:()=> 'must not replay'}");
+  const config={...f.config,stateDir:copy},store=new Store(copy,config),restored=new Scheduler({config,store,messenger:{},tasksDir:join(copy,'tasks'),log(){},createAgent:()=>{throw new Error('must not create a model worker');}});restored.runs.recover();await restored.load();assert.equal(restored.state.demo.lastStatus,'failed');assert.equal(store.runRecord(row.id).failureCode,'preparation_failed');store.close();
+ }finally{finishSecond();await pending;}
 });

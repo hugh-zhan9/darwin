@@ -27,7 +27,7 @@ test('real Codex 401 failure: private stop explains recovery, new/death leave th
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   writeFileSync(join(home, 'config.toml'), `model="fixture"\nmodel_provider="fixture"\n[model_providers.fixture]\nname="Fixture"\nbase_url="http://127.0.0.1:${server.address().port}/v1"\nwire_api="responses"\nrequires_openai_auth=false\nrequest_max_retries=0\nstream_max_retries=0\n`);
-  const backend = spawn('codex', ['app-server', '--listen', `unix://${socketPath}`], { env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: home, TMPDIR: '/tmp', RUST_LOG: 'error' }, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  const backend = spawn('codex', ['app-server', '--listen', `unix://${socketPath}`], { env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: home, TMPDIR: '/tmp', NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1', RUST_LOG: 'error' }, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   let rpc, gateway, store, diagnostics = '';
   backend.stderr.on('data', data => { diagnostics = (diagnostics + data).slice(-4000); });
   t.after(async () => {
