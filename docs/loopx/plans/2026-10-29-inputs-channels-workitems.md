@@ -245,3 +245,20 @@ D017准确来源推送、D035审查只读/Flux原边界、D036协作项目占用
 - 共享 Store、目标 key、Runs 门禁、CLI registry、迁移和配置写入顺序整合；即使源码路径不同，也不能并行更改隐含接口或共享状态。
 - verify 通过后再开启依赖切片；记录既有失败、最终验证范围和未完成真实联调，不削弱验收。
 - 遵守工作区资源限制及 Git 纪律；不提交、推送、合并、部署、发送外部消息或丢弃用户修改。
+
+
+## 2026-10-30 本机提交与部署
+
+用户后续明确要求“提交并部署吧”，并分别批准corporate-action目录关联保留历史迁移、God改连已健康运行的标准Codex daemon。功能提交 `a4a021df79049add59a47ebbca5b0c317b13c23e`（73文件）已落本机main；未推送，原ref/exports未纳入提交。
+
+部署沿用现有源码LaunchAgent `dev.god.gateway`，未迁移为App安装。原网关PID3845已正常停止，新PID51882，installed/autoStart/ready=true，Feishu connected，Codex/Claude/pi适配器均available。旧Codex后端4408/4504保持运行（独立PGID4408），没有停止当前任务；God仅复用已运行的标准daemon0.166，不新建模型轮次。
+
+配置仅两个批准改动：projects.corporate-action更新至`/Users/zhangyukun/project/youfi/corporate-action`，socketPath更新至`/Users/zhangyukun/.codex/app-server-control/app-server-control.sock`。其余7项目和账号/群/任务/状态目录不变，.env字节摘要未变；旧socket别名/PID线索保留。标准daemon上的8条原Codex会话已只读核对可访问，不做resume/start/steer。来源仍为空数组，未自行启用GitHub/Meegle自动监听。
+
+完整备份/原代码/原依赖及分阶段legacy回滚态位于 `/Users/zhangyukun/.local/state/god-deploy-backups/20261030T033156Z`（私有权限）。审核后运维脚本归档其中；目录准备使用已批准精确旧scope，只移动1条idle/completed pi会话的cwd及原生header.cwd，其余行字段和首行之后18条原生历史字节核对完全相同。先验证旧Store仍可读的已迁移legacy副本，再用实际当前Store升级target_schema=1/workitem_schema=2；7条route、32条run、bindings/Claude/Pi索引/投递/会话元数据计数均保持，PRAGMA integrity_check=ok。
+
+部署保持service-control及原态/准备态instance-mutex，完整STATE内容与配置版本复核后才交换；新用户配置/原生历史/直接启动实例有变化时停止而不覆盖。运维独立安全审阅的DB/sidecar链接、回滚新配置、原生历史追加及直接启动并发共4项Important已修并定向复核关闭；软/硬/悬空链接、错误身份、非终态、失败注入、第三版本配置、原生追加、双mutex目录交换边界均实测拒绝或正确保护。
+
+正式执行journal phase=deployed/exit0，锁定依赖npm ci与JS/TS check通过；运行/依赖版本与已通过的681单元、9原生隔离集成保持一致，无源码行为变更。正式 `god status --json`、`god check`、`god doctor --json` exit0，doctor.ok=true/modelProbe=false，只有原有1条unknown warning保留未重发；平台消息/UI及实际模型任务不以健康检查冒称通过。LaunchAgent PATH中的2个临时目录已通过原servicePath规则剔除，根目录/Node/Codex入口和原身份环境保持。
+
+日志与私有证据：备份目录的deployment-state.json、status.json、doctor.json、npm-ci.log、check.log；后验数据/原生SDK核实确认历史保留及两schema版本正确。健康预检曾发现旧socket目标ENOENT，用户批准切换后已消除Codex连接error；未重启任何共享后端或清除unknown。早期验证脚本的对象原型比较错误已改为按内容摘要核对，不是数据差异，最终验证exit0。
