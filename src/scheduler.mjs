@@ -108,6 +108,13 @@ export function validateTask(definition, config) {
   if (task.tools !== undefined && (!Array.isArray(task.tools) || task.tools.some(name => typeof name !== 'string' || !name))) throw new Error(`任务 ${task.id} 的 tools 必须是非空字符串数组（Claude / pi 任务使用）。`);
   if (task.agent === 'pi') validatePiMcp(task.mcpServers, task.tools);
   for (const key of ['piProvider', 'piModel']) if (task[key] !== undefined && (typeof task[key] !== 'string' || !task[key].trim())) throw new Error(`任务 ${task.id} 的 ${key} 必须是非空字符串。`);
+  if (task.piModelFallbacks !== undefined) {
+    const names = task.piModelFallbacks;
+    if (task.agent !== 'pi') throw new Error(`任务 ${task.id} 的 piModelFallbacks 仅用于 pi 任务。`);
+    if (!Array.isArray(names) || !names.length || names.length > 3
+      || names.some(name => typeof name !== 'string' || !/^[^\s/]+\/\S+$/.test(name.trim()))) throw new Error(`任务 ${task.id} 的 piModelFallbacks 必须是 1-3 个 provider/model 完整模型名称。`);
+    task.piModelFallbacks = [...new Set(names.map(name => name.trim()))];
+  }
   if (task.requireMcpResult !== undefined && (typeof task.requireMcpResult !== 'boolean' || task.agent !== 'pi' || (task.enabled && task.requireMcpResult && !Object.keys(task.mcpServers ?? {}).length))) throw new Error('requireMcpResult 仅用于已配置 MCP 的 pi 任务。');
   return task;
 }
@@ -173,8 +180,13 @@ export class Scheduler {
         const taskId = this.owners.get(event.sessionId);
         const run = taskId === undefined ? undefined : this.current.get(taskId);
         if (!run) return;
-        if (event.type === 'message' && event.text) run.text = event.text;
-        else if (event.type === 'completed') { run.status = event.status ?? 'completed'; run.error = event.error?.message ?? null; run.settled = true; run.settle?.(); }
+        const attempt = run.attempt;
+        if (event.type === 'message' && event.text) { if (attempt) attempt.text = event.text; else run.text = event.text; }
+        else if (event.type === 'progress') { if (attempt) attempt.toolCalls += 1; }
+        else if (event.type === 'completed') {
+          const target = attempt ?? run;
+          target.status = event.status ?? 'completed'; target.error = event.error?.message ?? null; target.settled = true; target.settle?.();
+        }
       };
       // Headless runs have nobody to answer; requests and questions are denied, the model proceeds.
       agent.interactionHandler = async request => {
@@ -358,10 +370,11 @@ export class Scheduler {
       try { outcome = await this.runs.schedule(record, () => this.execute(task, previous, startedAt, record), () => !this.stopped && this.tasks.has(task.id)).done; }
       catch (error) {
         const secrets = [this.config.appSecret, ...Object.values(task.mcpServers ?? {}).flatMap(server => Object.values(server.headers ?? {}))];
-        outcome = { status: error.status ?? 'failed', error: safeError(error, secrets), text: '', failureCode: error.failureCode === 'preparation_failed' ? error.failureCode : error.status === 'unknown' ? 'execution_unconfirmed' : error.status === 'interrupted' ? 'execution_interrupted' : 'execution_failed' };
+        outcome = { status: error.status ?? 'failed', error: safeError(error, secrets), text: '', attempts: error.attempts ?? [] , failureCode: error.failureCode === 'preparation_failed' ? error.failureCode : error.status === 'unknown' ? 'execution_unconfirmed' : error.status === 'interrupted' ? 'execution_interrupted' : 'execution_failed' };
         logEvent(this.log, 'task.execution_failed', { ...record, runId: record.id }, error, secrets);
       }
       if (outcome.failureCode) this.store.updateRun(record.id, { failureCode: outcome.failureCode });
+      if (outcome.model) this.store.updateRun(record.id, { model: outcome.model });
       this.runs.finish(record.id, outcome.status);
       this.remember(task, startedAt, outcome);
       try { await this.deliver(task, startedAt, outcome, record); }
@@ -369,63 +382,130 @@ export class Scheduler {
     } finally { this.running.delete(task.id); }
   }
 
+  /** Model sequence for a task: the configured/default model first, then declared pi fallbacks. */
+  modelCandidates(task) {
+    if (task.agent !== 'pi') return [undefined];
+    const provider = task.piProvider ?? this.config.piProvider;
+    const model = task.piModel ?? this.config.piModel;
+    // No explicit override means "inherit the gateway/pi default", so keep an
+    // undefined first entry instead of letting a fallback replace the primary.
+    const list = [];
+    if (provider && model) list.push(`${provider}/${model}`);
+    else list.push(undefined);
+    for (const fallback of task.piModelFallbacks ?? []) if (!list.includes(fallback)) list.push(fallback);
+    return list;
+  }
+
   async execute(task, previous, startedAt, record) {
-    const run = { sessionId: null, turnId: null, text: '', status: null, error: null, settled: false, submitted: false, cancelled: null, token: randomBytes(16).toString('hex') };
-    let settle, cancel;
-    run.finished = new Promise(resolve => { settle = resolve; }); run.settle = settle;
+    const run = { sessionId: null, turnId: null, text: '', status: null, error: null, settled: false, submitted: false, cancelled: null,
+      token: randomBytes(16).toString('hex'), attempt: null, failures: [] };
+    let cancel;
     const cancelled = new Promise(resolve => { cancel = resolve; });
     run.cancel = reason => { if (!run.cancelled) { run.cancelled = reason; cancel(); } };
     this.current.set(task.id, run);
     let agent;
+    const attempts = new Set();
     const interrupt = async () => {
-      if (run.interruption) return run.interruption;
-      if (!run.turnId) return !run.submitted;
-      run.interruption = (async () => {
+      const attempt = run.attempt;
+      if (!attempt) return !run.submitted;
+      if (attempt.interruption) return attempt.interruption;
+      if (!attempt.turnId) return !attempt.submitted;
+      // A settled attempt has no live turn: there is nothing left to interrupt.
+      if (attempt.settled) return true;
+      attempt.interruption = (async () => {
         let timer;
-        try { return await Promise.race([agent.interruptAndWait(run.sessionId, run.turnId).then(() => true, () => false), new Promise(resolve => { timer = setTimeout(() => resolve(false), 3000); })]); }
+        try { return await Promise.race([agent.interruptAndWait(attempt.sessionId, attempt.turnId).then(() => true, () => false), new Promise(resolve => { timer = setTimeout(() => resolve(false), 3000); })]); }
         finally { clearTimeout(timer); }
       })();
-      return run.interruption;
+      return attempt.interruption;
     };
     const check = () => { if (run.cancelled) { const error = new Error(run.cancelled); error.status = run.cancelStatus ?? (run.submitted ? 'unknown' : 'interrupted'); throw error; } };
+    const release = async attempt => {
+      if (!attempt?.sessionId || attempt.released) return;
+      attempt.released = true;
+      this.active.delete(attempt.sessionId); this.owners.delete(attempt.sessionId);
+      try { agent?.forget(attempt.sessionId, attempt.turnId ?? undefined); } catch {}
+      try { await agent?.unsubscribe(attempt.sessionId); } catch {}
+    };
+    const attemptOnce = async model => {
+      const attempt = { sessionId: null, turnId: null, text: '', status: null, error: null, settled: false, submitted: false,
+        toolCalls: 0, model: model ?? null, interruption: null, released: false };
+      attempt.finished = new Promise(resolve => { attempt.settle = resolve; });
+      run.attempt = attempt; run.sessionId = null; run.turnId = null; run.submitted = false;
+      run.settled = false; run.status = null; run.error = null; run.interruption = null; run.text = '';
+      try {
+        const session = await agent.create(this.config.projects[task.project]);
+        attempt.sessionId = session.id; attempts.add(attempt); run.sessionId = session.id;
+        this.active.add(session.id); this.owners.set(session.id, task.id);
+        this.store.updateRun(record.id, { sessionId: session.id, phase: 'preparing' }); check();
+        const prompt = String(await task.prompt({ now: new Date(this.now()), lastRunAt: previous.lastRunAt ? new Date(previous.lastRunAt) : null, state: previous, config: this.config }) ?? '');
+        check(); if (!prompt.trim()) throw new Error('任务 prompt() 返回空内容。');
+        attempt.submitted = true; run.submitted = true;
+        this.store.updateRun(record.id, { phase: 'starting' });
+        const accepted = id => { attempt.turnId = id; run.turnId = id; this.runs.accepted(record.id, session.id, id); };
+        const turn = await agent.start(session.id, [{ type: 'text', text: prompt }, { type: 'text', text: fileInstructions(run.token) }], accepted, model);
+        if (!attempt.turnId) accepted(turn.id);
+        if (run.cancelled) { await interrupt(); check(); }
+        await attempt.finished; check();
+        if (attempt.error || ['failed', 'interrupted'].includes(attempt.status)) {
+          const error = new Error(attempt.error ?? `agent 执行结束，状态为 ${attempt.status ?? 'failed'}。`);
+          error.status = attempt.status === 'interrupted' ? 'interrupted' : 'failed';
+          throw error;
+        }
+        return attempt;
+      } catch (error) {
+        if (!error.attempt) error.attempt = attempt;
+        if (attempt.submitted && !attempt.settled && !error.status) error.status = 'unknown';
+        throw error;
+      }
+    };
     const work = (async () => {
       agent = await this.agentFor(task); check();
-      const session = await agent.create(this.config.projects[task.project]);
-      run.sessionId = session.id; this.active.add(session.id); this.owners.set(session.id, task.id);
-      this.store.updateRun(record.id, { sessionId: session.id, phase: 'preparing' }); check();
-      const prompt = String(await task.prompt({ now: new Date(this.now()), lastRunAt: previous.lastRunAt ? new Date(previous.lastRunAt) : null, state: previous, config: this.config }) ?? '');
-      check(); if (!prompt.trim()) throw new Error('任务 prompt() 返回空内容。');
-      run.submitted = true;
-      this.store.updateRun(record.id, { phase: 'starting' });
-      const accepted = id => { run.turnId = id; this.runs.accepted(record.id, session.id, id); };
-      const turn = await agent.start(session.id, [{ type: 'text', text: prompt }, { type: 'text', text: fileInstructions(run.token) }], accepted);
-      if (!run.turnId) accepted(turn.id);
-      if (run.cancelled) { await interrupt(); check(); }
-      await run.finished; check();
-      if (run.error || ['failed', 'interrupted'].includes(run.status)) { const error = new Error(run.error ?? `agent 执行结束，状态为 ${run.status}。`); error.status = run.status === 'interrupted' ? 'interrupted' : 'failed'; throw error; }
-      return { status: run.status ?? 'completed', error: null, text: run.text, token: run.token };
+      const candidates = this.modelCandidates(task);
+      for (let index = 0; index < candidates.length; index++) {
+        check();
+        const model = candidates[index];
+        try {
+          const attempt = await attemptOnce(model);
+          const stored = task.agent === 'pi' && attempt.sessionId ? this.store.piSession(attempt.sessionId.slice(3)) : null;
+          return { status: attempt.status ?? 'completed', error: null, text: attempt.text, token: run.token,
+            model: model ?? stored?.last_model ?? null, attempts: run.failures };
+        } catch (error) {
+          const attempt = error.attempt ?? run.attempt;
+          const reason = messageOf(error);
+          run.failures.push({ model: model ?? null, error: reason });
+          // Only a run that never started a tool can be replayed safely: tools may
+          // have written data (MCP push, bash side effects) and must not run twice.
+          const retry = index + 1 < candidates.length && !run.cancelled
+            && error.status !== 'unknown' && error.status !== 'interrupted' && (attempt?.toolCalls ?? 0) === 0;
+          await release(attempt);
+          if (!retry) { error.attempts = run.failures; throw error; }
+          this.log(`定时任务 ${task.id}：模型 ${model ?? '默认'} 失败（${reason}），未产生工具调用，改用 ${candidates[index + 1] ?? '默认'} 重试。`);
+          this.store.updateRun(record.id, { phase: 'preparing', modelFallback: { from: model ?? null, to: candidates[index + 1] ?? null } });
+        }
+      }
+      throw new Error('pi 模型候选列表为空。');
     })();
     const cleanup = async () => {
-      if (run.cancelled && run.turnId) {
-        const confirmed = await interrupt();
-        if (confirmed && this.store.runRecord(record.id)?.state === 'unknown') {
-          this.runs.finish(record.id, 'interrupted');
-          if (this.state[task.id]?.activeRunId === record.id) this.saveState(task.id, { ...this.state[task.id], lastStatus: 'interrupted' });
+      if (run.cancelled) {
+        const attempt = run.attempt;
+        if (attempt?.turnId) {
+          const confirmed = await interrupt();
+          if (confirmed && this.store.runRecord(record.id)?.state === 'unknown') {
+            this.runs.finish(record.id, 'interrupted');
+            if (this.state[task.id]?.activeRunId === record.id) this.saveState(task.id, { ...this.state[task.id], lastStatus: 'interrupted' });
+          }
         }
       }
       if (this.current.get(task.id) === run) this.current.delete(task.id);
-      if (run.sessionId) {
-        this.active.delete(run.sessionId); this.owners.delete(run.sessionId);
-        try { agent.forget(run.sessionId, run.turnId ?? undefined); } catch {}
-        try { await agent.unsubscribe(run.sessionId); } catch {}
-      }
+      for (const attempt of attempts) await release(attempt);
     };
     const timer = setTimeout(() => run.cancel(`任务超过 ${task.timeoutMinutes} 分钟`), task.timeoutMinutes * 60000);
     try {
-      return await Promise.race([work.catch(error => { if (run.submitted && !run.settled && !error.status) error.status = 'unknown'; throw error; }), cancelled.then(async () => {
+      return await Promise.race([work, cancelled.then(async () => {
         const confirmed = await interrupt();
         run.cancelStatus = confirmed ? 'interrupted' : 'unknown';
-        if (confirmed) run.settle();
+        if (confirmed) run.attempt?.settle?.();
         const error = new Error(`${run.cancelled}；${confirmed ? '已停止，未继续提交任务' : '停止未确认，请核实原会话'}。`);
         error.status = run.cancelStatus; throw error;
       })]);
@@ -445,7 +525,8 @@ export class Scheduler {
     const parsed = extractFiles(outcome.text);
     outcome = { ...outcome, text: parsed.text };
     const ok = outcome.status === 'completed' && !outcome.error;
-    const footer = `god 定时任务 · ${task.agent} · ${startedAt.toLocaleString('zh-CN')}`;
+    const fallbackNote = outcome.attempts?.length ? `已尝试模型：${outcome.attempts.map(item => item.model ?? '默认').join(' → ')}` : '';
+    const footer = `god 定时任务 · ${task.agent}${outcome.model ? ` · ${outcome.model}` : ''}${outcome.attempts?.length ? ' · 已回退' : ''} · ${startedAt.toLocaleString('zh-CN')}`;
     // Persist the complete result and every valid snapshot before rendering or sending.
     let report = this.runs.add(record.id, 'report', { card: null, text: outcome.text || outcome.error }, 'result');
     const items = [], paths = new Set();
@@ -463,7 +544,7 @@ export class Scheduler {
       const card = task.card
         ? await task.card({ ok, text: outcome.text, error: outcome.error, status: outcome.status, startedAt, state: this.state[task.id] })
         : ok ? markdownCard({ title: `${task.id} · ${startedAt.toISOString().slice(0, 10)}`, body: outcome.text, footer })
-          : markdownCard({ title: `${task.id} 执行失败`, body: `错误：${outcome.error ?? outcome.status}\n运行：${record.id}\n${outcome.status === 'unknown' ? `排程已阻塞。/tasks recover ${task.id} 核实并恢复；/tasks stop ${task.id} 请求停止。` : `可用 /tasks 查看下一次排程，或 /tasks run ${task.id} 手动执行。`}`, template: 'red', footer });
+          : markdownCard({ title: `${task.id} 执行失败`, body: `错误：${outcome.error ?? outcome.status}${fallbackNote ? `\n${fallbackNote}` : ''}\n运行：${record.id}\n${outcome.status === 'unknown' ? `排程已阻塞。/tasks recover ${task.id} 核实并恢复；/tasks stop ${task.id} 请求停止。` : `可用 /tasks 查看下一次排程，或 /tasks run ${task.id} 手动执行。`}`, template: 'red', footer });
       if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('card() 必须返回飞书卡片对象。');
       report = this.store.saveDelivery({ ...report, payload: { ...report.payload, card } });
       await this.runs.send(report);

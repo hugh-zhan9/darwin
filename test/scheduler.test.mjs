@@ -465,3 +465,83 @@ test('恢复时任务摘要跟随持久运行终态，不残留取消前的 star
   const restored = new Scheduler({ config, store: scheduler.store, messenger: {}, log() {} });
   assert.equal(restored.state.demo.lastStatus, 'cancelled');
 });
+
+test('validateTask 校验 piModelFallbacks', () => {
+  const config = { projects: { demo: '/tmp/demo' } };
+  const base = { id: 'demo', agent: 'pi', project: 'demo', schedule: '0 7 * * *', prompt: async () => 'x' };
+  assert.deepEqual(validateTask({ ...base, piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] }, config).piModelFallbacks,
+    ['magpie/https-tokenhub-icu/deepseek-4.1-flash']);
+  assert.deepEqual(validateTask({ ...base, piModelFallbacks: ['a/b/c', ' a/b/c '] }, config).piModelFallbacks, ['a/b/c']);
+  assert.throws(() => validateTask({ ...base, agent: 'claude', piModelFallbacks: ['a/b'] }, config), /仅用于 pi/);
+  assert.throws(() => validateTask({ ...base, piModelFallbacks: [] }, config), /piModelFallbacks/);
+  assert.throws(() => validateTask({ ...base, piModelFallbacks: ['broken'] }, config), /piModelFallbacks/);
+  assert.throws(() => validateTask({ ...base, piModelFallbacks: ['a/b', 'c/d', 'e/f', 'g/h'] }, config), /piModelFallbacks/);
+});
+
+test('pi 任务在未产生工具调用时按 piModelFallbacks 回退并记录最终模型', async () => {
+  const starts = [];
+  const agent = fakeAgent();
+  agent.start = async (sessionId, input, accepted, model) => {
+    starts.push(model);
+    const turn = { id: randomUUID(), status: 'inProgress', items: [] };
+    const first = starts.length === 1;
+    setTimeout(() => {
+      if (first) agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'failed', error: { message: '403 blocked' } });
+      else {
+        agent.eventHandler({ type: 'message', sessionId, runId: turn.id, text: '回退后的报告' });
+        agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'completed' });
+      }
+    }, 5);
+    return turn;
+  };
+  const f = makeScheduler({ agent });
+  Object.assign(f.scheduler.tasks.get('demo'), { agent: 'pi', piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] });
+  await f.scheduler.runNow('demo');
+  assert.deepEqual(starts, [undefined, 'magpie/https-tokenhub-icu/deepseek-4.1-flash']);
+  const row = f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId);
+  assert.equal(row.state, 'completed');
+  assert.equal(row.modelFallback.to, 'magpie/https-tokenhub-icu/deepseek-4.1-flash');
+  assert.match(f.messenger.cards.at(-1).content.body.elements.at(-1).content, /已回退/);
+});
+
+test('pi 任务在准备阶段失败时也能回退，且使用显式 primary 模型', async () => {
+  const starts = [];
+  const agent = fakeAgent();
+  agent.start = async (sessionId, input, accepted, model) => {
+    starts.push(model);
+    if (starts.length === 1) throw Object.assign(new Error('pi 启动权限校验超时'), { status: 'failed', submitted: false, failureCode: 'preparation_failed' });
+    const turn = { id: randomUUID(), status: 'inProgress', items: [] };
+    setTimeout(() => {
+      agent.eventHandler({ type: 'message', sessionId, runId: turn.id, text: '报告' });
+      agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'completed' });
+    }, 5);
+    return turn;
+  };
+  const f = makeScheduler({ agent });
+  const task = f.scheduler.tasks.get('demo');
+  Object.assign(task, { agent: 'pi', piProvider: '黑白', piModel: 'z-ai/glm-5.3', piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] });
+  await f.scheduler.runNow('demo');
+  assert.deepEqual(starts, ['黑白/z-ai/glm-5.3', 'magpie/https-tokenhub-icu/deepseek-4.1-flash']);
+  assert.equal(f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId).state, 'completed');
+});
+
+test('pi 任务已产生工具调用后失败不回退', async () => {
+  const starts = [];
+  const agent = fakeAgent();
+  agent.start = async (sessionId, input, accepted, model) => {
+    starts.push(model);
+    const turn = { id: randomUUID(), status: 'inProgress', items: [] };
+    setTimeout(() => {
+      agent.eventHandler({ type: 'progress', sessionId, runId: turn.id, text: 'pi 正在执行：mcp__yayarun__runyay_push_training_plan' });
+      agent.eventHandler({ type: 'completed', sessionId, runId: turn.id, status: 'failed', error: { message: '模型中断' } });
+    }, 5);
+    return turn;
+  };
+  const f = makeScheduler({ agent });
+  Object.assign(f.scheduler.tasks.get('demo'), { agent: 'pi', piModelFallbacks: ['magpie/https-tokenhub-icu/deepseek-4.1-flash'] });
+  await f.scheduler.runNow('demo');
+  assert.equal(starts.length, 1);
+  const row = f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId);
+  assert.equal(row.state, 'failed');
+  assert.match(f.messenger.cards.at(-1).content.body.elements[0].content, /已尝试模型/);
+});
