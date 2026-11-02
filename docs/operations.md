@@ -19,6 +19,8 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 
 网关停止或重启会停止它拥有的 Claude/pi 任务，独立进程组中的 Codex 共享后端及任务继续运行。正常退出超过 30 秒时，macOS 会回收网关进程组。异常退出后 launchd 会重启网关，恢复路由但不重发输入；状态未知的 Claude/pi 任务不会被自动重发或接管。
 
+启动时会尝试恢复已绑定会话以订阅后续输出；恢复失败保留绑定，只记录 `gateway.session_restore_failed` 诊断日志，不主动向聊天发送恢复失败通知。需要继续时可用 `/resume` 手动恢复。
+
 `/new` 创建新的 Codex 会话，但复用网关配置的共享后端进程。终端或桌面的登录变化不保证旧进程立即更新认证。遇到 `401 / invalid_api_key` 时，核对 `.state/codex-app-server.log` 与网关启动日志的 `codex.auth_state`；确认专用后端没有活动任务后再重启该后端，并重启网关建立连接。单独 `god restart` 会复用仍存活的旧后端，不能代替后端重启；不要删除状态库或批量终止其他 Codex 进程。
 
 普通私聊的 Codex 会话若本轮明确失败且无活动、排队或未确认运行，可直接 `/cc pi`、`/cc claude` 切换，或 `/death` 解绑；不需要会话 ID。`/stop` 会说明异常原因与退出方式。未知提交、停止超时和新活动轮次仍阻止解绑，原任务不会自动重发。

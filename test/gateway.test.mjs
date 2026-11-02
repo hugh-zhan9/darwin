@@ -92,6 +92,31 @@ function fixture(t) {
   return { gateway, store, config, thread, calls, replies, output, rpc, dir, acknowledgements };
 }
 
+test('startup restore failures stay in diagnostics, preserve bindings and allow later manual resume', async t => {
+  const f = fixture(t), agent = f.gateway.agents.get('codex');
+  f.store.bind('dm', ID);
+  f.store.bind('healthy', ID2);
+  const resume = agent.resume.bind(agent), logs = [], resumed = [];
+  let unavailable = true;
+  agent.resume = async id => {
+    resumed.push(id);
+    if (id === ID && unavailable) throw new Error('shared backend unavailable');
+    return resume(id);
+  };
+  f.gateway.log = message => logs.push(JSON.parse(message));
+  await f.gateway.restore();
+  assert.deepEqual(f.output, []);
+  assert.equal(f.store.binding('dm'), ID);
+  assert.equal(f.store.binding('healthy'), ID2);
+  assert.deepEqual(resumed, [ID, ID2]);
+  assert.ok(logs.some(row => row.event === 'gateway.session_restore_failed' && row.sessionId === ID && row.backend === 'codex' && row.error === 'shared backend unavailable'));
+  unavailable = false;
+  await f.gateway.dispatch('dm', `/resume ${ID}`);
+  assert.equal(resumed.at(-1), ID);
+  assert.equal(f.store.binding('dm'), ID);
+  assert.ok(f.output.length > 0);
+});
+
 test('resume and restart stay silent for local turns while explicit status still works', async t => {
   const f = fixture(t), agent = f.gateway.agents.get('codex');
   await f.gateway.dispatch('dm', `/resume ${ID}`);

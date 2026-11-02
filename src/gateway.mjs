@@ -301,7 +301,7 @@ export class Gateway {
         continue;
       }
       try { await this.resume(thread_id); }
-      catch { await notify(target, `会话 ${thread_id} 恢复失败；绑定仍保留，请检查共享后端。`); }
+      catch (error) { this.diagnostic('gateway.session_restore_failed', { backend: backendOf(thread_id), sessionId: thread_id }, error); }
     }
     for (const row of this.previousIncomplete) {
       if (row.legacy_suppressed) { this.store.finish(row.message_id,'unknown'); continue; }
