@@ -1,6 +1,6 @@
 import { build } from 'esbuild';
-import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, rmSync, renameSync, mkdtempSync, readdirSync, lstatSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, rmSync, renameSync, mkdtempSync, readdirSync, lstatSync, existsSync } from 'node:fs';
+import { dirname, join, resolve, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -33,7 +33,7 @@ try {
   run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
   const bundle = await build({ metafile: true, absWorkingDir: root, entryPoints: {
     'bin/god': 'bin/god.mjs', 'bin/cli': 'src/cli.mjs',
-    'bin/pi-worker': 'src/agents/pi-worker.mjs', 'bin/attachment-worker': 'src/attachment-worker.mjs',
+    'bin/pi-worker': 'src/agents/pi-worker.mjs', 'bin/attachment-worker': 'src/attachment-worker.mjs', 'bin/evolution-worker': 'src/evolution-worker.mjs',
   }, outdir: code, outExtension: { '.js': '.mjs' }, bundle: true, packages: 'external',
   platform: 'node', format: 'esm', target: 'node24', minify: true, keepNames: true,
   sourcemap: false, legalComments: 'eof', define: { GOD_BUNDLED: 'true' } });
@@ -45,7 +45,10 @@ try {
   copyFileSync(join(root, 'src/feishu/SOURCE.md'), join(code, 'licenses/HERMES-SOURCE.md'));
   copyFileSync(process.execPath, join(resources, 'runtime/node'));
   // The official Node distribution carries notices for Node and bundled libraries.
-  copyFileSync(join(dirname(process.execPath), '../LICENSE'), join(resources, 'runtime/LICENSE'));
+  const nodeDir = dirname(process.execPath);
+  const bundledRuntime = basename(nodeDir) === 'runtime' && existsSync(join(nodeDir, '../app/build.json'));
+  const nodeLicense = bundledRuntime ? join(nodeDir, 'LICENSE') : join(nodeDir, '../LICENSE');
+  copyFileSync(nodeLicense, join(resources, 'runtime/LICENSE'));
   chmodSync(join(resources, 'runtime/node'), 0o755);
   run('/usr/bin/clang', ['-O2', '-Wall', '-Wextra', '-Werror', join(root, 'scripts/app-launcher.c'), '-o', join(contents, 'MacOS/god')]);
   const revision = run('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim();

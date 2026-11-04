@@ -2,7 +2,7 @@ import test from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync } from 'node:fs';
+import { symlinkSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
@@ -447,7 +447,8 @@ test('close during dispatch project wait leaves admitted revision awaiting resum
 });
 test('service stop cancels an entered CLI writer as unknown and retains object gate',async t=>{
  const {GitHubSource}=await import('../src/sources/github.mjs');const f=await actionFixture(t),dir=join(f.store.dir,'writer'),cliPath=join(dir,'gh'),pidFile=join(dir,'pid');mkdirSync(dir);
- writeFileSync(cliPath,`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);`,{mode:0o755});
+ symlinkSync(process.execPath,join(dir,'node'));
+ writeFileSync(cliPath,`#!${dir}/node\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);`,{mode:0o755});
  const provider=new GitHubSource(),expected={id:'I_1',state:'OPEN',updatedAt:'version1',body:'body'};
  f.adapter.availableActions=async()=>[{kind:'comment',remoteNodeId:expected.id,expectedRemoteState:'open',remoteVersion:expected.updatedAt,detailDigest:provider.detailEvidence(expected).digest}];
  const d=await f.work.previewAction(f.item.id,'finished-run',[{kind:'comment',body:'approved'}]);provider.authenticate=async s=>({host:s.host,account:s.account});provider.detail=async()=>expected;

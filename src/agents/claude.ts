@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { QUERY_TOOL, projectQuery } from '../readonly.mjs';
-import { query, type Query, type Options, type SDKUserMessage, type PermissionResult } from '@anthropic-ai/claude-agent-sdk';
+import { query, type Query, type Options, type SDKUserMessage, type PermissionResult, type ModelUsage } from '@anthropic-ai/claude-agent-sdk';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -9,6 +9,8 @@ import { resolve } from 'node:path';
 import type { Agent, AgentInput, AgentSession, AgentEvent, Interaction, Answer } from './contract.ts';
 import { modelName } from './model.ts';
 import { logEvent } from '../diagnostics.mjs';
+import { isAllowedCwd } from '../config.mjs';
+import { usageSnapshot } from '../usage.ts';
 
 type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; last_model: string | null; error: string | null; updated_at: number };
 type SessionStore = { markInspectThread(id: string): void; threadMode(id: string): string; configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
@@ -62,7 +64,7 @@ export class ClaudeAgent implements Agent {
   checkCwd(cwd: string) {
     if (!this.available) throw new Error('Claude 不可用：适配器已关闭或执行路径/配置目录变化，请检查配置并使用匹配的 stateDir。');
     const actual = realpathSync(cwd);
-    if (!Object.values(this.config.projects).includes(actual)) throw new Error('该会话不属于配置允许的项目目录。');
+    if (!isAllowedCwd(this.config, actual)) throw new Error('该会话不属于配置允许的项目目录。');
     return actual;
   }
   row(id: string): Row {
@@ -213,6 +215,19 @@ export class ClaudeAgent implements Agent {
             if (text) { this.store.saveClaude({ id: row.id, last_text: text }); await this.emit({ type: 'message', sessionId: id, runId: run.runId, text }); }
           } else if (message.type === 'tool_progress') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 正在执行：${message.tool_name}` });
           else if (message.type === 'result') {
+            // usage is per-turn main loop; total_cost_usd can include resumed history.
+            // Keep the scopes separate and never sum session snapshots across runs.
+            const u = message.usage;
+            if (u) {
+              const counters = [u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens];
+              await this.emit({ type: 'usage', sessionId: id, runId: run.runId, usage: usageSnapshot('turn', { inputTokens: u.input_tokens, outputTokens: u.output_tokens, cachedInputTokens: u.cache_read_input_tokens, cacheWriteInputTokens: u.cache_creation_input_tokens, totalTokens: counters.every(n => Number.isSafeInteger(n) && n >= 0) ? counters.reduce((a, b) => a + b, 0) : null }) });
+            }
+            if (message.total_cost_usd !== undefined || message.modelUsage) {
+              const models = Object.values(message.modelUsage ?? {});
+              const sum = (key: keyof ModelUsage) => models.length && models.every(m => typeof m[key] === 'number' && Number.isSafeInteger(m[key]) && (m[key] as number) >= 0) ? models.reduce((n, m) => n + (m[key] as number), 0) : null;
+              const counters = [sum('inputTokens'), sum('outputTokens'), sum('cacheReadInputTokens'), sum('cacheCreationInputTokens')];
+              await this.emit({ type: 'usage', sessionId: id, runId: run.runId, usage: usageSnapshot('session', { inputTokens: counters[0], outputTokens: counters[1], cachedInputTokens: counters[2], cacheWriteInputTokens: counters[3], reasoningOutputTokens: sum('thinkingTokens'), totalTokens: counters.every(n => n !== null) ? counters.reduce<number>((n, m) => n + m!, 0) : null, costUsd: message.total_cost_usd }) });
+            }
             completed = true;
             if (message.subtype !== 'success' || message.is_error) failure ??= 'Claude 执行失败，请检查本机认证、模型或工具错误。';
             break;

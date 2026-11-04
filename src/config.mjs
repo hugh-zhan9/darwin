@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { evolutionSettings, evolutionCwdAllowed } from './evolution-policy.mjs';
 
 export function expandPath(value) {
   return value.startsWith('~/') ? resolve(homedir(), value.slice(2)) : value;
@@ -9,6 +10,7 @@ export function expandPath(value) {
 export function loadConfig(path, env = process.env, requireSecret = true) {
   const raw = JSON.parse(readFileSync(path, 'utf8'));
   const config = { ...raw, appSecret: env.FEISHU_APP_SECRET };
+  config.configPath = realpathSync(path);
   config.allowedGroupIds ??= []; // Legacy migration scope; new groups are authorized by /bind.
   for (const key of ['appId', 'ownerOpenId', 'botOpenId']) {
     if (typeof config[key] !== 'string' || !config[key].trim() || config[key].includes('replace')) {
@@ -58,11 +60,12 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
     try { return sourceConfig(source,config.projects); }
     catch (error) { return {id:source.id,enabled:false,configError:error.message}; }
   });
+  evolutionSettings(config);
   return config;
 }
 
 export function isAllowedCwd(config, cwd) {
-  try { return Object.values(config.projects).includes(realpathSync(cwd)); } catch { return false; }
+  try { return Object.values(config.projects).includes(realpathSync(cwd)) || evolutionCwdAllowed(config, cwd); } catch { return false; }
 }
 
 export function sourceConfig(source, projects) {

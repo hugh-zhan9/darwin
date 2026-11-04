@@ -5,6 +5,7 @@ import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQuery } 
 import { modelName } from './model.ts';
 import { logEvent } from '../diagnostics.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { usageSnapshot } from '../usage.ts';
 
 export class CodexAgent extends EventEmitter {
   id = 'codex';
@@ -196,6 +197,10 @@ export class CodexAgent extends EventEmitter {
       return;
     }
     if (!p?.threadId) return;
+    if (method === 'thread/tokenUsage/updated') {
+      if (p.turnId && p.tokenUsage?.total) await this.eventHandler({ type: 'usage', sessionId: p.threadId, runId: p.turnId, usage: usageSnapshot('session', p.tokenUsage.total) });
+      return;
+    }
     if (!this.context(p.threadId).active) return;
     if (method === 'item/started' && p.item?.type === 'fileChange') {
       this.fileChanges.set(JSON.stringify([p.threadId, p.turnId, p.item.id]), { threadId: p.threadId, turnId: p.turnId, changes: p.item.changes });

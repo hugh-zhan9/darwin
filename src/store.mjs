@@ -53,6 +53,7 @@ export class Store {
     this.db.exec('BEGIN');
     try {
       this.db.exec(`
+        CREATE TABLE IF NOT EXISTS evolution_records (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS external_drafts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS external_actions (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE UNIQUE INDEX IF NOT EXISTS external_unresolved ON external_actions(json_extract(data,'$.remoteObjectKey')) WHERE json_extract(data,'$.state') IN ('sending','unknown');
@@ -453,6 +454,9 @@ export class Store {
   workAttempt(id) { return this.workRecord('work_attempts',id); }
   workAttempts() { return this.workRows('work_attempts'); }
   workRecord(table,id) { const row=this.db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id); return row && {...JSON.parse(row.data),id:row.id,revision:row.revision}; }
+  evolution(id) { return this.workRecord('evolution_records', id); }
+  evolutionRecords() { return this.workRows('evolution_records'); }
+  saveEvolution(row, expected) { return this.saveWork('evolution_records', row, expected); }
   workRows(table) { return this.db.prepare(`SELECT id FROM ${table} ORDER BY rowid`).all().map(row=>this.workRecord(table,row.id)); }
   saveWork(table,row,expected) {
     const {id,revision,...data}=row;

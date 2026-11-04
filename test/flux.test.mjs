@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync, symlinkSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Flux } from '../src/flux.mjs';
 
@@ -22,7 +22,9 @@ function fixture(t, options = {}) {
   const bin = root + '/flux', skillPath = root + '/SKILL.md';
   writeFileSync(skillPath, '# Flux\nUse flux xxl inspect for the native schedule.');
   const save = (data = {}) => writeFileSync(root + '/fixture.json', JSON.stringify(data)); save();
-  writeFileSync(bin, `#!${process.execPath}
+  // Kernel shebang paths cannot contain spaces (the bundled App's Node does).
+  symlinkSync(process.execPath, root + '/node');
+  writeFileSync(bin, `#!${root}/node
 import fs from 'node:fs';import{spawn}from'node:child_process';
 const root=${JSON.stringify(root)}, argv=process.argv.slice(2), data=JSON.parse(fs.readFileSync(root+'/fixture.json'));
 fs.appendFileSync(root+'/calls',JSON.stringify({argv,cwd:process.cwd(),env:process.env})+'\\n');

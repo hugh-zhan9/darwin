@@ -5,6 +5,7 @@ import { sameTarget, isPrivateTarget } from './target.mjs';
 import { recoverInputs, holdUnsubmittedInputs } from './inputs.mjs';
 import { holdUnsubmittedWorkItems } from './workitems.mjs';
 import { logEvent } from './diagnostics.mjs';
+import { usageSnapshot } from './usage.ts';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
 export class Runs {
@@ -34,6 +35,11 @@ export class Runs {
   }
   diagnostic(event, row, error) { logEvent(this.log, event, { ...row, runId: row.id }, error, [this.config.appSecret]); }
   accepted(id, sessionId, turnId) { const row = this.store.runRecord(id); const updated = this.store.updateRun(id, { sessionId, turnId, state: row.endedAt ? row.state : 'running' }); this.diagnostic('run.accepted', updated); return updated; }
+  recordUsage(backend, event) {
+    const row = this.store.runForTurn(event.sessionId, event.runId), scope = event.usage?.scope;
+    if (!row || row.backend !== backend || !['turn', 'session'].includes(scope)) return;
+    this.store.updateRun(row.id, { usage: { ...row.usage, [scope]: usageSnapshot(scope, event.usage) } });
+  }
   finish(id, state) {
     const endedAt = this.now(), expiresAt = endedAt + (this.config.retentionDays ?? 7) * 86400000;
     const row = this.store.updateRun(id, { state, endedAt, expiresAt });
@@ -63,12 +69,14 @@ export class Runs {
       !other.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(other.state));
   }
   capacity(row) {
+    if (this.maintenance) return false;
     if (!this.projectAllowed(row)) return false;
     const active = [...this.slots].map(id => this.store.runRecord(id)).filter(Boolean);
     return active.length < (this.config.maxConcurrentRuns ?? 2) && active.filter(item => item.backend === row.backend).length < (this.config.maxConcurrentPerAgent ?? 1);
   }
   schedule(row, work, valid = () => true) {
     if (this.closed) throw new Error('网关正在关闭。');
+    if (this.maintenance) { this.finish(row.id, 'cancelled'); throw Object.assign(new Error('god 正在更新本机应用，本次任务未提交，请稍后重试。'), { submitted: false, status: 'cancelled' }); }
     if (row.sessionId && this.queue.some(job => job.row.sessionId === row.sessionId)) { this.finish(row.id, 'cancelled'); throw new Error('当前会话已有排队任务。'); }
     let resolve, reject;
     const done = new Promise((ok, fail) => { resolve = ok; reject = fail; });

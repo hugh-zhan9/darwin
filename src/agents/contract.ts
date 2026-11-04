@@ -2,7 +2,7 @@
 export type AgentInput = { type: 'text'; text: string } | { type: 'image'; url: string };
 export type AgentTurn = { id: string; status: string; items: { type: 'agentMessage'; text: string }[] };
 export type AgentSession = { id: string; cwd: string; status: { type: string }; turns?: AgentTurn[]; preview?: string; name?: string; model?: string | null; updatedAt?: number };
-export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected'; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string; code?: string }; requestId?: string | number };
+export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected' | 'usage'; usage?: import('../usage.ts').Usage; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string; code?: string }; requestId?: string | number };
 export type Interaction = { id: string | number; sessionId: string; runId?: string; kind: 'approval' | 'question'; details: unknown; questions?: { id: string; question: string }[]; canApprove: boolean };
 export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record<string, string[]> };
 export interface Agent {

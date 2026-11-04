@@ -19,6 +19,8 @@ god 把飞书私聊和群话题连接到本机的编程 agent。你可以创建�
 
 网关提供定时任务调度能力，默认不附带已安装的任务。使用者在本机 `tasks/` 目录自行编写任务（可选 codex、claude 或 pi），到点执行并将结果以飞书卡片推送到本人私聊。该目录不纳入 Git；`examples/tasks/` 仅供参考，不会自动加载。私聊 `/tasks` 查看状态，`/tasks run 任务ID` 立即执行。接口见[运维与开发指南](docs/operations.md)的「定时任务」一节。
 
+自迭代可从本人任务中发现 god、loopx、Flux 的改进，自动实现、测试、审查、提交及安装本机更新；默认关闭，配置、版本与恢复规则见[自迭代指南](docs/evolution.md)。
+
 ## 安装
 
 需要 Node.js 24+、已配置模型的 Codex 命令行工具（CLI），以及一个飞书企业自建机器人应用。Claude 使用本机登录或 `ANTHROPIC_API_KEY`；pi 使用本机 `~/.pi/agent` 的认证和模型配置，也可通过 `PI_CODING_AGENT_DIR` 指定目录。Claude 和 pi 的开发工具包（SDK）随依赖安装，pi 无需另装全局 CLI。

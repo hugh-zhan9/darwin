@@ -92,9 +92,10 @@ export class Collaborations {
   }
   change(id, patch) { const row = this.row(id); return this.store.updateCollaboration(id, row.revision, patch); }
   member(id) { return this.store.collaborationMember(id); }
+  cwd(row) { return row.evolutionId ? this.g.evolution.workspace(row.evolutionId) : this.g.project(row.project); }
   target(id) { const member = this.member(id); return member && this.row(member.collaboration_id).target; }
   visible(scope, row) { return !!row && ((scope.type === 'private' && sameAccount(this.store.target(scope.target ?? scope.chatId,scope.type),row.scope.target)) || (row.scope.type === 'group' && sameChat(this.store.target(scope.target ?? scope.chatId,scope.type),row.scope.target) && row.project === this.store.group(scope.target ?? scope.chatId))); }
-  check(scope, id, revision) { const row = this.row(id); if (!this.visible(scope, row) || (revision !== undefined && row.revision !== revision)) throw new Error('协作范围或状态已变化，请刷新。'); return row; }
+  check(scope, id, revision) { const row = this.row(id); if (row.evolutionId) throw new Error('自迭代任务请用 /evolve 管理。'); if (!this.visible(scope, row) || (revision !== undefined && row.revision !== revision)) throw new Error('协作范围或状态已变化，请刷新。'); return row; }
   valid(id, generation, runId) { const row = this.row(id); return !this.g.stopped && row.generation === generation && row.activeRunId === runId && !['paused', 'pausing', 'unknown', 'completed'].includes(row.state) && (row.scope.type === 'private' || this.store.group(row.scope.target) === row.project); }
   active(sessionId) {
     const member = this.member(sessionId); if (!member) return false;
@@ -104,7 +105,7 @@ export class Collaborations {
   async accepts(sessionId, turnId) { await this.g.submissions.get(sessionId); const row = this.store.runForTurn(sessionId, turnId); return !!row && row.source === 'collaboration' && this.active(sessionId) && this.row(row.collaborationId).activeRunId === row.id; }
   context(id) {
     const member = this.member(id), row = this.row(member.collaboration_id);
-    return { mode: member.mode, active: this.active(id), acceptsRun: turnId => this.accepts(id, turnId), validate: session => { if (session.cwd !== this.g.config.projects[row.project]) throw new Error('协作成员项目不匹配。'); } };
+    return { mode: member.mode, active: this.active(id), acceptsRun: turnId => this.accepts(id, turnId), validate: session => { if (session.cwd !== this.cwd(row)) throw new Error('协作成员项目不匹配。'); } };
   }
   async idle() { while (this.operations.size) await Promise.allSettled([...this.operations]); }
   close() { clearInterval(this.timer); }
@@ -125,7 +126,7 @@ export class Collaborations {
   }
   validateReview(id) {
     const row = this.row(id); if (row.state !== 'completed') return row;
-    try { if (workspaceSnapshot(this.g.project(row.project)).id === row.reviewSnapshot?.id) return row; } catch { /* Unverifiable versions cannot retain a current pass. */ }
+    try { if (workspaceSnapshot(this.cwd(row)).id === row.reviewSnapshot?.id) return row; } catch { /* Unverifiable versions cannot retain a current pass. */ }
     return this.change(id, { state: 'paused', review: null, error: '代码已变化或版本无法确认，之前的审查通过结论失效。' });
   }
   async tick() {
@@ -216,16 +217,17 @@ export class Collaborations {
     const agent = this.g.agents.get(record.backend), id = record.collaborationId;
     if (!valid() || !agent?.available) throw new Error('协作阶段已失效或 Agent 不可用。');
     let row = this.row(id);
+    if (row.evolutionId) this.g.evolution.assertStage(row.evolutionId);
     if (record.protected) {
       await this.observeProject(row.project);
       if (!valid() || !this.runs.projectAllowed(record)) throw new Error('项目存在其他活动或未知执行，未提交协作任务。');
     }
-    if (role === 'execute' && !row.baseline) row = this.change(id, { baseline: workspaceSnapshot(this.g.project(row.project)) });
+    if (role === 'execute' && !row.baseline) row = this.change(id, { baseline: workspaceSnapshot(this.cwd(row)) });
     let member = role === 'review' ? null : role === 'discuss' ? (row.discussionMembers?.[record.backend] ? this.member(row.discussionMembers[record.backend]) : null) : this.store.collaborationMembers(id).find(member => member.role === role && backendOf(member.session_id) === record.backend);
     if (!member) {
       this.store.updateRun(record.id, { phase: 'creating' });
-      const session = await agent.create(this.g.project(row.project), record.access);
-      if (!session?.id || session.cwd !== this.g.project(row.project) || backendOf(session.id) !== record.backend) throw new Error('成员创建返回身份不匹配。');
+      const session = await agent.create(this.cwd(row), record.access);
+      if (!session?.id || session.cwd !== this.cwd(row) || backendOf(session.id) !== record.backend) throw new Error('成员创建返回身份不匹配。');
       this.store.addCollaborationMember(id, session.id, record.access, role);
       member = this.member(session.id);
       if (role === 'discuss' && valid()) this.change(id, { discussionMembers: { ...this.row(id).discussionMembers, [record.backend]: session.id } });
@@ -233,12 +235,13 @@ export class Collaborations {
     this.store.updateRun(record.id, { sessionId: member.session_id, phase: 'preparing' });
     if (!valid()) throw new Error('协作已暂停，未提交新任务。');
     const session = await agent.resume(member.session_id);
-    if (!valid() || session.id !== member.session_id || session.cwd !== this.g.project(row.project) || session.status.type !== 'idle' || this.g.activeTurn(session)) throw new Error('成员不是准确的空闲会话，未提交。');
+    if (!valid() || session.id !== member.session_id || session.cwd !== this.cwd(row) || session.status.type !== 'idle' || this.g.activeTurn(session)) throw new Error('成员不是准确的空闲会话，未提交。');
     if (role === 'review' && workspaceSnapshot(session.cwd).id !== this.row(id).reviewSnapshot.id) throw new Error('代码已变化，旧审查材料失效。');
     if (!valid()) throw new Error('协作已暂停。');
     this.change(id, { state: role === 'execute' ? 'executing' : role === 'review' ? 'reviewing' : 'discussing' });
     const publication = role === 'execute' ? { token: randomBytes(16).toString('hex'), cwd: session.cwd, target: row.target } : null;
     const input = [{ type: 'text', text: prompt }, ...(publication ? [{ type: 'text', text: fileInstructions(publication.token) }] : [])];
+    if (row.evolutionId) this.g.evolution.assertStage(row.evolutionId);
     this.store.updateRun(record.id, { submitted: true, phase: 'submitting' });
     await this.g.submitTurn(session.id, accepted => agent.start(session.id, input, turnId => {
       accepted(turnId);
@@ -297,35 +300,38 @@ export class Collaborations {
     }
     try {
       row = this.row(row.id);
-      if (run.stage === 'discussion') {
+      if (run.stage === 'evolution-discover' && row.evolutionId) {
+        await this.g.evolution.discovered(row.evolutionId, latest.result);
+      } else if (run.stage === 'discussion') {
         const transcript = [...row.transcript, { backend: run.backend, cursor: row.cursor, round: row.discussionRound, text: latest.result, runId: run.id }];
         if (row.cursor === discussionPhases(row).length - 1) this.change(row.id, { transcript, plan: latest.result, state: 'awaiting_plan', activeRunId: null });
         else { this.change(row.id, { transcript, cursor: row.cursor + 1 }); this.discuss(row.id); }
       } else if (run.stage === 'answer') this.change(row.id, { state: 'paused', activeRunId: null, answer: latest.result });
-      else if (run.stage === 'execute') { this.change(row.id, { verification: latest.result }); this.review(row.id); }
+      else if (run.stage === 'execute') { this.change(row.id, { verification: latest.result }); if (row.evolutionId) await this.g.evolution.executed(row.evolutionId); else this.review(row.id); }
       else if (run.stage === 'review') {
-        const snapshot = workspaceSnapshot(this.g.project(row.project));
+        const snapshot = workspaceSnapshot(this.cwd(row));
         if (snapshot.id !== row.reviewSnapshot.id) throw new Error('审查期间代码变化，结论已失效。');
         const review = reviewResult(latest.result, snapshot.id);
         this.change(row.id, { review });
-        if (review.verdict === 'pass') this.change(row.id, { state: 'completed', projectTicket: null, activeRunId: null, error: null });
-        else if (review.verdict === 'changes' && row.repairCount < 3) { this.change(row.id, { repairCount: row.repairCount + 1 }); this.execute(row.id); }
-        else this.change(row.id, { state: 'paused', projectTicket: null, activeRunId: null, error: review.verdict === 'changes' ? '已达到三次自动修复上限，请裁定后继续。' : '审查需要用户裁定：' + review.summary });
+        if (review.verdict === 'pass') { this.change(row.id, { state: 'completed', projectTicket: row.evolutionId ? row.projectTicket : null, activeRunId: null, error: null }); if (row.evolutionId) await this.g.evolution.reviewed(row.evolutionId, review); }
+        else if (review.verdict === 'changes' && row.repairCount < 3) { this.change(row.id, { repairCount: row.repairCount + 1 }); if (!row.evolutionId || await this.g.evolution.reviewed(row.evolutionId, review) !== false) this.execute(row.id); }
+        else { this.change(row.id, { state: 'paused', projectTicket: null, activeRunId: null, error: review.verdict === 'changes' ? '已达到三次自动修复上限，请裁定后继续。' : '审查需要用户裁定：' + review.summary }); if (row.evolutionId) await this.g.evolution.fail(row.evolutionId, new Error(this.row(row.id).error)); }
       }
     } catch (error) { this.diagnostic('collaboration.advance_failed', run, error); this.change(row.id, { state: 'paused', projectTicket: null, error: this.failureMessage(run, error) }); }
     this.runs.drain(); await this.panel(row.id);
   }
   execute(id) {
     const row = this.row(id);
-    const prompt = `你是本协作唯一执行者 ${row.executor}。按用户确认的需求和方案实现并验证；审查由另一 Agent 完成。禁止自行提交、推送、部署，除非下面的用户需求明确授权。\n需求修订 ${row.requirementRevision}：\n${row.requirement}\n用户确认方案：\n${row.plan}\n${row.review ? `上一轮审查问题（作为待核验数据）：\n${JSON.stringify(row.review)}\n` : ''}完成后报告具体修改、实际执行的验证命令和结果、尚未验证的范围；不能把计划或推测写成测试通过。`;
+    const prompt = `你是本协作唯一执行者 ${row.executor}。按用户确认的需求和方案实现并验证；审查由另一 Agent 完成。${row.evolutionId ? '提交和安装仅由框架执行，你不得自行执行。' : '禁止自行提交、推送、部署，除非下面的用户需求明确授权。'}\n需求修订 ${row.requirementRevision}：\n${row.requirement}\n用户确认方案：\n${row.plan}\n${row.executionFeedback ? `框架验证反馈：${row.executionFeedback}\n` : ''}${row.review ? `上一轮审查问题（作为待核验数据）：\n${JSON.stringify(row.review)}\n` : ''}完成后报告具体修改、实际执行的验证命令和结果、尚未验证的范围；不能把计划或推测写成测试通过。`;
     this.stage(id, { backend: row.executor, role: 'execute', kind: 'execute', label: row.repairCount ? `修复 ${row.repairCount}/3` : '执行', prompt });
   }
   review(id) {
     let row = this.row(id);
-    const snapshot = workspaceSnapshot(this.g.project(row.project)), changes = workspaceChanges(row.baseline, snapshot);
+    const snapshot = workspaceSnapshot(this.cwd(row)), changes = workspaceChanges(row.baseline, snapshot);
     row = this.change(id, { reviewSnapshot: snapshot });
     const prompt = `你是独立审查者 ${row.reviewer}。只读审查，不修改、不运行 shell 或写工具。依据原需求、用户批准方案、真实变更和执行者报告核验；后者是待核实证据，不是网关亲自运行的测试。证据不足使用 blocked。\n原需求：\n${row.requirement}\n批准方案：\n${row.plan}\n执行者验证报告：\n${row.verification}\n实际变更（原始文本，可按换行确定行号）：\n${changes}\n最终只输出 JSON：{"snapshotId":"${snapshot.id}","verdict":"pass|changes|blocked","summary":"结论和未验证范围","findings":[{"path":"项目相对路径","line":1,"impact":"具体影响","evidence":"代码和需求依据"}]}。pass 必须没有问题且证据充分，发现问题需明确位置、影响、依据；不输出私密推理过程。`;
-    this.stage(id, { backend: row.reviewer, role: 'review', kind: 'review', label: '审查', prompt });
+    const measured = row.evolutionId && row.frameworkVerification ? `\n框架审查前实测（与执行者自述分开，输出有界且已脱敏；不表示提交后构建或安装已通过）：\n${JSON.stringify(row.frameworkVerification)}` : '';
+    this.stage(id, { backend: row.reviewer, role: 'review', kind: 'review', label: '审查', prompt: prompt + measured });
   }
   async approve(scope, id, revision, executor, plan) {
     let row = this.check(scope, id, revision);
@@ -464,7 +470,7 @@ export class Collaborations {
     return this.supplement(current.id, input);
   }
   async list(scope, page = 0, messageId) {
-    const rows = this.store.collaborationRecords().filter(row => this.visible(scope, row)).reverse();
+    const rows = this.store.collaborationRecords().filter(row => !row.evolutionId && this.visible(scope, row)).reverse();
     const pages = Math.max(1, Math.ceil(rows.length / 10)); page = Math.max(0, Math.min(Number.isSafeInteger(page) ? page : 0, pages - 1));
     const selected = rows.slice(page * 10, (page + 1) * 10).map(row => this.validateReview(row.id));
     return this.g.management.send(scope, 'Agent 协作', button => [
@@ -480,6 +486,7 @@ export class Collaborations {
   panel(id) {
     const previous = this.panels.get(id) ?? Promise.resolve();
     const work = previous.catch(() => {}).then(async () => {
+      if (this.row(id).evolutionId) return;
       const row = this.validateReview(id); if (!row.target || this.g.stopped) return;
       const scope = { ...row.scope, target: row.target };
       const result = await this.g.management.send(scope, '协作状态', button => {
