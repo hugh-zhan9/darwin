@@ -56,16 +56,16 @@ export class Runs {
     return contains(left, right) || contains(right, left);
   }
   projectOwner(project) {
-    return [...this.store.collaborationRecords().map(row=>({...row,ownerKind:'collaboration',ownerId:row.id})),...this.store.workItemRecords().map(row=>({...row,ownerKind:'workitem',ownerId:row.id}))].filter(row => row.projectTicket && this.overlaps(row.project, project))
+    return [...this.store.collaborationRecords().map(row=>({...row,ownerKind:'collaboration',ownerId:row.id})),...this.store.workItemRecords().map(row=>({...row,ownerKind:'workitem',ownerId:row.id})),...this.store.workRows('wb_deliveries').map(row=>({...row,ownerKind:'workflow',ownerId:row.id}))].filter(row => row.projectTicket && this.overlaps(row.project, project))
       .sort((a, b) => a.projectTicket - b.projectTicket)[0];
   }
   projectAllowed(row) {
-    if (['collaboration','workitem'].includes(row.source) && row.access === 'inspect' && !row.protected) return true;
+    if (['collaboration','workitem','workflow'].includes(row.source) && row.access === 'inspect' && !row.protected) return true;
     const owner = this.projectOwner(row.project);
     if (!owner) return true;
-    if (owner.ownerKind !== row.source || owner.ownerId !== (row.collaborationId ?? row.workItemId)) return false;
+    if (owner.ownerKind !== row.source || owner.ownerId !== (row.collaborationId ?? row.workItemId ?? row.workflowId)) return false;
     return !this.store.runRecords().some(other => other.id !== row.id && this.overlaps(other.project, row.project) &&
-      !(other.source === owner.ownerKind && (other.collaborationId ?? other.workItemId) === owner.ownerId) && !(['collaboration','workitem'].includes(other.source) && other.access === 'inspect') &&
+      !(other.source === owner.ownerKind && (other.collaborationId ?? other.workItemId ?? other.workflowId) === owner.ownerId) && !(['collaboration','workitem','workflow'].includes(other.source) && other.access === 'inspect') &&
       !other.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(other.state));
   }
   capacity(row) {

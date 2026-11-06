@@ -51,13 +51,13 @@ function event(text, extra = {}) {
   return { sender: { sender_type: 'user', sender_id: { open_id: 'owner' } }, message: { message_id: Math.random().toString(), chat_id: 'dm', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }), ...extra } };
 }
 
-test('private unbound input is a known failure with recovery commands, not unknown execution', async t => {
+test('private unbound input is saved for project selection without model submission', async t => {
   const f = fixture(t);
   f.gateway.receive(event('hello', { message_id: 'unbound-input' }));
   await f.gateway.idle();
-  assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get(f.store.messageKey('unbound-input')).state, 'failed');
+  assert.equal(f.store.db.prepare('SELECT state FROM inbound WHERE message_id=?').get(f.store.messageKey('unbound-input')).state, 'handled');
   assert.equal(f.calls.some(call => call.method === 'turn/start'), false);
-  assert.match(f.output.at(-1).text, /\/tasks/);
+  assert.match(f.output.at(-1).text, /任务已保存/);
 });
 function fixture(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'god-test-')));
@@ -86,7 +86,7 @@ function fixture(t) {
   rpc.reject = id => replies.push({ id, error: true });
   const messenger = { acknowledge: async messageId => acknowledgements.push(messageId.startsWith('message:') ? JSON.parse(messageId.slice(8))[2] : messageId), approval: async target => ({ messageId: 'card1', receiptTarget: store.target(target) }), send: async (chat, text) => output.push({ chat, text }), progress: async () => {}, finish: async () => {} };
   const store = new Store(dir, config);
-  messenger.card = async (target, card) => messenger.send(target, card.body.elements.map(element => element.content).join('\n'));
+  messenger.card = async (target, card) => { await messenger.send(target, card.body.elements.map(element => element.content).join('\n')); return { messageId: 'card1', receiptTarget: store.target(target) }; };
   const gateway = new Gateway({ config, rpc, store, messenger, log() {} });
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   return { gateway, store, config, thread, calls, replies, output, rpc, dir, acknowledgements };
@@ -359,7 +359,7 @@ test('one thread cannot broadcast to two chats; active binding cannot be replace
   store.bind('dm', ID);
   await assert.rejects(gateway.dispatch('group', `/resume ${ID}`), /另一个聊天/);
   thread.status.type = 'active';
-  await assert.rejects(gateway.dispatch('dm', '/new project'), /仍在执行/);
+  await assert.rejects(gateway.dispatch('dm', '/new project'), /状态未确认/);
   await assert.rejects(gateway.dispatch('dm', '/death'), /仍在执行/);
   assert.equal(store.binding('dm'), ID);
 });

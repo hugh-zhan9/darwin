@@ -1,3 +1,4 @@
+import { buildUI } from './build-ui.mjs';
 import { build } from 'esbuild';
 import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, rmSync, renameSync, mkdtempSync, readdirSync, lstatSync, existsSync } from 'node:fs';
 import { dirname, join, resolve, basename } from 'node:path';
@@ -25,12 +26,14 @@ const resources = join(contents, 'Resources'), code = join(resources, 'app');
 try {
   mkdirSync(join(contents, 'MacOS'), { recursive: true });
   mkdirSync(join(resources, 'runtime'), { recursive: true });
+  copyFileSync(join(root, 'assets/DarwinFinch.icns'), join(resources, 'DarwinFinch.icns'));
   mkdirSync(code);
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   // Install exactly the locked production dependencies into the artifact; no links to the checkout.
   copyFileSync(join(root, 'package.json'), join(code, 'package.json'));
   copyFileSync(join(root, 'package-lock.json'), join(code, 'package-lock.json'));
   run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
+  await buildUI(join(code, 'ui'));
   const bundle = await build({ metafile: true, absWorkingDir: root, entryPoints: {
     'bin/god': 'bin/god.mjs', 'bin/cli': 'src/cli.mjs',
     'bin/pi-worker': 'src/agents/pi-worker.mjs', 'bin/attachment-worker': 'src/attachment-worker.mjs', 'bin/evolution-worker': 'src/evolution-worker.mjs',
@@ -51,12 +54,15 @@ try {
   copyFileSync(nodeLicense, join(resources, 'runtime/LICENSE'));
   chmodSync(join(resources, 'runtime/node'), 0o755);
   run('/usr/bin/clang', ['-O2', '-Wall', '-Wextra', '-Werror', join(root, 'scripts/app-launcher.c'), '-o', join(contents, 'MacOS/god')]);
+  run('/usr/bin/clang', ['-fobjc-arc', '-fmodules', '-O2', '-Wall', '-Wextra', '-Werror', '-framework', 'Cocoa', '-framework', 'WebKit', '-framework', 'UserNotifications', join(root, 'packages/god-desktop/main.m'), '-o', join(contents, 'MacOS/god-desktop')]);
   const revision = run('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim();
   const dirty = Boolean(run('git', ['status', '--porcelain'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim());
   const hash = createHash('sha256');
   for (const entry of readdirSync(join(code, 'bin')).sort()) hash.update(entry).update(readFileSync(join(code, 'bin', entry)));
   hash.update(readFileSync(join(code, 'package-lock.json'))).update(readFileSync(join(contents, 'MacOS/god')));
-  const manifest = { appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
+  for (const file of ['index.html','app.js','app.css']) hash.update(file).update(readFileSync(join(code,'ui',file)));
+  hash.update(readFileSync(join(contents,'MacOS/god-desktop')));
+  const manifest = { buildFormat: 2, appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
   writeFileSync(join(code, 'build.json'), JSON.stringify(manifest, null, 2) + '\n');
   writeFileSync(join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -64,10 +70,13 @@ try {
 <key>CFBundleIdentifier</key><string>dev.god.gateway</string>
 <key>CFBundleName</key><string>God Gateway</string>
 <key>CFBundleExecutable</key><string>god</string>
+<key>CFBundleIconFile</key><string>DarwinFinch.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${pkg.version}</string>
 <key>CFBundleVersion</key><string>${pkg.version}</string>
-<key>LSUIElement</key><true/>
+<key>LSUIElement</key><false/>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>127.0.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.god.gateway</string><key>CFBundleURLSchemes</key><array><string>god</string></array></dict></array>
 </dict></plist>\n`);
   run(join(contents, 'MacOS/god'), ['--version'], { cwd: '/tmp', env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin' } });
   run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', app]);

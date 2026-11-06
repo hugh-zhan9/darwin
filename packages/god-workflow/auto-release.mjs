@@ -1,0 +1,62 @@
+import {hash} from './store.mjs';
+import {requireValue} from '../god-core/errors.mjs';
+import {git} from '../god-core/workspaces.mjs';
+export function releaseEnvironment(value){
+ if(typeof value!=='string')return null;
+ const parts=value.toLowerCase().split(/[-_]/);if(parts.some(p=>['prod','production','live'].includes(p)))return null;
+ const matches=[...new Set(parts.filter(p=>p==='test'||p==='qa'))];return matches.length===1?matches[0]:null;
+}
+export function autoReleaseIntent(input){
+ if(input===undefined||input?.enabled===false)return{enabled:false,status:'off'};
+ requireValue(input?.enabled===true&&Array.isArray(input.environments)&&input.environments.length>0&&input.environments.length<=2&&input.environments.every(e=>e==='test'||e==='qa')&&new Set(input.environments).size===input.environments.length,'invalid_auto_release','自动发布只能明确选择 test / qa。',400);
+ return{enabled:true,environments:[...input.environments],status:'awaiting_approval'};
+}
+export class AutoRelease{
+ constructor(w){this.w=w;this.running=new Set();}
+ designHash(d){return hash(this.w.artifacts(d.id).filter(a=>a.valid&&a.stage==='design'&&a.snapshotId===d.snapshotId).map(a=>[a.repoIndex,a.text]));}
+ authorize(d,intent){return{...intent,status:intent.enabled?'idle':'off',...(intent.enabled?{authorization:{snapshotId:d.snapshotId,designHash:this.designHash(d),repositories:d.repositories,branch:d.branchName,environments:intent.environments}}:{})};}
+ guard(d){this.w.guard(d);const a=d.autoRelease,proof=a?.authorization;requireValue(a?.enabled&&proof&&proof.snapshotId===d.snapshotId&&proof.designHash===this.designHash(d)&&hash(proof.repositories)===hash(d.repositories)&&proof.branch===d.branchName&&proof.branch&&hash(proof.environments)===hash(a.environments)&&a.environments.every(e=>e==='test'||e==='qa'),'auto_release_authorization','自动发布授权已失效，请在当前方案中重新确认。');return proof;}
+ patch(id,patch){const d=this.w.row(id);return this.w.update(id,{autoRelease:{...d.autoRelease,...patch}});}
+ async guardGit(row){
+  const d=this.w.row(row.deliveryId);this.guard(d);
+  requireValue(row.authorizationHash===hash(d.autoRelease.authorization)&&row.targetHash===d.autoRelease.targetHash&&row.targetHash===hash(d.autoRelease.targets),'auto_release_authorization','自动提交授权或目标已变化。');
+  for(const expected of d.autoRelease.targets){const ws=d.workspaces[expected.repoIndex],actual=await this.w.releases.adapter.target(expected,ws.path);requireValue(['host','tenant','environment','job','serviceId'].every(k=>actual[k]===expected[k])&&d.autoRelease.environments.includes(releaseEnvironment(actual.environment)),'target_mismatch','自动提交前发布目标变化。');}
+  this.guard(this.w.row(d.id));requireValue(hash(this.w.row(d.id).autoRelease.authorization)===row.authorizationHash,'auto_release_authorization','自动提交授权已变化。');
+ }
+ async run(id,{explicit=false,expectedRevision}={}){
+  const w=this.w;if(this.running.has(id))return w.view(id);if(expectedRevision!==undefined)requireValue(w.row(id).revision===expectedRevision,'stale_action','任务已更新，请刷新。');
+  this.running.add(id);
+  try{
+   let d=w.row(id);if(d.autoRelease?.status==='published'&&d.autoRelease.releaseId&&w.releases.row(d.autoRelease.releaseId).state==='verified')return w.view(id);this.guard(d);await w.sourceCurrent(d);w.releases.assertCode(d);
+   let a=d.autoRelease;
+   if(!a.gitId){
+    const changed=d.workspaces.map((ws,i)=>git(ws.path,['status','--porcelain','--untracked-files=normal'])?i:null).filter(i=>i!==null);
+    requireValue(changed.length,'no_changes','没有需要提交和发布的代码变更。');
+    const options=await w.releases.targets(id),targets=[];
+    for(const repoIndex of changed)for(const environment of a.environments){const choices=options.filter(t=>t.repoIndex===repoIndex&&releaseEnvironment(t.environment)===environment);requireValue(choices.length===1,'release_target_choice','发布目标未唯一确定，请到发布页选择本次准确目标。');targets.push(choices[0]);}
+    d=this.patch(id,{targets,targetHash:hash(targets),status:'planning'});this.guard(d);
+    const row=w.gitChanges.prepare(id,{expectedRevision:d.revision,message:d.title,push:true,automatic:true});this.patch(id,{gitId:row.id,status:'git_prepared'});a=w.row(id).autoRelease;
+    await w.gitChanges.confirm(row.id,{expectedRevision:row.revision,payloadHash:row.payloadHash});
+   }else{
+    const row=w.db.get('release',a.gitId);requireValue(row?.kind==='git'&&row.deliveryId===id,'invalid_auto_release','原代码提交记录缺失，不能创建替代操作。');
+    if(row.state==='prepared'&&explicit){this.guard(w.row(id));await w.gitChanges.confirm(row.id,{expectedRevision:row.revision,payloadHash:row.payloadHash});}
+    else if(row.state==='unknown'&&explicit)await w.gitChanges.inspect(row.id);
+   }
+   d=w.row(id);a=d.autoRelease;const originalGit=w.db.get('release',a.gitId);
+   if(originalGit?.state!=='completed')return this.patch(id,{status:'needs_inspection',error:'先核实原提交/推送，不能重复发送。'});
+   this.guard(d);
+   if(!a.releaseId){
+    requireValue(a.targetHash===hash(a.targets),'auto_release_authorization','自动发布目标已变化。');
+    const row=await w.releases.prepare(id,{expectedRevision:d.revision,targets:a.targets,automatic:true,changeContent:d.title+'：'+(d.summary??'按已确认方案完成开发')});
+    this.patch(id,{releaseId:row.id,status:'release_prepared'});await w.releases.confirm(row.id,{expectedRevision:row.revision,payloadHash:row.payloadHash});
+   }else{
+    const row=w.releases.row(a.releaseId);requireValue(row.deliveryId===id,'invalid_auto_release','原发布归属不匹配。');
+    if(row.state==='prepared'&&explicit)await w.releases.confirm(row.id,{expectedRevision:row.revision,payloadHash:row.payloadHash});
+    else if(['unknown','submitting','approval_required','running','deployed','verifying','finalizing'].includes(row.state)&&explicit)await w.releases.inspect(row.id);
+   }
+   const row=w.releases.row(w.row(id).autoRelease.releaseId);if(row.state!=='verified')this.patch(id,{status:['unknown','prepared'].includes(row.state)?'needs_inspection':'release_running',error:null});
+   return w.view(id);
+  }catch(error){if(w.db.get('delivery',id))this.patch(id,{status:'needs_inspection',error:w.g.safeError(error)});return w.view(id);}
+  finally{this.running.delete(id);}
+ }
+}

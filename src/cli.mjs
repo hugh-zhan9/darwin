@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { WorkbenchServer } from '../packages/god-core/http.mjs';
+import { dirname } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { acquireInstance } from './instance.mjs';
@@ -28,7 +30,7 @@ const usage = `飞书 ↔ 本地 Codex / Claude / pi 网关
 继续指定会话：codex resume --remote unix:// <会话ID>
 退出网关不会关闭共享 Codex 后端。`;
 
-let rpc, store, feishu, gateway, scheduler, instance, healthTimer;
+let rpc, store, feishu, gateway, scheduler, instance, healthTimer, workbench;
 let shuttingDown = false;
 async function shutdown(code = 0) {
   if (shuttingDown) return;
@@ -37,6 +39,7 @@ async function shutdown(code = 0) {
   if (gateway) gateway.stopped = true;
   gateway?.runs.close();
   gateway?.workitems.close();
+  await workbench?.close();
   feishu?.close();
   await scheduler?.close();
   await gateway?.close();
@@ -105,6 +108,11 @@ async function main(args) {
     await gateway.restore();
   } finally { release(); }
   if (shuttingDown) return;
+  if(config.workbench?.enabled!==false){
+    const bundled=typeof GOD_BUNDLED!=='undefined'&&GOD_BUNDLED;
+    const assets=resolve(dirname(fileURLToPath(import.meta.url)),bundled?'../ui':'../dist/workbench');
+    workbench=new WorkbenchServer({gateway,assets,port:config.workbench?.port??0});await workbench.start();gateway.workbenchOrigin=workbench.origin;
+  }
   gateway.startReadTopicIdleTimer();
   await scheduler.load();
   scheduler.start();

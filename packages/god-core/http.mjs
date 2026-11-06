@@ -1,0 +1,107 @@
+import { repository, discoverRepositories, projectDirectory } from './workspaces.mjs';
+import { createServer } from 'node:http';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { WorkbenchError, requireValue } from './errors.mjs';
+import { safeError } from '../../src/diagnostics.mjs';
+const secret=()=>randomBytes(32).toString('base64url');
+const equal=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;const left=Buffer.from(a),right=Buffer.from(b);return left.length===right.length&&timingSafeEqual(left,right);};
+const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
+const select=(row,keys)=>Object.fromEntries(keys.filter(k=>row?.[k]!==undefined).map(k=>[k,row[k]]));
+export const releaseView=row=>({...select(row,['id','kind','revision','deliveryId','state','payloadHash','error','createdAt','verifiedAt','message','push','automatic']),steps:(row.steps??[]).map(s=>({...select(s,['environmentId','repoIndex','repository','head','snapshotId','commit','branch','remote','state','error','reason','rollback','verification','healthCommands','changeContent','verificationMode']),target:s.target&&select(s.target,['host','tenant','environment','job','serviceId','serviceName']),approval:s.approval&&{canExecute:s.approval.canExecute,status:s.approval.request?.status,requestId:s.approval.request?.requestId}}))});
+export const deliveryView=row=>({...select(row,['id','revision','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','incomingRequirement','attempt','sessions','directoryMode','directory','branchName','repositories','autoRelease','verificationNotes','approvalReady','checkEvidence','decisions']),artifacts:row.artifacts?.map(a=>select(a,['id','stage','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
+export class WorkbenchServer {
+  constructor({gateway,assets,port=0,now=Date.now}){this.g=gateway;this.w=gateway.workflow;this.assets=assets;this.port=port;this.now=now;this.bootstrap=secret();this.instance=secret();this.tickets=new Map();this.sessions=new Map();this.streams=new Set();this.server=createServer((req,res)=>void this.handle(req,res));this.server.requestTimeout=30000;this.server.headersTimeout=10000;this.server.on('clientError',(_e,socket)=>socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));}
+  async start(){await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(this.port,'127.0.0.1',resolve);});this.port=this.server.address().port;this.origin=`http://127.0.0.1:${this.port}`;this.host=`127.0.0.1:${this.port}`;this.file=join(this.g.config.stateDir,'workbench.json');mkdirSync(this.g.config.stateDir,{recursive:true,mode:0o700});const temp=this.file+'.'+this.instance+'.tmp';writeFileSync(temp,JSON.stringify({version:1,pid:process.pid,origin:this.origin,bootstrap:this.bootstrap,instance:this.instance}),{mode:0o600,flag:'wx'});renameSync(temp,this.file);this.onChange=()=>this.publish();this.w.on('changed',this.onChange);return this.origin;}
+  async close(){this.w.off('changed',this.onChange);for(const stream of this.streams)stream.res.end();this.streams.clear();this.tickets.clear();this.sessions.clear();await new Promise(resolve=>{this.server.close(resolve);this.server.closeIdleConnections();});try{if(JSON.parse(readFileSync(this.file,'utf8')).instance===this.instance)rmSync(this.file);}catch{}}
+  prune(){for(const map of [this.tickets,this.sessions]){for(const[key,value]of map)if(value.expiresAt<=this.now())map.delete(key);while(map.size>1000)map.delete(map.keys().next().value);}}
+  session(req){this.prune();const cookies=String(req.headers.cookie??'').split(';').map(s=>s.trim().split('='));const id=cookies.find(([name])=>name==='god_workbench')?.[1],row=this.sessions.get(id);requireValue(row,'pair_required','请从本机 God 重新打开工作台。',401);return row;}
+  async body(req){requireValue(/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']??''),'invalid_content_type','写请求需要 JSON。',415);let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;requireValue(size<=512*1024,'body_too_large','请求内容过大。',413);chunks.push(chunk);}try{const body=JSON.parse(Buffer.concat(chunks).toString());requireValue(body&&typeof body==='object'&&!Array.isArray(body),'invalid_body','JSON 对象无效。',400);return body;}catch(error){if(error instanceof WorkbenchError)throw error;throw new WorkbenchError('invalid_json','JSON 格式无效。',400);}}
+  async handle(req,res){try{
+    requireValue(req.headers.host===this.host&&req.url?.startsWith('/')&&req.url.length<=8192,'invalid_host','本机入口身份不匹配。',403);
+    requireValue(!req.headers.origin||req.headers.origin===this.origin,'invalid_origin','拒绝跨站请求。',403);
+    requireValue(!req.headers['sec-fetch-site']||['same-origin','none'].includes(req.headers['sec-fetch-site']),'invalid_origin','拒绝跨站请求。',403);
+    const url=new URL(req.url,this.origin),path=url.pathname;this.prune();
+    if(path==='/api/tickets'&&req.method==='POST'){
+      requireValue(!req.headers.origin&&equal(req.headers.authorization,'Bearer '+this.bootstrap),'pair_required','本机配对身份无效。',401);
+      const token=secret();this.tickets.set(token,{expiresAt:this.now()+60000});return json(res,200,{url:this.origin+'/#ticket='+token});
+    }
+    if(path==='/api/pair'&&req.method==='POST'){
+      requireValue(req.headers.origin===this.origin,'invalid_origin','配对来源无效。',403);const b=await this.body(req);requireValue(typeof b.ticket==='string'&&this.tickets.has(b.ticket),'pair_expired','配对已过期，请从 God 重新打开。',401);this.tickets.delete(b.ticket);const id=secret(),row={csrf:secret(),expiresAt:this.now()+12*3600000};this.sessions.set(id,row);res.setHeader('Set-Cookie',`god_workbench=${id}; Path=/; HttpOnly; SameSite=Strict`);return json(res,200,{csrf:row.csrf});
+    }
+    if(path.startsWith('/api/')){
+      const session=this.session(req);
+      if(req.method==='POST'){requireValue(req.headers.origin===this.origin&&equal(req.headers['x-god-csrf'],session.csrf),'csrf','页面状态已变化，请重新打开。',403);const b=await this.body(req);return json(res,200,await this.command(path,b));}
+      requireValue(req.method==='GET','method_not_allowed','不支持的请求方法。',405);
+      if(path==='/api/session')return json(res,200,{csrf:session.csrf,eventCursor:this.cursor()});
+      if(path==='/api/events')return this.subscribe(req,res,url.searchParams.get('after')??req.headers['last-event-id']);
+    if(path==='/api/catalog/preferences')return json(res,200,this.w.catalog.preferences());
+      if(path==='/api/projects')return json(res,200,{projects:this.w.projects(),sources:this.g.store.sourceBindings().map(s=>select(s.config,['id','provider','project','host','container','types','account','profile','manualOnly','enabled','operatorPaused']))});
+      if(path==='/api/deliveries')return json(res,200,{deliveries:this.w.list()});
+      const match=/^\/api\/deliveries\/([\w-]+)$/.exec(path);if(match)return json(res,200,deliveryView(this.w.view(match[1])));
+      throw new WorkbenchError('not_found','页面数据不存在。',404);
+    }
+    requireValue(req.method==='GET','method_not_allowed','不支持的请求方法。',405);
+    const files={'/':'index.html','/index.html':'index.html','/app.js':'app.js','/app.css':'app.css'};requireValue(Object.hasOwn(files,path),'not_found','页面不存在。',404);
+    let bytes;try{bytes=readFileSync(join(this.assets,files[path]));}catch{throw new WorkbenchError('ui_not_built','工作台界面尚未构建。',503);}
+    res.writeHead(200,{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':path.endsWith('.css')?'text/css; charset=utf-8':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(bytes);
+  }catch(error){if(res.headersSent){res.end();return;}json(res,error instanceof WorkbenchError?error.status:500,{error:{code:error.code??'operation_failed',message:safeError(error),retryAutomatically:false}});}}
+  async command(path,b){
+    if(path==='/api/catalog/schedule/prepare')return this.w.personalSchedules.prepare(b);
+    if(path==='/api/catalog/schedule/save')return this.w.personalSchedules.save(b);
+    if(path==='/api/catalog/schedule/inspect')return this.w.personalSchedules.inspect(b.operationId,b.selectionId);
+
+    if(path==='/api/catalog/preferences')return this.w.catalog.savePreferences(b);
+    if(path==='/api/catalog/requirements')return this.w.catalog.browse(b);
+    if(path==='/api/catalog/requirement')return this.w.catalog.preview(b.selectionId,b.objectId,b.refresh);
+    if(path==='/api/catalog/spaces')return this.w.catalog.spaces(b.profile);
+    if(path==='/api/catalog/types')return this.w.catalog.types(b.profile,b.space);
+    if(path==='/api/catalog/states')return this.w.catalog.states(b.profile,b.space,b.type);
+    if(path==='/api/connections')return this.w.catalog.connect(b.projectId,b);
+    if(path==='/api/repositories')return discoverRepositories(this.g.config,b.projectId);
+    if(path==='/api/directories/validate')return{path:projectDirectory(this.g.config,b.projectId,b.path)};
+    if(path==='/api/repositories/validate')return{path:repository(this.g.config,b.projectId,b.path)};
+    if(path==='/api/flux/targets'){const cwd=repository(this.g.config,b.projectId,b.repository);return this.w.releases.adapter.targets(cwd);}
+    if(path==='/api/flux/target'){const cwd=repository(this.g.config,b.projectId,b.repository);return this.w.releases.adapter.inspectTarget(b.environment,b.job,cwd);}
+    if(path==='/api/projects')return this.w.saveProject(b.projectId,b.expectedRevision,b);
+    if(path==='/api/requirements')return this.w.listRequirements(b.projectId,b.query,b.cursor);
+    if(path==='/api/requirements/prepare')return this.w.prepare(b.projectId,b.objectId,b.type,b.sourceId,b.selectionId,b);
+    if(path==='/api/deliveries')return deliveryView(await this.w.start(b));
+    let m=/^\/api\/deliveries\/([\w-]+)\/actions$/.exec(path);
+    if(m){const id=m[1];let value;switch(b.action){
+      case 'decide':value=await this.w.decide(id,b);break;
+      case 'pause':await this.w.pause(id,b.expectedRevision);value=this.w.view(id);break;
+      case 'inspect':value=await this.w.inspect(id);break;
+      case 'continue':value=await this.w.continue(id,b.expectedRevision);break;
+      case 'reauthorize_source':value=await this.w.reauthorizeSource(id,b.expectedRevision);break;
+      case 'refresh_source':value=await this.w.refreshSource(id);break;
+      case 'adopt':value=this.w.adopt(id,b.expectedRevision,b.snapshotId);break;
+      case 'answer_native':value=await this.w.answerNative(id,b.expectedRevision,b.token,b.answers);break;
+      case 'prepare_git':return releaseView(this.w.gitChanges.prepare(id,b));
+      case 'release_targets':return this.w.releases.targets(id);
+      case 'auto_release_continue':value=await this.w.autoRelease.run(id,{explicit:true,expectedRevision:b.expectedRevision});break;
+      case 'prepare_release':return releaseView(await this.w.releases.prepare(id,b));
+      case 'writeback_options':return this.w.writebackContext(id);
+      case 'writeback_preview':return this.writebackView(await this.w.previewWriteback(id,b.specs));
+      default:throw new WorkbenchError('invalid_action','此操作不受支持。',400);
+    }return deliveryView(value);}
+    m=/^\/api\/(git|releases)\/([\w-]+)\/actions$/.exec(path);
+    if(m){const [_,kind,id]=m;let value;
+      if(kind==='git'){if(b.action==='confirm')value=await this.w.gitChanges.confirm(id,b);else if(b.action==='inspect')value=await this.w.gitChanges.inspect(id);else throw new WorkbenchError('invalid_action','代码操作无效。',400);}
+      else{if(b.action==='confirm')value=await this.w.releases.confirm(id,b);else if(b.action==='inspect')value=await this.w.releases.inspect(id);else if(b.action==='execute_approval')value=await this.w.releases.executeApproval(id,b.expectedRevision,b.index);else if(b.action==='verify')value=await this.w.releases.verifyAgain(id,b.expectedRevision,b.index);else throw new WorkbenchError('invalid_action','发布操作无效。',400);}return releaseView(value);}
+    m=/^\/api\/deliveries\/([\w-]+)\/writebacks\/([\w-]+)$/.exec(path);
+    if(m){const draft=this.g.store.externalDraft(m[2]),run=draft&&this.g.store.runRecord(draft.resultRunId);requireValue(run?.workflowId===m[1],'invalid_action','回写不属于当前交付。');
+      if(b.action==='confirm')await this.g.workitems.confirmAction(draft.id,b.expectedRevision);
+      else if(b.action==='cancel')this.g.workitems.cancelAction(draft.id,b.expectedRevision);
+      else if(b.action==='inspect'){for(const id of draft.actionIds){const a=this.g.store.externalAction(id);if(['unknown','sending'].includes(a.state))await this.g.workitems.reconcileAction(id,a.revision);}this.g.workitems.summarizeDraft(draft.id);}
+      else throw new WorkbenchError('invalid_action','回写操作无效。',400);
+      return this.writebackView(this.g.store.externalDraft(draft.id));}
+    throw new WorkbenchError('not_found','操作入口不存在。',404);
+  }
+  writebackView(draft){return {...select(draft,['id','revision','state','expiresAt']),actions:draft.actionIds.map(id=>select(this.g.store.externalAction(id),['id','kind','state','payload','sourceConfig','objectId','objectType','expectedRemoteState','providerData','errorCode']))};}
+  cursor(){return this.g.store.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM wb_events').get().seq;}
+  subscribe(req,res,after){const cursor=Number(after??0);requireValue(Number.isSafeInteger(cursor)&&cursor>=0,'invalid_cursor','事件位置无效。',400);res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store','Connection':'keep-alive'});const stream={res,cursor};this.streams.add(stream);res.write('event: ready\ndata: {}\n\n');this.publishOne(stream);const timer=setInterval(()=>res.write(': heartbeat\n\n'),15000);timer.unref();req.on('close',()=>{clearInterval(timer);this.streams.delete(stream);});}
+  publishOne(stream){const rows=this.g.store.db.prepare('SELECT seq,data FROM wb_events WHERE seq>? ORDER BY seq LIMIT 201').all(stream.cursor);if(rows.length>200){stream.cursor=this.cursor();stream.res.write(`id: ${stream.cursor}\nevent: reset\ndata: {}\n\n`);return;}for(const row of rows){stream.cursor=row.seq;stream.res.write(`id: ${row.seq}\nevent: change\ndata: ${row.data}\n\n`);}}
+  publish(){for(const stream of this.streams)this.publishOne(stream);}
+}

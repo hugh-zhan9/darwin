@@ -1,6 +1,6 @@
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, lstatSync, readlinkSync, symlinkSync, unlinkSync, renameSync, rmSync, chmodSync, readdirSync, realpathSync, constants } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { Service, plist, LABEL, serviceEnvironment } from '../src/service.mjs';
@@ -53,6 +53,9 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
   if (manifest.appId !== LABEL || manifest.platform !== process.platform || manifest.arch !== process.arch) throw new Error('应用标识或架构不匹配。');
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle]);
   const target = join(home, 'Applications/God Gateway.app');
+  // Never register temporary HOME/test-label fixtures with the real user's LaunchServices.
+  const registerDesktop = home === userInfo().homedir && label === LABEL;
+  const registrar = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
   const root = join(home, 'Library/Application Support/god');
   const codeRoot = join(target, 'Contents/Resources/app'), executable = join(target, 'Contents/MacOS/god');
   mkdirSync(dirname(target), { recursive: true });
@@ -99,7 +102,7 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     mkdirSync(backups, { recursive: true, mode: 0o700 });
     const backup = mkdtempSync(join(backups, new Date().toISOString().replaceAll(':', '-') + '-'));
     chmodSync(backup, 0o700);
-    let newService, swapped = false, savedApp = false, touchedService = false, snapshot = false, createdData = false;
+    let newService, swapped = false, savedApp = false, touchedService = false, snapshot = false, createdData = false, registrationRecoveryIssue = false;
     try {
       await oldService?.stopLoaded();
       if (!oldService) await new Service({ root: sourceRoot, home }).stopLegacy();
@@ -121,6 +124,7 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
       mkdirSync(join(root, '.state'), { recursive: true, mode: 0o700 });
       if (existsSync(target)) { renameSync(target, join(backup, 'God Gateway.app')); savedApp = true; }
       renameSync(stagedApp, target); swapped = true;
+      if (registerDesktop) run(registrar, ['-f', target]);
       newService = new Service({ root, codeRoot, executable, home, env: serviceEnv, label, timeoutMs });
       mkdirSync(dirname(descriptorPath), { recursive: true, mode: 0o700 });
       mkdirSync(dirname(links[0]), { recursive: true });
@@ -134,8 +138,8 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     } catch (error) {
       // Never replace a bundle while its process might still be running.
       if (newService && touchedService) await newService.stopLoaded();
-      if (swapped) renameSync(target, join(stage, 'failed.app'));
-      if (savedApp) renameSync(join(backup, 'God Gateway.app'), target);
+      if (swapped) { if(registerDesktop) {try {run(registrar,['-u',target]);} catch { registrationRecoveryIssue = true; }} renameSync(target, join(stage, 'failed.app')); }
+      if (savedApp) { renameSync(join(backup, 'God Gateway.app'), target); if(registerDesktop){try{run(registrar,['-f',target]);}catch{registrationRecoveryIssue=true;}} }
       if (touchedService) {
         if (previous) writeFileSync(descriptorPath, previous, { mode: 0o600 });
         else rmSync(descriptorPath, { force: true });
@@ -147,7 +151,7 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
       if (snapshot && swapped) restoreState(join(backup, 'state'), config.stateDir);
       if (createdData) renameSync(root, join(backup, 'failed-app-data'));
       if (wasRunning) await oldService.startLoaded();
-      throw new Error(`应用安装失败，已恢复原安装。备份：${backup}；原因：${error.message}`, { cause: error });
+      throw new Error(`应用安装失败，已恢复原安装。备份：${backup}；原因：${error.message}${registrationRecoveryIssue ? '；桌面入口注册未确认，需重新核实。' : ''}`, { cause: error });
     }
   } finally { release?.(); rmSync(stage, { recursive: true, force: true }); }
 }

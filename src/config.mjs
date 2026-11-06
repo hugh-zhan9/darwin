@@ -1,3 +1,4 @@
+import { workbenchCwdAllowed } from '../packages/god-core/workspaces.mjs';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -60,19 +61,20 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
     try { return sourceConfig(source,config.projects); }
     catch (error) { return {id:source.id,enabled:false,configError:error.message}; }
   });
+  if(config.workbench!==undefined){const value=config.workbench;if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['enabled','port','skillRoot'].includes(k))||(value.enabled!==undefined&&typeof value.enabled!=='boolean')||(value.port!==undefined&&(!Number.isInteger(value.port)||value.port<0||value.port>65535))||(value.skillRoot!==undefined&&(typeof value.skillRoot!=='string'||!isAbsolute(value.skillRoot))))throw new Error('workbench 配置无效。');}
   evolutionSettings(config);
   return config;
 }
 
 export function isAllowedCwd(config, cwd) {
-  try { return Object.values(config.projects).includes(realpathSync(cwd)) || evolutionCwdAllowed(config, cwd); } catch { return false; }
+  try { return Object.values(config.projects).includes(realpathSync(cwd)) || evolutionCwdAllowed(config, cwd) || workbenchCwdAllowed(config, realpathSync(cwd)); } catch { return false; }
 }
 
 export function sourceConfig(source, projects) {
-  const keys=['id','provider','enabled','operatorPaused','host','account','profile','cliPath','container','types','project','agent','mode','initialSync','trustedActors','filters','pollIntervalSeconds','maxPages','maxItems'];
+  const keys=['id','provider','enabled','manualOnly','operatorPaused','host','account','profile','cliPath','container','types','project','agent','mode','initialSync','trustedActors','filters','pollIntervalSeconds','maxPages','maxItems'];
   if (!source || typeof source!=='object' || Array.isArray(source) || Object.keys(source).some(key=>!keys.includes(key))) throw new Error('来源含未知配置字段。');
   for (const key of ['id','host','account','profile','cliPath','container','project']) if (typeof source[key]!=='string' || !source[key].trim()) throw new Error(`来源缺少 ${key}。`);
-  if (!/^[\w-]+$/.test(source.id) || !['github','meegle'].includes(source.provider) || typeof source.enabled!=='boolean' || (source.operatorPaused!==undefined && typeof source.operatorPaused!=='boolean')) throw new Error('来源身份或启用策略无效。');
+  if (!/^[\w-]+$/.test(source.id) || !['github','meegle'].includes(source.provider) || typeof source.enabled!=='boolean' || (source.manualOnly!==undefined&&typeof source.manualOnly!=='boolean') || (source.operatorPaused!==undefined && typeof source.operatorPaused!=='boolean')) throw new Error('来源身份或启用策略无效。');
   if (!isAbsolute(source.cliPath) || !projects[source.project] || !['codex','claude','pi'].includes(source.agent) || !['write','inspect'].includes(source.mode) || (source.mode==='inspect' && source.agent==='pi')) throw new Error('来源项目、程序路径或 Agent 权限无效。');
   if (source.provider==='github' && (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(source.host) || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(source.container) || source.container.split('/').some(v=>v==='.'||v==='..') || source.types?.some(v=>!['issue','pr'].includes(v)) || source.trustedActors?.includes('github:unattributed'))) throw new Error('GitHub host、repo、类型或信任主体无效。');
   if (source.provider==='meegle' && source.trustedActors?.includes('meegle:unattributed')) throw new Error('Meegle 信任主体无效。');

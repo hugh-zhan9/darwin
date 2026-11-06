@@ -1,0 +1,91 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync,writeFileSync,rmSync,readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { request } from 'node:http';
+import { WorkbenchServer } from '../packages/god-core/http.mjs';
+import { workbenchFixture } from './fixtures/workbench.mjs';
+const raw=(url,{method='GET',headers={},body}={})=>new Promise((resolve,reject)=>{const r=request(url,{method,headers},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,text}));});r.on('error',reject);r.end(body);});
+async function server(t){const f=workbenchFixture(t),assets=mkdtempSync('/tmp/god-wb-assets-');writeFileSync(join(assets,'index.html'),'<main>God workbench</main>');const s=new WorkbenchServer({gateway:f.gateway,assets});await s.start();t.after(async()=>{await s.close();rmSync(assets,{recursive:true,force:true});});return {...f,s};}
+async function pair(f){const ticket=await raw(f.s.origin+'/api/tickets',{method:'POST',headers:{Authorization:'Bearer '+f.s.bootstrap}});assert.equal(ticket.status,200);const token=new URL(JSON.parse(ticket.text).url).hash.slice('#ticket='.length);const response=await raw(f.s.origin+'/api/pair',{method:'POST',headers:{Origin:f.s.origin,'Content-Type':'application/json'},body:JSON.stringify({ticket:token})});assert.equal(response.status,200);return{token,cookie:response.headers['set-cookie'][0].split(';')[0],csrf:JSON.parse(response.text).csrf};}
+
+test('UI assets contain no credential and APIs require same-service pairing',async t=>{
+ const f=await server(t);assert.equal((await raw(f.s.origin+'/')).status,200);assert.equal((await raw(f.s.origin+'/api/projects')).status,401);assert.equal((await raw(f.s.origin+'/api/tickets',{method:'POST'})).status,401);
+ const auth=await pair(f),r=await raw(f.s.origin+'/api/projects',{headers:{Cookie:auth.cookie}});assert.equal(r.status,200);assert.equal(JSON.parse(r.text).projects[0].id,'p');assert.doesNotMatch(r.text,new RegExp(f.s.bootstrap));const descriptor=JSON.parse(readFileSync(f.s.file));assert.equal(descriptor.origin,f.s.origin);
+});
+
+test('one-time ticket, exact Host/Origin and CSRF reject replay, DNS rebinding and cross-site writes',async t=>{
+ const f=await server(t),auth=await pair(f);
+ const replay=await raw(f.s.origin+'/api/pair',{method:'POST',headers:{Origin:f.s.origin,'Content-Type':'application/json'},body:JSON.stringify({ticket:auth.token})});assert.equal(replay.status,401);
+ assert.equal((await raw(f.s.origin+'/api/projects',{headers:{Host:'attacker.example',Cookie:auth.cookie}})).status,403);
+ for(const headers of [{Origin:'https://attacker.example','X-God-Csrf':auth.csrf},{Origin:f.s.origin},{'X-God-Csrf':auth.csrf},{Origin:f.s.origin,'X-God-Csrf':auth.csrf,'Sec-Fetch-Site':'cross-site'}]){
+  const r=await raw(f.s.origin+'/api/requirements',{method:'POST',headers:{Cookie:auth.cookie,'Content-Type':'application/json',...headers},body:JSON.stringify({projectId:'p'})});assert.equal(r.status,403);
+ }
+ const allowed=await raw(f.s.origin+'/api/requirements',{method:'POST',headers:{Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'},body:JSON.stringify({projectId:'p'})});assert.equal(allowed.status,200);assert.equal(JSON.parse(allowed.text).items[0].id,'42');
+});
+
+test('invalid body and unknown static files fail closed, empty source differs from source failure',async t=>{
+ const f=await server(t),auth=await pair(f),headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'};
+ assert.equal((await raw(f.s.origin+'/api/requirements',{method:'POST',headers,body:'{bad'})).status,400);assert.equal((await raw(f.s.origin+'/../config.json')).status,404);
+ f.provider.scan=async()=>({complete:true,items:[]});const empty=await raw(f.s.origin+'/api/requirements',{method:'POST',headers,body:'{"projectId":"p"}'});assert.equal(empty.status,200);assert.deepEqual(JSON.parse(empty.text).items,[]);
+ f.provider.scan=async()=>{throw Error('source unavailable');};const failed=await raw(f.s.origin+'/api/requirements',{method:'POST',headers,body:'{"projectId":"p"}'});assert.equal(failed.status,500);assert.equal(JSON.parse(failed.text).error.retryAutomatically,false);
+});
+
+test('pairing expiry and separate server instances do not share sessions',async t=>{
+ const f=await server(t),auth=await pair(f);f.s.now=()=>Date.now()+13*3600000;assert.equal((await raw(f.s.origin+'/api/session',{headers:{Cookie:auth.cookie}})).status,401);
+ const g=await server(t);assert.equal((await raw(g.s.origin+'/api/session',{headers:{Cookie:auth.cookie}})).status,401);
+});
+
+test('local client receives a one-time URL without accepting a remote bootstrap descriptor',async t=>{
+ const {workbenchURL}=await import('../packages/god-core/client.mjs');const f=await server(t);const url=await workbenchURL(f.config.stateDir,{deliveryId:'01950000-0000-7000-8000-000000000001'});assert.equal(new URL(url).origin,f.s.origin);assert.match(new URL(url).hash,/^#ticket=/);assert.equal(new URL(url).searchParams.get('delivery'),'01950000-0000-7000-8000-000000000001');
+ const original=readFileSync(f.s.file,'utf8');writeFileSync(f.s.file,JSON.stringify({...JSON.parse(original),origin:'https://attacker.example'}));await assert.rejects(workbenchURL(f.config.stateDir),/描述无效/);writeFileSync(f.s.file,original);
+});
+
+test('catalog routes browse and preview without a local project and keep the same pairing boundary',async t=>{
+ const f=await server(t),auth=await pair(f),headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'};
+ f.config.projects={};let requested;
+ f.w.catalog.browse=async input=>{requested=input;return {selectionId:'local-selection',items:[{id:'42',title:'本机需求'}],nextCursor:null};};
+ f.w.catalog.preview=async(selectionId,objectId)=>({selectionId,objectId,requirement:{title:'本机需求',body:'原文'}});
+ const listed=await raw(f.s.origin+'/api/catalog/requirements',{method:'POST',headers,body:JSON.stringify({profile:'default',space:'space',type:'story'})});assert.equal(listed.status,200);assert.equal(requested.projectId,undefined);assert.equal(JSON.parse(listed.text).items[0].id,'42');
+ const detail=await raw(f.s.origin+'/api/catalog/requirement',{method:'POST',headers,body:JSON.stringify({selectionId:'local-selection',objectId:'42'})});assert.equal(detail.status,200);assert.equal(JSON.parse(detail.text).requirement.body,'原文');
+ const rejected=await raw(f.s.origin+'/api/catalog/requirements',{method:'POST',headers:{...headers,'X-God-Csrf':'invalid'},body:'{}'});assert.equal(rejected.status,403);
+});
+
+test('paired desktop and browser share persisted catalog selections and stale saves cannot overwrite',async t=>{
+ const f=await server(t),a=await pair(f),b=await pair(f);
+ const initial=await raw(f.s.origin+'/api/catalog/preferences',{headers:{Cookie:a.cookie}});assert.equal(initial.status,200);const prefs=JSON.parse(initial.text);
+ const response=await raw(f.s.origin+'/api/catalog/preferences',{method:'POST',headers:{Origin:f.s.origin,Cookie:a.cookie,'X-God-Csrf':a.csrf,'Content-Type':'application/json'},body:JSON.stringify({...prefs,space:'space',types:['story','issue']})});assert.equal(response.status,200);
+ const shared=await raw(f.s.origin+'/api/catalog/preferences',{headers:{Cookie:b.cookie}});assert.deepEqual(JSON.parse(shared.text).types,['story','issue']);
+ const stale=await raw(f.s.origin+'/api/catalog/preferences',{method:'POST',headers:{Origin:f.s.origin,Cookie:b.cookie,'X-God-Csrf':b.csrf,'Content-Type':'application/json'},body:JSON.stringify({...prefs,space:'other',types:['story']})});assert.equal(stale.status,409);assert.equal(f.w.catalog.preferences().space,'space');
+});
+
+test('paired schedule POST routes prepare and save, while GET and missing CSRF cannot write',async t=>{
+ const f=await server(t),auth=await pair(f),headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'};let writes=0;
+ let snapshot={objectId:'42',type:'story',nodeId:'dev',nodeName:'研发',personId:f.source.account,personName:'本人',start:null,end:null,points:2,ownersDigest:'owners',othersDigest:'others',version:'version-before'};
+ f.w.catalog.selection=async()=>({config:f.source});f.w.catalog.provider.readPersonalSchedule=async()=>structuredClone(snapshot);f.w.catalog.provider.writePersonalSchedule=async(_s,_b,d,guard)=>{guard();writes++;snapshot={...snapshot,start:d.start,end:d.end,version:'version-after'};};
+ const prepared=await raw(f.s.origin+'/api/catalog/schedule/prepare',{method:'POST',headers,body:JSON.stringify({selectionId:'s',objectId:'42',nodeId:'dev'})});assert.equal(prepared.status,200);
+ const body=JSON.stringify({selectionId:'s',objectId:'42',nodeId:'dev',expectedVersion:JSON.parse(prepared.text).version,startDate:'2026-11-09',endDate:'2026-11-10',requestKey:'http-schedule-save'});
+ assert.equal((await raw(f.s.origin+'/api/catalog/schedule/save',{headers})).status,404);assert.equal((await raw(f.s.origin+'/api/catalog/schedule/save',{method:'POST',headers:{...headers,'X-God-Csrf':'wrong'},body})).status,403);assert.equal(writes,0);
+ const result=await raw(f.s.origin+'/api/catalog/schedule/save',{method:'POST',headers,body});assert.equal(result.status,200);assert.equal(JSON.parse(result.text).state,'saved');assert.equal(writes,1);
+});
+
+test('paired repository discovery and directory validation enforce the selected project root',async t=>{
+ const f=await server(t),auth=await pair(f),headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'};
+ const {cpSync,symlinkSync}=await import('node:fs');const outside=join(f.dir,'outside');cpSync(f.repo,outside,{recursive:true});symlinkSync(outside,join(f.repo,'escape'),'dir');
+ const post=(path,body)=>raw(f.s.origin+path,{method:'POST',headers,body:JSON.stringify(body)});
+ const found=await post('/api/repositories',{projectId:'p'});assert.equal(found.status,200);assert.equal(JSON.parse(found.text).repositories[0].path,f.repo);
+ assert.equal((await post('/api/repositories/validate',{projectId:'p',path:f.repo})).status,200);
+ assert.equal((await post('/api/repositories/validate',{projectId:'p',path:f.dir})).status,400);
+ for(const path of [outside,join(f.repo,'escape')])assert.equal((await post('/api/repositories/validate',{projectId:'p',path})).status,400);
+ assert.equal((await post('/api/repositories',{projectId:'missing'})).status,404);
+ const d=await f.start(),view=await raw(f.s.origin+'/api/deliveries/'+d.id,{headers:{Cookie:auth.cookie}}),value=JSON.parse(view.text);
+ assert.equal(value.attempt.sessionId,f.w.db.get('attempt',d.activeAttemptId).sessionId);assert.equal(value.sessions[0].sessionId,value.attempt.sessionId);
+});
+
+test('directory API accepts a non-Git parent, enforces its authorization root and carries it through prepare/start/session views',async t=>{
+ const f=await server(t);f.config.projects.p=f.dir;const auth=await pair(f),headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'},post=(path,body)=>raw(f.s.origin+path,{method:'POST',headers,body:JSON.stringify(body)});
+ let response=await post('/api/directories/validate',{projectId:'p',path:f.dir});assert.equal(response.status,200);assert.equal(JSON.parse(response.text).path,f.dir);
+ assert.equal((await post('/api/directories/validate',{projectId:'p',path:'/tmp'})).status,400);
+ response=await post('/api/requirements/prepare',{projectId:'p',objectId:'42',type:'story',directoryMode:true,directory:f.dir});assert.equal(response.status,200);const prepared=JSON.parse(response.text);assert.equal(prepared.directoryMode,true);assert.deepEqual(prepared.repositories,[]);
+ response=await post('/api/deliveries',{projectId:'p',objectId:'42',type:'story',sourceId:prepared.sourceId,directoryMode:true,directory:prepared.directory,mappingRevision:prepared.mappingRevision,snapshotId:prepared.snapshotId,requestKey:'directory-http-start'});assert.equal(response.status,200);await f.w.idle();const delivery=await raw(f.s.origin+'/api/deliveries/'+JSON.parse(response.text).id,{headers:{Cookie:auth.cookie}}),view=JSON.parse(delivery.text);assert.equal(view.directory,f.dir);assert.equal(view.directoryMode,true);assert.equal(view.attempt.sessionId,f.w.db.get('attempt',f.w.row(view.id).activeAttemptId).sessionId);
+});

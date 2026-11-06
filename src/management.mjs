@@ -1,3 +1,4 @@
+import { workbenchCard, openDesktop } from '../packages/god-feishu/workbench.mjs';
 import { randomBytes } from 'node:crypto';
 import { Sessions } from './sessions.mjs';
 import { backendOf } from './agents/identity.mjs';
@@ -79,6 +80,7 @@ export class Management {
   }
   async command(target, text, context) {
     const scope = this.scope(target, context);
+    if (text === '/workbench') return workbenchCard(this,scope);
     if (text === '/center') return this.center(scope);
     if (text === '/dashboard') return this.dashboard(scope);
     if (text === '/handoff') {
@@ -133,8 +135,74 @@ export class Management {
       button('创建', 'new', {}, { name: 'new_submit', submit: true, primary: true }),
     ])]);
   }
+  pendingStart(scope, id, revision) {
+    this.g.inputs.prune();
+    const row = this.g.store.input(id);
+    if (!row || (revision !== undefined && row.revision !== revision) || row.inputKind !== 'unbound' || row.phase !== 'received' || row.submissionPhase !== 'not_submitted' || row.startRequested || !row.payload || row.expiresAt <= this.now() || row.senderId !== this.g.config.ownerOpenId || !sameTarget(row.target, scope.target)) throw Object.assign(new Error('这条任务已处理、已过期或创建结果待核实，未重复执行。'), { submitted: false });
+    return row;
+  }
+  async startForm(scope, inputId) {
+    if (scope.type !== 'private') throw new Error('任务启动入口仅本人私聊可用。');
+    const row = inputId ? this.pendingStart(scope, inputId) : null;
+    const binding = this.g.store.binding(scope.target) ?? null, backend = this.g.store.selected(scope.target);
+    return this.send(scope, row ? '选择项目，继续这条任务' : '开始新任务', button => [
+      md(row ? `任务已保存，选好项目就开始，无需重发。\n${esc(row.payload.text.slice(0, 600))}\n附件 ${row.payload.files?.length ?? 0} · 图片 ${row.payload.imageKeys?.length ?? 0}` : '选一个项目即可开始，原会话历史保留。'),
+      cardForm('start_task', [cardSelect('project', '在哪个项目处理？', Object.keys(this.g.config.projects).map(p => [p, p]), Object.keys(this.g.config.projects)[0]),
+        button(row ? '开始处理' : '开始新任务', 'start_task', { inputId, revision: row?.revision, binding, backend }, { name: 'start_submit', submit: true, primary: true })]),
+      md(this.g.evolution.summary()), ...(!row ? [button('更多设置', 'newForm')] : []), button('查看任务', 'dashboard'),
+    ]);
+  }
+  async startTask(scope, data, form) {
+    const g = this.g;
+    const valid = () => (g.store.binding(scope.target) ?? null) === data.binding && g.store.selected(scope.target) === data.backend;
+    if (scope.type !== 'private' || !valid()) throw Object.assign(new Error('当前任务入口已变化，请重新选择，未提交原任务。'), { submitted: false });
+    g.project(form.project);
+    const row = data.inputId ? this.pendingStart(scope, data.inputId, data.revision) : null;
+    // Retire every sibling selection before any native creation can have effects.
+    for (const [token, action] of this.actions) if (action.operation === 'start_task' && sameTarget(action.scope.target, scope.target) && action.data.inputId === data.inputId) this.actions.delete(token);
+    await g.requireIdle(scope.target);
+    const { thread } = await this.create(scope, form.project, data.backend, { valid, announce: !row,
+      onCreating: () => { if (row) g.inputs.change(row.messageId, { startRequested: true }, ['received']); },
+    });
+    if (!row) return;
+    if (g.store.binding(scope.target) !== thread.id) throw new Error('创建后的会话已变化，原任务未提交。');
+    try {
+      await g.submitInput(scope.target, row.payload.text, { messageId: row.messageId, senderId: row.senderId, chatType: 'p2p', imageKeys: row.payload.imageKeys, files: row.payload.files });
+    } catch (error) { g.inputs.failed(row.messageId, error); throw error; }
+  }
+  async recovery(scope, thread, error) {
+    const g = this.g, id = thread.id, revision = g.store.sessionMetadata(id)?.binding_revision;
+    const active = !!g.activeTurn(thread), canLeave = g.canLeaveSession(thread);
+    const detail = error ?? thread.turns?.at(-1)?.error;
+    return this.send(scope, '任务状态与下一步', button => [
+      md(detail ? g.agentError(detail, backendOf(id)) : active ? '任务仍在执行，可以等待结果或停止。' : canLeave ? '当前任务已结束，可以直接发下一条任务。' : '没有可停止的执行轮次，但后台状态尚未确认。请检查恢复，无需反复停止或新建。'),
+      button(active ? '停止任务' : '检查恢复', 'recover_session', { id, revision, turnId: g.activeTurn(thread)?.id, stop: active }),
+      ...(canLeave && thread.status?.type === 'idle' && thread.turns?.at(-1)?.status === 'failed' ? [button('继续原任务', 'continue_task', { id, revision, turnId: thread.turns.at(-1).id }, { primary: true })] : []),
+      ...(canLeave ? [button('开始新任务', 'startForm')] : []), button('查看详情', 'dashboard'),
+    ], () => g.store.binding(scope.target) === id);
+  }
+  async recoverSession(scope, data) {
+    const g = this.g;
+    if (scope.type !== 'private' || g.store.binding(scope.target) !== data.id || g.store.sessionMetadata(data.id)?.binding_revision !== data.revision) throw Object.assign(new Error('原会话绑定已变化，未操作其他任务。'), { submitted: false });
+    const thread = await g.controlSession(data.id);
+    const turn = g.activeTurn(thread);
+    if (data.stop && turn && turn.id === data.turnId) {
+      await g.agentFor(data.id).interrupt(data.id, turn.id);
+      return g.notice(scope.target, '已请求停止，等待后端确认；原任务和历史保留。');
+    }
+    return this.recovery(scope, thread);
+  }
+  async continueTask(scope, data) {
+    const g = this.g;
+    if (scope.type !== 'private' || g.store.binding(scope.target) !== data.id || g.store.sessionMetadata(data.id)?.binding_revision !== data.revision) throw Object.assign(new Error('原会话已变化，未提交继续请求。'), { submitted: false });
+    const thread = await g.controlSession(data.id), last = thread.turns?.at(-1);
+    if (!g.canLeaveSession(thread) || thread.status?.type !== 'idle' || last?.id !== data.turnId || last.status !== 'failed') throw Object.assign(new Error('原任务状态已变化，未重复提交继续请求。'), { submitted: false });
+    // An explicit owner click starts a continuation in the existing context;
+    // it never replays the failed turn's original tool calls or attachments.
+    return g.submitInput(scope.target, '请继续上一轮未完成的任务。先核对已经完成的操作，避免重复执行；如果任务已经完成，只汇报结果。', { recovery: true, continuation: { sessionId: data.id, bindingRevision: data.revision, turnId: data.turnId } });
+  }
   busy(id) { return id && this.g.store.runRecords().some(row => row.sessionId === id && !row.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(row.state)); }
-  async create(scope, project, backend, { mode = 'write', onTarget = () => {}, onCreated = () => {}, valid = () => true } = {}) {
+  async create(scope, project, backend, { mode = 'write', onTarget = () => {}, onCreated = () => {}, onCreating = () => {}, announce = true, valid = () => true } = {}) {
     const g = this.g, agent = g.agents.get(backend);
     g.project(project);
     if (!agent?.available || (scope.type === 'group' && backend === 'claude') || (mode === 'read' && !agent.capabilities.readOnly)) throw new Error('目标 Agent 不支持此入口或模式。');
@@ -171,13 +239,14 @@ export class Management {
       if (g.store.selected(scope.target) !== backend) await g.switchAgent(scope.target, [backend]);
       await g.requireIdle(scope.target);
       if (!valid()) throw new Error('来源已变化，未创建目标。');
+      onCreating();
       const thread = await agent.create(g.project(project), mode);
       onCreated(thread, scope.target);
       g.store.setSessionModel(thread.id, g.store.modelDefault(scope.target, backend));
       const previous = g.store.binding(scope.target);
       g.store.bind(scope.target, thread.id);
       if (previous && previous !== thread.id) { g.forget(previous); await g.agentFor(previous).unsubscribe(previous); }
-      await g.notice(scope.target, `已新建 ${agent.label} 会话 ${thread.id}\n项目：${project}\n直接发送任务即可继续。`);
+      if (announce) await g.notice(scope.target, `已新建 ${agent.label} 会话 ${thread.id}\n项目：${project}\n直接发送任务即可继续。`);
       return { thread, target: scope.target };
     }
     if (project !== g.store.group(scope.target ?? scope.chatId)) throw new Error('只能在本群项目创建会话。');
@@ -302,6 +371,8 @@ export class Management {
       (filter === 'active' ? ['starting', 'running', 'unknown'].includes(row.state) : filter === 'ended' ? !!row.endedAt : filter === 'delivery' ? this.g.store.deliveries(row.id).some(item => ['failed', 'unknown'].includes(item.state)) : row.state === filter));
     const pages = Math.max(1, Math.ceil(rows.length / PAGE)); page = Math.min(Math.max(0, page), pages - 1);
     return this.send(scope, '任务面板', button => [
+      ...(scope.type === 'private' ? [md(this.g.evolution.summary()), button('研发工作台','workflow_list'), button('自迭代详情', 'evolution'), button('开始新任务', 'startForm'),
+        ...this.g.store.inputs().filter(row => row.inputKind === 'unbound' && row.phase === 'received' && row.payload && row.expiresAt > this.now() && sameTarget(row.target, scope.target)).slice(-PAGE).flatMap(row => [md(`${row.startRequested ? '创建结果待核实，原任务已保存' : '待选项目'}：${esc(row.payload.text.slice(0, 100))}`), row.startRequested ? button('查看会话', 'center') : button('选择项目继续', 'startForm', { inputId: row.messageId })])] : []),
       md(`${scope.type === 'private' ? '全部授权入口' : '仅本群运行'} · ${rows.length} 次运行 · 第 ${page + 1}/${pages} 页`),
       cardForm('run_filter', [cardSelect('filter', '状态', [['inputs', '待恢复输入'], ['all', '全部'], ['active', '执行中 / 未确认'], ['queued', '排队'], ['waiting', '待回答'], ['ended', '已结束'], ['delivery', '交付异常']], filter), button('筛选', 'dashboardFilter', {}, { name: 'run_filter_submit', submit: true })]),
       ...rows.slice(page * PAGE, (page + 1) * PAGE).flatMap(row => [md(`**${esc(row.project)} · ${esc(row.backend)}** · ${runStates[row.state] ?? '未知'}\n${row.source === 'task' ? '定时任务' : '聊天任务'}${row.purpose === 'handoff-summary' ? ' · 交接摘要' : ''} · ${time(row.startedAt)}\n交付：${esc(this.g.store.deliveries(row.id).map(item => item.state).join('、') || '暂无')}\n${esc(row.id)}`), button('查看运行', 'run', { id: row.id })]),
@@ -383,6 +454,15 @@ export class Management {
     if (operation === 'collabList') return this.g.collaborations.list(scope, data.page, view === 'collaborationList' ? messageId : undefined);
     if (operation.startsWith('collab')) return this.g.collaborations.handle(scope, operation, data, form);
     switch (operation) {
+      case 'workflow_list': return workbenchCard(this,scope);
+      case 'workflow_detail': return workbenchCard(this,scope,data.id);
+      case 'workflow_open': if(scope.type!=='private')throw new Error('仅本人私聊可打开。');if(data.id)this.g.workflow.row(data.id);await openDesktop(data.id);return this.g.notice(scope.target,'已请求在运行 God 的本机打开工作台；原任务保留。');
+      case 'workflow_action': if(scope.type!=='private')throw new Error('仅本人私聊可操作。');if(data.action==='pause')await this.g.workflow.pause(data.id,data.revision);else if(data.action==='continue')await this.g.workflow.continue(data.id,data.revision);else if(data.action==='inspect')await this.g.workflow.inspect(data.id);else throw new Error('该动作须在完整工作台确认。');return workbenchCard(this,scope,data.id);
+      case 'startForm': return this.startForm(scope, data.inputId);
+      case 'start_task': return this.g.serialize(scope.target, () => this.startTask(scope, data, form));
+      case 'recover_session': return this.g.serialize(scope.target, () => this.recoverSession(scope, data));
+      case 'continue_task': return this.g.serialize(scope.target, () => this.continueTask(scope, data));
+      case 'evolution': if (scope.type !== 'private') throw new Error('仅本人私聊可查看。'); return this.send(scope, '自迭代', button => [md(esc(this.g.evolution.describe())), button('刷新', 'evolution'), button('返回任务', 'dashboard')]);
       case 'center': return this.center(scope, data.filters, data.page, data.snapshot);
       case 'centerFilter': return this.center(scope, { ...data.filters, ...Object.fromEntries(['project', 'agent', 'query', 'favorite', 'archive'].filter(key => Object.hasOwn(form, key)).map(key => [key, form[key]])) });
       case 'session': return this.session(scope, data.id);

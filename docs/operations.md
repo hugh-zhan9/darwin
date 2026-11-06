@@ -13,6 +13,7 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 | `god stop` | 停止网关，保留下次 start 或登录自启 |
 | `god restart` | 正常停止后重启 |
 | `god status [--json]` | 查看安装、进程、启动就绪状态、退出码和日志路径 |
+| `god ui [--delivery UUID]` | 申请一次性配对并在浏览器打开工作台或指定交付 |
 | `god logs [--lines N]` | 查看最近日志；N 为 1～1000，默认 100 |
 | `god check` | 检查配置及 Codex 协议连接，不连接飞书、不调用模型 |
 | `god uninstall` | 停止网关并移除自启和本安装的命令，保留配置、日志、会话及 Codex 后端 |
@@ -50,6 +51,18 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 `god doctor` 的 `ok` 表示核心检查没有失败，`degraded` 表示仍有需处理项。可选 Flux CLI/skill 缺失和未确认运行会明确列为 warning；模型账号和 Flux 平台权限仍需真实请求才能验证。Flux 可用 `.env` 中的 `FLUX_BIN`、`FLUX_SKILL_PATH` 指定本机绝对路径，不读取其他用户目录。
 
 构建使用 esbuild 打包本项目代码，保留 SDK 的生产依赖和原生资源，随应用附带官方 Node 运行时。产物针对当前 macOS 架构，经过本机 ad-hoc 签名，未做 Developer ID 公证。Codex CLI、Flux、模型登录和项目目录仍使用本机配置。打包不会包含 `.env`、会话库、定时任务或开发依赖。`npm run test:app` 将应用复制到临时目录，用内置 Node 检查搬迁、依赖与 worker/SDK 行为，不修改正式产物。
+
+### 工作台服务与开发
+
+工作台由同一个网关进程提供，默认监听 `127.0.0.1` 的随机端口。`config.json` 可选配置 `workbench.enabled`（默认 true）、`port`（默认 0）和 `skillRoot`（默认 `~/.agents/skills`，含 clarify/spec）。源码运行前执行 `npm run build:ui`；应用构建会自动打包 React 界面及 Cocoa/WKWebView 薄壳，不需要独立前端服务。
+
+`stateDir/workbench.json` 是权限 0600 的本机握手描述，含只用于申请一次性票据的 bootstrap 凭据；不要复制或分享。票据放在临时 URL fragment，页面配对后移除，建立 HttpOnly/SameSite Strict 会话及 CSRF 校验。服务重启使旧票据和会话失效。`god ui --url` 仅用于本机桌面桥接，输出同样不得发到聊天或日志。不要将本机端口反向代理成团队入口。
+
+`packages/god-core` 复用 Store/Runs 与工作区/本机接口，`god-workflow` 拥有交付和发布状态，`god-integrations` 转换 Meegle/Flux/Git 事实，`god-ui`、`god-desktop`、`god-feishu` 提供入口。所有入口使用同一 SQLite 与调度器；手动来源配置、任务、快照、产物、外部操作和事件记录持久化于 `wb_*` 表。现有 WorkItems 自动执行与交付竞争同一来源所有权，发布按准确平台资源预留。
+
+交付工作区位于 `stateDir/workbench-worktrees`，检查基线位于 `workbench-evidence`。首版不自动删除交付证据；不要单独删除工作区、ownership 或 unknown 记录来“解锁”。恢复根据原 attempt、Run、提交、平台申请和命令进程证据判断。Flux 没有返回原申请 ID 且不能准确查询原任务时，会保持未知，不使用平台最新任务冒充原结果。
+
+本机重编译串行执行，Go 项目的 build/test/vet 检查须配置 `agent-go`。本仓库验收包括 `npm run check`、串行 Node 全套、应用构建及 `test:app`；工作台 E2E 使用临时 Git、真实本地检查、两个已配对 HTTP 客户端和可控模型/发布适配器。真实平台读取、真实模型执行和业务环境发布应分别记录，不把 fixture 结果称为已上线。
 
 ## 前台运行与 Codex 终端共享
 
@@ -107,6 +120,8 @@ npm run install:app
 5. 在飞书验证受影响的实际操作。进程就绪或协议检查通过，不代表消息、图片、卡片和免 @ 权限均已验收。
 
 状态库迁移会保留原 Codex ID、路由、只读来源和去重记录，并加入后端选择及 Claude/pi 索引。旧程序不能直接处理新版本的多后端或话题路由；回滚须停止新程序，恢复升级前数据库备份，再运行匹配的旧版本。
+
+工作台将 `workitem_schema` 提升到 3，保留原工作项与动作记录，增加交付和共同所有权表。旧版明确拒绝该库；不能只替换旧应用来降级。安装器在服务停止后备份完整状态，失败恢复匹配旧应用和数据库。构建格式 2 的身份校验还覆盖界面与原生桌面程序；应用自更新映射须包含这些产物。
 
 会话中心升级在同一迁移事务中增加整理和交接表，只从当前绑定回填管理范围，不用旧运行记录推断群归属。整理字段、路由范围及绑定代次持久化；解绑后重新绑定仍能识别旧草稿，防止旧卡片启动交接。归档不删除历史或路由。仍应备份整个 stateDir，不只备份新表。
 

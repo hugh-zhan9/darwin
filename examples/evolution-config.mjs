@@ -22,9 +22,12 @@ const god = {
   prepare: [npmCommand('run', 'build:app'), npmCommand('run', 'test:app')], install: [npmCommand('run', 'install:app')],
   health: [[join(app, 'MacOS/god'), 'doctor', '--json']], sourceOnly,
   files: [
-    { from: built + '/Resources/app/bin', to: join(app, 'Resources/app/bin'), inputs: ['src', 'bin', 'scripts', 'package.json', 'package-lock.json', 'tsconfig.json'] },
-    { from: built + '/Resources/app/build.json', to: join(app, 'Resources/app/build.json'), inputs: ['src', 'bin', 'scripts', 'package.json', 'package-lock.json'] },
+    { from: built + '/Resources/app/bin', to: join(app, 'Resources/app/bin'), inputs: ['src', 'packages', 'bin', 'scripts', 'package.json', 'package-lock.json', 'tsconfig.json'] },
+    { from: built + '/Resources/app/build.json', to: join(app, 'Resources/app/build.json'), inputs: ['src', 'packages', 'bin', 'scripts', 'package.json', 'package-lock.json'] },
     { from: built + '/Resources/app/package-lock.json', to: join(app, 'Resources/app/package-lock.json'), inputs: ['package-lock.json'] },
+    { from: built + '/Resources/app/ui', to: join(app, 'Resources/app/ui'), inputs: ['packages/god-ui', 'scripts/build-ui.mjs', 'package.json', 'package-lock.json'] },
+    { from: built + '/MacOS/god-desktop', to: join(app, 'MacOS/god-desktop'), inputs: ['packages/god-desktop', 'scripts/build-app.mjs'] },
+    { from: built + '/Info.plist', to: join(app, 'Info.plist'), inputs: ['scripts/build-app.mjs'] },
     { from: built + '/MacOS/god', to: join(app, 'MacOS/god'), inputs: ['scripts/app-launcher.c'] },
   ],
 };

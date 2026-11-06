@@ -19,6 +19,7 @@ export function safeError(error, secrets = []) {
 export function agentError(error, backend, secrets = []) {
   const detail = safeError(error, secrets);
   const name = { codex: 'Codex', claude: 'Claude', pi: 'pi' }[backend] ?? 'Agent';
+  if (backend === 'codex' && /access token could not be refreshed|refresh_token_(?:expired|reused|invalidated)|token_revoked/i.test(detail)) return 'Codex 后台登录失效，或尚未接上重新登录后的身份。新建会话和解绑无法修复登录；任务与历史已保留。若已重新登录，需要检查后台是否已接入当前登录。';
   if (backend === 'codex' && /failed to read session metadata .+: rollout at .+ is empty/.test(detail)) return 'Codex 新会话记录尚未写入，结果订阅暂未建立。';
   if (/invalid_api_key|incorrect api key|401\b|authentication[_ ]error/i.test(detail)) {
     return `${name} 认证失败（${/invalid_api_key/i.test(detail) ? '401 / invalid_api_key' : '401'}）。请在本机检查网关后端的登录或凭据；当前终端登录正常不代表该后台进程已更新。`;

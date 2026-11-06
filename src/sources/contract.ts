@@ -1,5 +1,6 @@
 /** Sources own external fact conversion only. No Agent, scheduling or permission decisions. */
 export type SourceConfig = {
+  manualOnly?: boolean;
   id: string; provider: 'github' | 'meegle'; enabled: boolean; operatorPaused: boolean;
   host: string; account: string; profile: string; cliPath: string; container: string; types: string[];
   project: string; agent: 'codex' | 'claude' | 'pi'; mode: 'write' | 'inspect';
@@ -8,11 +9,17 @@ export type SourceConfig = {
   pollIntervalSeconds: number; maxPages: number; maxItems: number;
 };
 export type SourceFact = { id: string; version: string | number; actor: string; author?: string; kind: 'body' | 'comment' | 'review' | 'head'; /** Stable business content only: exclude actor/proof availability and ordering hints. */ businessKey?: string; text: string; own?: boolean };
+export type RequirementContext = {
+  documents: {key:string;name:string;text:string;links:string[]}[];
+  descriptions: {key:string;name:string;text:string}[];
+  schedules: {key:string;name:string;start:string|number|null;end:string|number|null;actualStart?:string|number|null;actualEnd?:string|number|null;state?:string;nodeId?:string;personId?:string;editable?:boolean;people:{id:string;name:string}[]}[];
+};
 export type SourceItem = {
   /** Optional provider-evidenced order hint. Numeric hints order occurrences; strings are opaque. Equal hints do not imply equal content. */
   id: string; type: string; version?: number | string; state: string; title: string; body: string;
   actionEvidence?: { version: string; digest: string };
   evidence?: { complete: boolean; baseSha: string; headSha: string; mergeBaseSha?: string; diagnostic?: string; reason?: string; headProof?: {actor:string;actorId?:string;repositoryId:string;repository?:string;ref:string;headSha:string;beforeSha?:string;timestamp?:string;activityId?:string;diagnostic?:string}; format?: string; files?: { path: string; before: {sha:string;mode:string;text:string} | null; after: {sha:string;mode:string;text:string} | null }[] };
+  requirementContext?: RequirementContext;
   context?: {reviewLocations: {id:string;threadId:string;path:string;line:number|null;originalLine:number|null;outdated:boolean}[];reviewStates: {id:string;state:string}[]};
   facts: SourceFact[]; labels?: string[]; assignees?: string[];
 };

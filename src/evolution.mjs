@@ -293,6 +293,14 @@ export class Evolution {
     this.change(row.id, { state: row.type === 'discovery' ? 'skipped' : 'blocked', error: '原运行已核实结束，未重发；如需重新实现，请用 /evolve retry 编号。' });
     this.g.runs.drain();
   }
+  summary() {
+    const rows = this.records();
+    if (!this.settings.enabled) return '自迭代未启用：目前不会自动发现或安装改进。';
+    const installed = rows.filter(row => row.state === 'installed');
+    const blocked = rows.filter(row => ['failed', 'blocked', 'unknown'].includes(row.state));
+    const pending = rows.filter(row => !terminal.has(row.state) && row.state !== 'unknown');
+    return `自迭代${this.paused() ? '已暂停' : '已启用'} · ${pending.length} 项处理中 · ${blocked.length} 项需处理 · ${installed.length} 项已安装${installed.length ? `\n最近生效：${installed.at(-1).title ?? installed.at(-1).kind}` : '\n尚无已安装改进。'}`;
+  }
   describe(id) {
     const rows = id ? [this.row(id)] : this.records().slice(-10).reverse();
     const usage = row => id ? '\n' + (this.store.runRecords().filter(run => row.collaborationId && run.collaborationId === row.collaborationId && run.backend !== 'local').reverse().map(run => `${run.label ?? run.stage ?? run.id} · ${run.backend}\n${usageText(run.usage)}`).join('\n') || '用量：未知') : '';

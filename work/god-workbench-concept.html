@@ -1,0 +1,101 @@
+<div id="god-workbench-preview" aria-label="god 研发工作台交互草图">
+<style>
+#god-workbench-preview{--g-bg:light-dark(#f5f6f8,#16191f);--g-panel:light-dark(#fff,#20242c);--g-text:light-dark(#252a35,#edf0f6);--g-muted:light-dark(#626c7d,#adb6c7);--g-line:light-dark(#e3e6ec,#363d49);--g-accent:light-dark(#5847b5,#beadff);--g-soft:light-dark(#eeeafa,#302b46);--g-good:light-dark(#27694f,#8cd4b2);color:var(--g-text);font:14px/1.55 system-ui,sans-serif;background:var(--g-bg);border:1px solid var(--g-line);border-radius:14px;overflow:hidden;isolation:isolate}
+#god-workbench-preview *{box-sizing:border-box}
+#god-workbench-preview button,#god-workbench-preview select,#god-workbench-preview input{font:inherit;color:inherit}
+#god-workbench-preview button{cursor:var(--cursor-interaction,pointer)}
+#god-workbench-preview .g-titlebar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:14px 110px 14px 20px;border-bottom:1px solid var(--g-line);background:var(--g-panel)}
+#god-workbench-preview .g-brand{font-size:22px;font-weight:500;letter-spacing:-1px}
+#god-workbench-preview .g-muted{color:var(--g-muted);font-size:12px}
+#god-workbench-preview .g-badge{display:inline-block;background:var(--g-soft);color:var(--g-accent);border-radius:5px;padding:3px 8px;font-size:12px}
+#god-workbench-preview .g-shell{display:grid;grid-template-columns:155px minmax(0,1fr)}
+#god-workbench-preview .g-nav{padding:20px 12px;border-right:1px solid var(--g-line);display:flex;flex-direction:column;gap:8px}
+#god-workbench-preview .g-nav button{border:0;text-align:left;background:transparent;border-radius:7px;padding:10px 12px;display:flex;gap:9px;align-items:center}
+#god-workbench-preview .g-nav button[aria-pressed=true]{background:var(--g-soft);color:var(--g-accent)}
+#god-workbench-preview .g-nav footer{margin-top:auto;padding:26px 10px 0}
+#god-workbench-preview .g-main{padding:23px;min-width:0}
+#god-workbench-preview h2{font-size:20px;font-weight:500;margin:0 0 4px}
+#god-workbench-preview h3{font-size:15px;font-weight:500;margin:0 0 9px}
+#god-workbench-preview p{margin:0 0 12px}
+#god-workbench-preview .g-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#god-workbench-preview .g-between{justify-content:space-between}
+#god-workbench-preview .g-select{padding:9px 10px;max-width:100%;min-width:0;border:1px solid var(--g-line);border-radius:7px;background:var(--g-panel)}
+#god-workbench-preview .g-context{margin-top:20px;padding-bottom:18px;border-bottom:1px solid var(--g-line)}
+#god-workbench-preview .g-context select{width:100%;margin-top:6px}
+#god-workbench-preview .g-stages{display:flex;flex-wrap:wrap;gap:5px;margin:18px 0}
+#god-workbench-preview .g-stages button{flex:1 1 95px;border:1px solid var(--g-line);background:var(--g-panel);border-radius:7px;padding:9px 5px;white-space:nowrap}
+#god-workbench-preview .g-stages button[aria-pressed=true]{border-color:var(--g-accent);color:var(--g-accent);background:var(--g-soft)}
+#god-workbench-preview .g-detail{display:grid;grid-template-columns:minmax(0,1fr) 195px;gap:18px;align-items:start}
+#god-workbench-preview .g-document{background:var(--g-panel);border:1px solid var(--g-line);border-radius:9px;padding:20px;min-width:0;min-height:290px}
+#god-workbench-preview .g-document ul{padding-left:18px;margin:10px 0 18px}
+#god-workbench-preview .g-document li{margin:6px 0}
+#god-workbench-preview .g-section{border-top:1px solid var(--g-line);padding-top:14px;margin-top:16px}
+#god-workbench-preview .g-side{padding:6px 0;min-width:0}
+#god-workbench-preview .g-meta{margin:0 0 16px}
+#god-workbench-preview .g-meta dt{color:var(--g-muted);font-size:12px;margin:12px 0 2px}
+#god-workbench-preview .g-meta dd{margin:0;overflow-wrap:anywhere}
+#god-workbench-preview .g-action{margin-top:18px;background:var(--g-panel);border:1px solid var(--g-line);border-radius:9px;padding:15px;display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+#god-workbench-preview .g-button{border:1px solid var(--g-line);background:var(--g-panel);border-radius:7px;padding:9px 13px;display:inline-flex;align-items:center;gap:6px;max-width:100%}
+#god-workbench-preview .g-primary{background:var(--g-accent);color:light-dark(#fff,#211b36);border-color:var(--g-accent)}
+#god-workbench-preview .g-evidence{font-size:12px;color:var(--g-good)}
+#god-workbench-preview .g-notice{margin-top:12px;color:var(--g-accent)}
+#god-workbench-preview .g-feed{padding:12px 0;border-bottom:1px solid var(--g-line)}
+#god-workbench-preview .g-switch{display:flex;gap:8px;align-items:center;margin-top:14px}
+#god-workbench-preview details{margin-top:12px}#god-workbench-preview summary{cursor:var(--cursor-interaction,pointer);color:var(--g-muted)}
+#god-workbench-preview [hidden]{display:none!important}
+@media(max-width:780px){#god-workbench-preview .g-shell{grid-template-columns:1fr}#god-workbench-preview .g-nav{flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--g-line);padding:8px}#god-workbench-preview .g-nav footer{display:none}#god-workbench-preview .g-main{padding:16px}#god-workbench-preview .g-detail{grid-template-columns:1fr}#god-workbench-preview .g-side{border-top:1px solid var(--g-line);padding-top:12px}#god-workbench-preview .g-meta{display:grid;grid-template-columns:100px minmax(0,1fr);gap:7px}#god-workbench-preview .g-meta dt{margin:0}}
+@media(pointer:coarse){#god-workbench-preview button,#god-workbench-preview select{min-height:44px}}
+</style>
+<header class="g-titlebar"><span class="g-brand">god</span><span>研发工作台</span><span class="g-muted">本机 · 桌面 / 浏览器共用</span><span class="g-badge">交互草图 · 示例数据</span></header>
+<div class="g-shell">
+<nav class="g-nav" aria-label="工作台导航">
+<button type="button" data-view="work" aria-pressed="true"><i data-lucide="layers" aria-hidden="true"></i>需求与交付</button>
+<button type="button" data-view="attention" aria-pressed="false"><i data-lucide="inbox" aria-hidden="true"></i>需要我处理</button>
+<button type="button" data-view="connections" aria-pressed="false"><i data-lucide="plug" aria-hidden="true"></i>项目与连接</button>
+<footer class="g-muted">同一个需求<br>保留全部过程与产物</footer>
+</nav>
+<main class="g-main">
+<section data-page="work">
+<div class="g-row g-between"><div><h2>从需求到上线</h2><span class="g-muted">选一个需求，接着做下一步。</span></div><span class="g-badge">Youfi · 示例项目</span></div>
+<div class="g-context"><label for="g-requirement">飞书需求</label><select class="g-select" id="g-requirement"><option value="withdraw">DEMO-1042 · 提现可用金额口径统一</option><option value="account">DEMO-1043 · 开户状态查询优化</option><option value="export">DEMO-1044 · 对账导出进度提示</option></select><div class="g-row g-between" style="margin-top:9px"><span class="g-muted">飞书原文 v3 · 交付记录关联同一需求</span><span class="g-muted" id="g-project">仓库：youfi/account</span></div></div>
+<div class="g-stages" aria-label="查看交付阶段"><button type="button" data-stage="0" aria-pressed="false">1 · 分析</button><button type="button" data-stage="1" aria-pressed="true">2 · 设计</button><button type="button" data-stage="2" aria-pressed="false">3 · 开发</button><button type="button" data-stage="3" aria-pressed="false">4 · 验证</button><button type="button" data-stage="4" aria-pressed="false">5 · 发布</button></div>
+<div class="g-detail"><article class="g-document" id="g-document" aria-live="polite"></article><aside class="g-side"><h3>这项需求</h3><dl class="g-meta"><dt>当前需要你</dt><dd id="g-decision">确认方案中的范围</dd><dt>关联产物</dt><dd id="g-artifacts">需求分析 · 设计方案 v2</dd><dt>执行位置</dt><dd>隔离工作区</dd><dt>环境</dt><dd id="g-env">尚未部署</dd></dl><details><summary>执行细节</summary><p class="g-muted">Agent、模型、日志和任务 ID 在这里展开。日常推进不需要配置这些信息。</p></details></aside></div>
+<div class="g-action"><div><div id="g-next">下一步：确认设计范围</div><span class="g-muted" id="g-next-hint">已完成的分析随任务保留。</span></div><button type="button" class="g-button g-primary" id="g-main-action">查看待确认事项</button></div><div id="g-notice" class="g-notice" aria-live="polite"></div>
+</section>
+<section data-page="attention" hidden><h2>需要我处理</h2><p class="g-muted">只显示会阻止继续推进的事项。</p><div class="g-feed"><h3>确认需求边界</h3><p>提现可用金额口径统一 · 设计阶段</p><button type="button" class="g-button" data-jump="1">查看问题与建议</button></div><div class="g-feed"><h3>核对发布目标</h3><p>开户状态查询优化 · 示例发布准备</p><button type="button" class="g-button" data-jump="4">查看版本、环境与回滚</button></div></section>
+<section data-page="connections" hidden><h2>项目与连接</h2><p class="g-muted">项目配置一次，需求自动沿用对应仓库和环境。</p><div class="g-document"><h3>Youfi · 示例映射</h3><dl class="g-meta"><dt>需求来源</dt><dd>飞书项目 / Meegle</dd><dt>代码仓库</dt><dd>youfi/account</dd><dt>发布工具</dt><dd>Flux · test / QA / prod</dd><dt>运行位置</dt><dd>本机 god 服务</dd><dt>访问入口</dt><dd>桌面端、浏览器、飞书</dd></dl><div class="g-section">示例中的连接和状态均为界面演示，未连接真实平台。</div></div></section>
+</main></div>
+<script>
+(function(){
+const root=document.getElementById('god-workbench-preview');
+const q=s=>root.querySelector(s), all=s=>root.querySelectorAll(s);
+const saved=window.openai?.widgetState?.modelContent;
+const state={stage:Number.isInteger(saved?.stage)&&saved.stage>=0&&saved.stage<=4?saved.stage:1,requirement:['withdraw','account','export'].includes(saved?.requirement)?saved.requirement:'withdraw',view:'work',confirmed:false};
+const titles={withdraw:'提现可用金额口径统一',account:'开户状态查询优化',export:'对账导出进度提示'};
+const scopes={withdraw:['统一客户端展示与接口返回的可用金额含义','明确冻结金额、币种和可提现边界','保护已有资金计算与校验行为'],account:['明确各开户状态的对外含义','核对调用方兼容性与权限边界','覆盖处理中、失败与完成的转换'],export:['展示导出排队、处理中和完成状态','明确空数据、大文件和失败处理','避免重复提交同一个导出任务']};
+const stages=[
+{title:'需求分析',tag:'原文 → 范围 → 验收',decision:'补充未确定的业务规则',artifacts:'飞书原文 v3 · 验收清单',next:'下一步：解决需求中的关键问题',hint:'只在不同答案会改变结果时询问。',action:'查看分析结果'},
+{title:'设计方案',tag:'方案 v2 · 示例待确认',decision:'确认方案中的范围',artifacts:'需求分析 · 设计方案 v2',next:'下一步：确认设计范围',hint:'技术细节展开查看，主要决策直接给出建议。',action:'查看待确认事项'},
+{title:'开发进度',tag:'执行计划与代码变更',decision:'当前无需处理',artifacts:'执行计划 · 代码差异 · 执行记录',next:'接下来：完成实现并进入验证',hint:'在已授权范围内推进；任务失败时从准确位置恢复。',action:'查看本轮变更'},
+{title:'验证与审查',tag:'验收标准逐项核对',decision:'处理未通过的验收项',artifacts:'测试结果 · 审查意见 · 验收报告',next:'下一步：核对交付是否满足需求',hint:'报告绑定实际代码版本；改动后重新验证受影响范围。',action:'查看验收证据'},
+{title:'发布准备',tag:'明确版本、环境与顺序',decision:'授权具体发布操作',artifacts:'发布清单 · 部署记录 · 回滚依据',next:'下一步：确认要发布的版本和环境',hint:'已部署与已验收分别记录，平台需求状态单独同步。',action:'查看发布确认'}];
+function save(){window.openai?.setWidgetState?.({modelContent:{stage:state.stage,requirement:state.requirement},privateContent:null})?.catch(()=>{});}
+function render(){const d=stages[state.stage];q('#g-requirement').value=state.requirement;all('[data-stage]').forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.stage)===state.stage)));all('[data-view]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.view===state.view)));all('[data-page]').forEach(p=>p.hidden=p.dataset.page!==state.view);
+q('#g-decision').textContent=d.decision;q('#g-artifacts').textContent=d.artifacts;q('#g-next').textContent=d.next;q('#g-next-hint').textContent=d.hint;q('#g-main-action').textContent=d.action;q('#g-env').textContent=state.stage===4?'发布目标：QA（示例）':'尚未部署';
+let body='<span class="g-badge">'+d.tag+'</span><h3 style="margin-top:15px">'+titles[state.requirement]+' · '+d.title+'</h3>';
+if(state.stage===0)body+='<p>系统读取所选需求，结合仓库现状整理目标与影响范围。</p><ul>'+scopes[state.requirement].map(x=>'<li>'+x+'</li>').join('')+'</ul><div class="g-section"><h3>需要确认</h3><p>需求原文中的边界情况是否属于本次交付？回答后保存在同一需求下。</p></div>';
+if(state.stage===1)body+='<p>沿用现有服务和接口边界，给出改动位置、兼容性与验证方法。</p><ul><li>明确需要修改的模块和直接调用方</li><li>把每项验收要求关联到实现与检查</li><li>补齐环境依赖、发布顺序和回滚条件</li></ul><div class="g-section"><h3>建议你确认的内容</h3><p>本次范围、对外行为变化，以及影响后续实现的关键取舍。</p></div>';
+if(state.stage===2)body+='<p>计划、代码与执行记录在这里持续汇总。</p><ul><li>需求与方案已关联</li><li>隔离工作区内实施改动</li><li>相关测试和调用方检查随修改更新</li></ul><div class="g-section"><h3>遇到失败</h3><p>保留当前代码和任务位置。显示失败原因与可执行的恢复操作，不要求重建会话。</p></div>';
+if(state.stage===3)body+='<ul><li>业务验收：目标与边界是否覆盖</li><li>代码审查：结论是否对应当前代码</li><li>运行验证：环境与依赖是否满足</li></ul><div class="g-section"><h3>证据与结论分开</h3><p>展示实际检查命令、结果和未验证范围。没有真实结果时显示“待验证”，不自动判为通过。</p><span class="g-evidence">示例状态：等待实际测试证据</span></div>';
+if(state.stage===4)body+='<dl class="g-meta"><dt>发布目标</dt><dd>QA · account 服务（示例）</dd><dt>发布版本</dt><dd>尚未选定</dd><dt>依赖顺序</dt><dd>配置 / 数据库 / 服务发布</dd><dt>上线后验证</dt><dd>健康状态与需求验收用例</dd><dt>回滚依据</dt><dd>明确原版本和配置变化</dd></dl><div class="g-section"><p>需求、代码提交、发布记录和验收结果贯穿同一交付记录。</p></div>';
+q('#g-document').innerHTML=body;q('#g-notice').textContent='';}
+all('[data-view]').forEach(b=>b.onclick=()=>{state.view=b.dataset.view;render();});
+all('[data-stage]').forEach(b=>b.onclick=()=>{state.stage=Number(b.dataset.stage);render();save();});
+all('[data-jump]').forEach(b=>b.onclick=()=>{state.view='work';state.stage=Number(b.dataset.jump);render();save();});
+q('#g-requirement').onchange=e=>{state.requirement=e.target.value;state.stage=0;render();save();};
+q('#g-main-action').onclick=()=>{const texts=['这里集中展示缺失规则与建议答案，补充一次即可供后续阶段使用。','这里确认范围与关键取舍；确认后，在既有授权内推进到开发，不要求手动切换 Agent。','这里展开代码差异、当前修改位置和执行日志，任务本身继续保留。','这里逐项查看验收证据，未通过项回到原任务修正。','此处会展示真实提交、环境、变更清单与回滚依据；信息完整后才能授权发布。'];q('#g-notice').textContent=texts[state.stage]+'（当前仅为界面演示，未执行任何操作。）';};
+window.addEventListener('openai:set_globals',e=>{const s=e.detail?.globals?.widgetState?.modelContent;if(s&&Number.isInteger(s.stage)&&s.stage>=0&&s.stage<=4){state.stage=s.stage;if(titles[s.requirement])state.requirement=s.requirement;render();}});
+render();
+})();
+</script>
+</div>

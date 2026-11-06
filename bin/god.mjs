@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { workbenchURL } from '../packages/god-core/client.mjs';
 import { dirname, resolve, join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -16,6 +17,7 @@ const help = `god — 飞书 Agent 网关（.god 为同义命令）
   start        启动已安装的网关；复用或启动 Codex 后端
   stop         停止网关，保留下次登录自启和 Codex 后端
   restart      正常停止并重启网关；Codex 任务不受影响
+  ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
   status       查看安装、运行及启动就绪状态；支持 --json
   logs         查看最近日志；--lines N（1～1000，默认100）
   check        校验项目配置和 Codex 连接，不调用模型
@@ -31,6 +33,7 @@ export function parse(args) {
   if (!args.length || (args.length === 1 && ['--help', 'help'].includes(args[0]))) return { command: 'help' };
   if (args.length === 1 && args[0] === '--version') return { command: 'version' };
   const [command, ...options] = args;
+  if(command==='ui'){let url=false,deliveryId;for(let i=0;i<options.length;i++){if(options[i]==='--url'&&!url)url=true;else if(options[i]==='--delivery'&&!deliveryId&&/^[a-f0-9-]{36}$/i.test(options[i+1]??''))deliveryId=options[++i];else throw new Error('用法：god ui [--url] [--delivery 交付ID]');}return{command,url,deliveryId};}
   if (!['install', 'start', 'stop', 'restart', 'status', 'logs', 'check', 'doctor', 'uninstall'].includes(command)) throw new Error('未知命令；使用 god --help 查看用法。');
   if (!options.length) return { command, lines: 100 };
   if (['status', 'doctor'].includes(command) && options.length === 1 && options[0] === '--json') return { command, json: true };
@@ -50,6 +53,7 @@ export async function main(args = process.argv.slice(2), service) {
   if (options.command === 'help') return console.log(help);
   if (options.command === 'version') return console.log(JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version);
   service ??= new Service({ root, codeRoot, executable });
+  if(options.command==='ui'){const url=await workbenchURL(service.config().stateDir,{deliveryId:options.deliveryId});if(options.url)console.log(url);else {const result=spawnSync('/usr/bin/open',[url],{stdio:'ignore'});if(result.error||result.status!==0)throw new Error('无法打开浏览器，请从 God 应用进入工作台。');}return;}
   if (options.command === 'logs') return process.stdout.write(service.logs(options.lines));
   if (['check', 'doctor'].includes(options.command)) {
     const result = spawnSync(process.execPath, [`--env-file=${join(service.root, '.env')}`, service.cliEntry, options.command, '--config', join(service.root, 'config.json'), ...(options.json ? ['--json'] : [])], { stdio: 'inherit', timeout: 30000 });

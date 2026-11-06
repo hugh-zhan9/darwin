@@ -1,0 +1,53 @@
+import { hash } from '../god-workflow/store.mjs';
+import { git, gitAsync } from '../god-core/workspaces.mjs';
+import { workspaceSnapshot } from '../../src/workspace.mjs';
+import { requireValue } from '../god-core/errors.mjs';
+export class GitChanges {
+  constructor(workflow){this.w=workflow;this.db=workflow.db;}
+  prepare(id,input){const d=this.w.row(id);requireValue(d.revision===input.expectedRevision,'stale_action','交付已变化。');this.w.releases.assertCode(d);
+    requireValue(typeof input.message==='string'&&input.message.trim()&&!input.message.includes('\0')&&input.message.length<=500,'invalid_commit','提交说明须为1～500字符。',400);
+    const steps=d.workspaces.map((ws,i)=>({repoIndex:i,repository:ws.root,cwd:ws.path,head:git(ws.path,['rev-parse','HEAD']),snapshotId:workspaceSnapshot(ws.path).id,branch:d.branchName??`god-delivery/${d.id.slice(0,12)}-${i}`,remote:input.push?git(ws.path,['remote','get-url','origin']):null,state:'pending'})).filter(step=>!d.directoryMode||git(step.cwd,['status','--porcelain','--untracked-files=normal']));
+    requireValue(steps.length,'no_changes','没有需要提交的代码变更。');
+    for(const step of steps)if(step.remote?.startsWith('http')){const url=new URL(step.remote);requireValue(!url.username&&!url.password&&!url.search,'invalid_remote','远端URL含凭据或查询参数，请先改为凭据管理器认证。');}
+    if(input.automatic)this.w.autoRelease.guard(d);
+    const payload={...(input.automatic?{automatic:true,authorizationHash:hash(d.autoRelease.authorization),targetHash:d.autoRelease.targetHash}:{}),deliveryId:id,snapshotId:d.snapshotId,message:input.message,push:input.push===true,steps};return this.db.create('release',{kind:'git',state:'prepared',payloadHash:hash(payload),...payload});
+  }
+  async confirm(id,input){let row=this.db.get('release',id);requireValue(row?.kind==='git'&&row.state==='prepared'&&row.revision===input.expectedRevision&&row.payloadHash===input.payloadHash,'stale_action','代码提交预览已变化。');
+    const d=this.w.row(row.deliveryId);requireValue(d.snapshotId===row.snapshotId,'stale_action','采用需求版本已变化，旧代码提交授权失效。');this.w.releases.assertCode(d);await this.w.sourceCurrent(d);if(row.automatic)await this.w.autoRelease.guardGit(row);
+    for(const s of row.steps)requireValue(git(s.cwd,['rev-parse','HEAD'])===s.head&&workspaceSnapshot(s.cwd).id===s.snapshotId&&(!row.push||git(s.cwd,['remote','get-url','origin'])===s.remote),'snapshot_changed','提交前代码或远端变化。');
+    row=this.db.atomic(()=>{const current=this.db.get('release',id);requireValue(current.revision===row.revision&&current.state==='prepared'&&this.w.row(row.deliveryId).snapshotId===row.snapshotId,'stale_action','原动作或采用需求版本已变化。');const owners=this.db.reserveResources(id,row.steps.map(s=>JSON.stringify(['git',s.cwd])));return this.db.update('release',id,current.revision,{state:'submitting',owners,writeStarted:false});});
+    const run=this.w.g.runs.create({source:'workflow',workflowId:row.deliveryId,project:d.project,backend:'local',purpose:'git',target:this.w.g.store.target(this.w.config.ownerOpenId)});
+    this.db.update('release',id,row.revision,{runId:run.id});
+    try{const job=this.w.g.runs.schedule(run,()=>this.apply(id),()=>!this.w.closed);const done=job.done.catch(error=>{this.unstarted(id,error);throw error;});this.w.track(done.catch(()=>{}));return await done;}
+    catch(error){this.unstarted(id,error);throw error;}
+  }
+  unstarted(id,error){const row=this.db.get('release',id);if(row.state!=='submitting'||row.writeStarted!==false)return;this.db.atomic(()=>{for(const o of row.owners)if(this.db.ownership.valid(o.resource_key,'release',id,o.generation))this.db.ownership.release(o.resource_key,'release',id,o.generation);this.db.update('release',id,row.revision,{state:'failed',error:this.w.g.safeError(error)});});if(row.runId){this.w.g.store.updateRun(row.runId,{executionEnded:true});this.w.g.runs.finish(row.runId,'failed');}this.w.changed(row.deliveryId);}
+  recover(){for(const row of this.db.all('release').filter(r=>r.kind==='git')){if(row.state==='submitting'&&row.writeStarted===false)this.unstarted(row.id,new Error('原代码操作尚未进入写入，已释放占用；可重新预览确认。'));else if(row.state==='submitting')this.db.update('release',row.id,row.revision,{state:'unknown',error:'服务重启，先核实原Git操作。'});else if(['completed','failed'].includes(row.state)&&row.runId){const run=this.w.g.store.runRecord(row.runId);if(run?.source==='workflow'&&run.workflowId===row.deliveryId&&(!run.executionEnded||this.w.g.runs.slots.has(run.id))){this.w.g.store.updateRun(run.id,{executionEnded:true});this.w.g.runs.finish(run.id,row.state);}}}}
+  async apply(id){
+    let row=this.db.get('release',id),started=false;
+    try{
+      const d=this.w.row(row.deliveryId);requireValue(d.snapshotId===row.snapshotId,'stale_action','采用需求版本已变化，旧代码提交授权失效。');this.w.releases.assertCode(d,id);await this.w.sourceCurrent(d);if(row.automatic)await this.w.autoRelease.guardGit(row);
+      requireValue(!this.w.closed&&this.db.get('release',id).state==='submitting','stale_action','原Git操作已变化。');
+      for(const o of row.owners)requireValue(this.db.ownership.valid(o.resource_key,'release',id,o.generation),'stale_action','原Git资源占用已变化。');
+      for(let i=0;i<row.steps.length;i++){
+        if(row.automatic)await this.w.autoRelease.guardGit(row);
+        const step=this.db.get('release',id).steps[i];
+        requireValue(git(step.cwd,['rev-parse','HEAD'])===step.head&&workspaceSnapshot(step.cwd).id===step.snapshotId&&(!row.push||git(step.cwd,['remote','get-url','origin'])===step.remote),'snapshot_changed','排队期间 HEAD、代码或远端变化。');
+        if(!started)this.db.update('release',id,this.db.get('release',id).revision,{writeStarted:true});started=true;
+        if(git(step.cwd,['branch','--show-current'])!==step.branch)git(step.cwd,['switch','-c',step.branch]);
+        git(step.cwd,['add','--all']);
+        if(git(step.cwd,['status','--porcelain']))git(step.cwd,['-c','commit.gpgsign=false','commit','-m',row.message]);
+        const commit=git(step.cwd,['rev-parse','HEAD']);requireValue(workspaceSnapshot(step.cwd).id===step.snapshotId,'snapshot_changed','提交后的代码与已验证快照不一致。');
+        this.step(id,i,{commit,state:'committed'});
+        if(row.push){if(row.automatic)await this.w.autoRelease.guardGit(row);await gitAsync(step.cwd,['push',step.remote,`${commit}:refs/heads/${step.branch}`]);this.step(id,i,{state:'pushed'});}
+      }
+      return this.finish(id);
+    }catch(error){const current=this.db.get('release',id);this.db.atomic(()=>{if(!started)for(const o of current.owners)if(this.db.ownership.valid(o.resource_key,'release',id,o.generation))this.db.ownership.release(o.resource_key,'release',id,o.generation);this.db.update('release',id,current.revision,{state:started?'unknown':'failed',error:this.w.g.safeError(error)});});if(!started)this.w.g.store.updateRun(row.runId,{executionEnded:true});this.w.g.runs.finish(row.runId,started?'unknown':'failed');this.w.changed(row.deliveryId);throw error;}
+  }
+  step(id,index,patch){const row=this.db.get('release',id);return this.db.update('release',id,row.revision,{steps:row.steps.map((s,i)=>i===index?{...s,...patch}:s)});}
+  finish(id){const row=this.db.get('release',id),d=this.w.row(row.deliveryId);const result=this.db.atomic(()=>{for(const o of row.owners)this.db.ownership.release(o.resource_key,'release',id,o.generation);const workspaces=d.workspaces.map((ws,i)=>({...ws,base:row.steps.find(s=>s.repoIndex===i)?.commit??ws.base,branch:row.steps.find(s=>s.repoIndex===i)?.branch??ws.branch}));this.w.update(d.id,{workspaces});return this.db.update('release',id,row.revision,{state:'completed',completedAt:Date.now()});});if(row.runId){this.w.g.store.updateRun(row.runId,{executionEnded:true});this.w.g.runs.finish(row.runId,'completed');}return result;}
+  async inspect(id){let row=this.db.get('release',id);requireValue(row?.kind==='git'&&row.state==='unknown','invalid_git','此代码操作无需核实。');
+    for(let i=0;i<row.steps.length;i++){const s=this.db.get('release',id).steps[i];if(!s.commit)return row;requireValue(git(s.cwd,['rev-parse','HEAD'])===s.commit&&workspaceSnapshot(s.cwd).id===s.snapshotId,'snapshot_changed','当前代码与原操作不同，未标记完成。');if(row.push){const remote=(await gitAsync(s.cwd,['ls-remote','--heads',s.remote,s.branch])).split(/\s+/)[0];if(remote!==s.commit)return row;}this.step(id,i,{state:row.push?'pushed':'committed'});}
+    return this.finish(id);
+  }
+}

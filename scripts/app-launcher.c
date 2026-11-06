@@ -7,7 +7,7 @@
 
 // Resolve the real executable, including when invoked through ~/.local/bin/god.
 int main(int argc, char **argv) {
-  char path[PATH_MAX], actual[PATH_MAX], node[PATH_MAX], entry[PATH_MAX];
+  char path[PATH_MAX], actual[PATH_MAX], node[PATH_MAX], entry[PATH_MAX], desktop[PATH_MAX];
   uint32_t size = sizeof(path);
   if (_NSGetExecutablePath(path, &size) || !realpath(path, actual)) { perror("god launcher"); return 1; }
   char *slash = strrchr(actual, '/');
@@ -21,12 +21,15 @@ int main(int argc, char **argv) {
   if (asprintf(&environment, "%s/../Resources/runtime:%s", actual, oldpath ? oldpath : "/usr/bin:/bin:/usr/sbin:/sbin") < 0) return 1;
   setenv("PATH", environment, 1);
   free(environment);
+  if (argc == 1) {
+    if (snprintf(desktop, sizeof(desktop), "%s/god-desktop", actual) >= (int)sizeof(desktop)) return 1;
+    char *gui[] = {desktop, NULL}; execv(desktop, gui); perror("god desktop"); return 1;
+  }
   char **args = calloc((size_t)argc + 3, sizeof(char *));
   if (!args) return 1;
   args[0] = node;
   args[1] = entry;
-  if (argc == 1) args[2] = "start"; // Finder opens the already installed background service.
-  else for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
+  for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
   execv(node, args);
   perror("god bundled runtime");
   free(args);

@@ -1,3 +1,6 @@
+import {requirementLink} from './meegle-link.mjs';
+import {readPersonalSchedule,writePersonalSchedule} from './meegle-schedule.mjs';
+import {readRequirementContext} from './meegle-context.mjs';
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { sourceCli } from './cli.mjs';
@@ -138,8 +141,17 @@ export class MeegleSource {
     if(a.work_item_mod==='节点流') {const text=JSON.stringify(before.work_item_current_node??[]),nodeFact={id:'context:nodes',kind:'body',actor:'meegle:unattributed',version:hash(text),businessKey:hash(text),text};b.add(nodeFact,1);facts.push(nodeFact);}
     const after=await this.detail(s,id,type);check(hash(this.projection(before))===hash(this.projection(after)),'revision_changed');
     check(hash(proofs)===hash(await this.fieldProof(s,id,type,values,b,a)),'revision_changed');
-    return {id,type,version,state,title:a.work_item_name,body,facts,actionEvidence:this.evidence(before)};
+    return this.withRequirementContext(s,id,type,{id,type,version,state,title:a.work_item_name,body,facts,actionEvidence:this.evidence(before)});
   }
+  async withRequirementContext(s,id,type,fact) {
+    if(!s.manualOnly)return fact;
+    const requirementContext=await this.requirementContext(s,id,type,fact),text=JSON.stringify(requirementContext),digest=hash(text);
+    return {...fact,requirementContext,facts:[...fact.facts,{id:'context:requirement-material',kind:'body',actor:'meegle:unattributed',text,version:digest,businessKey:digest}]};
+  }
+  async requirementLink(s,id,type){return requirementLink(this,s,id,type);}
+  async readPersonalSchedule(s,id,type,nodeId){return readPersonalSchedule(this,s,id,type,nodeId);}
+  async writePersonalSchedule(s,before,desired,beforeWrite){return writePersonalSchedule(this,s,before,desired,beforeWrite);}
+  async requirementContext(s,id,type,expected) {return readRequirementContext(this,s,id,type,expected);}
   async scan(s) {
     await this.authenticate(s);const items=[],seen=new Set();
     for(const type of s.types) {
@@ -198,7 +210,7 @@ export class MeegleSource {
         out.push({optionId:`node:${n.basic.node_key}:confirm`,kind:'node-transition',expectedRemoteState:item.state,nodeId:n.basic.node_key,nodeName:n.basic.name??n.basic.node_key,action:'confirm',missingRequired:missing,available:missing.length===0});
       }
     }
-    check(hash(this.projection(before))===hash(this.projection(await this.detail(s,item.id,item.type))),'revision_changed');return out.map(option=>({...option,remoteVersion:item.actionEvidence.version,detailDigest:item.actionEvidence.digest}));
+    check(hash(this.projection(before))===hash(this.projection(await this.detail(s,item.id,item.type))),'revision_changed');return out.map(option=>({...option,remoteVersion:item.actionEvidence.version,detailDigest:item.actionEvidence.digest,...(s.manualOnly?{materialDigest:hash(item.requirementContext)}:{})}));
   }
   async performAction(s,action,context) {
     let writerStarted=false;

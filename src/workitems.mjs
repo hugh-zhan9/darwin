@@ -1,3 +1,4 @@
+import { ExecutionOwnership, sourceObjectKey } from '../packages/god-core/ownership.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { backendOf } from './agents/identity.mjs';
 import { sourceConfig } from './config.mjs';
@@ -23,9 +24,9 @@ const changedFact=(previous,next)=>{
 /** Lifecycle owner; all executable work is submitted to the existing Runs scheduler. */
 export class WorkItems {
   constructor({gateway,providers={}}) {
-    this.g=gateway;this.store=gateway.store;this.runs=gateway.runs;this.providers=providers;
+    this.g=gateway;this.store=gateway.store;this.ownership=new ExecutionOwnership(this.store);this.runs=gateway.runs;this.providers=providers;
     this.operations=new Set();this.scanning=new Set();this.platformInflight=new Set();this.closed=false;
-    this.configure(gateway.config.sources??[]);
+    this.configure([...(gateway.config.sources??[]),...this.store.workRows('wb_connections').map(c=>c.config)]);
   }
   track(promise) { this.operations.add(promise);void promise.finally(()=>this.operations.delete(promise)).catch(()=>{});return promise; }
   async idle() { while(this.operations.size) await Promise.allSettled([...this.operations]); }
@@ -43,7 +44,7 @@ export class WorkItems {
       const old=this.source(config.id),configuredPaused=config.operatorPaused;
       if(old?.operatorOverride!==undefined && old.configuredPaused===configuredPaused)config={...config,operatorPaused:old.operatorOverride};
       const bindingKey=digest([config.provider,config.host,config.account,config.profile,config.container,config.types,config.cliPath,config.project]);
-      const policyKey=digest([config.enabled,config.operatorPaused,config.trustedActors,config.filters,config.agent,config.mode,config.project,config.initialSync]);
+      const policyKey=digest([config.enabled,config.operatorPaused,config.trustedActors,config.filters,config.agent,config.mode,config.project,config.initialSync,...(config.manualOnly?[true]:[])]);
       if (!old) this.store.saveSource({id:config.id,config,configuredPaused,bindingKey,policyKey,bindingRevision:1,policyRevision:1,authGeneration:1,scanUnavailable:error??null,initialized:false});
       else {
         const changed=old.bindingKey!==bindingKey || old.policyKey!==policyKey;
@@ -64,7 +65,7 @@ export class WorkItems {
   }
   valid(attempt,allowHeld=false) {
     const s=this.source(attempt.sourceId);
-    return (allowHeld || attempt.state!=='awaiting_resume') && !this.closed && !this.g.stopped && s?.config.enabled && !s.config.operatorPaused && s.bindingRevision===attempt.bindingRevision && s.policyRevision===attempt.policyRevision && s.authGeneration===attempt.authGeneration && this.attempt(attempt.id)?.active && !this.attempt(attempt.id)?.stopRequested && this.item(attempt.itemId)?.activeAttemptId===attempt.id;
+    return (!attempt.ownershipKey || this.ownership.valid(attempt.ownershipKey,'workitem',attempt.id,attempt.ownershipGeneration)) && (allowHeld || attempt.state!=='awaiting_resume') && !this.closed && !this.g.stopped && s?.config.enabled && !s.config.operatorPaused && s.bindingRevision===attempt.bindingRevision && s.policyRevision===attempt.policyRevision && s.authGeneration===attempt.authGeneration && this.attempt(attempt.id)?.active && !this.attempt(attempt.id)?.stopRequested && this.item(attempt.itemId)?.activeAttemptId===attempt.id;
   }
   authenticationConflict(sourceId,expected) { const source=this.source(sourceId);if(source&&(!expected||(source.bindingRevision===expected.bindingRevision&&source.policyRevision===expected.policyRevision&&source.authGeneration===expected.authGeneration))&&!source.authConflict){this.updateSource(sourceId,{authGeneration:source.authGeneration+1,authConflict:true,scanUnavailable:'认证主体与绑定不符。'});this.invalidate(sourceId);} }
   async authenticate(source) {
@@ -124,7 +125,7 @@ export class WorkItems {
   }
   backlog(id) { return this.store.workItemRecords().filter(item=>item.sourceId===id && (item.activeAttemptId && this.attempt(item.activeAttemptId)?.active || this.store.workRevisions(item.id).some(r=>r.id===item.latestRevisionId && r.eligible && r.fact && r.expiresAt>Date.now() && r.id!==item.processedRevisionId))).length; }
   async scan(id) {
-    if(this.closed || this.scanning.has(id))return;const source=this.source(id);if(!source?.config.enabled || source.config.operatorPaused)return;
+    if(this.closed || this.scanning.has(id))return;const source=this.source(id);if(!source?.config.enabled || source.config.operatorPaused || source.config.manualOnly)return;
     this.scanning.add(id);
     try {
       if(this.backlog(id)>=source.config.maxItems){this.updateSource(id,{scanBackpressured:true});return;}
@@ -184,7 +185,7 @@ export class WorkItems {
     if(this.closed || this.g.stopped || this.runs.closed)return;
     let item=this.item(id);if(!item || (item.state==='awaiting_resume' && !confirmed) || item.activeAttemptId && this.attempt(item.activeAttemptId)?.active)return;
     const source=this.source(item.sourceId),revision=this.store.workRevisions(id).find(r=>r.id===item.latestRevisionId);
-    if(!source?.config.enabled || source.config.operatorPaused || !revision?.eligible || !revision.fact || revision.expiresAt<Date.now() || revision.id===item.processedRevisionId || item.bindingKey!==source.bindingKey || !this.eligible(source.config,revision.fact,this.currentTriggerActors(revision,revision.fact)))return;
+    if(!source?.config.enabled || source.config.operatorPaused || source.config.manualOnly || !revision?.eligible || !revision.fact || revision.expiresAt<Date.now() || revision.id===item.processedRevisionId || item.bindingKey!==source.bindingKey || !this.eligible(source.config,revision.fact,this.currentTriggerActors(revision,revision.fact)))return;
     if(this.runs.queue.length>=(this.g.config.maxQueuedRuns??20) && this.runs.slots.size>=(this.g.config.maxConcurrentRuns??2))return;
     if(source.config.mode==='write')await this.g.collaborations.observeProject(item.project);
     item=this.item(id);const currentSource=this.source(source.id);
@@ -192,7 +193,9 @@ export class WorkItems {
     if(item.state==='awaiting_resume' && !confirmed)return;
     const reservation=this.store.atomic(()=>{
       const latest=this.item(id);if(latest.activeAttemptId && this.attempt(latest.activeAttemptId)?.active)return null;
-      const a=this.store.saveWorkAttempt({id:randomUUID(),itemId:id,sourceId:source.id,sourceRevision:revision.id,bindingRevision:source.bindingRevision,policyRevision:source.policyRevision,authGeneration:source.authGeneration,backend:source.config.agent,mode:source.config.mode,state:'pending',active:true,submitted:false});
+      const attemptId=randomUUID(),key=sourceObjectKey(source.config,latest);
+      let ownership;try {ownership=this.ownership.claim(key,'workitem',attemptId);}catch(error){if(error.code==='resource_busy')return null;throw error;}
+      const a=this.store.saveWorkAttempt({id:attemptId,ownershipKey:key,ownershipGeneration:ownership.generation,itemId:id,sourceId:source.id,sourceRevision:revision.id,bindingRevision:source.bindingRevision,policyRevision:source.policyRevision,authGeneration:source.authGeneration,backend:source.config.agent,mode:source.config.mode,state:'pending',active:true,submitted:false});
       this.updateItem(id,{activeAttemptId:a.id,bindingRevision:a.bindingRevision,policyRevision:a.policyRevision,authGeneration:a.authGeneration,state:'pending',project:source.config.project,projectTicket:source.config.mode==='write'?this.store.collaborationTicket():null});
       const record=this.runs.create({source:'workitem',workItemId:id,attemptId:a.id,project:source.config.project,backend:a.backend,access:a.mode,target:this.store.target(this.g.config.ownerOpenId)});
       const attempt=this.updateAttempt(a.id,{runId:record.id,state:'queued'});return {attempt,record};
@@ -350,10 +353,21 @@ export class WorkItems {
     this.updateSource(id,{config,operatorOverride:paused,policyRevision:source.policyRevision+1,policyKey:digest([config.enabled,config.operatorPaused,config.trustedActors,config.filters,config.agent,config.mode,config.project,config.initialSync])});this.invalidate(id);
   }
   async actionCall(source,operation) {try{return await operation();}catch(error){if(['identity_changed','response_author'].includes(error.code))this.authenticationConflict(source.id,source);throw error;}}
-  remoteObjectKey(config,item) { return stable([config.provider,config.host.toLowerCase(),config.provider==='github'?config.container.toLowerCase():config.container,item.type??item.objectType,item.objectId??item.id]); }
+  remoteObjectKey(config,item) { return sourceObjectKey(config,item); }
   actionFactDigest(fact) {return digest(content({...fact,actionEvidence:undefined,facts:fact.facts.filter(f=>!f.own)}));}
+  captureWorkflowFact(source,fact) {
+    return this.store.atomic(()=>{
+      const item=this.ingest(source,fact,true),latest=this.store.workRevisions(item.id).find(r=>r.id===item.latestRevisionId);
+      if(latest?.fact&&latest.expiresAt>Date.now())return {item,revision:latest};
+      // An explicit owner preview has freshly read this fact. Append evidence;
+      // do not revive expired automatic triggers or mark it eligible.
+      const revision={id:randomUUID(),itemId:item.id,digest:digest(content(fact)),businessDigest:businessDigest(fact),rawDigest:digest(fact),fact,factEvidence:factEvidence(fact),triggerActors:[],triggerFactIds:[],eligible:false,manualWorkflowEvidence:true,createdAt:Date.now(),expiresAt:Date.now()+(this.g.config.retentionDays??7)*86400000};
+      this.store.addWorkRevision(revision);return {item:this.updateItem(item.id,{latestRevisionId:revision.id}),revision};
+    });
+  }
   resultEvidence(itemId,runId) {
     const item=this.item(itemId),run=this.store.runRecord(runId),attempt=run?.attemptId&&this.attempt(run.attemptId);
+    if(run?.source==='workflow')return this.g.workflow.platformEvidence(item,run);
     if(!item||!run||run.source!=='workitem'||run.workItemId!==itemId||!attempt||attempt.itemId!==itemId||attempt.runId!==runId||attempt.state!=='completed'||attempt.active||run.state!=='completed'||!run.result||!attempt.inputEvidence||!run.snapshotId||run.evidenceIncomplete||run.evidenceExpired)throw new Error('原结果缺少完整运行／代码证据，不能预览回写。');
     const revision=this.store.workRevisions(itemId).find(r=>r.id===attempt.sourceRevision);
     if(!revision?.fact||revision.expiresAt<=Date.now()||attempt.inputEvidence.sourceRevision!==attempt.sourceRevision||!(/^[a-f0-9]{64}$/).test(attempt.inputEvidence.contextDigest??'')||attempt.inputEvidence.businessDigest!==(revisionBusiness(revision)??revision.digest))throw new Error('原结果的实际输入证据不完整或已变化。');
@@ -514,6 +528,7 @@ export class WorkItems {
     this.summarizeDraft(action.draftId);return action;
   }
   ownFact(config,fact) {
+    if(!config?.provider)return false;
     if(fact.kind!=='comment'||!fact.objectId||!fact.objectType)return false;
     const key=this.remoteObjectKey(config,{objectId:fact.objectId,type:fact.objectType});
     const action=this.store.externalActions().find(a=>a.remoteObjectKey===key&&a.kind==='comment'&&['sending','unknown','delivered'].includes(a.state)&&a.sourceConfig.account===fact.author&&a.sourceConfig.account===fact.actor&&a.payloadHash===digest({body:fact.text})&&(!(a.remoteId??a.observedRemoteId)||(a.remoteId??a.observedRemoteId)===fact.id)&&fact.text.includes(`<!-- god-action:${a.id} -->`));

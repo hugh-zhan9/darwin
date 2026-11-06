@@ -349,10 +349,10 @@ test('actual P005 Store rejects upgraded schema; failed upgrade and complete bac
  const {Store:OldStore}=await import(new URL('file://'+modulePath).href),config={projects:{demo:join(dir,'project')},ownerOpenId:'owner'};mkdirSync(config.projects.demo);
  const state=join(dir,'state'),old=new OldStore(state,config);old.bind('owner','thread-old');const scope=old.db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value;old.close();
  const db=join(state,'gateway.sqlite'),backup=join(dir,'backup.sqlite');copyFileSync(db,backup);
- const upgraded=new Store(state,config);assert.equal(upgraded.binding('owner'),'thread-old');assert.equal(upgraded.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get().value,'2');upgraded.close();assert.throws(()=>new OldStore(state,config),/不支持的工作项状态版本/);
+ const upgraded=new Store(state,config);assert.equal(upgraded.binding('owner'),'thread-old');assert.equal(upgraded.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get().value,'3');upgraded.close();assert.throws(()=>new OldStore(state,config),/不支持的工作项状态版本/);
  copyFileSync(backup,db);const restored=new OldStore(state,config);assert.equal(restored.binding('owner'),'thread-old');assert.equal(restored.db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value,scope);
- restored.db.exec("CREATE TRIGGER injected_upgrade BEFORE INSERT ON metadata WHEN NEW.key='workitem_schema' AND NEW.value='2' BEGIN SELECT RAISE(ABORT,'injected v2 migration'); END;");restored.close();
- const before=createHash('sha256').update(readFileSync(db)).digest('hex');assert.throws(()=>new Store(state,config),/injected v2 migration/);assert.equal(createHash('sha256').update(readFileSync(db)).digest('hex'),before);
+ restored.db.exec("CREATE TRIGGER injected_upgrade BEFORE INSERT ON metadata WHEN NEW.key='workitem_schema' AND NEW.value='3' BEGIN SELECT RAISE(ABORT,'injected v3 migration'); END;");restored.close();
+ const before=createHash('sha256').update(readFileSync(db)).digest('hex');assert.throws(()=>new Store(state,config),/injected v3 migration/);assert.equal(createHash('sha256').update(readFileSync(db)).digest('hex'),before);
  const intact=new OldStore(state,config);assert.equal(intact.binding('owner'),'thread-old');assert.equal(intact.db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value,scope);assert.equal(intact.db.prepare("SELECT name FROM sqlite_master WHERE name='external_actions'").get(),undefined);intact.close();
 });
 test('action Store rejects null, empty, noncanonical identity and invalid state rather than bypassing unique gate',async t=>{
@@ -571,4 +571,14 @@ test('Meegle original unknown comment remains verifiable after payload TTL and s
  let a=f.store.externalAction(d.actionIds[0]);a=f.store.saveExternalAction({...a,expiresAt:0},a.revision);f.work.prune();a=f.store.externalAction(a.id);assert.equal(a.payload,undefined);assert.equal(a.state,'unknown');
  f.work.configure([{...f.work.source(source.id).config,account:'replacement-account'}]);const currentGeneration=f.work.source(source.id).authGeneration;
  await f.work.reconcileAction(a.id,a.revision);a=f.store.externalAction(a.id);assert.equal(a.state,'delivered');assert.equal(a.sourceConfig.account,'actor');assert.equal(f.work.source(source.id).config.account,'replacement-account');assert.equal(f.work.source(source.id).authGeneration,currentGeneration);assert.equal(f.counts().commentWrites,1);
+});
+
+test('workflow claim prevents native WorkItems dispatch and automatic attempt prevents explicit claim', async t => {
+ const {WorkflowStore}=await import('../packages/god-workflow/store.mjs');
+ const f=fixture(t),n=native(f),wb=new WorkflowStore(f.store);
+ f.set([fact()]);await f.work.scan(source.id);const item=f.store.workItemRecords()[0],key=f.work.remoteObjectKey(source,item);
+ wb.save('delivery',{id:'delivery',sourceKey:key,active:true});wb.ownership.claim(key,'workflow','delivery');
+ await f.work.dispatch(item.id);await f.work.idle();assert.equal(n.calls(),0);assert.equal(f.store.workAttempts().length,0);
+ wb.update('delivery','delivery',0,{active:false});await f.work.dispatch(item.id);await f.work.idle();assert.equal(n.calls(),1);
+ assert.throws(()=>wb.ownership.claim(key,'workflow','another'),/已有执行/);
 });

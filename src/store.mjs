@@ -22,9 +22,9 @@ export class Store {
     const scope = createHash('sha256').update(JSON.stringify({ appId: config.appId, owner: config.ownerOpenId, bot: config.botOpenId, groups: config.allowedGroupIds, projects: config.projects, socket: config.socketPath })).digest('hex');
     const canonicalScope = createHash('sha256').update(JSON.stringify({ legacyScope: scope, targetSchema: 1 })).digest('hex');
     const workVersion = this.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get()?.value;
-    if (workVersion && !['1','2'].includes(workVersion)) { this.db.close(); throw new Error('不支持的工作项状态版本。'); }
+    if (workVersion && !['1','2','3'].includes(workVersion)) { this.db.close(); throw new Error('不支持的工作项状态版本。'); }
     const scopeForWorkVersion = version => createHash('sha256').update(JSON.stringify({ targetScope: canonicalScope, workitemSchema: Number(version) })).digest('hex');
-    const workScope = scopeForWorkVersion(2);
+    const workScope = scopeForWorkVersion(3);
     const targetVersion = this.db.prepare("SELECT value FROM metadata WHERE key='target_schema'").get()?.value;
     if (targetVersion && targetVersion !== '1') { this.db.close(); throw new Error('不支持的目标状态版本。'); }
     const previous = this.db.prepare("SELECT value FROM metadata WHERE key='scope'").get();
@@ -53,6 +53,20 @@ export class Store {
     this.db.exec('BEGIN');
     try {
       this.db.exec(`
+        CREATE TABLE IF NOT EXISTS wb_ownership (resource_key TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)));
+        CREATE TABLE IF NOT EXISTS wb_sessions (session_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, mode TEXT NOT NULL CHECK(mode IN ('inspect','write')));
+        CREATE TABLE IF NOT EXISTS wb_deliveries (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS wb_active_source ON wb_deliveries(json_extract(data,'$.sourceKey')) WHERE json_extract(data,'$.active')=1;
+        CREATE TABLE IF NOT EXISTS wb_attempts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_artifacts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_snapshots (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_releases (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_operations (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_notices (id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, message_id TEXT);
+        CREATE TABLE IF NOT EXISTS wb_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_connections (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_projects (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_catalog_details (cache_key TEXT PRIMARY KEY, data TEXT NOT NULL, synced_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0));
         CREATE TABLE IF NOT EXISTS evolution_records (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS external_drafts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS external_actions (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -127,8 +141,8 @@ export class Store {
           .run(row.thread_id, row.topic_id ? 'group' : 'private', row.chat_id, Date.now());
       }
       for (const row of this.db.prepare('SELECT data FROM collaborations').all()) { const data=JSON.parse(row.data); if (data.target?.topicId) this.topicScopes.set(this.topicScopeKey(data.target),data.target.scope); }
-      this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('workitem_schema','2')").run();
-      this.db.prepare("UPDATE metadata SET value='2' WHERE key='workitem_schema'").run();
+      this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('workitem_schema','3')").run();
+      this.db.prepare("UPDATE metadata SET value='3' WHERE key='workitem_schema'").run();
       this.db.prepare("UPDATE metadata SET value=? WHERE key='scope'").run(workScope);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); this.db.close(); throw error; }
@@ -291,7 +305,7 @@ export class Store {
     if (previousScope) { const previous = JSON.parse(previousScope); if (previous[0] !== target.channel || previous[1] !== target.accountId) throw new Error('会话不能跨渠道账号接管。'); }
     if (isPrivateTarget(target) && target.topicId) throw new Error('私聊协作话题不能作为普通绑定。');
     if (!isPrivateTarget(target) && !target.topicId) throw new Error('群主消息流不能直接绑定模型会话。');
-    if (this.workSession(threadId) || this.collaborationMember(threadId) || this.threadMode(threadId) === 'inspect') throw new Error('协作成员只能在原协作话题使用，不能接管为普通会话。');
+    if (this.workflowSession(threadId) || this.workSession(threadId) || this.collaborationMember(threadId) || this.threadMode(threadId) === 'inspect') throw new Error('协作成员只能在原协作话题使用，不能接管为普通会话。');
     const backend = backendOf(threadId);
     if (backend !== this.selected(target)) throw new Error('会话与当前 agent 不一致。');
     const mode = this.threadMode(threadId) === 'read' || (this.mode(target) === 'read' && (!this.binding(target) || this.binding(target) === threadId)) ? 'read' : 'write';
@@ -321,7 +335,7 @@ export class Store {
     if (!result.changes) throw new Error('空白话题新建状态未确认，不会重复创建。');
   }
   completeReadWake(previous, next) {
-    if (this.workSession(next) || this.collaborationMember(next)) throw new Error('不能接管协作成员。');
+    if (this.workflowSession(next) || this.workSession(next) || this.collaborationMember(next)) throw new Error('不能接管协作成员。');
     if (this.threadMode(next) !== 'read' || backendOf(next) !== backendOf(previous)) throw new Error('替代会话必须保持只读及原后端。');
     this.atomic(() => {
     const target = this.route(previous), metadata = this.sessionMetadata(previous);
@@ -427,7 +441,7 @@ export class Store {
   collaborationMember(id) { return this.db.prepare('SELECT * FROM collaboration_members WHERE session_id=?').get(id); }
   collaborationMembers(id) { return this.db.prepare('SELECT * FROM collaboration_members WHERE collaboration_id=?').all(id); }
   addCollaborationMember(id, sessionId, mode, role) {
-    if (!this.collaboration(id) || this.route(sessionId) || this.workSession(sessionId) || this.collaborationMember(sessionId)) throw new Error('成员已占用或协作不存在。');
+    if (!this.collaboration(id) || this.route(sessionId) || this.workflowSession(sessionId) || this.workSession(sessionId) || this.collaborationMember(sessionId)) throw new Error('成员已占用或协作不存在。');
     this.atomic(() => {
       if (mode === 'inspect') this.markInspectThread(sessionId);
       if (this.threadMode(sessionId) !== mode) throw new Error('成员权限不匹配。');
@@ -469,9 +483,10 @@ export class Store {
   saveWorkAttempt(row,expected) { return this.saveWork('work_attempts',row,expected); }
   workRevisions(itemId) { return this.db.prepare('SELECT data FROM work_revisions ORDER BY rowid').all().map(row=>JSON.parse(row.data)).filter(row=>!itemId || row.itemId===itemId); }
   addWorkRevision(row) { this.db.prepare('INSERT INTO work_revisions VALUES (?,?,?)').run(row.id,row.itemId,JSON.stringify(row)); return row; }
+  workflowSession(id) { return this.db.prepare('SELECT * FROM wb_sessions WHERE session_id=?').get(id); }
   workSession(id) { return this.db.prepare('SELECT * FROM work_sessions WHERE session_id=?').get(id); }
   addWorkSession(sessionId,attemptId,mode) {
-    if (this.route(sessionId) || this.collaborationMember(sessionId) || this.workSession(sessionId)) throw new Error('工作项会话已占用。');
+    if (this.route(sessionId) || this.collaborationMember(sessionId) || this.workflowSession(sessionId) || this.workSession(sessionId)) throw new Error('工作项会话已占用。');
     this.atomic(()=>{ if (mode==='inspect') this.markInspectThread(sessionId); if(this.threadMode(sessionId)!==mode)throw new Error('工作项会话权限不匹配。');this.db.prepare('INSERT INTO work_sessions VALUES (?,?,?)').run(sessionId,attemptId,mode); });
   }
   configureClaude(identity) {
