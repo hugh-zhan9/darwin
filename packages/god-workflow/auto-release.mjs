@@ -14,8 +14,8 @@ export function autoReleaseIntent(input){
 export class AutoRelease{
  constructor(w){this.w=w;this.running=new Set();}
  designHash(d){return hash(this.w.artifacts(d.id).filter(a=>a.valid&&a.stage==='design'&&a.snapshotId===d.snapshotId).map(a=>[a.repoIndex,a.text]));}
- authorize(d,intent){return{...intent,status:intent.enabled?'idle':'off',...(intent.enabled?{authorization:{snapshotId:d.snapshotId,designHash:this.designHash(d),repositories:d.repositories,branch:d.branchName,environments:intent.environments}}:{})};}
- guard(d){this.w.guard(d);const a=d.autoRelease,proof=a?.authorization;requireValue(a?.enabled&&proof&&proof.snapshotId===d.snapshotId&&proof.designHash===this.designHash(d)&&hash(proof.repositories)===hash(d.repositories)&&proof.branch===d.branchName&&proof.branch&&hash(proof.environments)===hash(a.environments)&&a.environments.every(e=>e==='test'||e==='qa'),'auto_release_authorization','自动发布授权已失效，请在当前方案中重新确认。');return proof;}
+ authorize(d,intent){return{...intent,status:intent.enabled?'idle':'off',...(intent.enabled?{authorization:{snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,designHash:this.designHash(d),repositories:d.repositories,branch:d.branchName,environments:intent.environments}}:{})};}
+ guard(d){this.w.guard(d);const a=d.autoRelease,proof=a?.authorization;requireValue(a?.enabled&&proof&&proof.snapshotId===d.snapshotId&&(proof.materialDigest??null)===(d.materialDigest??null)&&proof.designHash===this.designHash(d)&&hash(proof.repositories)===hash(d.repositories)&&proof.branch===d.branchName&&proof.branch&&hash(proof.environments)===hash(a.environments)&&a.environments.every(e=>e==='test'||e==='qa'),'auto_release_authorization','自动发布授权已失效，请在当前方案中重新确认。');return proof;}
  patch(id,patch){const d=this.w.row(id);return this.w.update(id,{autoRelease:{...d.autoRelease,...patch}});}
  async guardGit(row){
   const d=this.w.row(row.deliveryId);this.guard(d);

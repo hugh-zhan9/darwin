@@ -89,3 +89,9 @@ test('directory API accepts a non-Git parent, enforces its authorization root an
  response=await post('/api/requirements/prepare',{projectId:'p',objectId:'42',type:'story',directoryMode:true,directory:f.dir});assert.equal(response.status,200);const prepared=JSON.parse(response.text);assert.equal(prepared.directoryMode,true);assert.deepEqual(prepared.repositories,[]);
  response=await post('/api/deliveries',{projectId:'p',objectId:'42',type:'story',sourceId:prepared.sourceId,directoryMode:true,directory:prepared.directory,mappingRevision:prepared.mappingRevision,snapshotId:prepared.snapshotId,requestKey:'directory-http-start'});assert.equal(response.status,200);await f.w.idle();const delivery=await raw(f.s.origin+'/api/deliveries/'+JSON.parse(response.text).id,{headers:{Cookie:auth.cookie}}),view=JSON.parse(delivery.text);assert.equal(view.directory,f.dir);assert.equal(view.directoryMode,true);assert.equal(view.attempt.sessionId,f.w.db.get('attempt',f.w.row(view.id).activeAttemptId).sessionId);
 });
+
+test('per-delivery notification preferences use paired POST and reject stale or invalid switches',async t=>{
+ const f=await server(t),auth=await pair(f),d=await f.start(),headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'},post=body=>raw(f.s.origin+'/api/deliveries/'+d.id+'/actions',{method:'POST',headers,body:JSON.stringify(body)});
+ const changed=await post({action:'notifications',expectedRevision:d.revision,enabled:true});assert.equal(changed.status,200);assert.equal(JSON.parse(changed.text).notifyFeishu,true);
+ assert.equal((await post({action:'notifications',expectedRevision:d.revision,enabled:false})).status,409);assert.equal((await post({action:'notifications',expectedRevision:f.w.row(d.id).revision,enabled:'yes'})).status,400);assert.equal(f.w.view(d.id).notifyFeishu,true);
+});

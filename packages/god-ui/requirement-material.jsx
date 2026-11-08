@@ -1,3 +1,4 @@
+import {Markdown} from './components.jsx';
 import React from 'react';
 const safeLink=value=>{try{const u=new URL(value);return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password;}catch{return false;}};
 const date=value=>{
@@ -20,4 +21,14 @@ export function RequirementMaterial({context,body='',onEditSchedule}) {
  {!!descriptions.length&&<section className="material-card"><header><h3>需求 / Bug 描述</h3></header>{descriptions.map(d=><div className="material-text" key={d.key}>{d.name!=='工作项描述'&&<h4>{d.name}</h4>}<pre className="document material-prose">{d.text}</pre></div>)}</section>}
  <section className="material-card"><header><h3>开发与节点排期</h3><span className="subtle">{timed.length} 项已排期{schedules.length?' · '+schedules.filter(s=>!planned(s)).length+' 项未排期':''}</span></header>{visible.length?<ScheduleTable rows={visible} onEditSchedule={onEditSchedule}/>:<p className="schedule-empty">尚未设置计划时间。</p>}{!!untimed.length&&<details className="unscheduled"><summary>查看未排期节点（{untimed.length}）</summary><ScheduleTable rows={untimed} onEditSchedule={onEditSchedule}/></details>}</section>
  </div>;
+}
+
+
+export function ReferenceDocuments({documents=[],hasLinks=false,busy=false,onRetry}){
+ if(!documents?.length&&!hasLinks)return null;
+ const labels={read:'正文已完整读取',partial:'仅部分正文',failed:'读取未成功',unsupported:'此链接暂不支持',skipped:'尚未读取'};
+ return <section className="material-card"><header><h3>分析采用的文档正文</h3><span className="subtle">{documents?.filter(d=>d.status==='read').length??0} 份已读取</span></header><div className="material-text">
+ {!documents?.length&&<p className="subtle">本任务尚未采用文档正文，链接不代表已经读取。</p>}
+ {documents?.map((doc,index)=><div key={doc.url+index}><h4>{doc.title||doc.labels?.join(' / ')||'需求文档'} · {labels[doc.status]??'未确认'}</h4><p className="subtle">{doc.observedAt?new Date(doc.observedAt).toLocaleString():''}{doc.readLength!==undefined?' · '+doc.readLength+' 字符':''}</p>{doc.hasMediaReferences&&<p className="subtle">正文包含图片或画板引用，尚未读取其视觉内容。</p>}{doc.error&&<p className="alert">{doc.error}</p>}{doc.markdown!==undefined&&<details><summary>查看采用的正文</summary><Markdown text={doc.markdown}/></details>}</div>)}
+ </div>{onRetry&&<footer><p className="subtle">后续阶段沿用此文档版本。重新读取会保留历史并回到分析，旧方案和自动发布授权需重新确认。</p><div className="row"><button type="button" disabled={busy} onClick={onRetry}>重新读取文档并分析</button></div></footer>}</section>;
 }

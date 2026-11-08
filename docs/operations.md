@@ -54,6 +54,8 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 
 ### 工作台服务与开发
 
+飞书需求文档读取复用本机 `lark-cli docs +fetch --doc <URL> --as user --format json`。CLI 必须能从服务 PATH 找到并已拥有用户授权；God 不执行自动登录或权限扩展。只读 Agent 不直接执行该 CLI，正文由宿主按采用版本提供。CLI 的 `length` 是 UTF-8 字节数，`total_length` / `offset` 是字符位置，分页按 Unicode 字符推进。未完整读取、缺少 CLI 和失败都保留明确状态，不用失败结果冒充正文。
+
 工作台由同一个网关进程提供，默认监听 `127.0.0.1` 的随机端口。`config.json` 可选配置 `workbench.enabled`（默认 true）、`port`（默认 0）和 `skillRoot`（默认 `~/.agents/skills`，含 clarify/spec）。源码运行前执行 `npm run build:ui`；应用构建会自动打包 React 界面及 Cocoa/WKWebView 薄壳，不需要独立前端服务。
 
 `stateDir/workbench.json` 是权限 0600 的本机握手描述，含只用于申请一次性票据的 bootstrap 凭据；不要复制或分享。票据放在临时 URL fragment，页面配对后移除，建立 HttpOnly/SameSite Strict 会话及 CSRF 校验。服务重启使旧票据和会话失效。`god ui --url` 仅用于本机桌面桥接，输出同样不得发到聊天或日志。不要将本机端口反向代理成团队入口。

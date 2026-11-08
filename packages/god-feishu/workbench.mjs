@@ -3,7 +3,20 @@ import { promisify } from 'node:util';
 import { hash } from '../god-workflow/store.mjs';
 import { cardMarkdown as md, escapeCardText as esc } from '../../src/feishu/cards.mjs';
 import { requireValue } from '../god-core/errors.mjs';
-const noticeKey=d=>hash([d.id,d.stage,d.state,d.snapshotId,d.activeAttemptId,d.error??'',d.summary??'',d.questions]);
+export function attention(w,d){
+  const questions=d.state==='waiting'?(d.nativeQuestion?.questions??[]).map(q=>q.question??q.text??'').filter(Boolean):(d.questions??[]).map(q=>q.text).filter(Boolean);
+  let kind=d.state,reason;
+  if(['waiting','needs_decision','blocked','unknown','completed'].includes(d.state))reason=questions.length&&['waiting','needs_decision'].includes(d.state)?questions.join('\n'):d.error??(d.approvalReady?'方案已准备，请确认范围后开始开发。':d.summary??'当前事项需要你处理。');
+  else if(d.autoRelease?.enabled&&d.autoRelease.status==='needs_inspection'){kind='auto_inspection';reason=d.autoRelease.error??'请核实并继续原自动发布。';}
+  else{
+    const pending=w.db.all('release').filter(r=>r.deliveryId===d.id&&['unknown','approval_required'].includes(r.state)).at(-1);
+    if(pending){kind='release_attention';reason=pending.state==='unknown'?'原代码或发布操作结果未知，需要核实。':(pending.steps??[]).some(s=>s.approval?.canExecute)?'平台审批已通过，需要你确认执行原发布。':'发布等待平台审批，请处理原审批申请。';return{kind,reason,operationId:pending.id,operationState:pending.state,approval:(pending.steps??[]).map(s=>[s.state,s.approval?.canExecute??false])};}
+    if(d.stage==='release'&&d.state==='verified'&&!d.autoRelease?.enabled){kind='publish_decision';reason='代码检查与审查已完成，请选择本次发布目标。';}
+    else if(d.state==='published'){kind='acceptance';reason='平台发布完成，请处理后续业务验收。';}else return null;
+  }
+  return{kind,reason,nativeQuestion: d.state==='waiting'?d.nativeQuestion?.token??null:null,questions,automatic:kind==='auto_inspection'?[d.autoRelease.gitId??null,d.autoRelease.releaseId??null]:null};
+}
+const noticeKey=(d,need)=>hash([d.id,d.stage,d.snapshotId,d.activeAttemptId??null,need]);
 const states={running:'执行中',queued:'排队中',waiting:'需要回答',needs_decision:'需要决定',blocked:'需要处理',unknown:'结果待核实',paused:'已暂停',verified:'等待发布',completed:'目标环境已完成'};
 export async function openDesktop(id,execute=promisify(execFile)){
   requireValue(!id||/^[a-f0-9-]{36}$/i.test(id),'invalid_delivery','交付编号无效。');
@@ -32,11 +45,20 @@ export class WorkbenchNotices {
   constructor(gateway){this.g=gateway;this.closed=false;this.listener=({deliveryId})=>{if(deliveryId)gateway.workflow.track(this.notify(deliveryId)).catch(error=>gateway.diagnostic('workbench.notice_failed',{},error));};gateway.workflow.on('changed',this.listener);}
   close(){this.closed=true;this.g.workflow.off('changed',this.listener);}
   async notify(id){
-    const w=this.g.workflow,d=w.db.get('delivery',id);if(this.closed||!d||!w.project(d.project).notifyFeishu||!['waiting','needs_decision','blocked','unknown','completed'].includes(d.state))return;
-    const key=noticeKey(d);
-    const inserted=this.g.store.db.prepare('INSERT OR IGNORE INTO wb_notices(id,delivery_id,state,created_at) VALUES (?,?,?,?)').run(key,id,'sending',Date.now());if(!inserted.changes)return;
-    const valid=()=>!this.closed&&!this.g.stopped&&w.project(d.project).notifyFeishu&&noticeKey(w.row(id))===key;
-    try{await this.g.ready;if(!valid())throw new Error('通知对应的状态已经变化。');const result=await this.g.messenger.send(this.g.store.target(this.g.config.ownerOpenId),`研发交付：${d.title}\n${states[d.state]} · ${d.project}\n${d.error??d.summary??'需要你处理当前事项。'}\n在 God 桌面工作台查看完整任务；私聊工作台卡片与同一记录关联。`,valid);this.g.store.db.prepare('UPDATE wb_notices SET state=?,message_id=? WHERE id=?').run('delivered',result?.messageId??null,key);}
-    catch(error){this.g.store.db.prepare('UPDATE wb_notices SET state=? WHERE id=?').run('unknown',key);throw error;}
+    const w=this.g.workflow,d=w.db.get('delivery',id);if(this.closed||!d||!w.notificationsEnabled(d))return;
+    const need=attention(w,d);if(!need)return;const key=noticeKey(d,need);
+    const inserted=this.g.store.db.prepare("INSERT INTO wb_notices(id,delivery_id,state,created_at) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET state='sending',created_at=excluded.created_at,message_id=NULL WHERE wb_notices.state='cancelled'").run(key,id,'sending',Date.now());if(!inserted.changes)return;
+    const valid=()=>{if(this.closed||this.g.stopped)return false;const current=w.row(id),now=attention(w,current);return w.notificationsEnabled(current)&&now&&noticeKey(current,now)===key;};
+    let sendStarted=false;
+    try{
+      await this.g.ready;if(!valid())throw new Error('通知对应的事项已变化。');
+      const scope=this.g.management.scope(this.g.store.target(this.g.config.ownerOpenId),{senderId:this.g.config.ownerOpenId,chatType:'p2p'});
+      const phase={analyze:'分析',design:'设计',develop:'开发',verify:'验证',release:'发布'}[d.stage]??d.stage;
+      sendStarted=true;const result=await this.g.management.send(scope,'研发交付 · '+phase,button=>[
+        md(`**${esc(d.title)}**\n${esc(d.project)} · ${esc(phase)}阶段\n${esc(need.reason.slice(0,3500))}`),
+        button('打开对应任务','workflow_open',{id},{primary:true}),button('查看任务状态','workflow_detail',{id}),
+      ],valid);
+      this.g.store.db.prepare('UPDATE wb_notices SET state=?,message_id=? WHERE id=?').run('delivered',result?.messageId??null,key);
+    }catch(error){this.g.store.db.prepare('UPDATE wb_notices SET state=? WHERE id=?').run(sendStarted?'unknown':'cancelled',key);throw error;}
   }
 }

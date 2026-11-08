@@ -11,7 +11,7 @@ export function RequirementRowActions({row,onView,onDevelop}) {
 }
 export function Requirements({projects,open,perform,goSettings,error,active=true}) {
  const [scope,setScope]=useState(null),[profileDraft,setProfileDraft]=useState('default'),[catalog,setCatalog]=useState(null),[types,setTypes]=useState([]),[editing,setEditing]=useState(false);
- const [query,setQuery]=useState(''),[groups,setGroups]=useState(null),[preview,setPreview]=useState(null),[project,setProject]=useState(''),[directory,setDirectory]=useState(''),[agent,setAgent]=useState('codex'),[autoRelease,setAutoRelease]=useState({enabled:false,environments:['test']}),[prepared,setPrepared]=useState(null),[loading,setLoading]=useState(false),[localError,setLocalError]=useState(null),[refresh,setRefresh]=useState(0),[saveError,setSaveError]=useState(null),[metadataRefresh,setMetadataRefresh]=useState(0),[scheduleEdit,setScheduleEdit]=useState(null);
+ const [query,setQuery]=useState(''),[groups,setGroups]=useState(null),[preview,setPreview]=useState(null),[project,setProject]=useState(''),[directory,setDirectory]=useState(''),[agent,setAgent]=useState('codex'),[notifyFeishu,setNotifyFeishu]=useState(true),[autoRelease,setAutoRelease]=useState({enabled:false,environments:['test']}),[prepared,setPrepared]=useState(null),[loading,setLoading]=useState(false),[localError,setLocalError]=useState(null),[refresh,setRefresh]=useState(0),[saveError,setSaveError]=useState(null),[metadataRefresh,setMetadataRefresh]=useState(0),[scheduleEdit,setScheduleEdit]=useState(null);
  const generation=useRef(0),metadataGeneration=useRef(0),writer=useRef(null),detailGeneration=useRef(0);
  const projectRevision=projects.find(p=>p.id===prepared?.projectId)?.revision;
  useEffect(()=>{if(prepared&&projectRevision>prepared.mappingRevision)setPrepared(null);},[projectRevision,prepared]);
@@ -87,12 +87,13 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  };
  const start=async()=>{
   const chosenAgent=agent,prepared=await prepare();if(!prepared)return;
-  const result=await api('/deliveries',{projectId:prepared.projectId,sourceId:prepared.sourceId,objectId:preview.objectId,type:preview.type,snapshotId:prepared.snapshotId,mappingRevision:prepared.mappingRevision,directoryMode:true,directory:prepared.directory,agent:chosenAgent,autoRelease,requestKey:requestKey()});
+  const result=await api('/deliveries',{projectId:prepared.projectId,sourceId:prepared.sourceId,objectId:preview.objectId,type:preview.type,snapshotId:prepared.snapshotId,mappingRevision:prepared.mappingRevision,directoryMode:true,directory:prepared.directory,agent:chosenAgent,autoRelease,notifyFeishu,requestKey:requestKey()});
   setPreview(null);open(result.id);
  };
  const developmentEntry=preview&&(<section className="development-entry">
  <h3>{preview.existingDeliveryId?'继续现有开发':'转入 God 开发'}</h3><p>选择项目与 Agent，即可开始需求分析。确认方案后再修改代码。</p>{preview.existingDeliveryId?<footer><button className="primary" onClick={()=>open(preview.existingDeliveryId)}>继续开发</button></footer>:<><div className="development-project-controls"><label>工程项目<select autoFocus={preview.developmentFocus} value={project} onChange={e=>{const selected=projects.find(p=>p.id===e.target.value);setProject(e.target.value);setDirectory(selected?.directory??selected?.root??'');setAgent(selected?.executor??'codex');setPrepared(null);}}><option value="">选择工程项目</option>{projects.map(p=><option key={p.id} value={p.id}>{p.id}</option>)}</select></label><AgentPicker value={agent} onChange={setAgent}/></div>
  {project&&<DirectoryPicker key={project} project={projects.find(p=>p.id===project)} value={directory} onChange={value=>{setDirectory(value);setPrepared(null);}}/>}
+ <label className="check"><input type="checkbox" checked={notifyFeishu} onChange={e=>setNotifyFeishu(e.target.checked)}/>需要我确认、回答或处理时，发飞书提醒</label>
  <AutoReleaseChoice value={autoRelease} onChange={setAutoRelease}/>
  {agent==='pi'&&<p className="subtle">Pi 负责开发；分析与设计使用项目设置中的 Agent。</p>}
  <footer><button className="text-button" onClick={()=>goSettings(project)}>项目设置</button><button className="primary" disabled={!project||!directory||(autoRelease.enabled&&!autoRelease.environments.length)||preview.loading||!!preview.error} onClick={()=>perform(start,'正在核对需求并启动分析…')}>开始分析</button></footer>

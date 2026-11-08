@@ -1,9 +1,9 @@
 import {ReleaseTargets,AutoReleaseChoice} from './release-targets.jsx';
-import {RequirementMaterial} from './requirement-material.jsx';
+import {RequirementMaterial,ReferenceDocuments} from './requirement-material.jsx';
 import React,{useState} from 'react';
 import {api,requestKey} from './api.mjs';
 import {State,Markdown,Dialog} from './components.jsx';
-const names={analyze:'分析',design:'设计',develop:'开发',verify:'验证',release:'发布',changes:'代码差异'};
+const names={analyze:'分析',design:'设计',develop:'开发',verify:'验证',release:'发布',changes:'代码差异',materials:'需求资料',decision:'历史决定'};
 export function SessionIdentity({attempt,sessions=[]}){
  const[copied,setCopied]=useState(null),[error,setError]=useState(null);
  const current=attempt??sessions.at(-1),id=current?.sessionId;
@@ -26,8 +26,10 @@ export function Delivery({delivery:d,project,perform,refresh,back,error}){
  const writeback=()=>perform(async()=>{const context=await api('/deliveries/'+d.id+'/actions',{action:'writeback_options'});setWritebackBody(d.summary??'');setStateOption('none');begin('writeback_form',{context});});
  return <div className={focus?'delivery focused':'delivery'}><div className="row between"><button className="text-button" onClick={back}>← 工作台</button><button onClick={()=>setFocus(v=>!v)}>{focus?'退出专注':'专注阅读'}</button></div><header className="page-head"><div><h1>{d.title}</h1><p>{d.project} · 来源版本 {String(d.requirement.version??'内容快照')}</p></div><State value={d.state}/></header>
  <SessionIdentity attempt={d.attempt} sessions={d.sessions}/>
+ <label className="check"><input type="checkbox" checked={d.notifyFeishu===true} onChange={e=>action('notifications',{enabled:e.target.checked})}/>本任务需要我处理时发飞书提醒</label>
+ <ReferenceDocuments documents={d.referenceDocuments??[]} hasLinks={d.requirement.requirementContext?.documents?.some(x=>x.links?.length)} busy={!!d.attempt||d.releases.some(r=>['submitting','unknown','running','approval_required','deployed','verifying','finalizing'].includes(r.state))} onRetry={()=>action('retry_documents')}/>
  {d.autoRelease?.enabled&&<section className="panel auto-release-status" aria-label="自动发布进度"><h3>自动发布 · {d.autoRelease.environments?.join(' / ')}</h3><p role="status">{{awaiting_approval:'等待方案确认',idle:'等待开发与审查通过',planning:'正在核对真实发布目标',git_prepared:'正在处理代码提交与推送',release_prepared:'正在准备本次发布',release_running:'自动发布进行中',needs_inspection:'需要核实原操作',published:'平台发布完成'}[d.autoRelease.status]??'等待当前步骤完成'}</p></section>}
- <div className="stages" aria-label="交付阶段">{Object.entries(names).filter(([key])=>key!=='changes').map(([key,label])=><span key={key} className={d.stage===key?'active':''}>{label}</span>)}</div>
+ <div className="stages" aria-label="交付阶段">{Object.entries(names).filter(([key])=>!['changes','materials','decision'].includes(key)).map(([key,label])=><span key={key} className={d.stage===key?'active':''}>{label}</span>)}</div>
  {d.sourceChanged&&<div className="alert"><strong>需求有新版本</strong><p>当前采用的原文与产物保留。原运行结束后，核对并采用新版本；旧发布授权不能沿用。</p>{!d.attempt&&<button onClick={()=>begin('adopt',{newSnapshotId:d.newSnapshotId,incoming:d.incomingRequirement,previous:d.requirement})}>核对新需求版本</button>}</div>}
  {d.error&&<div className="alert"><strong>{d.error}</strong><p>已有工作保留。请使用当前可执行的操作，不必新建会话。</p></div>}
  <nav className="tabs" aria-label="交付内容">{[['current','当前任务'],['requirement','需求原文'],['artifacts','分析与方案'],['changes','代码变更'],['checks','验证'],['release','发布'],['records','记录']].map(([key,label])=><button key={key} className={tab===key?'selected':''} onClick={()=>setTab(key)}>{label}</button>)}</nav>

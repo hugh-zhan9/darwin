@@ -75,3 +75,8 @@ test('prepared automatic operation exposes recovery even without an error messag
  const d={id:'d',title:'需求',project:'p',stage:'release',phaseLabel:'发布',state:'verified',requirement:{body:''},availableActions:[],artifacts:[],releases:[],autoRelease:{enabled:true,environments:['qa'],status:'git_prepared',gitId:'original-git-id',error:null}};
  const html=renderToStaticMarkup(React.createElement(Delivery,{delivery:d,perform(){},refresh(){},back(){}}));assert.match(html,/核实并继续原自动发布/);
 });
+
+test('reference documents show adopted text safely and distinguish missing or partial material',async t=>{
+ const dir=mkdtempSync('/tmp/god-reference-material-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));buildSync({entryPoints:['packages/god-ui/requirement-material.jsx'],outfile:join(dir,'material.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {ReferenceDocuments}=await import(pathToFileURL(join(dir,'material.mjs')));
+ const html=renderToStaticMarkup(React.createElement(ReferenceDocuments,{documents:[{url:'https://tenant.feishu.cn/docx/a',labels:['PRD'],status:'read',markdown:'<script>unsafe</script>',observedAt:1,readLength:24,hasMediaReferences:true},{url:'https://tenant.feishu.cn/wiki/b',labels:['说明'],status:'partial',markdown:'片段',error:'尚未完整'}],onRetry(){}}));assert.match(html,/正文已完整读取/);assert.match(html,/仅部分正文/);assert.match(html,/&lt;script&gt;/);assert.doesNotMatch(html,/<script>unsafe/);assert.match(html,/尚未读取其视觉内容/);assert.match(html,/重新读取文档并分析/);
+});
