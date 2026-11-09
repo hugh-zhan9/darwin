@@ -1,0 +1,26 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {workbenchFixture} from './fixtures/workbench.mjs';import{workbenchCard}from'../packages/god-feishu/workbench.mjs';
+async function fixture(t){const f=workbenchFixture(t),cards=[],messages=[];const send=f.gateway.messenger.send;f.gateway.messenger.send=async(...args)=>{messages.push(args[1]);return send(...args);};f.gateway.messenger.card=async(target,card,valid)=>{if(valid)assert.ok(valid());const result={messageId:'m-'+cards.length,receiptTarget:f.store.target(target)};cards.push({...result,card,target});return result;};const scope=f.gateway.management.scope(f.store.target('owner'),{senderId:'owner',chatType:'p2p'});const buttons=card=>{const out=[];const visit=v=>{if(!v||typeof v!=='object')return;if(v.tag==='button')out.push(v);Object.values(v).forEach(x=>Array.isArray(x)?x.forEach(visit):visit(x));};visit(card.card);return out;};
+ const click=async(label,form={},card=cards.at(-1),extra={})=>{const button=buttons(card).find(b=>b.text.content===label);assert.ok(button,label);const event={operator:{open_id:'owner'},context:{open_chat_id:card.receiptTarget.chatId,open_message_id:card.messageId},action:{value:button.behaviors[0].value,form_value:form},...extra};await f.gateway.receiveCard(event);await f.gateway.idle();return event;};
+ return{...f,cards,messages,scope,buttons,click,open:id=>workbenchCard(f.gateway.management,scope,id)};
+}
+test('phone card choices and custom input are previewed, bound to the original task, and submitted only once',async t=>{
+ const f=await fixture(t);let d=await f.start();d=await f.finish(d.id,{verdict:'blocked',questions:[{id:'a',text:'业务问题一',options:['完整选项一','完整选项二']},{id:'b',text:'业务问题二',options:[]}]});const snapshot=d.snapshotId;await f.open(d.id);await f.click('回答当前问题');assert.match(JSON.stringify(f.cards.at(-1).card),/完整选项一/);
+ await f.click('保存此题，下一题',{choice:'1'});assert.equal(f.w.row(d.id).decisions.length,0);await f.click('核对全部回答',{answer:'自定义业务决定'});assert.equal(f.w.row(d.id).decisions.length,0);
+ const original=f.cards.at(-1);await f.click('保存决定并继续',{},original,{operator:{open_id:'stranger'}});assert.equal(f.w.row(d.id).decisions.length,0);await f.click('保存决定并继续',{},original,{context:{open_chat_id:'wrong',open_message_id:original.messageId}});assert.equal(f.w.row(d.id).decisions.length,0);
+ const event=await f.click('保存决定并继续',{},original);assert.equal(f.w.row(d.id).decisions.length,1);assert.match(f.w.row(d.id).decisions[0].text,/完整选项二.*自定义业务决定/s);assert.equal(f.w.row(d.id).snapshotId,snapshot);await f.gateway.receiveCard(event);await f.gateway.idle();assert.equal(f.w.row(d.id).decisions.length,1);assert.equal(f.store.binding('owner'),undefined);
+});
+test('design approval requires complete paginated preview and explicit confirmation; revision feedback never approves implementation',async t=>{
+ const f=await fixture(t);let d=await f.start();d=await f.finish(d.id);d=await f.finish(d.id,{document:'完整设计'.repeat(1200)});await f.open(d.id);await f.click('查看设计并决定');let count=0;
+ while(f.buttons(f.cards.at(-1)).some(b=>b.text.content==='下一页')){assert.ok(!f.buttons(f.cards.at(-1)).some(b=>b.text.content==='核对设计确认范围'));await f.click('下一页');count++;assert.ok(count<10);}
+ assert.ok(count>0);await f.click('核对设计确认范围');assert.equal(f.w.row(d.id).decisions.length,0);await f.click('确认设计并开始开发');assert.equal(f.w.row(d.id).stage,'develop');assert.equal(f.w.row(d.id).decisions.at(-1).implementationAuthorized,true);
+});
+test('stale phone answers cannot be reinterpreted against a different question and refresh is available after errors',async t=>{
+ const f=await fixture(t);let d=await f.start();d=await f.finish(d.id,{questions:[{id:'a',text:'原问题',options:['A','B']}]});await f.open(d.id);await f.click('回答当前问题');const card=f.cards.at(-1);f.w.update(d.id,{questions:[{id:'a',text:'已换问题',options:['X','Y']}]});await f.click('核对全部回答',{choice:'0'},card);assert.equal(f.w.row(d.id).decisions.length,0);assert.ok([...f.messages,...f.cards.map(c=>JSON.stringify(c.card))].some(s=>s.includes('已变化')));assert.ok(f.buttons(f.cards.at(-1)).some(b=>b.text.content==='回答当前问题'));
+});
+test('native questions answer the original live callback and never enter the ordinary chat binding',async t=>{
+ const f=await fixture(t);let d=await f.start();const a=f.w.db.get('attempt',d.activeAttemptId);await f.agents[0].interactionHandler({id:'native',kind:'question',sessionId:a.sessionId,runId:a.turnId,questions:[{id:'n',question:'原生问题',options:[{label:'继续',description:'保持范围'}]}]});await f.open(d.id);await f.click('回答运行中的问题');await f.click('核对全部回答',{choice:'0'});await f.click('提交回答并继续原运行');const response=f.calls.find(c=>c.method==='respond');assert.equal(response.id,'native');assert.deepEqual(response.value.answers,{n:['继续']});assert.equal(f.store.binding('owner'),undefined);
+});
+test('phone modification notes and freeform decisions preserve their declared mode',async t=>{
+ const f=await fixture(t);let d=await f.start();d=await f.finish(d.id);d=await f.finish(d.id);await f.open(d.id);await f.click('填写修改意见');await f.click('核对提交内容',{note:'请补充异常流程',mode:'approve'});await f.click('保存意见并调整方案');assert.equal(f.w.row(d.id).stage,'design');assert.equal(f.w.row(d.id).decisions.at(-1).implementationAuthorized,false);
+});

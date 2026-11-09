@@ -104,7 +104,7 @@ test('obsolete analysis is collapsed and valid analysis stays visible',async t=>
  const dir=mkdtempSync('/tmp/god-history-ui-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
  buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {StageArtifacts}=await import(pathToFileURL(join(dir,'delivery.mjs')));
  const html=renderToStaticMarkup(React.createElement(StageArtifacts,{artifacts:[{id:'old',stage:'analyze',repoIndex:0,valid:false,text:'旧依据'},{id:'new',stage:'design',repoIndex:0,valid:true,text:'新方案'}]}));
- assert.match(html,/<details class="panel historical-artifact"><summary>/);assert.doesNotMatch(html,/<details[^>]*open/);assert.match(html,/历史版本，已失效/);assert.match(html,/<section class="panel">.*新方案/s);
+ assert.match(html,/<details class="panel artifact-document historical-artifact"><summary>/);assert.doesNotMatch(html,/<details class="panel artifact-document historical-artifact" open/);assert.match(html,/历史版本，已失效/);assert.match(html,/<details class="panel artifact-document" open="">.*新方案/s);
 });
 
 test('source warnings distinguish unstable reads, changed content and an accepted pinned basis',async t=>{
@@ -129,10 +129,11 @@ test('version decisions compare titles and document/bug fields even when both bo
 test('review and business acceptance are separate in the existing delivery layout',async t=>{
  const dir=mkdtempSync('/tmp/god-review-ui-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
  buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});
- const {Delivery,StageArtifacts}=await import(pathToFileURL(join(dir,'delivery.mjs')));
+ const {Delivery,StageArtifacts,StageNavigation}=await import(pathToFileURL(join(dir,'delivery.mjs')));
  const d={id:'d',title:'需求',project:'p',revision:1,stage:'acceptance',phaseLabel:'业务验证',state:'completed',requirement:{body:'需求',version:1},availableActions:[],questions:[],artifacts:[],releases:[],decisions:[]};
  const html=renderToStaticMarkup(React.createElement(Delivery,{delivery:d,project:{},perform:()=>{},refresh:()=>{},back:()=>{}}));
- for(const label of ['代码审查','本机检查','业务验证','验收报告'])assert.ok(html.includes(label));
+ for(const label of ['代码审查','业务验证','验收报告'])assert.ok(html.includes(label));
+ const reviewNavigation=renderToStaticMarkup(React.createElement(StageNavigation,{stage:'verify',currentStage:'acceptance',tab:'current',onStage:()=>{},onTab:()=>{}}));assert.ok(reviewNavigation.includes('检查结果'));assert.ok(!reviewNavigation.includes('接口与业务结果'));assert.ok(html.includes('接口与业务结果'));
  const artifacts=[{id:'r',stage:'verify',repoIndex:0,valid:true,text:'Standards 与 Spec 结果'},{id:'a',stage:'acceptance',valid:true,text:'真实接口业务断言'}];
  const review=renderToStaticMarkup(React.createElement(StageArtifacts,{artifacts,stage:'verify'}));assert.ok(review.includes('Standards'));assert.ok(!review.includes('真实接口'));
  const business=renderToStaticMarkup(React.createElement(StageArtifacts,{artifacts,stage:'acceptance'}));assert.ok(business.includes('真实接口'));assert.ok(!business.includes('NaN'));

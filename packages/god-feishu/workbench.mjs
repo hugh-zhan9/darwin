@@ -1,3 +1,4 @@
+import {decisionButtons} from './workbench-decisions.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hash } from '../god-workflow/store.mjs';
@@ -16,8 +17,8 @@ export function attention(w,d){
   }
   return{kind,reason,nativeQuestion: d.state==='waiting'?d.nativeQuestion?.token??null:null,questions,automatic:kind==='auto_inspection'?[d.autoRelease.gitId??null,d.autoRelease.releaseId??null]:null};
 }
-const noticeKey=(d,need)=>hash([d.id,d.stage,d.snapshotId,d.activeAttemptId??null,need]);
-const states={running:'执行中',queued:'排队中',waiting:'需要回答',needs_decision:'需要决定',blocked:'需要处理',unknown:'结果待核实',paused:'已暂停',verified:'等待发布',completed:'目标环境已完成'};
+const noticeKey=(d,need)=>hash(['interactive-v2',d.id,d.stage,d.snapshotId,d.activeAttemptId??null,need]);
+const states={ready:'准备中',running:'执行中',queued:'排队中',waiting:'需要回答',needs_decision:'需要决定',blocked:'需要处理',unknown:'结果待核实',paused:'已暂停',verified:'等待发布',completed:'目标环境已完成'};
 export async function openDesktop(id,execute=promisify(execFile)){
   requireValue(!id||/^[a-f0-9-]{36}$/i.test(id),'invalid_delivery','交付编号无效。');
   const url='god://workbench'+(id?'?delivery='+encodeURIComponent(id):'');
@@ -36,8 +37,8 @@ export async function workbenchCard(manager,scope,id){
   return manager.send(scope,'研发交付',button=>[
     md(`**${esc(d.title)}**\n${esc(d.project)} · ${d.phaseLabel} · ${states[d.state]??esc(d.state)}\n${esc(d.error??d.queueReason??d.summary??'当前无需处理。')}`),
     button('在本机查看完整任务','workflow_open',{id}),
-    ...d.availableActions.filter(a=>['pause','inspect','continue'].includes(a.id)).map(a=>button(a.label,'workflow_action',{id,action:a.id,revision:d.revision})),
-    ...(d.availableActions.some(a=>['decide','adopt','answer_native','prepare_release'].includes(a.id))?[md('业务决定、原文变化和发布授权请在本机完整预览中处理，避免依据截断消息批准。')]:[]),
+    ...decisionButtons(button,d),
+    ...(d.availableActions.some(a=>['adopt','prepare_release'].includes(a.id))?[md('来源版本选择和新的发布目标请使用完整工作台预览；问答与设计决定可在本卡片完成。')]:[]),
     button('刷新交付','workflow_detail',{id}),button('全部交付','workflow_list'),
   ]);
 }
@@ -56,7 +57,7 @@ export class WorkbenchNotices {
       const phase={analyze:'分析',design:'设计',develop:'开发',verify:'代码审查',release:'发布',acceptance:'业务验证'}[d.stage]??d.stage;
       sendStarted=true;const result=await this.g.management.send(scope,'研发交付 · '+phase,button=>[
         md(`**${esc(d.title)}**\n${esc(d.project)} · ${esc(phase)}阶段\n${esc(need.reason.slice(0,3500))}`),
-        button('打开对应任务','workflow_open',{id},{primary:true}),button('查看任务状态','workflow_detail',{id}),
+        ...decisionButtons(button,w.view(id)),button('查看任务状态','workflow_detail',{id}),button('在本机打开任务','workflow_open',{id}),md('可在飞书直接处理当前决定。卡片失效时发送 /workbench 重新打开。'),
       ],valid);
       this.g.store.db.prepare('UPDATE wb_notices SET state=?,message_id=? WHERE id=?').run('delivered',result?.messageId??null,key);
     }catch(error){this.g.store.db.prepare('UPDATE wb_notices SET state=? WHERE id=?').run(sendStarted?'unknown':'cancelled',key);throw error;}

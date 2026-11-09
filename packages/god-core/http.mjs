@@ -49,6 +49,14 @@ export class WorkbenchServer {
     res.writeHead(200,{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':path.endsWith('.css')?'text/css; charset=utf-8':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(bytes);
   }catch(error){if(res.headersSent){res.end();return;}json(res,error instanceof WorkbenchError?error.status:500,{error:{code:error.code??'operation_failed',message:safeError(error),retryAutomatically:false}});}}
   async command(path,b){
+    const execution = /^\/api\/deliveries\/([a-fA-F0-9-]{36})\/execution\/(checkpoint|complete)$/.exec(path);
+    if (execution) {
+      const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
+      const complete = execution[2] === 'complete';
+      requireValue(uuid(execution[1]) && uuid(b.attemptId) && (complete ? uuid(b.checkpointId) : b.checkpointId === undefined) && Object.keys(b).every(key => (complete?['attemptId','checkpointId']:['attemptId']).includes(key)), 'invalid_execution', '执行回执参数无效。', 400);
+      requireValue(this.w.execution, 'execution_unavailable', '当前服务不支持执行回执。', 409);
+      return this.w.execution[execution[2]](execution[1], b);
+    }
     if(path==='/api/catalog/schedule/prepare')return this.w.personalSchedules.prepare(b);
     if(path==='/api/catalog/schedule/save')return this.w.personalSchedules.save(b);
     if(path==='/api/catalog/schedule/inspect')return this.w.personalSchedules.inspect(b.operationId,b.selectionId);

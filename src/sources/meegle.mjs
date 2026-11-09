@@ -34,7 +34,12 @@ export class MeegleSource {
   async command(s,args,params) {
     check(!this.abort.signal.aborted,'cancelled');this.validate(s);
     const argv=['--profile',s.profile,...args,...(params?['--params',JSON.stringify(params)]:[]),'--format','json'];
-    const raw=await this.cli(s.cliPath,argv,{signal:this.abort.signal,json:false,env:this.env,maxBytes:1048576,timeoutMs:15000});
+    let raw;try{raw=await this.cli(s.cliPath,argv,{signal:this.abort.signal,json:false,env:this.env,maxBytes:1048576,timeoutMs:15000});}catch(error){
+      const operation=args.slice(0,2).every(a=>/^[a-z-]+$/.test(a))?args.slice(0,2).join(' '):'来源读取';
+      if(error.code==='exit')error.message=`Meegle ${operation} 执行失败（退出码 ${Number.isInteger(error.exitCode)?error.exitCode:'未报告'}）。请核对本机登录或网络后重新读取；原任务已保留。`;
+      else if(error.code==='timeout')error.message=`Meegle ${operation} 等待超过 15 秒，读取结果未确认；原任务已保留。`;
+      throw error;
+    }
     check(!this.abort.signal.aborted,'cancelled');check(typeof raw==='string','protocol');return parseMeegleJson(raw);
   }
   async authenticate(s) {

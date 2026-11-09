@@ -24,3 +24,8 @@ test('empty, escaped pipes, uneven table rows and unclosed code fences render wi
  const html=render('| A | B |\n|---|---|\n| x\\|y | z |\n| only |\n\n```\nunfinished <code>');
  assert.match(html,/x\|y/);assert.match(html,/only/);assert.match(html,/unfinished &lt;code&gt;/);
 });
+
+test('Mermaid fences have a diagram preview and safe empty anchors work without enabling arbitrary HTML',()=>{
+ const html=render('<a id="d-cash-boundary"></a> **边界**\n\n[返回](#d-cash-boundary)\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n<a id="bad" onclick="alert(1)"></a>');
+ assert.match(html,/aria-label="Mermaid 图表"/);assert.match(html,/查看图表源码/);assert.doesNotMatch(html,/&lt;a id=&quot;d-cash-boundary/);assert.match(html,/id="markdown-[^"]+-d-cash-boundary"/);assert.match(html,/href="#markdown-[^"]+-d-cash-boundary"/);assert.doesNotMatch(html,/<a[^>]*onclick/);assert.match(html,/&lt;a id=&quot;bad&quot;/);
+});

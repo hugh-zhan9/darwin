@@ -269,3 +269,7 @@ test('content-only reads ignore status and node churn but strict reads and real 
  const changed=runtime({'workitem get':()=>{const d=detail();d.work_item_attribute.work_item_name='需求'+(++count);return d;}});
  await assert.rejects(changed.provider.read(bound,'123','custom-defect',{contentOnly:true}),{code:'revision_changed'});
 });
+
+test('CLI failures report only the fixed operation and exit code, never raw diagnostic data',async()=>{
+ const secret='private-token-not-to-log';const provider=new MeegleSource({cli:async()=>{throw Object.assign(Error(secret),{code:'exit',exitCode:7});}});await assert.rejects(provider.command(source,['workitem','get'],{token:secret}),error=>error.code==='exit'&&error.exitCode===7&&/workitem get/.test(error.message)&&/退出码 7/.test(error.message)&&!error.message.includes(secret));provider.close();
+});

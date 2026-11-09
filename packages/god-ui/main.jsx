@@ -5,10 +5,10 @@ import {Requirements} from './requirements.jsx';
 import {ProjectSettings} from './projects.jsx';
 import {Delivery} from './delivery.jsx';
 import './styles.css';
-import {State} from './components.jsx';
-function App(){const [session,setSession]=useState(null),[error,setError]=useState(null),[busy,setBusy]=useState(false),[page,setPage]=useState('home'),[settingsProject,setSettingsProject]=useState(null),[selected,setSelected]=useState(new URLSearchParams(location.search).get('delivery')),[projects,setProjects]=useState([]),[sources,setSources]=useState([]),[deliveries,setDeliveries]=useState([]),[detail,setDetail]=useState(null),[epoch,setEpoch]=useState(0),[notifications,setNotifications]=useState(false),[loaded,setLoaded]=useState(false);const seq=useRef(0),notices=useRef(null);const desktopBridge=globalThis.webkit?.messageHandlers?.godNotifications;
+import {State,BusyNotice} from './components.jsx';
+function App(){const [session,setSession]=useState(null),[error,setError]=useState(null),[busy,setBusy]=useState(false),[page,setPage]=useState('home'),[settingsProject,setSettingsProject]=useState(null),[selected,setSelected]=useState(new URLSearchParams(location.search).get('delivery')),[projects,setProjects]=useState([]),[sources,setSources]=useState([]),[deliveries,setDeliveries]=useState([]),[detail,setDetail]=useState(null),[epoch,setEpoch]=useState(0),[notifications,setNotifications]=useState(false),[loaded,setLoaded]=useState(false);const seq=useRef(0),notices=useRef(null),pending=useRef(false);const desktopBridge=globalThis.webkit?.messageHandlers?.godNotifications;
  const refresh=()=>setEpoch(v=>v+1);
- const perform=async (fn,label='正在处理，结果会保留在原任务中…')=>{if(busy)return;setBusy(label);setError(null);try{return await fn();}catch(e){setError(e);}finally{setBusy(false);refresh();}};
+ const perform=async (fn,label='正在处理，结果会保留在原任务中…')=>{if(pending.current)return;pending.current=true;setBusy(label);setError(null);try{return await fn();}catch(e){setError(e);}finally{pending.current=false;setBusy(false);refresh();}};
  useEffect(()=>{let live=true;connect().then(v=>{if(live)setSession(v);}).catch(e=>{if(live)setError(e);});return()=>{live=false;};},[]);
  useEffect(()=>{if(!session)return;let live=true;Promise.all([api('/projects'),api('/deliveries')]).then(([p,d])=>{if(live){setProjects(p.projects);setSources(p.sources);setDeliveries(d.deliveries);setLoaded(true);}}).catch(e=>{if(live)setError(e);});return()=>{live=false;};},[session,epoch]);
  useEffect(()=>{if(!session||!selected)return;const token=++seq.current;api('/deliveries/'+selected).then(d=>{if(token===seq.current)setDetail(d);}).catch(e=>{if(token===seq.current)setError(e);});return()=>{seq.current++;};},[session,selected,epoch]);
@@ -27,9 +27,9 @@ function App(){const [session,setSession]=useState(null),[error,setError]=useSta
  </>}
  {<div hidden={page!=='requirements'}><Requirements active={page==='requirements'} error={error} projects={projects} open={open} perform={perform} goSettings={project=>{setSettingsProject(project||null);navigate('projects');}}/></div>}
  {page==='projects'&&<ProjectSettings initialProject={settingsProject} projects={projects} sources={sources} perform={perform} reload={refresh}/>}
- {page==='delivery'&&(detail?<Delivery error={error} delivery={detail} project={projects.find(p=>p.id===detail.project)} perform={perform} refresh={refresh} back={()=>navigate('home')}/>:<p>正在读取交付记录…</p>)}
+ {page==='delivery'&&(detail?<Delivery busy={busy} error={error} delivery={detail} project={projects.find(p=>p.id===detail.project)} perform={perform} refresh={refresh} back={()=>navigate('home')}/>:<p>正在读取交付记录…</p>)}
  </fieldset>}
- {busy&&<div className="busy" role="status">{busy}</div>}
+ {busy&&<BusyNotice label={busy} refresh={refresh}/>}
  </main></div></div>;
 }
 createRoot(document.getElementById('root')).render(<App/>);

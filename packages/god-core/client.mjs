@@ -12,3 +12,18 @@ export async function workbenchURL(stateDir,{deliveryId}={}){
   if(deliveryId){requireValue(/^[a-f0-9-]{36}$/i.test(deliveryId),'invalid_delivery','交付编号无效。');paired.searchParams.set('delivery',deliveryId);}
   return paired.href;
 }
+
+export async function executionControl(stateDir, {operation, deliveryId, attemptId, checkpointId}) {
+  const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
+  requireValue(['checkpoint','complete'].includes(operation) && uuid(deliveryId) && uuid(attemptId) && (operation === 'complete' ? uuid(checkpointId) : checkpointId === undefined), 'invalid_execution', '执行回执参数无效。', 400);
+  const url = new URL(await workbenchURL(stateDir));
+  const pair = await fetch(url.origin+'/api/pair', {method:'POST', redirect:'error', headers:{Origin:url.origin,'Content-Type':'application/json'}, body:JSON.stringify({ticket:url.hash.slice('#ticket='.length)}), signal:AbortSignal.timeout(5000)});
+  requireValue(pair.ok, 'pair_failed', '本机执行配对失败。');
+  const {csrf} = await pair.json(), cookie = pair.headers.get('set-cookie')?.split(';')[0];
+  requireValue(typeof csrf === 'string' && /^[\w-]{40,}$/.test(csrf) && /^god_workbench=[\w-]{40,}$/.test(cookie??''), 'pair_failed', '本机执行配对回执无效。');
+  let response, result;
+  try { response = await fetch(`${url.origin}/api/deliveries/${deliveryId}/execution/${operation}`, {method:'POST', redirect:'error', headers:{Origin:url.origin,Cookie:cookie,'X-God-Csrf':csrf,'Content-Type':'application/json'}, body:JSON.stringify({attemptId,...(checkpointId?{checkpointId}:{})}), signal:AbortSignal.timeout(120000)}); result = await response.json(); }
+  catch { throw new Error('执行回执请求结果未确认，请核实原操作；未自动重发。'); }
+  requireValue(response.ok, result.error?.code??'execution_failed', result.error?.message??'执行回执未通过核对。', response.status);
+  return result;
+}

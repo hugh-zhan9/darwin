@@ -10,7 +10,7 @@ import { usageSnapshot } from '../usage.ts';
 export class CodexAgent extends EventEmitter {
   id = 'codex';
   label = 'Codex';
-  capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true, inspect: true };
+  capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true, inspect: true, loopxExec: true };
   requests = new Map();
   fileChanges = new Map();
   pendingSubscriptions = new Set();
@@ -103,6 +103,54 @@ export class CodexAgent extends EventEmitter {
       cursor = page.nextCursor;
     } while (cursor);
     return items;
+  }
+  async executionPage(method, params, budget, unwrap = value => value) {
+    const rows = [], cursors = new Set(); let cursor;
+    do {
+      budget.pages = (budget.pages ?? 0) + 1;
+      if (budget.pages > 20000) throw new Error('原生执行证据超过完整读取预算。');
+      const page = await this.rpc.request(method, { ...params, limit: 1, sortDirection: 'asc', ...(cursor ? { cursor } : {}) });
+      if (!Array.isArray(page?.data)) throw new Error('原生执行证据分页无效。');
+      for (const raw of page.data) {
+        if (++budget.rows > 20000) throw new Error('原生执行证据超过完整读取预算。');
+        const row = unwrap(raw);
+        if (row) { budget.bytes += Buffer.byteLength(JSON.stringify(row)); if (budget.bytes > 16 * 1024 * 1024) throw new Error('原生执行证据超过完整读取预算。'); rows.push(row); }
+      }
+      cursor = page.nextCursor;
+      if (cursor != null && (typeof cursor !== 'string' || !cursor || cursors.has(cursor))) throw new Error('原生执行证据分页游标重复或无效。');
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    return rows;
+  }
+  async executionItems(threadId, turnId) {
+    const parent = this.validateThread((await this.rpc.request('thread/read', { threadId, includeTurns: false })).thread);
+    if (parent.id !== threadId || typeof turnId !== 'string' || !turnId) throw new Error('执行证据归属无效。');
+    return this.executionItemPages(threadId, turnId, { rows: 0, bytes: 0 });
+  }
+  executionItemPages(threadId, turnId, budget) {
+    return this.executionPage('thread/items/list', { threadId, turnId }, budget, row => {
+      if (!row?.item || typeof row.item.type !== 'string') throw new Error('原生执行证据项目无效。');
+      return ['commandExecution','agentMessage','fileChange','collabAgentToolCall','subAgentActivity'].includes(row.item.type) ? row.item : null;
+    });
+  }
+  async executionReview(parentId, childId, ancestorIds = []) {
+    const parent = this.validateThread((await this.rpc.request('thread/read', { threadId: parentId, includeTurns: false })).thread);
+    if (parent.id !== parentId || !childId || childId === parentId) throw new Error('原生子代理归属无效。');
+    if (!Array.isArray(ancestorIds) || ancestorIds.length > 16 || ancestorIds.some(id => typeof id !== 'string' || !id || id === parentId || id === childId) || new Set(ancestorIds).size !== ancestorIds.length) throw new Error('原生子代理祖先链无效。');
+    let immediateParent = parentId, thread;
+    for (const id of [...ancestorIds, childId]) {
+      thread = (await this.rpc.request('thread/read', { threadId: id, includeTurns: false })).thread;
+      if (thread?.id !== id || thread.parentThreadId !== immediateParent || thread.source?.subAgent?.thread_spawn?.parent_thread_id !== immediateParent || !isAllowedCwd(this.config, thread.cwd)) throw new Error('原生子代理归属或目录无效。');
+      immediateParent = id;
+    }
+    const budget = { rows: 0, bytes: 0 };
+    const turns = await this.executionPage('thread/turns/list', { threadId: childId, itemsView: 'notLoaded' }, budget);
+    const ids = new Set(), items = [];
+    for (const turn of turns) {
+      if (typeof turn.id !== 'string' || !turn.id || ids.has(turn.id)) throw new Error('原生子代理轮次无效。');
+      ids.add(turn.id); items.push(...await this.executionItemPages(childId, turn.id, budget));
+    }
+    return { thread, firstTurn: turns[0] ?? null, turn: turns.at(-1) ?? null, latestTurn: turns.at(-1) ?? null, items };
   }
   async read(threadId, includeTurns = true, includeItems = false) {
     const thread = this.validateThread((await this.rpc.request('thread/read', { threadId, includeTurns: false })).thread);

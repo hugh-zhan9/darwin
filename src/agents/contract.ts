@@ -8,7 +8,7 @@ export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record
 export interface Agent {
   id: string;
   label: string;
-  capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean; inspect?: boolean };
+  capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean; inspect?: boolean; loopxExec?: boolean };
   available: boolean;
   context: (id: string) => { mode: string; active: boolean; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void };
   eventHandler: (event: AgentEvent) => Promise<unknown>;
@@ -16,6 +16,8 @@ export interface Agent {
   create(cwd: string, mode?: string): Promise<AgentSession>;
   list(cwd: string, cursor?: string): Promise<{ data: AgentSession[]; nextCursor?: string | null }>;
   read(id: string, includeTurns?: boolean, includeItems?: boolean): Promise<AgentSession>;
+  executionItems?(parentId: string, turnId: string): Promise<Record<string, unknown>[]>;
+  executionReview?(parentId: string, childId: string, ancestorIds?: string[]): Promise<{ thread: Record<string, unknown>; firstTurn: Record<string, unknown> | null; turn: Record<string, unknown> | null; latestTurn: Record<string, unknown> | null; items: Record<string, unknown>[] }>;
   resume(id: string): Promise<AgentSession>;
   /** Validate without changing a model or starting inference. */
   resolveModel(id: string, model: string): Promise<string>;

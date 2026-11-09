@@ -1,3 +1,4 @@
+import {workbenchDecision} from '../packages/god-feishu/workbench-decisions.mjs';
 import { workbenchCard, openDesktop } from '../packages/god-feishu/workbench.mjs';
 import { randomBytes } from 'node:crypto';
 import { Sessions } from './sessions.mjs';
@@ -68,7 +69,7 @@ export class Management {
     if (!row || row.receiptTarget.chatId !== event.origin?.chatId || row.messageId !== event.origin?.messageId ||
         row.receiptTarget.channel !== (event.origin.channel) || row.receiptTarget.accountId !== (event.origin.accountId) ||
         (event.origin?.scope && event.origin.scope !== row.receiptTarget.scope) || (event.origin?.topicId && event.origin.topicId !== row.receiptTarget.topicId)) return;
-    if (row.view === 'collaborationList' && row.operation === 'collabList' || row.view === 'collaboration' && row.operation !== 'collabText' || row.view === 'dashboard' && ['dashboard', 'dashboardFilter'].includes(row.operation)) {
+    if (row.view==='workflow_decision' || row.view === 'collaborationList' && row.operation === 'collabList' || row.view === 'collaboration' && row.operation !== 'collabText' || row.view === 'dashboard' && ['dashboard', 'dashboardFilter'].includes(row.operation)) {
       // Invalidate this rendered page before IO; stale siblings cannot overwrite its replacement.
       for (const [key, action] of this.actions) if (action.messageId === row.messageId && sameTarget(action.receiptTarget,row.receiptTarget)) this.actions.delete(key);
     } else this.actions.delete(token);
@@ -80,7 +81,7 @@ export class Management {
   }
   async command(target, text, context) {
     const scope = this.scope(target, context);
-    if (text === '/workbench') return workbenchCard(this,scope);
+    if (/^\/workbench(?:\s|$)/.test(text)){const parts=text.trim().split(/\s+/);if(parts.length>2)throw Error('用法：/workbench [交付ID]');return workbenchCard(this,scope,parts[1]);}
     if (text === '/center') return this.center(scope);
     if (text === '/dashboard') return this.dashboard(scope);
     if (text === '/handoff') {
@@ -420,6 +421,7 @@ export class Management {
   }
   async handle({ scope, operation, data, view, messageId }, form) {
     if (!this.validScope(scope) || !form || typeof form !== 'object' || Array.isArray(form)) throw new Error('管理入口或表单已失效。');
+    if(operation.startsWith('workflow_remote_')){try{const result=await workbenchDecision(this,scope,operation,data,form);return result??workbenchCard(this,scope,data.id);}catch(error){await this.g.notice(scope.target,this.g.safeError(error));return workbenchCard(this,scope,data.id);}}
     if(['action_form','action_preview','preview_action','edit_action','confirm_action','cancel_action','reconcile_action','remaining_actions'].includes(operation)) {
       this.workScope(scope);
       if(operation==='action_form')return this.actionForm(scope,data.id,data.runId,data.draftId);

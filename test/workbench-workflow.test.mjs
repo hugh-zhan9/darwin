@@ -146,3 +146,30 @@ test('successful start replays its original delivery even when its Agent is now 
  const first=await f.w.start(input);await f.w.idle();f.gateway.agents.get('claude').available=false;
  assert.equal((await f.w.start(input)).id,first.id);assert.equal((await f.w.start({...input,requestKey:'other-start-key'})).id,first.id);assert.equal(f.calls.filter(c=>c.method==='create').length,1);
 });
+
+test('a failed initial baseline resumes only its original clean workspace and handles exact orphan evidence without overwriting',async t=>{
+ for(const scenario of ['clean','dirty','orphan','different-orphan','assume-unchanged','skip-worktree','prior-session'])await t.test(scenario,async t=>{
+  const {mkdirSync}=await import('node:fs');const {workspaceSnapshot}=await import('../src/workspace.mjs');const f=workbenchFixture(t);let d=await f.start();d=await f.finish(d.id);d=await f.finish(d.id);
+  const update=f.w.db.update.bind(f.w.db);let fail=true;f.w.db.update=(kind,id,revision,patch)=>{const result=update(kind,id,revision,patch);if(fail&&kind==='delivery'&&patch.workspaces?.some(ws=>ws?.path&&!ws.baselineFile)){fail=false;throw Error('simulated baseline capture failure');}return result;};
+  await f.w.decide(d.id,{expectedRevision:d.revision,approveImplementation:true,note:'确认设计',requestKey:randomUUID()});await f.w.idle();f.w.db.update=update;d=f.w.view(d.id);assert.equal(d.state,'blocked');const ws=d.workspaces[0],starts=f.calls.filter(c=>c.method==='start').length;assert.ok(ws.path);assert.equal(ws.baselineFile,undefined);
+  if(['assume-unchanged','skip-worktree'].includes(scenario)){const {git}=await import('../packages/god-core/workspaces.mjs');git(ws.path,['update-index','--'+scenario,'main.txt']);writeFileSync(join(ws.path,'main.txt'),'hidden user work');assert.equal(git(ws.path,['status','--porcelain']),'');}
+  if(scenario==='prior-session')f.w.db.create('attempt',{deliveryId:d.id,stage:'develop',repoIndex:0,sessionId:'old-session',cwd:ws.path,active:false,state:'completed'});
+  if(scenario==='dirty')writeFileSync(join(ws.path,'main.txt'),'user work');
+  const baselineFile=join(f.config.stateDir,'workbench-evidence',`${d.id}-0.baseline.json`);if(scenario.includes('orphan')){mkdirSync(join(f.config.stateDir,'workbench-evidence'),{recursive:true});writeFileSync(baselineFile,scenario==='orphan'?JSON.stringify(workspaceSnapshot(ws.path)):'do not replace');}
+  await f.w.continue(d.id,d.revision);await f.w.idle();d=f.w.view(d.id);assert.equal(d.workspaces[0].path,ws.path);
+  if(['clean','orphan'].includes(scenario)){assert.equal(d.state,'running');assert.ok(d.workspaces[0].baselineHash);assert.equal(f.calls.filter(c=>c.method==='start').length,starts+1);}
+  else{assert.equal(d.state,'blocked');assert.equal(f.calls.filter(c=>c.method==='start').length,starts);if(scenario==='dirty')assert.equal(readFileSync(join(ws.path,'main.txt'),'utf8'),'user work');else if(scenario==='different-orphan')assert.equal(readFileSync(baselineFile,'utf8'),'do not replace');else if(['assume-unchanged','skip-worktree'].includes(scenario))assert.equal(readFileSync(join(ws.path,'main.txt'),'utf8'),'hidden user work');}
+ });
+});
+
+test('source failure after a confirmed empty session is known unsubmitted and does not require unknown execution recovery',async t=>{
+ const f=workbenchFixture(t),resume=f.agents[0].resume;f.agents[0].resume=async id=>{const ready=await resume(id);f.provider.read=async()=>{throw Object.assign(Error('Meegle workitem get 执行失败（退出码 1）。'),{code:'exit',exitCode:1});};return ready;};const d=await f.start();assert.equal(d.state,'blocked');assert.equal(d.activeAttemptId,null);assert.equal(d.availableActions[0].id,'continue');assert.equal(f.calls.filter(c=>c.method==='start').length,0);const a=f.w.db.all('attempt').at(-1);assert.ok(a.sessionId);assert.equal(a.submitted,false);assert.equal(a.active,false);
+});
+
+test('decisions are saved without waiting for slow source IO, while a failed later check still prevents a native turn',async t=>{
+ const f=workbenchFixture(t);let d=await f.start();d=await f.finish(d.id,{questions:[{id:'q',text:'待决事项',options:['A']}]});const starts=f.calls.filter(c=>c.method==='start').length;
+ let entered,release;const reading=new Promise(r=>{entered=r;}),barrier=new Promise(r=>{release=r;});f.provider.read=async()=>{entered();await barrier;throw Error('source unavailable');};let returned=false;
+ const saving=f.w.decide(d.id,{expectedRevision:d.revision,note:'明确选择 A',requestKey:randomUUID()}).then(value=>{returned=true;return value;});
+ try{await reading;await Promise.resolve();assert.equal(returned,true);assert.equal(f.w.row(d.id).decisions.at(-1).text,'明确选择 A');assert.equal(f.calls.filter(c=>c.method==='start').length,starts);}finally{release();await saving;await f.w.idle();}
+ assert.equal(f.w.row(d.id).state,'blocked');assert.equal(f.calls.filter(c=>c.method==='start').length,starts);assert.equal(f.w.row(d.id).decisions.at(-1).text,'明确选择 A');
+});

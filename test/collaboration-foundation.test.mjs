@@ -94,7 +94,8 @@ test('empty, deleted and oversized workspace evidence is explicit', t => {
   assert.deepEqual(JSON.parse(workspaceChanges(empty, empty)).changes, []);
   writeFileSync(join(project, 'a'), 'a'); const one = workspaceSnapshot(project);
   unlinkSync(join(project, 'a')); assert.equal(JSON.parse(workspaceChanges(one, workspaceSnapshot(project))).changes[0].after, null);
-  writeFileSync(join(project, 'huge'), 'a'.repeat(1024 * 1024 + 1)); assert.throws(() => workspaceSnapshot(project), /1 MiB/);
+  writeFileSync(join(project, 'huge'), 'a'.repeat(1024 * 1024 + 1)); const large=workspaceSnapshot(project);assert.equal(large.files.find(f=>f.path==='huge').text,undefined);assert.throws(()=>workspaceChanges(empty,large),/大文件发生变更/);
+  writeFileSync(join(project,'huge'),Buffer.alloc(32*1024*1024+1));assert.throws(()=>workspaceSnapshot(project),/32 MiB/);
 });
 
 test('package and cloud credential files never enter clear-text snapshots or review evidence', t => {
@@ -143,4 +144,17 @@ test('failed group observation uses its canonical project and never blocks an un
   const unknown=f.store.runRecords().find(row=>row.sessionId===a.id&&row.observation&&!row.executionEnded);
   assert.equal(unknown.project,'p');assert.equal(unknown.state,'unknown');
   assert.equal(f.gateway.runs.projectAllowed({source:'collaboration',collaborationId:'a-owner',project:'p',protected:true}),false);
+});
+
+test('large unchanged files stay in the full identity without blocking small changes; tail and mode changes cannot pass review',t=>{
+ const {project}=fixture(t),file=join(project,'generated.pb.go'),bytes=Buffer.alloc(1024*1024+7,65);writeFileSync(file,bytes);
+ const before=workspaceSnapshot(project);assert.equal(before.files[0].textOmitted,'large_file');assert.equal(before.files[0].text,undefined);assert.deepEqual(JSON.parse(workspaceChanges(before,workspaceSnapshot(project))).changes,[]);
+ writeFileSync(join(project,'small.go'),'small change');const small=workspaceSnapshot(project);assert.deepEqual(JSON.parse(workspaceChanges(before,small)).changes.map(f=>f.path),['small.go']);
+ bytes[bytes.length-1]=66;writeFileSync(file,bytes);const changed=workspaceSnapshot(project);assert.notEqual(changed.id,small.id);assert.throws(()=>workspaceChanges(small,changed),/大文件发生变更/);
+ chmodSync(file,0o755);const mode=workspaceSnapshot(project);assert.notEqual(mode.id,changed.id);assert.throws(()=>workspaceChanges(changed,mode),/大文件发生变更/);
+ unlinkSync(file);assert.throws(()=>workspaceChanges(mode,workspaceSnapshot(project)),/大文件发生变更/);
+});
+
+test('the 1 MiB text boundary remains reviewable and fingerprint identity is independent of text retention',t=>{
+ const {project}=fixture(t);writeFileSync(join(project,'exact'),Buffer.alloc(1024*1024,65));const s=workspaceSnapshot(project);assert.equal(s.files[0].text.length,1024*1024);assert.equal(s.files[0].textOmitted,undefined);
 });
