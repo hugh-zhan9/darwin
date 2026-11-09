@@ -93,7 +93,7 @@ test('session models and reasoning effort are shown separately for current and h
 test('running status names its actual phase and stage strip marks the current step',async t=>{
  const dir=mkdtempSync('/tmp/god-phase-ui-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
  buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {Delivery}=await import(pathToFileURL(join(dir,'delivery.mjs')));
- for(const [stage,label] of [['analyze','分析'],['design','设计'],['develop','开发'],['verify','验证'],['release','发布']]){
+ for(const [stage,label] of [['analyze','分析'],['design','设计'],['develop','开发'],['verify','代码审查'],['release','发布'],['acceptance','业务验证']]){
   const d={id:'d',title:'需求',project:'p',stage,phaseLabel:label,state:'running',requirement:{body:''},availableActions:[],artifacts:[],releases:[]};
   const html=renderToStaticMarkup(React.createElement(Delivery,{delivery:d,perform(){},refresh(){},back(){}}));
   assert.ok(html.includes('>'+label+'中</span>'));assert.ok(html.includes('aria-current="step">'+label+'<small>当前阶段</small>'));assert.doesNotMatch(html,/>执行中</);
@@ -124,4 +124,16 @@ test('version decisions compare titles and document/bug fields even when both bo
  const html=renderToStaticMarkup(React.createElement(RequirementComparison,{previous,incoming}));for(const text of ['原需求标题','新需求标题','https://example.test/old','https://example.test/new','原缺陷描述','新缺陷描述'])assert.ok(html.includes(text));assert.doesNotMatch(html,/不属于内容差异的排期/);assert.match(html,/>https:\/\/example.test\/old<\/a>/);assert.match(html,/>https:\/\/example.test\/new<\/a>/);
  previous.requirementContext.documents[0].text='原文档字段说明';incoming.requirementContext.documents[0].text='新文档字段说明';const notes=renderToStaticMarkup(React.createElement(RequirementComparison,{previous,incoming}));assert.match(notes,/>原文档字段说明<\/pre>/);assert.match(notes,/>新文档字段说明<\/pre>/);
  const unstable=renderToStaticMarkup(React.createElement(RequirementComparison,{previous}));assert.match(unstable,/尚无可靠的新版本/);assert.match(unstable,/原需求标题/);
+});
+
+test('review and business acceptance are separate in the existing delivery layout',async t=>{
+ const dir=mkdtempSync('/tmp/god-review-ui-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
+ buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});
+ const {Delivery,StageArtifacts}=await import(pathToFileURL(join(dir,'delivery.mjs')));
+ const d={id:'d',title:'需求',project:'p',revision:1,stage:'acceptance',phaseLabel:'业务验证',state:'completed',requirement:{body:'需求',version:1},availableActions:[],questions:[],artifacts:[],releases:[],decisions:[]};
+ const html=renderToStaticMarkup(React.createElement(Delivery,{delivery:d,project:{},perform:()=>{},refresh:()=>{},back:()=>{}}));
+ for(const label of ['代码审查','本机检查','业务验证','验收报告'])assert.ok(html.includes(label));
+ const artifacts=[{id:'r',stage:'verify',repoIndex:0,valid:true,text:'Standards 与 Spec 结果'},{id:'a',stage:'acceptance',valid:true,text:'真实接口业务断言'}];
+ const review=renderToStaticMarkup(React.createElement(StageArtifacts,{artifacts,stage:'verify'}));assert.ok(review.includes('Standards'));assert.ok(!review.includes('真实接口'));
+ const business=renderToStaticMarkup(React.createElement(StageArtifacts,{artifacts,stage:'acceptance'}));assert.ok(business.includes('真实接口'));assert.ok(!business.includes('NaN'));
 });

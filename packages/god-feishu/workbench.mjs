@@ -26,7 +26,7 @@ export async function openDesktop(id,execute=promisify(execFile)){
 export async function workbenchCard(manager,scope,id){
   requireValue(scope.type==='private','private_only','研发工作台请在本人私聊打开。');const w=manager.g.workflow;
   if(!id){const rows=w.list().slice(0,8);return manager.send(scope,'研发工作台',button=>[
-    md('从飞书需求开始，在同一交付中完成分析、设计、开发和验证。桌面与浏览器共用本机任务。'),
+    md('从飞书需求开始，在同一交付中完成分析、设计、开发、代码审查与业务验证。桌面与浏览器共用本机任务。'),
     button('在本机打开工作台','workflow_open'),
     ...rows.flatMap(d=>[md(`**${esc(d.title)}**\n${esc(d.project)} · ${states[d.state]??esc(d.state)}\n${esc(d.error??d.summary??'')}`),button('查看交付','workflow_detail',{id:d.id})]),
     ...(!rows.length?[md('尚无研发交付。打开本机工作台后，可选择真实飞书需求。')]:[]),
@@ -53,7 +53,7 @@ export class WorkbenchNotices {
     try{
       await this.g.ready;if(!valid())throw new Error('通知对应的事项已变化。');
       const scope=this.g.management.scope(this.g.store.target(this.g.config.ownerOpenId),{senderId:this.g.config.ownerOpenId,chatType:'p2p'});
-      const phase={analyze:'分析',design:'设计',develop:'开发',verify:'验证',release:'发布'}[d.stage]??d.stage;
+      const phase={analyze:'分析',design:'设计',develop:'开发',verify:'代码审查',release:'发布',acceptance:'业务验证'}[d.stage]??d.stage;
       sendStarted=true;const result=await this.g.management.send(scope,'研发交付 · '+phase,button=>[
         md(`**${esc(d.title)}**\n${esc(d.project)} · ${esc(phase)}阶段\n${esc(need.reason.slice(0,3500))}`),
         button('打开对应任务','workflow_open',{id},{primary:true}),button('查看任务状态','workflow_detail',{id}),

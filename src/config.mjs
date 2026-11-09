@@ -61,7 +61,7 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
     try { return sourceConfig(source,config.projects); }
     catch (error) { return {id:source.id,enabled:false,configError:error.message}; }
   });
-  if(config.workbench!==undefined){const value=config.workbench;if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['enabled','port','skillRoot'].includes(k))||(value.enabled!==undefined&&typeof value.enabled!=='boolean')||(value.port!==undefined&&(!Number.isInteger(value.port)||value.port<0||value.port>65535))||(value.skillRoot!==undefined&&(typeof value.skillRoot!=='string'||!isAbsolute(value.skillRoot))))throw new Error('workbench 配置无效。');}
+  if(config.workbench!==undefined){const value=config.workbench;if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['enabled','port','skillRoot','reviewSkillPath'].includes(k))||(value.enabled!==undefined&&typeof value.enabled!=='boolean')||(value.port!==undefined&&(!Number.isInteger(value.port)||value.port<0||value.port>65535))||(value.reviewSkillPath!==undefined&&(typeof value.reviewSkillPath!=='string'||!isAbsolute(value.reviewSkillPath)))||(value.skillRoot!==undefined&&(typeof value.skillRoot!=='string'||!isAbsolute(value.skillRoot))))throw new Error('workbench 配置无效。');}
   evolutionSettings(config);
   return config;
 }

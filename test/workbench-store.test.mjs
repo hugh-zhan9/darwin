@@ -61,6 +61,15 @@ test('current schema upgrades frozen previous Store and that old Store refuses t
   const old = new OldStore(join(dir, 'state'), config); old.bind('dm', 'native-session'); old.close();
   const current = new Store(join(dir, 'state'), config);
   assert.equal(current.binding('dm'), 'native-session');
-  assert.equal(current.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get().value, '3');
+  assert.equal(current.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get().value, '4');
   current.close(); assert.throws(() => new OldStore(join(dir, 'state'), config), /不支持的工作项状态版本/);
+});
+test('the immediately preceding schema 3 binary refuses schema 4 without rewriting live workflow records',async t=>{
+ const {readFileSync,writeFileSync}=await import('node:fs'),{gunzipSync}=await import('node:zlib'),{createHash}=await import('node:crypto'),{pathToFileURL}=await import('node:url');
+ // Frozen from 96430014a0cd6559352791973feeed7905e123ce:src/store.mjs; imports resolved only for this test.
+ const bytes=gunzipSync(readFileSync(new URL('./fixtures/store-schema3.mjs.gz',import.meta.url)));assert.equal(createHash('sha256').update(bytes).digest('hex'),'0a2dcec1d7dde7ae5bbd9687737e6aaf2e6f04dbe642bb6c50a28e771a37e569');
+ const dir=mkdtempSync(join(tmpdir(),'god-schema3-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));const path=join(dir,'store3.mjs');writeFileSync(path,bytes.toString().replace(/from '(\.\/[^']+)'/g,(_m,p)=>`from '${new URL(p,new URL('../src/store.mjs',import.meta.url)).href}'`));
+ const {Store:Previous}=await import(pathToFileURL(path)),state=join(dir,'state'),old=new Previous(state,config);old.bind('dm','original');old.close();
+ const store=new Store(state,config);assert.equal(store.binding('dm'),'original');new WorkflowStore(store).save('delivery',{id:'new',workflowContractVersion:2,active:false,stage:'acceptance'});store.close();
+ const file=join(state,'gateway.sqlite'),before=createHash('sha256').update(readFileSync(file)).digest('hex');assert.throws(()=>new Previous(state,config),/不支持的工作项状态版本/);assert.equal(createHash('sha256').update(readFileSync(file)).digest('hex'),before);
 });

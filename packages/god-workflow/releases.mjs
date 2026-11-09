@@ -6,17 +6,17 @@ import { FluxReleases } from '../god-integrations/flux.mjs';
 import { git } from '../god-core/workspaces.mjs';
 import { workspaceSnapshot } from '../../src/workspace.mjs';
 import { runCommand } from '../god-core/commands.mjs';
-const busy=new Set(['submitting','unknown','approval_required','running','deployed','verifying','finalizing']);
+const busy=new Set(['submitting','unknown','approval_required','running','deployed','verifying','finalizing','accepting']);
 export class Releases {
   constructor(workflow,{adapter=new FluxReleases(),command=runCommand}={}){this.w=workflow;this.db=workflow.db;this.adapter=adapter;this.command=command;this.closed=false;this.controllers=new Map();this.executions=new Set();}
   close(){this.closed=true;this.adapter.close?.();for(const c of this.controllers.values())c.abort();}
   row(id){const row=this.db.get('release',id);requireValue(row?.kind==='deploy','not_found','发布记录不存在。',404);return row;}
   change(id,patch){const old=this.row(id),next=this.db.update('release',id,old.revision,patch);this.w.changed(old.deliveryId);return next;}
   list(deliveryId){return this.db.all('release').filter(r=>r.kind==='deploy'&&r.deliveryId===deliveryId);}
-  assertCode(d,ownGitId){
+  assertCode(d,ownGitId,allowAcceptance=false){
     requireValue(!this.db.all('release').some(r=>r.kind==='git'&&r.id!==ownGitId&&r.deliveryId===d.id&&['submitting','unknown'].includes(r.state)),'git_unknown','先核实原代码提交或推送。');
-    requireValue(['verified','completed','published'].includes(d.state)&&d.stage==='release'&&!d.sourceChanged&&!d.activeAttemptId,'not_verified','先完成当前需求的检查和审查。');
-    for(let i=0;i<d.repositories.length;i++) {const ws=d.workspaces[i],artifact=this.w.artifacts(d.id).filter(a=>a.stage==='verify'&&a.repoIndex===i&&a.valid&&a.snapshotId===d.snapshotId&&a.verdict==='pass').at(-1);requireValue(ws&&artifact?.codeSnapshot===workspaceSnapshot(ws.path).id,'snapshot_changed','当前代码与验证结论不一致。');}
+    requireValue((['verified','completed','published'].includes(d.state)&&d.stage==='release'&&!d.activeAttemptId||d.workflowContractVersion===2&&d.stage==='acceptance'&&(allowAcceptance||d.state==='completed'&&!d.activeAttemptId))&&!d.sourceChanged,'not_verified','先完成当前需求的检查和审查。');
+    for(let i=0;i<d.repositories.length;i++) {const ws=d.workspaces[i],artifact=this.w.artifacts(d.id).filter(a=>a.stage==='verify'&&a.repoIndex===i&&a.valid&&a.snapshotId===d.snapshotId&&a.verdict==='pass').at(-1);requireValue(ws&&artifact?.codeSnapshot===workspaceSnapshot(ws.path).id&&(d.workflowContractVersion!==2||artifact.acceptancePlanDigest===hash(d.acceptancePlans??{})),'snapshot_changed','当前代码与验证结论不一致。');}
   }
   async targets(id){
     const d=this.w.row(id);this.assertCode(d);const rows=[];
@@ -27,7 +27,7 @@ export class Releases {
     }return rows;
   }
   async prepare(id,input){
-    const d=this.w.row(id);requireValue(d.revision===input.expectedRevision,'stale_action','交付已变化。');this.assertCode(d);await this.w.sourceCurrent(d);
+    const d=this.w.row(id);requireValue(!d.activeAttemptId&&(d.stage==='release'||d.stage==='acceptance'&&d.state==='completed'),'release_busy','先结束当前运行再准备发布。');requireValue(d.revision===input.expectedRevision,'stale_action','交付已变化。');this.assertCode(d);await this.w.sourceCurrent(d);
     requireValue(typeof input.changeContent==='string'&&input.changeContent.trim()&&!input.changeContent.includes('\0')&&input.changeContent.length<=6000,'invalid_release','请填写本次变更与影响。',400);
     const project=this.w.project(d.project),steps=[],dynamic=input.targets!==undefined;
     requireValue(!(dynamic&&input.environmentIds!==undefined),'invalid_release','发布目标不能同时使用两种来源。',400);
@@ -113,19 +113,23 @@ export class Releases {
     row=this.row(id);if(row.steps.every(s=>s.state==='verified'))this.finalize(id);
     else if(onlyIndex!==undefined&&row.steps.some(s=>s.state==='pending'))await this.executeSteps(id);
   }
-  finalize(id){return this.db.atomic(()=>{
+  finalize(id){
+    const candidate=this.row(id),delivery=this.w.row(candidate.deliveryId);
+    if(this.w.acceptance.applies(delivery,candidate)){if(!candidate.acceptanceAttemptId)this.w.acceptance.begin(id);return this.row(id);}
+    return this.db.atomic(()=>{
     const row=this.row(id),alreadyVerified=row.state==='verified';
     requireValue(row.steps.every(s=>s.state==='verified'),'release_pending','仍有发布步骤未验收。');
     let result=row;
     if(!alreadyVerified){for(const o of row.owners)this.db.ownership.release(o.resource_key,'release',id,o.generation);result=this.change(id,{state:'verified',verifiedAt:Date.now()});}
     const d=this.w.row(row.deliveryId);
-    if(d.snapshotId===row.snapshotId&&!d.sourceChanged&&!d.activeAttemptId&&d.stage==='release'&&['verified','published','completed'].includes(d.state)){
+    if(d.snapshotId===row.snapshotId&&!d.sourceChanged&&!d.activeAttemptId&&(d.stage==='release'||d.stage==='acceptance'&&d.state==='completed')&&['verified','published','completed'].includes(d.state)){
       if(alreadyVerified){
         this.assertCode(d);requireValue((row.materialDigest??null)===(d.materialDigest??null),'snapshot_changed','原发布的文档依据与当前采用版本不一致。');
         if(row.automatic){this.w.autoRelease.guard(d);requireValue(d.autoRelease.releaseId===row.id&&hash(d.autoRelease.authorization)===row.authorizationHash,'auto_release_authorization','原发布授权已变化。');}
         for(const step of row.steps)requireValue(d.workspaces[step.repoIndex]?.path===step.cwd&&step.codeSnapshot===workspaceSnapshot(step.cwd).id&&step.commit===git(step.cwd,['rev-parse','HEAD']),'snapshot_changed','原发布版本与当前代码不一致。');
       }
-      const platformOnly=row.steps.some(s=>s.verificationMode==='platform'),state=platformOnly?'published':'completed';
+      if(d.workflowContractVersion===2&&d.stage==='acceptance'&&d.state==='completed'){this.w.acceptance.assertCompleted(d);return result;}
+      const platformOnly=d.workflowContractVersion===2||row.steps.some(s=>s.verificationMode==='platform'),state=platformOnly?'published':'completed';
       if(d.state!==state||row.automatic&&(d.autoRelease?.status!=='published'||d.autoRelease?.error))this.w.update(row.deliveryId,{state,summary:platformOnly?'所选环境平台发布已完成；尚未执行额外业务验收。':'所选环境发布及验收完成；平台回写单独确认。',...(row.automatic?{autoRelease:{...d.autoRelease,status:'published',error:null}}:{})});
     }
     return result;
@@ -138,12 +142,12 @@ export class Releases {
       this.step(id,index,{state:'verified',verification:evidence,verifiedAt:Date.now()});
     }finally{this.controllers.delete(id);}
   }
-  unknown(id,error){const row=this.row(id);if(row.automatic&&row.state!=='verified')this.w.autoRelease.patch(row.deliveryId,{status:'needs_inspection',error:this.w.g.safeError(error)});if(row.state==='verified')return;if(row.steps.every(s=>s.state==='verified')){this.change(id,{state:'finalizing',error:this.w.g.safeError(error)});return;}if(row.steps.every(s=>['pending','verified','failed'].includes(s.state))){this.db.atomic(()=>{for(const o of row.owners)if(this.db.ownership.valid(o.resource_key,'release',id,o.generation))this.db.ownership.release(o.resource_key,'release',id,o.generation);this.change(id,{state:'failed',error:this.w.g.safeError(error)});});return;}this.change(id,{state:row.steps.some(s=>s.state==='unknown'||s.state==='submitting'||s.state==='approval_submitting')?'unknown':row.state,error:this.w.g.safeError(error)});}
+  unknown(id,error){const row=this.row(id);if(row.acceptanceAttemptId)return;if(row.automatic&&row.state!=='verified')this.w.autoRelease.patch(row.deliveryId,{status:'needs_inspection',error:this.w.g.safeError(error)});if(row.state==='verified')return;if(row.steps.every(s=>s.state==='verified')){this.change(id,{state:'finalizing',error:this.w.g.safeError(error)});return;}if(row.steps.every(s=>['pending','verified','failed'].includes(s.state))){this.db.atomic(()=>{for(const o of row.owners)if(this.db.ownership.valid(o.resource_key,'release',id,o.generation))this.db.ownership.release(o.resource_key,'release',id,o.generation);this.change(id,{state:'failed',error:this.w.g.safeError(error)});});return;}this.change(id,{state:row.steps.some(s=>s.state==='unknown'||s.state==='submitting'||s.state==='approval_submitting')?'unknown':row.state,error:this.w.g.safeError(error)});}
   groupAlive(pid){try{process.kill(-pid,0);return true;}catch(error){return error.code!=='ESRCH';}}
   localEnded(step){if(step.healthStarted)return step.healthEnded===true||!!step.healthPid&&!this.groupAlive(step.healthPid);return step.processEnded===true||!!step.processPid&&!this.groupAlive(step.processPid);}
   settleLocal(step,state){if(!step.runId)return;this.w.g.store.updateRun(step.runId,{executionEnded:true});this.w.g.runs.finish(step.runId,state);this.w.g.runs.slots.delete(step.runId);this.w.g.runs.drain();}
   async inspect(id){
-    let row=this.row(id);if(this.executions.has(id))return row;if(row.state==='finalizing')return this.finalize(id);requireValue(busy.has(row.state),'invalid_release','此发布无需核实。');
+    let row=this.row(id);if(row.acceptanceAttemptId){const a=this.db.get('attempt',row.acceptanceAttemptId);if(a?.active)await this.w.acceptance.inspect(a);return this.row(id);}if(this.executions.has(id))return row;if(row.state==='finalizing')return this.finalize(id);requireValue(busy.has(row.state),'invalid_release','此发布无需核实。');
     for(let i=0;i<row.steps.length;i++){const step=this.row(id).steps[i];if((step.healthStarted||step.processPid)&&!this.localEnded(step))continue;if(step.runId&&this.localEnded(step))this.settleLocal(step,['unknown','submitting'].includes(step.state)?'unknown':'completed');if(step.state==='unknown'&&step.receiptState&&['deployed','approval_required'].includes(step.receiptState)&&this.localEnded(step)){this.step(id,i,{state:step.receiptState,processEnded:true,healthEnded:step.healthStarted?true:step.healthEnded});continue;}if(['unknown','approval_required','submitting'].includes(step.state)){const result=await this.adapter.inspect(step);this.step(id,i,step.executionRequested&&result.state==='approval_required'?{...result,state:'unknown'}:result);}}
     return this.row(id);
   }
@@ -163,6 +167,7 @@ export class Releases {
   }
   recover(){
     for(const row of this.db.all('release').filter(r=>r.kind==='deploy'&&r.state!=='prepared')){
+      if(row.acceptanceAttemptId)continue;
       for(let index=0;index<row.steps.length;index++){
         let step=this.row(row.id).steps[index];
         if(step.pendingLocal===true)this.unstarted(row.id,index,step.runId,new Error('服务重启，原排队操作尚未执行。'));

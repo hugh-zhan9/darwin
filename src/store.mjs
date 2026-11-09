@@ -22,9 +22,9 @@ export class Store {
     const scope = createHash('sha256').update(JSON.stringify({ appId: config.appId, owner: config.ownerOpenId, bot: config.botOpenId, groups: config.allowedGroupIds, projects: config.projects, socket: config.socketPath })).digest('hex');
     const canonicalScope = createHash('sha256').update(JSON.stringify({ legacyScope: scope, targetSchema: 1 })).digest('hex');
     const workVersion = this.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get()?.value;
-    if (workVersion && !['1','2','3'].includes(workVersion)) { this.db.close(); throw new Error('不支持的工作项状态版本。'); }
+    if (workVersion && !['1','2','3','4'].includes(workVersion)) { this.db.close(); throw new Error('不支持的工作项状态版本。'); }
     const scopeForWorkVersion = version => createHash('sha256').update(JSON.stringify({ targetScope: canonicalScope, workitemSchema: Number(version) })).digest('hex');
-    const workScope = scopeForWorkVersion(3);
+    const workScope = scopeForWorkVersion(4);
     const targetVersion = this.db.prepare("SELECT value FROM metadata WHERE key='target_schema'").get()?.value;
     if (targetVersion && targetVersion !== '1') { this.db.close(); throw new Error('不支持的目标状态版本。'); }
     const previous = this.db.prepare("SELECT value FROM metadata WHERE key='scope'").get();
@@ -141,8 +141,8 @@ export class Store {
           .run(row.thread_id, row.topic_id ? 'group' : 'private', row.chat_id, Date.now());
       }
       for (const row of this.db.prepare('SELECT data FROM collaborations').all()) { const data=JSON.parse(row.data); if (data.target?.topicId) this.topicScopes.set(this.topicScopeKey(data.target),data.target.scope); }
-      this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('workitem_schema','3')").run();
-      this.db.prepare("UPDATE metadata SET value='3' WHERE key='workitem_schema'").run();
+      this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('workitem_schema','4')").run();
+      this.db.prepare("UPDATE metadata SET value='4' WHERE key='workitem_schema'").run();
       this.db.prepare("UPDATE metadata SET value=? WHERE key='scope'").run(workScope);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); this.db.close(); throw error; }

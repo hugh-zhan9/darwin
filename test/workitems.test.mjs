@@ -349,10 +349,10 @@ test('actual P005 Store rejects upgraded schema; failed upgrade and complete bac
  const {Store:OldStore}=await import(new URL('file://'+modulePath).href),config={projects:{demo:join(dir,'project')},ownerOpenId:'owner'};mkdirSync(config.projects.demo);
  const state=join(dir,'state'),old=new OldStore(state,config);old.bind('owner','thread-old');const scope=old.db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value;old.close();
  const db=join(state,'gateway.sqlite'),backup=join(dir,'backup.sqlite');copyFileSync(db,backup);
- const upgraded=new Store(state,config);assert.equal(upgraded.binding('owner'),'thread-old');assert.equal(upgraded.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get().value,'3');upgraded.close();assert.throws(()=>new OldStore(state,config),/不支持的工作项状态版本/);
+ const upgraded=new Store(state,config);assert.equal(upgraded.binding('owner'),'thread-old');assert.equal(upgraded.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get().value,'4');upgraded.close();assert.throws(()=>new OldStore(state,config),/不支持的工作项状态版本/);
  copyFileSync(backup,db);const restored=new OldStore(state,config);assert.equal(restored.binding('owner'),'thread-old');assert.equal(restored.db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value,scope);
- restored.db.exec("CREATE TRIGGER injected_upgrade BEFORE INSERT ON metadata WHEN NEW.key='workitem_schema' AND NEW.value='3' BEGIN SELECT RAISE(ABORT,'injected v3 migration'); END;");restored.close();
- const before=createHash('sha256').update(readFileSync(db)).digest('hex');assert.throws(()=>new Store(state,config),/injected v3 migration/);assert.equal(createHash('sha256').update(readFileSync(db)).digest('hex'),before);
+ restored.db.exec("CREATE TRIGGER injected_upgrade BEFORE INSERT ON metadata WHEN NEW.key='workitem_schema' AND NEW.value='4' BEGIN SELECT RAISE(ABORT,'injected v4 migration'); END;");restored.close();
+ const before=createHash('sha256').update(readFileSync(db)).digest('hex');assert.throws(()=>new Store(state,config),/injected v4 migration/);assert.equal(createHash('sha256').update(readFileSync(db)).digest('hex'),before);
  const intact=new OldStore(state,config);assert.equal(intact.binding('owner'),'thread-old');assert.equal(intact.db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value,scope);assert.equal(intact.db.prepare("SELECT name FROM sqlite_master WHERE name='external_actions'").get(),undefined);intact.close();
 });
 test('action Store rejects null, empty, noncanonical identity and invalid state rather than bypassing unique gate',async t=>{

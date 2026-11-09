@@ -22,9 +22,10 @@ export function workbenchFixture(t) {
     interrupt:async(id,turnId)=>{calls.push({method:'interrupt',id,turnId});},respond:async(id,value)=>calls.push({method:'respond',id,value}),forget(){},unsubscribe:async()=>{},close(){} }));
   const messenger={send:async(target,text)=>{output.push(text);return{messageId:randomUUID(),receiptTarget:store.target(target)};},card:async(target)=>({messageId:randomUUID(),receiptTarget:store.target(target)}),finish:async()=>{},progress:async()=>{},acknowledge:async()=>{}};
   const gateway=new Gateway({config,store,agents,messenger,sourceProviders:{meegle:provider},log(){}}),w=gateway.workflow;
+  const startModern=w.start.bind(w);w.start=async input=>{const d=await startModern(input);w.update(d.id,{workflowContractVersion:1});return w.view(d.id);};
   w.saveProject('p',-1,{sourceId:'meegle',repositories:[repo],executor:'codex',reviewer:'claude',verificationCommands:[[process.execPath,'-e','process.stdout.write("checked")']],environments:[]});
   const start=async()=>{const p=await w.prepare('p','42','story');const d=await w.start({projectId:'p',objectId:'42',type:'story',snapshotId:p.snapshotId,mappingRevision:p.mappingRevision,requestKey:randomUUID()});await w.idle();return w.view(d.id);};
   const finish=async(id,{verdict='pass',questions=[],status='completed',error,document='完整产物',summary='阶段完成',extra={}}={})=>{const d=w.row(id),a=w.db.get('attempt',d.activeAttemptId),agent=gateway.agents.get(a.backend),thread=threads.get(a.sessionId),turn=thread.turns.at(-1);const text=JSON.stringify({summary,document,verdict,questions,...extra});turn.items=[{type:'agentMessage',text}];await agent.eventHandler({type:'message',sessionId:a.sessionId,runId:a.turnId,text});thread.status.type='idle';turn.status=status;await agent.eventHandler({type:'completed',sessionId:a.sessionId,runId:a.turnId,status,error});await w.idle();return w.view(id);};
   t.after(async()=>{gateway.runs.close();await gateway.close();await gateway.idle();store.close();rmSync(dir,{recursive:true,force:true});});
-  return{dir,repo,config,store,threads,calls,agents,gateway,w,provider,source,git,start,finish,setFact(next){fact=next;},fact:()=>structuredClone(fact)};
+  return{dir,repo,config,store,threads,calls,agents,gateway,w,provider,source,git,start,startModern,finish,setFact(next){fact=next;},fact:()=>structuredClone(fact)};
 }
