@@ -33,7 +33,7 @@ export interface SourceProvider {
   /** Optional source-specific pre-submit evidence / local context check. No scheduling or Agent access. */
   validateContext?(source: SourceConfig, item: SourceItem, cwd: string): Promise<void>;
   /** Read by ID even when an observed object has left the configured query. */
-  read(source: SourceConfig, id: string, type: string): Promise<SourceItem | undefined>;
+  read(source: SourceConfig, id: string, type: string, options?: { contentOnly?: boolean }): Promise<SourceItem | undefined>;
 }
 
 /** Concrete platform operation only; never a shell command, model permission or Git action. */

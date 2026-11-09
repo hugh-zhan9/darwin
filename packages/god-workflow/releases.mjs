@@ -50,7 +50,7 @@ export class Releases {
       steps.push({environmentId:env.id??key,repoIndex:env.repoIndex,repository:d.workspaces[env.repoIndex].root,cwd,commit,branch,target,changeContent:input.changeContent,healthCommands:commands,rollback:env.rollback??'未配置自动回滚；需核对平台历史发布记录。',...(dynamic?{verificationMode:'platform'}:{}),state:'pending',codeSnapshot:workspaceSnapshot(cwd).id});
     }
     this.assertCode(this.w.row(d.id));requireValue(this.w.row(d.id).revision===input.expectedRevision&&this.w.project(d.project).revision===project.revision,'stale_action','准备期间交付或目标配置变化。');
-    const payload={snapshotId:d.snapshotId,mappingRevision:dynamic?null:project.revision,...(input.automatic?{automatic:true,authorizationHash:hash(d.autoRelease.authorization)}:{}),steps};const row=this.db.create('release',{kind:'deploy',deliveryId:d.id,state:'prepared',payloadHash:hash(payload),...payload});this.w.changed(d.id);return row;
+    const payload={snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mappingRevision:dynamic?null:project.revision,...(input.automatic?{automatic:true,authorizationHash:hash(d.autoRelease.authorization)}:{}),steps};const row=this.db.create('release',{kind:'deploy',deliveryId:d.id,state:'prepared',payloadHash:hash(payload),...payload});this.w.changed(d.id);return row;
   }
   async guard(row){
     const d=this.w.row(row.deliveryId);this.assertCode(d);requireValue(d.snapshotId===row.snapshotId&&(row.mappingRevision===null||this.w.project(d.project).revision===row.mappingRevision),'stale_action','需求或发布配置变化，旧授权失效。');await this.w.sourceCurrent(d);
@@ -113,7 +113,23 @@ export class Releases {
     row=this.row(id);if(row.steps.every(s=>s.state==='verified'))this.finalize(id);
     else if(onlyIndex!==undefined&&row.steps.some(s=>s.state==='pending'))await this.executeSteps(id);
   }
-  finalize(id){return this.db.atomic(()=>{const row=this.row(id);if(row.state==='verified')return row;requireValue(row.steps.every(s=>s.state==='verified'),'release_pending','仍有发布步骤未验收。');for(const o of row.owners)this.db.ownership.release(o.resource_key,'release',id,o.generation);const result=this.change(id,{state:'verified',verifiedAt:Date.now()});const d=this.w.row(row.deliveryId);if(d.snapshotId===row.snapshotId&&!d.sourceChanged){const platformOnly=row.steps.some(s=>s.verificationMode==='platform');this.w.update(row.deliveryId,{state:platformOnly?'published':'completed',summary:platformOnly?'所选环境平台发布已完成；尚未执行额外业务验收。':'所选环境发布及验收完成；平台回写单独确认。',...(row.automatic?{autoRelease:{...d.autoRelease,status:'published',error:null}}:{})});}return result;});}
+  finalize(id){return this.db.atomic(()=>{
+    const row=this.row(id),alreadyVerified=row.state==='verified';
+    requireValue(row.steps.every(s=>s.state==='verified'),'release_pending','仍有发布步骤未验收。');
+    let result=row;
+    if(!alreadyVerified){for(const o of row.owners)this.db.ownership.release(o.resource_key,'release',id,o.generation);result=this.change(id,{state:'verified',verifiedAt:Date.now()});}
+    const d=this.w.row(row.deliveryId);
+    if(d.snapshotId===row.snapshotId&&!d.sourceChanged&&!d.activeAttemptId&&d.stage==='release'&&['verified','published','completed'].includes(d.state)){
+      if(alreadyVerified){
+        this.assertCode(d);requireValue((row.materialDigest??null)===(d.materialDigest??null),'snapshot_changed','原发布的文档依据与当前采用版本不一致。');
+        if(row.automatic){this.w.autoRelease.guard(d);requireValue(d.autoRelease.releaseId===row.id&&hash(d.autoRelease.authorization)===row.authorizationHash,'auto_release_authorization','原发布授权已变化。');}
+        for(const step of row.steps)requireValue(d.workspaces[step.repoIndex]?.path===step.cwd&&step.codeSnapshot===workspaceSnapshot(step.cwd).id&&step.commit===git(step.cwd,['rev-parse','HEAD']),'snapshot_changed','原发布版本与当前代码不一致。');
+      }
+      const platformOnly=row.steps.some(s=>s.verificationMode==='platform'),state=platformOnly?'published':'completed';
+      if(d.state!==state||row.automatic&&(d.autoRelease?.status!=='published'||d.autoRelease?.error))this.w.update(row.deliveryId,{state,summary:platformOnly?'所选环境平台发布已完成；尚未执行额外业务验收。':'所选环境发布及验收完成；平台回写单独确认。',...(row.automatic?{autoRelease:{...d.autoRelease,status:'published',error:null}}:{})});
+    }
+    return result;
+  });}
   step(id,index,patch){const row=this.row(id),steps=row.steps.map((s,i)=>i===index?{...s,...patch}:s);const states=steps.map(s=>s.state),state=states.includes('unknown')?'unknown':states.includes('approval_required')?'approval_required':states.includes('deployed')?'deployed':states.includes('verifying')?'verifying':states.every(s=>s==='verified')?'finalizing':'running';return this.change(id,{steps,state});}
   async verify(id,index){
     const step=this.row(id).steps[index],controller=new AbortController();this.controllers.set(id,controller);this.step(id,index,{state:'verifying'});const evidence=[];

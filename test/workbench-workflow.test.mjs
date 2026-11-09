@@ -100,7 +100,7 @@ test('recovery settles a terminal attempt whose Run acknowledgment was interrupt
  f.gateway.runs.recover();f.w.recover();assert.equal(f.store.runRecord(a.runId).executionEnded,true);assert.equal(f.gateway.runs.slots.has(a.runId),false);d=f.w.view(d.id);assert.equal(d.state,'paused');assert.equal(d.stage,'design');assert.equal(d.artifacts[0].valid,true);
 });
 
-test('manual Meegle material reaches analysis and changed PRD/schedule invalidates the adopted snapshot',async t=>{
+test('manual Meegle material reaches analysis and changed PRD requires choosing an adopted version',async t=>{
  const f=workbenchFixture(t);f.source.manualOnly=true;f.gateway.workitems.configure([f.source]);
  let context={documents:[{key:'prd',name:'PRD',text:'https://example.test/v1',links:['https://example.test/v1']}],descriptions:[],schedules:[]};f.provider.requirementContext=async()=>structuredClone(context);
  const d=await f.start();assert.equal(f.w.view(d.id).requirement.requirementContext.documents[0].text,'https://example.test/v1');assert.match(JSON.stringify(f.calls.find(c=>c.method==='start').input),/https:\/\/example.test\/v1/);assert.match(JSON.stringify(f.calls.find(c=>c.method==='start').input),/不能把文档链接当成已读内容/);

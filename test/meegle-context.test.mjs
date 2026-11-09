@@ -36,3 +36,11 @@ test('an assigned owner gets an editable personal row even before any dates exis
  const f=fixture();f.provider.paged=async(_s,r)=>r==='workitem'?[{field_key:'description',field_name:'描述',field_type:'multi-text'}]:[{basic:{node_key:'accept',name:'验收',status:'not_started'},assignees:{owners:[{user_key:'me'},{user_key:'other'}]},assignee_schedule_list:[{assignee:{user_key:'other'},schedule_info:{estimate_start_time:1000,estimate_finish_time:2000}}]}];
  const c=await readRequirementContext(f.provider,{...config,account:'me'},'42','story',f.fact),own=c.schedules.find(s=>s.personId==='me'),other=c.schedules.find(s=>s.personId==='other');assert.equal(own.editable,true);assert.equal(own.nodeId,'accept');assert.equal(own.start,null);assert.equal(other.editable,false);
 });
+
+test('development context tolerates status changes while still checking content and object identity',async()=>{
+ const f=fixture();f.detail.work_item_attribute.work_item_status.key='other';
+ await assert.rejects(readRequirementContext(f.provider,config,'42','story',f.fact),{code:'revision_changed'});
+ assert.equal((await readRequirementContext(f.provider,config,'42','story',f.fact,{contentOnly:true})).documents.length,1);
+ f.detail.work_item_attribute.work_item_name='new';await assert.rejects(readRequirementContext(f.provider,config,'42','story',f.fact,{contentOnly:true}),{code:'revision_changed'});
+ f.detail.work_item_attribute.work_item_name=f.fact.title;f.detail.work_item_attribute.owned_project.key='other';await assert.rejects(readRequirementContext(f.provider,config,'42','story',f.fact,{contentOnly:true}),{code:'object_scope'});
+});

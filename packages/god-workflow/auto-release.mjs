@@ -27,7 +27,16 @@ export class AutoRelease{
   const w=this.w;if(this.running.has(id))return w.view(id);if(expectedRevision!==undefined)requireValue(w.row(id).revision===expectedRevision,'stale_action','任务已更新，请刷新。');
   this.running.add(id);
   try{
-   let d=w.row(id);if(d.autoRelease?.status==='published'&&d.autoRelease.releaseId&&w.releases.row(d.autoRelease.releaseId).state==='verified')return w.view(id);this.guard(d);await w.sourceCurrent(d);w.releases.assertCode(d);
+   let d=w.row(id);if(d.autoRelease?.status==='published'&&d.autoRelease.releaseId&&w.releases.row(d.autoRelease.releaseId).state==='verified')return w.view(id);this.guard(d);
+   let inspectedGit,inspectedRelease;
+   if(explicit){
+    const originalGit=d.autoRelease.gitId&&w.db.get('release',d.autoRelease.gitId);
+    if(originalGit?.state==='unknown'){requireValue(originalGit.kind==='git'&&originalGit.deliveryId===id,'invalid_auto_release','原提交归属不匹配。');await w.gitChanges.inspect(originalGit.id);inspectedGit=originalGit.id;}
+    const originalRelease=d.autoRelease.releaseId&&w.releases.row(d.autoRelease.releaseId);
+    if(originalRelease&&['unknown','submitting','approval_required','running','deployed','verifying','finalizing'].includes(originalRelease.state)){requireValue(originalRelease.deliveryId===id,'invalid_auto_release','原发布归属不匹配。');await w.releases.inspect(originalRelease.id);inspectedRelease=originalRelease.id;}
+    d=w.row(id);
+   }
+   await w.sourceCurrent(d);w.releases.assertCode(d);
    let a=d.autoRelease;
    if(!a.gitId){
     const changed=d.workspaces.map((ws,i)=>git(ws.path,['status','--porcelain','--untracked-files=normal'])?i:null).filter(i=>i!==null);
@@ -40,7 +49,7 @@ export class AutoRelease{
    }else{
     const row=w.db.get('release',a.gitId);requireValue(row?.kind==='git'&&row.deliveryId===id,'invalid_auto_release','原代码提交记录缺失，不能创建替代操作。');
     if(row.state==='prepared'&&explicit){this.guard(w.row(id));await w.gitChanges.confirm(row.id,{expectedRevision:row.revision,payloadHash:row.payloadHash});}
-    else if(row.state==='unknown'&&explicit)await w.gitChanges.inspect(row.id);
+    else if(row.state==='unknown'&&explicit&&inspectedGit!==row.id)await w.gitChanges.inspect(row.id);
    }
    d=w.row(id);a=d.autoRelease;const originalGit=w.db.get('release',a.gitId);
    if(originalGit?.state!=='completed')return this.patch(id,{status:'needs_inspection',error:'先核实原提交/推送，不能重复发送。'});
@@ -52,9 +61,9 @@ export class AutoRelease{
    }else{
     const row=w.releases.row(a.releaseId);requireValue(row.deliveryId===id,'invalid_auto_release','原发布归属不匹配。');
     if(row.state==='prepared'&&explicit)await w.releases.confirm(row.id,{expectedRevision:row.revision,payloadHash:row.payloadHash});
-    else if(['unknown','submitting','approval_required','running','deployed','verifying','finalizing'].includes(row.state)&&explicit)await w.releases.inspect(row.id);
+    else if(['unknown','submitting','approval_required','running','deployed','verifying','finalizing'].includes(row.state)&&explicit&&inspectedRelease!==row.id)await w.releases.inspect(row.id);
    }
-   const row=w.releases.row(w.row(id).autoRelease.releaseId);if(row.state!=='verified')this.patch(id,{status:['unknown','prepared'].includes(row.state)?'needs_inspection':'release_running',error:null});
+   const row=w.releases.row(w.row(id).autoRelease.releaseId);if(row.state==='verified')w.releases.finalize(row.id);else this.patch(id,{status:['unknown','prepared'].includes(row.state)?'needs_inspection':'release_running',error:null});
    return w.view(id);
   }catch(error){if(w.db.get('delivery',id))this.patch(id,{status:'needs_inspection',error:w.g.safeError(error)});return w.view(id);}
   finally{this.running.delete(id);}

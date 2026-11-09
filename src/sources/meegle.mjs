@@ -120,7 +120,7 @@ export class MeegleSource {
   }
   projection(detail) {const a=detail.work_item_attribute;return {project:a.owned_project.key,type:a.work_item_type.key,id:identity(a.work_item_id),mode:a.work_item_mod,title:a.work_item_name,state:a.work_item_status.key,body:(detail.work_item_fields??[]).filter(f=>f.key==='description'),nodes:detail.work_item_current_node??[]};}
   evidence(detail) {const digest=hash(this.projection(detail));return {version:digest,digest};}
-  async read(s,id,type) {
+  async read(s,id,type,{contentOnly=false}={}) {
     this.validate(s);check(typeof id==='string'&&/^[1-9][0-9]*$/.test(id)&&s.types.includes(type),'object_id');
     const fields=await this.metadata(s,type),before=await this.detail(s,id,type),b=budget();b.add(before);
     const a=before.work_item_attribute,state=a.work_item_status.key;
@@ -139,19 +139,20 @@ export class MeegleSource {
     const titleFact={id:'body:name',kind:'body',actor:proof.actor,version:proof.version??hash(a.work_item_name),businessKey:hash(a.work_item_name),text:a.work_item_name};b.add(titleFact,1);
     const facts=[fact,titleFact];
     if(a.work_item_mod==='节点流') {const text=JSON.stringify(before.work_item_current_node??[]),nodeFact={id:'context:nodes',kind:'body',actor:'meegle:unattributed',version:hash(text),businessKey:hash(text),text};b.add(nodeFact,1);facts.push(nodeFact);}
-    const after=await this.detail(s,id,type);check(hash(this.projection(before))===hash(this.projection(after)),'revision_changed');
-    check(hash(proofs)===hash(await this.fieldProof(s,id,type,values,b,a)),'revision_changed');
-    return this.withRequirementContext(s,id,type,{id,type,version,state,title:a.work_item_name,body,facts,actionEvidence:this.evidence(before)});
+    const projection=detail=>{const value=this.projection(detail);if(contentOnly){delete value.state;delete value.nodes;}return value;};
+    const after=await this.detail(s,id,type);check(hash(projection(before))===hash(projection(after)),'revision_changed');
+    if(!contentOnly)check(hash(proofs)===hash(await this.fieldProof(s,id,type,values,b,a)),'revision_changed');
+    return this.withRequirementContext(s,id,type,{id,type,version,state,title:a.work_item_name,body,facts,actionEvidence:this.evidence(before)},{contentOnly});
   }
-  async withRequirementContext(s,id,type,fact) {
+  async withRequirementContext(s,id,type,fact,options={}) {
     if(!s.manualOnly)return fact;
-    const requirementContext=await this.requirementContext(s,id,type,fact),text=JSON.stringify(requirementContext),digest=hash(text);
+    const requirementContext=await this.requirementContext(s,id,type,fact,options),text=JSON.stringify(requirementContext),digest=hash(text);
     return {...fact,requirementContext,facts:[...fact.facts,{id:'context:requirement-material',kind:'body',actor:'meegle:unattributed',text,version:digest,businessKey:digest}]};
   }
   async requirementLink(s,id,type){return requirementLink(this,s,id,type);}
   async readPersonalSchedule(s,id,type,nodeId){return readPersonalSchedule(this,s,id,type,nodeId);}
   async writePersonalSchedule(s,before,desired,beforeWrite){return writePersonalSchedule(this,s,before,desired,beforeWrite);}
-  async requirementContext(s,id,type,expected) {return readRequirementContext(this,s,id,type,expected);}
+  async requirementContext(s,id,type,expected,options={}) {return readRequirementContext(this,s,id,type,expected,options);}
   async scan(s) {
     await this.authenticate(s);const items=[],seen=new Set();
     for(const type of s.types) {

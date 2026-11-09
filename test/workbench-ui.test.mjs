@@ -80,3 +80,48 @@ test('reference documents show adopted text safely and distinguish missing or pa
  const dir=mkdtempSync('/tmp/god-reference-material-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));buildSync({entryPoints:['packages/god-ui/requirement-material.jsx'],outfile:join(dir,'material.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {ReferenceDocuments}=await import(pathToFileURL(join(dir,'material.mjs')));
  const html=renderToStaticMarkup(React.createElement(ReferenceDocuments,{documents:[{url:'https://tenant.feishu.cn/docx/a',labels:['PRD'],status:'read',markdown:'<script>unsafe</script>',observedAt:1,readLength:24,hasMediaReferences:true},{url:'https://tenant.feishu.cn/wiki/b',labels:['说明'],status:'partial',markdown:'片段',error:'尚未完整'}],onRetry(){}}));assert.match(html,/正文已完整读取/);assert.match(html,/仅部分正文/);assert.match(html,/&lt;script&gt;/);assert.doesNotMatch(html,/<script>unsafe/);assert.match(html,/尚未读取其视觉内容/);assert.match(html,/重新读取文档并分析/);
 });
+
+test('session models and reasoning effort are shown separately for current and historical sessions',async t=>{
+ const dir=mkdtempSync('/tmp/god-settings-ui-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
+ buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {SessionIdentity}=await import(pathToFileURL(join(dir,'delivery.mjs')));
+ const sessions=[{id:'old',sessionId:'old-session',stage:'analyze',repoIndex:0,backend:'codex',model:'gpt-old',reasoningEffort:'low'},{id:'new',sessionId:'new-session',stage:'design',repoIndex:0,backend:'codex',model:'gpt-new',reasoningEffort:'high'}];
+ const html=renderToStaticMarkup(React.createElement(SessionIdentity,{attempt:sessions[1],sessions}));
+ assert.match(html,/模型：gpt-new · 思考等级：high/);assert.match(html,/模型：gpt-old · 思考等级：low/);
+ const unknown=renderToStaticMarkup(React.createElement(SessionIdentity,{attempt:{backend:'codex',sessionId:'id'}}));assert.match(unknown,/模型：未报告 · 思考等级：未报告/);assert.doesNotMatch(unknown,/gpt-|high/);
+});
+
+test('running status names its actual phase and stage strip marks the current step',async t=>{
+ const dir=mkdtempSync('/tmp/god-phase-ui-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
+ buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {Delivery}=await import(pathToFileURL(join(dir,'delivery.mjs')));
+ for(const [stage,label] of [['analyze','分析'],['design','设计'],['develop','开发'],['verify','验证'],['release','发布']]){
+  const d={id:'d',title:'需求',project:'p',stage,phaseLabel:label,state:'running',requirement:{body:''},availableActions:[],artifacts:[],releases:[]};
+  const html=renderToStaticMarkup(React.createElement(Delivery,{delivery:d,perform(){},refresh(){},back(){}}));
+  assert.ok(html.includes('>'+label+'中</span>'));assert.ok(html.includes('aria-current="step">'+label+'<small>当前阶段</small>'));assert.doesNotMatch(html,/>执行中</);
+ }
+});
+
+test('obsolete analysis is collapsed and valid analysis stays visible',async t=>{
+ const dir=mkdtempSync('/tmp/god-history-ui-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
+ buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {StageArtifacts}=await import(pathToFileURL(join(dir,'delivery.mjs')));
+ const html=renderToStaticMarkup(React.createElement(StageArtifacts,{artifacts:[{id:'old',stage:'analyze',repoIndex:0,valid:false,text:'旧依据'},{id:'new',stage:'design',repoIndex:0,valid:true,text:'新方案'}]}));
+ assert.match(html,/<details class="panel historical-artifact"><summary>/);assert.doesNotMatch(html,/<details[^>]*open/);assert.match(html,/历史版本，已失效/);assert.match(html,/<section class="panel">.*新方案/s);
+});
+
+test('source warnings distinguish unstable reads, changed content and an accepted pinned basis',async t=>{
+ const dir=mkdtempSync('/tmp/god-source-status-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
+ buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {SourceStatus}=await import(pathToFileURL(join(dir,'delivery.mjs')));
+ const render=d=>renderToStaticMarkup(React.createElement(SourceStatus,{delivery:d,refreshSource(){},adopt(){},keep(){}}));
+ assert.equal(render({}), '');const unstable=render({sourceIssue:{kind:'unstable'},canKeepSource:true});assert.match(unstable,/需求读取前后不一致/);assert.match(unstable,/沿用当前版本（强制继续）/);assert.doesNotMatch(unstable,/核对并采用新版/);
+ const changed=render({sourceIssue:{kind:'changed'},newSnapshotId:'new',attempt:{},canKeepSource:false});assert.match(changed,/当前运行会正常收拢结果/);assert.match(changed,/disabled=""/);
+ const pinned=render({sourcePinned:true,sourceIssue:{kind:'changed'},newSnapshotId:'new'});assert.match(pinned,/正在沿用已确认的需求版本/);assert.match(pinned,/原已授权的提交、发布/);assert.doesNotMatch(pinned,/强制继续/);assert.match(pinned,/核对并采用新版/);
+});
+
+test('version decisions compare titles and document/bug fields even when both bodies are empty',async t=>{
+ const dir=mkdtempSync('/tmp/god-source-compare-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
+ buildSync({entryPoints:['packages/god-ui/delivery.jsx'],outfile:join(dir,'delivery.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {RequirementComparison}=await import(pathToFileURL(join(dir,'delivery.mjs')));
+ const version=(title,url,bug)=>({title,body:'',requirementContext:{documents:[{key:'prd',name:'PRD',text:url,links:[url]}],descriptions:[{key:'bug',name:'缺陷描述',text:bug}],schedules:[{key:'dev',name:'不属于内容差异的排期'}]}});
+ const previous=version('原需求标题','https://example.test/old','原缺陷描述'),incoming=version('新需求标题','https://example.test/new','新缺陷描述');
+ const html=renderToStaticMarkup(React.createElement(RequirementComparison,{previous,incoming}));for(const text of ['原需求标题','新需求标题','https://example.test/old','https://example.test/new','原缺陷描述','新缺陷描述'])assert.ok(html.includes(text));assert.doesNotMatch(html,/不属于内容差异的排期/);assert.match(html,/>https:\/\/example.test\/old<\/a>/);assert.match(html,/>https:\/\/example.test\/new<\/a>/);
+ previous.requirementContext.documents[0].text='原文档字段说明';incoming.requirementContext.documents[0].text='新文档字段说明';const notes=renderToStaticMarkup(React.createElement(RequirementComparison,{previous,incoming}));assert.match(notes,/>原文档字段说明<\/pre>/);assert.match(notes,/>新文档字段说明<\/pre>/);
+ const unstable=renderToStaticMarkup(React.createElement(RequirementComparison,{previous}));assert.match(unstable,/尚无可靠的新版本/);assert.match(unstable,/原需求标题/);
+});

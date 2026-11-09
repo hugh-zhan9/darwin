@@ -117,3 +117,33 @@ test('fixing review comments within the same approved design retains the explici
  const f=directoryFixture(t);let d=await beginDevelopment(f,{autoRelease:{enabled:true,environments:['qa']}});for(let i=0;i<2;i++)d=await f.finish(d.id,{extra:{checks:[],checkReason:'fixture 文本，无可执行测试'}});d=await f.finish(d.id,{verdict:'changes',document:'需要按既有方案修复边界'});assert.equal(d.state,'needs_decision');const authorization=d.autoRelease.authorization;
  await f.w.decide(d.id,{expectedRevision:d.revision,note:'按已批准方案修复审查意见，不扩展范围',requestKey:randomUUID()});await f.w.idle();d=f.w.view(d.id);assert.equal(d.stage,'develop');assert.equal(d.autoRelease.enabled,true);assert.deepEqual(d.autoRelease.authorization,authorization);
 });
+
+test('explicitly keeping the adopted requirement preserves an already authorized automatic Git/release operation',async t=>{
+ const f=await automaticFixture(t,{deferGit:true});let d=f.w.view(f.d.id),gitId=d.autoRelease.gitId,authorization=d.autoRelease.authorization;const next=f.fact();next.body='需求内容更新';next.facts[0].text=next.body;f.setFact(next);
+ d=await f.w.refreshSource(d.id);assert.equal(d.sourceChanged,true);
+ d=await f.w.keepSource(d.id,{expectedRevision:d.revision,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,issueId:d.sourceIssue.id,requestKey:randomUUID()});assert.deepEqual(d.autoRelease.authorization,authorization);f.restoreGit();
+ await f.w.autoRelease.run(d.id,{explicit:true,expectedRevision:d.revision});await f.w.idle();d=f.w.view(d.id);
+ assert.equal(d.state,'published');assert.equal(d.autoRelease.gitId,gitId);assert.equal(f.deploys(),2);assert.equal(f.w.db.all('release').filter(r=>r.kind==='git').length,1);
+});
+
+test('changed source content cannot prevent read-only inspection of an unknown automatic deployment',async t=>{
+ const f=await automaticFixture(t,{unknown:true});let inspections=0;f.w.releases.adapter.inspect=async()=>{inspections++;return{state:'unknown'};};const d=f.w.view(f.d.id),next=f.fact();next.body='新需求';next.facts[0].text=next.body;f.setFact(next);
+ await f.w.autoRelease.run(d.id,{explicit:true,expectedRevision:d.revision});assert.equal(inspections,1);assert.equal(f.deploys(),1);assert.equal(f.w.view(d.id).sourceIssue.kind,'changed');assert.equal(f.w.row(d.id).autoRelease.releaseId,d.autoRelease.releaseId);
+});
+
+test('pinning after verified publication repairs only the delivery projection and never redeploys or rechecks',async t=>{
+ const f=await automaticFixture(t);let d=f.w.view(f.d.id),release=f.w.releases.row(d.autoRelease.releaseId);assert.equal(d.state,'published');
+ const next=f.fact();next.body='新版内容';next.facts[0].text=next.body;f.setFact(next);d=await f.w.refreshSource(d.id);
+ f.w.update(d.id,{state:'verified',autoRelease:{...d.autoRelease,status:'needs_inspection'}});d=f.w.view(d.id);
+ f.w.releases.finalize(release.id);assert.equal(f.w.row(d.id).state,'verified');
+ let verifies=0;f.w.releases.verify=async()=>{verifies++;throw Error('must not verify again');};
+ const before=f.deploys(),request={expectedRevision:d.revision,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,issueId:d.sourceIssue.id,requestKey:randomUUID()};d=await f.w.keepSource(d.id,request);
+ assert.equal(d.state,'published');assert.equal(d.autoRelease.status,'published');assert.equal(f.w.releases.row(release.id).revision,release.revision);assert.equal(f.deploys(),before);assert.equal(verifies,0);
+ const revision=d.revision;f.w.releases.finalize(release.id);assert.equal(f.w.row(d.id).revision,revision);await f.w.autoRelease.run(d.id,{explicit:true,expectedRevision:revision});assert.equal(f.deploys(),before);assert.equal(verifies,0);
+});
+
+test('an older verified release cannot project completion over changed materials or a different code version',async t=>{
+ const f=await automaticFixture(t);let d=f.w.view(f.d.id),release=f.w.releases.row(d.autoRelease.releaseId);
+ f.w.update(d.id,{state:'verified',materialDigest:'new-material'});assert.throws(()=>f.w.releases.finalize(release.id),/文档依据/);assert.equal(f.w.row(d.id).state,'verified');
+ f.w.update(d.id,{materialDigest:null});f.w.db.update('release',release.id,release.revision,{steps:release.steps.map(s=>({...s,codeSnapshot:'different'}))});assert.throws(()=>f.w.releases.finalize(release.id),/当前代码/);assert.equal(f.w.row(d.id).state,'verified');
+});

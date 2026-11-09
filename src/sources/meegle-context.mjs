@@ -13,7 +13,7 @@ const dates=value=>{
  if(typeof value==='string'){try{return dates(JSON.parse(value));}catch{return{start:null,end:null};}}
  return{start:value?.estimate_start_time??value?.start_time??null,end:value?.estimate_finish_time??value?.end_time??null};
 };
-export async function readRequirementContext(provider,s,id,type,expected) {
+export async function readRequirementContext(provider,s,id,type,expected,{contentOnly=false}={}) {
  check(s.types.includes(type)&&typeof id==='string'&&/^[1-9][0-9]*$/.test(id),'object_scope');
  const params={project_key:s.container,work_item_type:type};
  const fields=await provider.paged(s,'workitem','meta-fields',params,'list');
@@ -25,7 +25,7 @@ export async function readRequirementContext(provider,s,id,type,expected) {
  check(Array.isArray(response.work_item_fields??[])&&!response.next_page_token,'fields_incomplete');
  const values=response.work_item_fields??[];check(new Set(values.map(f=>f.key)).size===values.length,'field_metadata');
  const body=values.find(f=>f.key==='description')?.value??'';
- check(a.work_item_name===expected.title&&a.work_item_status?.key===expected.state&&body===expected.body,'revision_changed');
+ check(a.work_item_name===expected.title&&(contentOnly||a.work_item_status?.key===expected.state)&&body===expected.body,'revision_changed');
  const documents=[],descriptions=[],schedules=[],people=new Map();
  for(const role of a.role_members??[])for(const member of role.members??[])people.set(member.key,member.name??member.key);
  for(const f of relevant){

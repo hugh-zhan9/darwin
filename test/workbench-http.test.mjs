@@ -95,3 +95,29 @@ test('per-delivery notification preferences use paired POST and reject stale or 
  const changed=await post({action:'notifications',expectedRevision:d.revision,enabled:true});assert.equal(changed.status,200);assert.equal(JSON.parse(changed.text).notifyFeishu,true);
  assert.equal((await post({action:'notifications',expectedRevision:d.revision,enabled:false})).status,409);assert.equal((await post({action:'notifications',expectedRevision:f.w.row(d.id).revision,enabled:'yes'})).status,400);assert.equal(f.w.view(d.id).notifyFeishu,true);
 });
+
+test('session settings use read-only native metadata, including old attempts, without changing task state',async t=>{
+ const f=await server(t),auth=await pair(f);let d=await f.start();
+ const first=d.attempt.sessionId;Object.assign(f.threads.get(first),{model:'gpt-example',reasoningEffort:'high'});
+ d=await f.finish(d.id);const current=d.attempt.sessionId;Object.assign(f.threads.get(current),{model:'gpt-other',reasoningEffort:'low'});
+ const path=f.s.origin+'/api/deliveries/'+d.id+'/sessions';
+ assert.equal((await raw(path)).status,401);
+ const before=f.calls.length,reads=[],read=f.agents[0].read;
+ f.agents[0].read=async(id,includeTurns)=>{reads.push([id,includeTurns]);return read(id);};
+ const response=await raw(path,{headers:{Cookie:auth.cookie}});assert.equal(response.status,200);
+ const rows=JSON.parse(response.text).sessions;
+ assert.deepEqual(rows.map(r=>[r.sessionId,r.model,r.reasoningEffort,r.metadataState]),[[first,'gpt-example','high','available'],[current,'gpt-other','low','available']]);
+ assert.deepEqual(reads,[[first,false],[current,false]]);assert.equal(f.calls.length,before);assert.equal(f.w.row(d.id).revision,d.revision);
+ f.agents[0].read=async id=>{if(id===first)throw Error('offline');return{...await read(id),model:null,reasoningEffort:null};};
+ const unavailable=JSON.parse((await raw(path,{headers:{Cookie:auth.cookie}})).text).sessions;
+ assert.equal(unavailable[0].metadataState,'unavailable');assert.equal(unavailable[1].metadataState,'available');assert.equal(unavailable[1].model,null);
+ assert.equal((await raw(f.s.origin+'/api/deliveries/missing/sessions',{headers:{Cookie:auth.cookie}})).status,404);
+});
+
+test('source pin action requires paired CSRF, exact displayed basis and records a decision without starting work',async t=>{
+ const f=await server(t),auth=await pair(f);let d=await f.start();d=await f.finish(d.id,{questions:[{id:'scope',text:'选择规则',options:[]}]});const next=f.fact();next.body='changed';next.facts[0].text=next.body;f.setFact(next);d=await f.w.refreshSource(d.id);
+ const body={action:'keep_source',expectedRevision:d.revision,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,issueId:d.sourceIssue.id,requestKey:'keep-source-http'},path=f.s.origin+'/api/deliveries/'+d.id+'/actions';
+ const headers={Origin:f.s.origin,Cookie:auth.cookie,'Content-Type':'application/json'};assert.equal((await raw(path,{method:'POST',headers,body:JSON.stringify(body)})).status,403);headers['X-God-Csrf']=auth.csrf;
+ const before=f.calls.length,response=await raw(path,{method:'POST',headers,body:JSON.stringify(body)});assert.equal(response.status,200);const view=JSON.parse(response.text);assert.equal(view.sourcePinned,true);assert.equal(view.canKeepSource,false);assert.equal(f.calls.length,before);assert.equal(view.state,'needs_decision');
+ assert.equal((await raw(path,{method:'POST',headers,body:JSON.stringify(body)})).status,200);assert.equal(f.w.row(d.id).decisions.filter(r=>r.kind==='source_pin').length,1);
+});

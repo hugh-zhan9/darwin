@@ -259,3 +259,13 @@ test('comment full-read proof stops at page, duplicate-page and cumulative byte 
   await assert.rejects(f.provider.performAction(bound,f.action,{beforeWrite:()=>{}}),e=>e.code===(failure==='page'?'page_budget':failure==='duplicate'?'unstable_pagination':'item_budget')&&!e.nonExecutionProof);assert.equal(f.writes(),1);
  }
 });
+
+test('content-only reads ignore status and node churn but strict reads and real text changes still reject',async()=>{
+ let count=0;
+ const routes={'workitem get':()=>{const d=detail('123','custom-defect','节点流');d.work_item_attribute.work_item_status.key=++count%2?'open':'closed';d.work_item_current_node=[{node_key:'dev',owner:'person-'+count,status:count%2?'doing':'done'}];return d;}};
+ const {provider}=runtime(routes);
+ await assert.rejects(provider.read(bound,'123','custom-defect'),{code:'revision_changed'});
+ assert.equal((await provider.read(bound,'123','custom-defect',{contentOnly:true})).id,'123');
+ const changed=runtime({'workitem get':()=>{const d=detail();d.work_item_attribute.work_item_name='需求'+(++count);return d;}});
+ await assert.rejects(changed.provider.read(bound,'123','custom-defect',{contentOnly:true}),{code:'revision_changed'});
+});
