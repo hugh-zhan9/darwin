@@ -9,7 +9,7 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 | 命令 | 行为 |
 | --- | --- |
 | `god install` | 安装命令及登录自启，立即启动；重复安装不覆盖已有配置 |
-| `god start` | 启动已安装网关；复用可用的 Codex 共享后端，缺失时尝试启动 |
+| `god start` | 启动已安装网关；复用可用的 Codex 共享后端；默认地址缺失时调用 daemon start，自定义地址沿用独立启动 |
 | `god stop` | 停止网关，保留下次 start 或登录自启 |
 | `god restart` | 正常停止后重启 |
 | `god status [--json]` | 查看安装、进程、启动就绪状态、退出码和日志路径 |
@@ -22,13 +22,15 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 
 启动时会尝试恢复已绑定会话以订阅后续输出；恢复失败保留绑定，只记录 `gateway.session_restore_failed` 诊断日志，不主动向聊天发送恢复失败通知。需要继续时可用 `/resume` 手动恢复。
 
-`/new` 创建新的 Codex 会话，但复用网关配置的共享后端进程。终端或桌面的登录变化不保证旧进程立即更新认证。遇到 `401 / invalid_api_key` 时，核对 `.state/codex-app-server.log` 与网关启动日志的 `codex.auth_state`；确认专用后端没有活动任务后再重启该后端，并重启网关建立连接。单独 `god restart` 会复用仍存活的旧后端，不能代替后端重启；不要删除状态库或批量终止其他 Codex 进程。
+`/new` 创建新的 Codex 会话，但复用网关配置的共享后端进程。终端或桌面的登录变化不保证旧进程立即更新认证。遇到 `401 / invalid_api_key` 时，核对 默认 daemon 的 `~/.codex/app-server-daemon/daemon.stderr.log`（自定义 CODEX_HOME 时相应调整）、旧独立后端的 `.state/codex-app-server.log` 与网关启动日志的 `codex.auth_state`；确认共享后端没有活动任务后再重启该后端；默认地址使用 `codex app-server daemon restart`，旧 god 启动的独立后端需先核对 `.state/codex-app-server.pid`、进程身份和活动任务，完成迁移后由 daemon 接管，并重启网关建立连接。单独 `god restart` 会复用仍存活的旧后端，不能代替后端重启；不要删除状态库或批量终止其他 Codex 进程。
 
 普通私聊的 Codex 会话若本轮明确失败且无活动、排队或未确认运行，可直接 `/cc pi`、`/cc claude` 切换，或 `/death` 解绑；不需要会话 ID。`/stop` 会说明异常原因与退出方式。未知提交、停止超时和新活动轮次仍阻止解绑，原任务不会自动重发。
 
 诊断事件以 JSON 行写入 `.state/gateway.log`，含 `time`、`event`、`backend` 及适用的 `runId`、`sessionId`、`turnId`、`collaborationId`、`method`、`error`。可用 `god logs --lines 200` 查看，或用 `rg '协作或运行编号' .state/gateway.log` 关联创建、提交、结束、RPC、交付和卡片错误。错误会脱敏并限制长度，不记录用户输入、工具参数或完整协议载荷。`codex.connected` 记录版本，`codex.auth_state` 仅记录认证类型，不验证凭据能否调用模型。原始 Codex 后端日志由 Codex 自身维护，不受网关脱敏器控制。
 
-启动时若发现 Codex 连接异常、前次启动进程仍活着或状态未知，不会重复创建后端或删除未知文件。Codex 不可用不会关闭其他后端；修复 Codex 后需重启网关重新连接。
+默认控制地址（当前 `CODEX_HOME`，未设置时为 `~/.codex` 下的 `app-server-control/app-server-control.sock`）由 Codex daemon 管理。地址缺失或断链时，god 仅调用 `codex app-server daemon start` 并验证协议，不删除链接、不写自己的后端 PID、不回退启动裸 app-server。命令不支持、失败或超时会报错，不自动重启共享任务。自定义 socket 保留原启动方式。
+
+启动时若发现 Codex 连接异常、前次 god 启动进程仍活着或状态未知，不会重复创建后端或删除未知文件。Codex 不可用不会关闭其他后端；修复 Codex 后需重启网关重新连接。
 
 | 位置 | 内容 |
 | --- | --- |
@@ -83,7 +85,7 @@ node --env-file=.env src/cli.mjs check --config config.json
 node --env-file=.env src/cli.mjs start --config config.json
 ```
 
-`npm start` 也调用前台入口，但需自行提供环境变量。退出网关不会关闭共享 Codex 后端。使用 Codex 官方 standalone 安装时，也可通过 `codex app-server daemon start` 启动；daemon 使用自己的默认 socket，配置需相应调整。npm 安装版在已验证版本中不具备该命令要求的受管理 standalone 路径。
+`npm start` 也调用前台入口，但需自行提供环境变量。退出网关不会关闭共享 Codex 后端。使用 Codex 官方 standalone 安装时，也可通过 `codex app-server daemon start` 启动；daemon 使用自己的默认 socket，配置需相应调整。若当前 CLI 不支持 daemon 管理，默认地址启动会明确失败；需先准备支持该命令的 Codex 安装，或按本节使用明确的自定义 socket。
 
 终端必须连接与网关相同的后端，才能补充或停止同一活动任务：
 

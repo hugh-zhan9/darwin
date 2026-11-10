@@ -1,7 +1,9 @@
 import { existsSync, lstatSync, unlinkSync, openSync, closeSync, writeFileSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { promisify } from 'node:util';
 import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadConfig } from './config.mjs';
@@ -26,7 +28,22 @@ export async function checkBackend(config) {
   try { await rpc.initialize(); } finally { rpc.close(); }
 }
 
-export async function ensureBackend(config, { root, codexBin, startupTimeoutMs = 15000 }) {
+// Resolve directory aliases even before the control directory is created.
+// Do not follow the socket itself: a dangling daemon link still belongs to the daemon.
+function directoryIdentity(path) {
+  try { return realpathSync(path); }
+  catch (error) {
+    if (error.code !== 'ENOENT' || dirname(path) === path) throw error;
+    return join(directoryIdentity(dirname(path)), basename(path));
+  }
+}
+
+function socketIdentity(path) {
+  const absolute = resolve(path);
+  return join(directoryIdentity(dirname(absolute)), basename(absolute));
+}
+
+export async function ensureBackend(config, { root, codexBin, startupTimeoutMs = 15000, env = process.env }) {
   const release = mutex(join(config.stateDir, 'backend-start-mutex.sqlite'));
   try {
     if (await socketAvailable(config.socketPath)) { await checkBackend(config); return; }
@@ -34,6 +51,28 @@ export async function ensureBackend(config, { root, codexBin, startupTimeoutMs =
     if (existsSync(pidFile)) {
       const pid = Number(readFileSync(pidFile, 'utf8').trim());
       if (!Number.isSafeInteger(pid) || pid <= 1 || alive(pid)) throw new Error('上次 Codex 启动仍在运行或结果未知；未重复启动，请检查后端日志和 PID。');
+    }
+    const defaultHome = join(env.HOME || homedir(), '.codex');
+    const codexHome = resolve(env.CODEX_HOME || defaultHome);
+    const managedSocket = socketIdentity(join(codexHome, 'app-server-control/app-server-control.sock'));
+    const configuredSocket = socketIdentity(config.socketPath);
+    const defaultSocket = socketIdentity(join(defaultHome, 'app-server-control/app-server-control.sock'));
+    if (configuredSocket === defaultSocket && managedSocket !== defaultSocket) {
+      throw new Error('socketPath 与 CODEX_HOME 的默认控制地址不一致；未启动后端，请核对配置。');
+    }
+    if (configuredSocket === managedSocket) {
+      // The daemon owns this endpoint, including a dangling symlink and its PID files.
+      // Never replace it with an unmanaged listener or restart active shared tasks.
+      const { FEISHU_APP_SECRET: _secret, ...daemonEnv } = env;
+      try {
+        await promisify(execFile)(codexBin, ['app-server', 'daemon', 'start'], {
+          cwd: root, env: daemonEnv, timeout: startupTimeoutMs, maxBuffer: 1024 * 1024,
+        });
+      } catch {
+        throw new Error('Codex daemon 启动未确认；请检查 codex app-server daemon start 的结果。未回退创建后端或重启已有任务。');
+      }
+      await checkBackend(config);
+      return;
     }
     if (existsSync(config.socketPath)) {
       if (!lstatSync(config.socketPath).isSocket()) throw new Error('socketPath 不是 socket，未删除。');
@@ -43,8 +82,8 @@ export async function ensureBackend(config, { root, codexBin, startupTimeoutMs =
     // A crash between spawn and recording its PID must not permit duplicate launch.
     writeFileSync(pidFile, 'starting', { mode: 0o600 });
     const fd = openSync(join(root, '.state/codex-app-server.log'), 'a', 0o600);
-    const { FEISHU_APP_SECRET: _secret, ...env } = process.env;
-    const child = spawn(codexBin, ['app-server', '--listen', `unix://${config.socketPath}`], { cwd: root, env, detached: true, stdio: ['ignore', fd, fd] });
+    const { FEISHU_APP_SECRET: _secret, ...backendEnv } = env;
+    const child = spawn(codexBin, ['app-server', '--listen', `unix://${config.socketPath}`], { cwd: root, env: backendEnv, detached: true, stdio: ['ignore', fd, fd] });
     try { await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); }); }
     catch (error) { unlinkSync(pidFile); throw error; }
     finally { closeSync(fd); }
