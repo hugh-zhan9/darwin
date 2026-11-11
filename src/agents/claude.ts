@@ -160,7 +160,7 @@ export class ClaudeAgent implements Agent {
     inspection.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [QUERY_TOOL] }));
     inspection.server.setRequestHandler(CallToolRequestSchema, async request => {
       if (!inspect || request.params.name !== QUERY_TOOL.name || !this.context(id).active || this.runs.get(id) !== run || run.interrupted) throw new Error('审查查询已失效。');
-      try { return { content: [{ type: 'text', text: JSON.stringify(projectQuery(row.cwd, request.params.arguments)) }] }; }
+      try { return { content: [{ type: 'text', text: JSON.stringify(projectQuery(this.context(id).queryCwd ?? row.cwd, request.params.arguments)) }] }; }
       catch { return { content: [{ type: 'text', text: '查询被拒绝：仅允许项目内非敏感普通文本文件。' }], isError: true }; }
     });
     const options: Options = {

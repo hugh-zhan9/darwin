@@ -93,7 +93,7 @@ export class Evolution {
     this.store.createCollaboration({ id, evolutionId: row.id, project: row.project, scope: { type: 'private', target }, target, state: 'waiting_project',
       requirement: discovery ? '根据本人真实任务寻找有证据的工具改进。' : row.requirement, requirementRevision: 1, approvedRevision: 1,
       executor: this.settings.executor, reviewer: this.settings.reviewer, generation: 0, repairCount: 0, cursor: 0, transcript: [],
-      projectTicket: discovery ? null : this.store.collaborationTicket(), plan: discovery ? '' : evolutionPlan(row), createdAt: Date.now() });
+      workspacePaths:[this.workspace(row.id)], projectTicket: discovery ? null : this.store.collaborationTicket(), plan: discovery ? '' : evolutionPlan(row), createdAt: Date.now() });
     this.change(row.id, { collaborationId: id, state: discovery ? 'discovering' : 'executing', phaseAt: Date.now() });
     return id;
   }

@@ -1,5 +1,5 @@
 {
-  "name": "feishu-codex-gateway",
+  "name": "darwin-workbench",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -43,7 +43,9 @@
     "typescript": "7.0.2"
   },
   "bin": {
-    "god": "bin/god.mjs",
-    ".god": "bin/god.mjs"
+    "darwin": "bin/darwin.mjs",
+    ".darwin": "bin/darwin.mjs",
+    "god": "bin/darwin.mjs",
+    ".god": "bin/darwin.mjs"
   }
 }

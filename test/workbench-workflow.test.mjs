@@ -173,3 +173,25 @@ test('decisions are saved without waiting for slow source IO, while a failed lat
  try{await reading;await Promise.resolve();assert.equal(returned,true);assert.equal(f.w.row(d.id).decisions.at(-1).text,'明确选择 A');assert.equal(f.calls.filter(c=>c.method==='start').length,starts);}finally{release();await saving;await f.w.idle();}
  assert.equal(f.w.row(d.id).state,'blocked');assert.equal(f.calls.filter(c=>c.method==='start').length,starts);assert.equal(f.w.row(d.id).decisions.at(-1).text,'明确选择 A');
 });
+
+test('reserved execution capacity displays startup steps instead of queueing',async t=>{
+ const f=workbenchFixture(t);
+ const gate=()=>{let enter,release;return {entered:new Promise(r=>{enter=r;}),wait:new Promise(r=>{release=r;}),enter:()=>enter(),release:()=>release()};};
+ const gates=Array.from({length:6},gate),source=f.w.sourceCurrent.bind(f.w),documents=f.w.loadDocuments.bind(f.w),agent=f.agents[0],create=agent.create,resume=agent.resume,start=agent.start;let sourceCalls=0;
+ const hold=async g=>{g.enter();await g.wait;};
+ f.w.sourceCurrent=async(...args)=>{sourceCalls++;if(sourceCalls===2)await hold(gates[0]);if(sourceCalls===3)await hold(gates[4]);return source(...args);};
+ f.w.loadDocuments=async(...args)=>{await hold(gates[1]);return documents(...args);};
+ agent.create=async(...args)=>{await hold(gates[2]);return create(...args);};agent.resume=async(...args)=>{await hold(gates[3]);return resume(...args);};agent.start=async(...args)=>{await hold(gates[5]);return start(...args);};
+ const prepared=await f.w.prepare('p','42','story');const d=await f.w.start({projectId:'p',objectId:'42',type:'story',snapshotId:prepared.snapshotId,mappingRevision:prepared.mappingRevision,requestKey:randomUUID()});
+ try{for(const [i,label]of ['正在核对需求','正在读取需求文档','正在创建会话','正在准备会话','正在核对最新需求','正在提交执行任务'].entries()){
+  await gates[i].entered;const view=f.w.view(d.id);assert.equal(view.state,'ready');assert.equal(view.queueReason,null);assert.match(view.attempt.progress,new RegExp(label));assert.equal(f.w.list().find(x=>x.id===d.id).state,'ready');assert.equal(f.w.row(d.id).state,'queued');gates[i].release();
+ }}finally{for(const g of gates)g.release();await f.w.idle();}
+ const running=f.w.view(d.id);assert.equal(running.state,'running');assert.equal(running.attempt.progress,null);assert.equal(running.queueReason,null);
+});
+
+test('actual capacity queue remains queueing and starts automatically when released',async t=>{
+ const f=workbenchFixture(t),blocker=f.gateway.runs.create({source:'chat',project:'p',backend:'codex'});f.gateway.runs.schedule(blocker,async()=>{});
+ const prepared=await f.w.prepare('p','42','story');const d=await f.w.start({projectId:'p',objectId:'42',type:'story',snapshotId:prepared.snapshotId,mappingRevision:prepared.mappingRevision,requestKey:randomUUID()});await new Promise(setImmediate);
+ try{const queued=f.w.view(d.id);assert.equal(queued.state,'queued');assert.equal(queued.queueReason,'正在排队，等待其他任务结束后自动开始');assert.equal(queued.attempt.state,'queued');assert.equal(f.calls.length,0);}finally{f.gateway.runs.finish(blocker.id,'completed');await f.w.idle();}
+ assert.equal(f.w.view(d.id).state,'running');
+});

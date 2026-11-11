@@ -21,7 +21,7 @@ if (libraries.split('\n').slice(1).some(line => line.trim() && !/^\s+\/(usr\/lib
 const dist = join(root, 'dist');
 mkdirSync(dist, { recursive: true });
 const staging = mkdtempSync(join(dist, '.build-'));
-const app = join(staging, 'God Gateway.app'), contents = join(app, 'Contents');
+const app = join(staging, 'Darwin.app'), contents = join(app, 'Contents');
 const resources = join(contents, 'Resources'), code = join(resources, 'app');
 try {
   mkdirSync(join(contents, 'MacOS'), { recursive: true });
@@ -35,7 +35,7 @@ try {
   run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
   await buildUI(join(code, 'ui'));
   const bundle = await build({ metafile: true, absWorkingDir: root, entryPoints: {
-    'bin/god': 'bin/god.mjs', 'bin/cli': 'src/cli.mjs',
+    'bin/darwin': 'bin/darwin.mjs', 'bin/cli': 'src/cli.mjs',
     'bin/pi-worker': 'src/agents/pi-worker.mjs', 'bin/attachment-worker': 'src/attachment-worker.mjs', 'bin/evolution-worker': 'src/evolution-worker.mjs',
   }, outdir: code, outExtension: { '.js': '.mjs' }, bundle: true, packages: 'external',
   platform: 'node', format: 'esm', target: 'node24', minify: true, keepNames: true,
@@ -53,32 +53,33 @@ try {
   const nodeLicense = bundledRuntime ? join(nodeDir, 'LICENSE') : join(nodeDir, '../LICENSE');
   copyFileSync(nodeLicense, join(resources, 'runtime/LICENSE'));
   chmodSync(join(resources, 'runtime/node'), 0o755);
-  run('/usr/bin/clang', ['-O2', '-Wall', '-Wextra', '-Werror', join(root, 'scripts/app-launcher.c'), '-o', join(contents, 'MacOS/god')]);
-  run('/usr/bin/clang', ['-fobjc-arc', '-fmodules', '-O2', '-Wall', '-Wextra', '-Werror', '-framework', 'Cocoa', '-framework', 'WebKit', '-framework', 'UserNotifications', join(root, 'packages/god-desktop/main.m'), '-o', join(contents, 'MacOS/god-desktop')]);
+  run('/usr/bin/clang', ['-O2', '-Wall', '-Wextra', '-Werror', join(root, 'scripts/app-launcher.c'), '-o', join(contents, 'MacOS/darwin')]);
+  run('/usr/bin/clang', ['-fobjc-arc', '-fmodules', '-O2', '-Wall', '-Wextra', '-Werror', '-framework', 'Cocoa', '-framework', 'WebKit', '-framework', 'UserNotifications', join(root, 'packages/god-desktop/main.m'), '-o', join(contents, 'MacOS/darwin-desktop')]);
   const revision = run('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim();
   const dirty = Boolean(run('git', ['status', '--porcelain'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim());
   const hash = createHash('sha256');
   for (const entry of readdirSync(join(code, 'bin')).sort()) hash.update(entry).update(readFileSync(join(code, 'bin', entry)));
-  hash.update(readFileSync(join(code, 'package-lock.json'))).update(readFileSync(join(contents, 'MacOS/god')));
+  hash.update(readFileSync(join(code, 'package-lock.json'))).update(readFileSync(join(contents, 'MacOS/darwin')));
   for (const file of ['index.html','app.js','app.css']) hash.update(file).update(readFileSync(join(code,'ui',file)));
-  hash.update(readFileSync(join(contents,'MacOS/god-desktop')));
+  hash.update(readFileSync(join(contents,'MacOS/darwin-desktop')));
   const manifest = { buildFormat: 2, appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
   writeFileSync(join(code, 'build.json'), JSON.stringify(manifest, null, 2) + '\n');
   writeFileSync(join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>dev.god.gateway</string>
-<key>CFBundleName</key><string>God Gateway</string>
-<key>CFBundleExecutable</key><string>god</string>
+<key>CFBundleName</key><string>Darwin</string>
+<key>CFBundleDisplayName</key><string>Darwin</string>
+<key>CFBundleExecutable</key><string>darwin</string>
 <key>CFBundleIconFile</key><string>DarwinFinch.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${pkg.version}</string>
 <key>CFBundleVersion</key><string>${pkg.version}</string>
 <key>LSUIElement</key><false/>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>127.0.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
-<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.god.gateway</string><key>CFBundleURLSchemes</key><array><string>god</string></array></dict></array>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.god.gateway</string><key>CFBundleURLSchemes</key><array><string>darwin</string><string>god</string></array></dict></array>
 </dict></plist>\n`);
-  run(join(contents, 'MacOS/god'), ['--version'], { cwd: '/tmp', env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin' } });
+  run(join(contents, 'MacOS/darwin'), ['--version'], { cwd: '/tmp', env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin' } });
   run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', app]);
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
   // Never embed installation secrets or configuration in the distributable.
@@ -86,10 +87,10 @@ try {
     try { lstatSync(join(code, name)); throw new Error(`Unexpected application resource: ${name}`); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  const output = join(dist, 'God Gateway.app');
+  const output = join(dist, 'Darwin.app');
   rmSync(output, { recursive: true, force: true });
   renameSync(app, output);
-  const zip = join(dist, `God-Gateway-${process.arch}.zip`);
+  const zip = join(dist, `Darwin-${process.arch}.zip`);
   rmSync(zip, { force: true });
   run('/usr/bin/ditto', ['-c', '-k', '--keepParent', output, zip]);
   console.log(`应用：${output}\n安装包：${zip}\n构建：${manifest.build.slice(0, 12)}`);

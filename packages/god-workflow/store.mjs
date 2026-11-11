@@ -42,6 +42,12 @@ export class WorkflowStore {
   addSession(id, attemptId, mode) {
     this.atomic(() => { if (mode === 'inspect') this.store.markInspectThread(id); this.store.db.prepare('INSERT INTO wb_sessions VALUES (?,?,?)').run(id, attemptId, mode); });
   }
+  reuseSession(id, attemptId, mode) {
+    const member=this.session(id),old=member&&this.get('attempt',member.attempt_id),next=this.get('attempt',attemptId);
+    requireValue(old&&!old.active&&next?.active&&old.deliveryId===next.deliveryId&&old.stage===next.stage&&old.backend===next.backend&&member.mode===mode,'session_busy','原阶段会话尚未结束或归属不匹配，未创建替代会话。');
+    const result=this.store.db.prepare('UPDATE wb_sessions SET attempt_id=? WHERE session_id=? AND attempt_id=? AND mode=?').run(attemptId,id,member.attempt_id,mode);
+    requireValue(result.changes===1,'stale_action','原会话归属已变化。');
+  }
   reserveResources(actionId, keys) {
     requireValue(Array.isArray(keys) && keys.length > 0 && new Set(keys).size === keys.length, 'invalid_resources', '发布资源列表无效。', 400);
     return this.atomic(() => keys.map(key => this.ownership.claim(key, 'release', actionId)));

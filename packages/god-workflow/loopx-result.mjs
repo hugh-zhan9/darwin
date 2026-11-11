@@ -25,6 +25,7 @@ function validateLargeChange(path, before, after, ws) {
 }
 
 const terminal = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
+const inactive = (thread, turn) => thread?.active !== true && (['idle', 'notLoaded'].includes(thread?.status?.type) || thread?.status?.type === 'systemError' && turn?.status === 'failed');
 const activityChildren = item => item.type === 'subAgentActivity' && item.kind === 'started' && typeof item.agentThreadId === 'string' ? [item.agentThreadId] : item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' ? item.receiverThreadIds ?? [] : [];
 // Read native closure facts only. Never stop, restart, or replay a parent/child here.
 export async function assertLoopxExecutionEnded(w, a) {
@@ -32,7 +33,7 @@ export async function assertLoopxExecutionEnded(w, a) {
   const agent = w.g.agents.get(a.backend);
   const parentEnded = async () => {
     const parent = await agent.read(a.sessionId, true), latest = parent?.turns?.[0];
-    requireValue(parent?.id === a.sessionId && ['idle', 'notLoaded'].includes(parent.status?.type) && parent.active !== true && latest?.id === a.turnId && terminal.has(latest.status), 'execution_children_unknown', '父执行仍活动或终态未确认，保留原运行等待核实。');
+    requireValue(parent?.id === a.sessionId && inactive(parent, latest) && latest?.id === a.turnId && terminal.has(latest.status), 'execution_children_unknown', '父执行仍活动或终态未确认，保留原运行等待核实。');
   };
   await parentEnded();
   const items = await agent.executionItems(a.sessionId, a.turnId);
@@ -44,7 +45,7 @@ export async function assertLoopxExecutionEnded(w, a) {
     if (seen.has(child.id)) continue;
     requireValue(seen.size < 256, 'execution_children_unknown', '子代理记录超过完整核实预算。'); seen.set(child.id, child.parent);
     const evidence = await agent.executionReview(a.sessionId, child.id, child.ancestors), latest = evidence?.latestTurn ?? evidence?.turn;
-    requireValue(evidence?.thread?.id === child.id && evidence.thread.parentThreadId === child.parent && ['idle', 'notLoaded'].includes(evidence.thread.status?.type) && evidence.thread.active !== true && latest && terminal.has(latest.status) && Array.isArray(evidence.items), 'execution_children_unknown', '仍有活动子代理或无法确认其终态，已有工作保留，请核实原运行。');
+    requireValue(evidence?.thread?.id === child.id && evidence.thread.parentThreadId === child.parent && inactive(evidence.thread, latest) && latest && terminal.has(latest.status) && Array.isArray(evidence.items), 'execution_children_unknown', '仍有活动子代理或无法确认其终态，已有工作保留，请核实原运行。');
     queue.push(...evidence.items.flatMap(activityChildren).map(id => ({parent: child.id, id, ancestors: [...child.ancestors, child.id]})));
   }
   await parentEnded();
@@ -94,6 +95,9 @@ function verificationDocument(receipt, repoIndex) {
 // This only projects the independently validated receipt into existing workflow evidence.
 // Execution, command scheduling, and reviewer admission remain outside this module.
 export async function finishLoopxResult(w, attempt, result) {
+  if (w.row(attempt.deliveryId).executionProtocol === 'task/v1') {
+    result={...result,executionReceipt:w.row(attempt.deliveryId).execution?.pendingReceiptId};
+  }
   requireValue(typeof result.executionReceipt === 'string' && result.executionReceipt, 'execution_receipt_missing', '执行尚未取得完整回执，已有实现保留；请继续完成原计划的检查和独立审查。');
   const receipt = await w.execution.accept(w.row(attempt.deliveryId), attempt, result.executionReceipt);
   const d = w.row(attempt.deliveryId), records = [], checkEvidence = {};

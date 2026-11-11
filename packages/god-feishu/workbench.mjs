@@ -21,8 +21,8 @@ const noticeKey=(d,need)=>hash(['interactive-v2',d.id,d.stage,d.snapshotId,d.act
 const states={ready:'准备中',running:'执行中',queued:'排队中',waiting:'需要回答',needs_decision:'需要决定',blocked:'需要处理',unknown:'结果待核实',paused:'已暂停',verified:'等待发布',completed:'目标环境已完成'};
 export async function openDesktop(id,execute=promisify(execFile)){
   requireValue(!id||/^[a-f0-9-]{36}$/i.test(id),'invalid_delivery','交付编号无效。');
-  const url='god://workbench'+(id?'?delivery='+encodeURIComponent(id):'');
-  try{await execute('/usr/bin/open',[url],{timeout:5000});}catch{throw Object.assign(new Error('本机未能打开 God 工作台，请确认已安装支持桌面界面的版本。'),{submitted:false});}
+  const url='darwin://workbench'+(id?'?delivery='+encodeURIComponent(id):'');
+  try{await execute('/usr/bin/open',[url],{timeout:5000});}catch{throw Object.assign(new Error('本机未能打开 Darwin 工作台，请确认已安装支持桌面界面的版本。'),{submitted:false});}
 }
 export async function workbenchCard(manager,scope,id){
   requireValue(scope.type==='private','private_only','研发工作台请在本人私聊打开。');const w=manager.g.workflow;

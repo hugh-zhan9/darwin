@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, realpathSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -949,6 +949,7 @@ test('attachments use the shared text input contract across agents and associate
     };
     f.gateway.agents.set(backend, agent); f.store.select('dm', backend); f.store.bind('dm', id);
     f.gateway.messenger.downloadFiles = async () => [{ name: 'a.csv', bytes: Buffer.from('name,value\none,1') }];
+    f.gateway.config.maxConcurrentPerAgent=1; // Explicitly exercise queueing, independently of the default.
     const blocker = f.gateway.runs.create({ backend, source: 'task' });
     await f.gateway.runs.schedule(blocker, async () => {}).done;
     const context = { messageId: 'om_attachment', files: [{ key: 'file_a', name: 'a.csv' }] };
@@ -1359,4 +1360,19 @@ test('delayed acceptance during pending start remains tracked with the original 
   assert.equal(f.gateway.outputs.size, 1);
   finish({ id: 'delayed' }); finishReceipt(); await submission; await f.gateway.idle();
   assert.equal(f.gateway.outputs.size, 0);
+});
+
+test('queued direct input rejects native cwd drift without a persisted input record',async t=>{
+ const f=fixture(t);f.store.bind('dm',ID);f.gateway.config.maxConcurrentRuns=1;
+ const blocker=f.gateway.runs.create({source:'task',backend:'codex'});await f.gateway.runs.schedule(blocker,async()=>{}).done;
+ await f.gateway.submitInput('dm','queued direct continuation');assert.equal(f.gateway.runs.queue.length,1);
+ f.thread.cwd=join(f.dir,'moved');mkdirSync(f.thread.cwd);f.gateway.config.projects.moved=f.thread.cwd;
+ f.gateway.runs.finish(blocker.id,'completed');
+ for(let i=0;i<30&&!f.store.runRecords().some(r=>r.sessionId===ID&&r.state==='cancelled');i++)await new Promise(r=>setImmediate(r));
+ assert.equal(f.calls.filter(c=>c.method==='turn/start').length,0);assert.ok(f.store.runRecords().some(r=>r.sessionId===ID&&r.state==='cancelled'));
+});
+test('steering an existing turn rejects a native cwd outside its frozen reservation',async t=>{
+ const f=fixture(t);f.store.bind('dm',ID);await f.gateway.submitInput('dm','start');
+ f.thread.cwd=join(f.dir,'moved');mkdirSync(f.thread.cwd);f.gateway.config.projects.moved=f.thread.cwd;
+ await assert.rejects(f.gateway.submitInput('dm','steer'),/目录与预留工作区/);assert.equal(f.calls.filter(c=>c.method==='turn/steer').length,0);
 });

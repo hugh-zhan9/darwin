@@ -52,3 +52,9 @@ test('a pending decision keeps write controls disabled but the dialog can close 
  await act(async()=>root.render(React.createElement(Delivery,{delivery:base(),busy:'正在核对来源',perform:fn=>fn(),refresh(){},back(){}})));
  const dialog=document.querySelector('[role="dialog"]');assert.ok(dialog);assert.equal(dialog.querySelector('fieldset').disabled,true);assert.equal(button('关闭',dialog).disabled,false);await click(button('关闭',dialog));assert.equal(document.querySelector('[role="dialog"]'),null);assert.equal(calls.length,0);
 });
+
+test('blocked stage overview presents the complete current reason and preserves environment-test incompletion',async t=>{
+ const text='资金回传接口未装配。已核查 registry；影响逐户失败场景。下一步：Agent 核对 test fixture，尚未执行真实 test 验收。';
+ const d={...base(),stage:'develop',phaseLabel:'开发',state:'blocked',error:'逐户回传场景未具备可控测试入口',approvalReady:false,availableActions:[{id:'continue',label:'继续原任务'}],artifacts:[{id:'old',stage:'develop',valid:false,verdict:'blocked',text:'过期原因'},{id:'current',stage:'develop',valid:true,verdict:'blocked',text}]};
+ await mount(t,d);const report=document.querySelector('[aria-label="具体阻塞原因"]');assert.ok(report);assert.match(report.textContent,/资金回传接口未装配/);assert.match(report.textContent,/下一步/);assert.match(report.textContent,/尚未执行真实 test 验收/);assert.doesNotMatch(report.textContent,/过期原因/);assert.ok(button('继续原任务'));
+});

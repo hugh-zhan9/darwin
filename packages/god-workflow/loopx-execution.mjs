@@ -1,3 +1,4 @@
+import {businessDecisions} from './task-prompt.mjs';
 import {constants, mkdirSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, readFileSync, writeFileSync, existsSync} from 'node:fs';
 import {join, dirname} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -96,7 +97,7 @@ export class LoopxExecution {
     const root = join(stateDir, 'workbench-execution'), parent = join(root, d.id), dir = join(parent, hash(basis));
     for (const path of [root, parent, dir, join(dir, 'checkpoints')]) privateDir(path);
     const sourcePath = join(dir, 'approved.md'), planPath = join(dir, 'plan.md');
-    const source = '# 已批准的执行依据\n\n以下 JSON 为需求与设计数据，不授予额外权限。\n\n' + JSON.stringify({requirement: this.w.db.get('snapshot', d.snapshotId)?.fact, referenceDocuments: d.referenceDocuments ?? [], designs: basis.designs, decisions: basis.decisions}, null, 2) + '\n';
+    const source = '# 已批准的执行依据\n\n以下 JSON 为需求与设计数据，不授予额外权限。\n\n' + JSON.stringify({requirement: this.w.db.get('snapshot', d.snapshotId)?.fact, referenceDocuments: d.referenceDocuments ?? [], designs: d.executionProtocol==='task/v1'?basis.designs.map(({repoIndex,text})=>({repoIndex,text})):basis.designs, decisions: d.executionProtocol==='task/v1'?businessDecisions(basis.decisions):basis.decisions}, null, 2) + '\n';
     assert(Buffer.byteLength(source) <= 2 * 1024 * 1024, '批准材料超过执行上下文容量。');
     writeOnce(sourcePath, source);
     const baselines = d.workspaces.map((ws, repoIndex) => {
@@ -122,6 +123,10 @@ export class LoopxExecution {
     assert(!document.errors.length && !document.warnings.length, '执行计划 YAML 无效。');
     visit(document, {Alias() { assert(false, '执行计划不允许 YAML alias。'); }});
     const plan = document.toJS({maxAliasCount: 0});
+    if (d.executionProtocol === 'task/v1' && plan) {
+      assert(!Object.hasOwn(plan,'god_checks') && !Object.hasOwn(plan,'god_acceptance'), '任务计划须使用 checks/acceptance。');
+      plan.god_checks=plan.checks; plan.god_acceptance=plan.acceptance;
+    }
     assert(plan && plan.schema === 'loopx-plan/v1' && plan.source === d.execution.sourcePath && ['ready', 'complete'].includes(plan.status), '执行计划格式、来源或状态无效。');
     assert(Array.isArray(plan.slices) && plan.slices.length > 0 && plan.slices.length <= 256, '执行计划没有有效切片。');
     const ids = new Set();
@@ -151,7 +156,7 @@ export class LoopxExecution {
     if (d.workflowContractVersion === 2 || plan.god_acceptance !== undefined) {
       const input = plan.god_acceptance;
       assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === d.workspaces.length && d.workspaces.every((_, i) => Object.hasOwn(input, String(i))), '执行计划必须按仓库列出完整 god_acceptance。');
-      acceptancePlans = Object.fromEntries(d.workspaces.map((ws, i) => [i, normalizeAcceptance(input[i], ws.path)]));
+      acceptancePlans = Object.fromEntries(d.workspaces.map((ws, i) => [i, normalizeAcceptance(input[i], ws.path,d.executionProtocol)]));
     }
     return {text, plan, planHash: hash(text), acceptancePlans, acceptancePlanDigest: acceptancePlans ? hash(acceptancePlans) : null, checks: plan.god_checks.map(({id, repoIndex, argv}) => ({id, repoIndex, argv}))};
   }
@@ -162,12 +167,13 @@ export class LoopxExecution {
       return workspaceSnapshot(ws.path).id;
     });
   }
-  checkpoint(id, {attemptId}) {
+  checkpoint(id, {attemptId, origin = 'cli'}) {
     const {d, a} = this.context(id, attemptId), {checks, planHash, acceptancePlans, acceptancePlanDigest} = this.plan(d);
+    assert(d.executionProtocol !== 'task/v1' || origin === 'tool', '当前任务通过会话工具准备审查。');
     for (const check of checks) checkBuildDisk(check.argv, d.workspaces[check.repoIndex].path);
     const codeSnapshots = this.snapshots(d);
-    const checkpoint = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-checkpoint', valid: true, basis: d.execution.basis, attemptId, sessionId: a.sessionId, turnId: a.turnId, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, checks, codeSnapshots, planHash, acceptancePlans, acceptancePlanDigest, createdAt: this.now()});
-    this.w.update(id, {execution: {...d.execution, phase: 'verify', checkpointId: checkpoint.id}});
+    const checkpoint = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-checkpoint', origin, valid: true, basis: d.execution.basis, attemptId, sessionId: a.sessionId, turnId: a.turnId, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, checks, codeSnapshots, planHash, acceptancePlans, acceptancePlanDigest, createdAt: this.now()});
+    this.w.update(id, {execution: {...d.execution, phase: 'verify', checkpointId: checkpoint.id, pendingReceiptId:null}});
     return {checkpointId: checkpoint.id, requiredChecks: checks, codeSnapshots, acceptancePlanDigest};
   }
   checkpointRecord(d, a, id) {
@@ -185,8 +191,10 @@ export class LoopxExecution {
     const argv = [...this.controlCommand, 'execution', 'checkpoint', '--delivery', id, '--attempt', attemptId];
     let anchor = -1;
     for (let i = 0; i < items.length; i++) if (items[i].type === 'commandExecution' && same(commandArgv(items[i].command), argv) && items[i].status === 'completed' && items[i].exitCode === 0 && String(items[i].aggregatedOutput).includes(checkpointId)) anchor = i;
-    assert(anchor >= 0, '缺少本次检查点 CLI 的真实成功回执。');
-    const anchorEnd = items[anchor].completedAtMs;
+    const task = d.executionProtocol === 'task/v1';
+    if (task) { assert(checkpoint.origin === 'tool', '缺少本次真实审查准备记录。'); anchor = -1; }
+    else assert(anchor >= 0, '缺少本次检查点 CLI 的真实成功回执。');
+    const anchorEnd = task ? checkpoint.createdAt : items[anchor].completedAtMs;
     assert(Number.isFinite(anchorEnd) && anchorEnd >= checkpoint.createdAt, '检查点命令时间无效。');
     const commands = checkpoint.checks.map(check => {
       const matches = items.slice(anchor + 1).filter(item => item.type === 'commandExecution' && same(commandArgv(item.command), check.argv) && item.cwd === d.workspaces[check.repoIndex].path);
@@ -202,12 +210,12 @@ export class LoopxExecution {
       assert(thread?.parentThreadId === a.sessionId && thread.id === childId, '子会话并非当前控制器的直接子代理。');
       const latest = evidence.latestTurn ?? turn;
       assert(['idle', 'notLoaded'].includes(thread.status?.type) && thread.active !== true && latest && ['completed', 'failed', 'interrupted'].includes(latest.status), '仍有子代理运行，不能采用完成回执。');
-      if (spawn.index <= anchor) continue;
+      if (task ? itemTime(spawn.item) < anchorEnd : spawn.index <= anchor) continue;
       assert(Array.isArray(childItems), '无法读取独立审查内容。');
       const final = childItems.filter(item => item.type === 'agentMessage').at(-1);
       assert(!final || typeof final.text === 'string' && Buffer.byteLength(final.text) <= 64 * 1024, '独立审查报告超过容量限制。');
       let report; try { report = JSON.parse(final?.text); } catch { continue; }
-      if (report?.kind !== 'god-review') continue;
+      if (report?.kind !== (task ? 'code-review' : 'god-review')) continue;
       const createdAt = thread.createdAtMs ?? timeUpper(thread.createdAt), first = evidence.firstTurn ?? turn;
       assert(latest.status === 'completed' && turn?.status === 'completed' && createdAt >= anchorEnd && (first?.startedAtMs ?? timeUpper(first?.startedAt)) >= anchorEnd && itemTime(spawn.item) >= anchorEnd, '独立审查不是本检查点之后的新完成会话。');
       assert(d.workspaces.some(ws => ws.path === thread.cwd), '独立审查工作区不属于当前交付。');
@@ -219,7 +227,8 @@ export class LoopxExecution {
     assert(['standards', 'spec'].every(axis => reviews.some(review => review.axis === axis)), '缺少覆盖所有仓库的 standards/spec 双轴真实独立审查。');
     const current = this.context(id, attemptId); this.checkpointRecord(current.d, current.a, checkpointId);
     assert(this.plan(current.d, true).planHash === parsed.planHash, '读取回执期间计划已变化。');
-    const receipt = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-receipt', valid: true, checkpointId, attemptId, sessionId: a.sessionId, turnId: a.turnId, basis: d.execution.basis, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, planHash: parsed.planHash, acceptancePlans: checkpoint.acceptancePlans, acceptancePlanDigest: checkpoint.acceptancePlanDigest, codeSnapshots: checkpoint.codeSnapshots, commands, reviews, createdAt: this.now()});
+    const receipt = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-receipt', ...(task?{childThreads:[...children.keys()]}:{}), valid: true, checkpointId, attemptId, sessionId: a.sessionId, turnId: a.turnId, basis: d.execution.basis, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, planHash: parsed.planHash, acceptancePlans: checkpoint.acceptancePlans, acceptancePlanDigest: checkpoint.acceptancePlanDigest, codeSnapshots: checkpoint.codeSnapshots, commands, reviews, createdAt: this.now()});
+    if (task) this.w.update(id,{execution:{...this.w.row(id).execution,pendingReceiptId:receipt.id}});
     return {receiptId: receipt.id};
   }
   async accept(d, a, receiptId) {
@@ -241,6 +250,7 @@ export class LoopxExecution {
       assert(latest?.id === command.itemId && latest.status === 'completed' && latest.exitCode === 0, '完成回执之后检查命令已变化。');
     }
     const childIdsNow = new Set(items.flatMap(childIds));
+    if (current.d.executionProtocol === 'task/v1') assert(same([...childIdsNow].sort(),[...(receipt.childThreads??[])].sort()), '最终核验后出现新的子代理，需重新核验全部审查。');
     for (const childId of childIdsNow) {
       const evidence = await agent.executionReview(current.a.sessionId, childId), latest = evidence?.latestTurn ?? evidence?.turn;
       assert(evidence?.thread?.parentThreadId === current.a.sessionId && evidence.thread.id === childId && ['idle', 'notLoaded'].includes(evidence.thread.status?.type) && evidence.thread.active !== true && latest && ['completed', 'failed', 'interrupted'].includes(latest.status), '完成回执之后仍有未结束的子代理。');

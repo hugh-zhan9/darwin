@@ -10,7 +10,7 @@ export interface Agent {
   label: string;
   capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean; inspect?: boolean; loopxExec?: boolean };
   available: boolean;
-  context: (id: string) => { mode: string; active: boolean; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void };
+  context: (id: string) => { mode: string; active: boolean; queryCwd?: string; executionCwd?: string; sessionCwd?: string; runId?: string; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void };
   eventHandler: (event: AgentEvent) => Promise<unknown>;
   interactionHandler: (request: Interaction) => Promise<unknown>;
   create(cwd: string, mode?: string): Promise<AgentSession>;
@@ -24,9 +24,10 @@ export interface Agent {
   /** Report the stable run association synchronously before delivering events.
    * Optional input-accepted proves the native input was accepted (not merely an
    * ID reserved before prompt/query). The callback may throw on persistence failure.
+   * cwd-confirmed follows input-accepted only after native directory verification.
    * Callbacks must finish before start settles. Successful start returns this ID.
    */
-  start(id: string, input: AgentInput[], onAccepted?: (runId: string, phase?: 'input-accepted') => void, model?: string): Promise<AgentTurn>;
+  start(id: string, input: AgentInput[], onAccepted?: (runId: string, phase?: 'input-accepted' | 'cwd-confirmed') => void, model?: string): Promise<AgentTurn>;
   steer(id: string, runId: string, input: AgentInput[], onAccepted?: (runId: string) => void): Promise<unknown>;
   interrupt(id: string, runId: string): Promise<unknown>;
   interruptAndWait(id: string, runId: string): Promise<unknown>;

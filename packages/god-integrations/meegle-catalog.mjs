@@ -7,8 +7,34 @@ import { sourceObjectKey } from '../god-core/ownership.mjs';
 import { WorkbenchError, requireValue } from '../god-core/errors.mjs';
 import { hash } from '../god-workflow/store.mjs';
 export class MeegleCatalog {
+  browseCache=new Map();
+  browseReads=new Map();
+  cacheKey(s,scope){return hash([s.host,s.account,s.profile,...scope]);}
+  async cachedRead(key,refresh,read,valid=()=>true){
+    requireValue(!this.closed,'cancelled','读取已取消。');
+    for(const [k,row] of this.browseCache)if(row.syncedAt+300000<=Date.now())this.browseCache.delete(k);
+    const cached=this.browseCache.get(key);
+    if(!refresh&&cached&&valid(cached.value))return {...structuredClone(cached),hit:true};
+    let pending=this.browseReads.get(key);
+    if(!pending){
+      pending=(async()=>{
+        const value=await read();requireValue(!this.closed,'cancelled','读取已取消。');
+        const row={value,syncedAt:Date.now(),bytes:Buffer.byteLength(JSON.stringify(value))};
+        if(row.bytes<=2*1024*1024){
+          this.browseCache.delete(key);this.browseCache.set(key,row);
+          let bytes=[...this.browseCache.values()].reduce((n,r)=>n+r.bytes,0);
+          for(const [k,r] of this.browseCache){if(this.browseCache.size<=100&&bytes<=16*1024*1024)break;this.browseCache.delete(k);bytes-=r.bytes;}
+        }
+        return row;
+      })().finally(()=>{if(this.browseReads.get(key)===pending)this.browseReads.delete(key);});
+      this.browseReads.set(key,pending);
+    }
+    return {...structuredClone(await pending),hit:false};
+  }
+  checkIdentity(identity,input){requireValue((input.account===undefined||input.account===identity.account)&&(input.host===undefined||input.host===identity.host),'identity_changed','Meegle 登录身份已变化，请重新读取需求。');}
+  cacheOptions(input){for(const key of ['cached','refresh'])requireValue(input[key]===undefined||typeof input[key]==='boolean','invalid_query','缓存参数无效。',400);}
   constructor(workflow,{provider,env=process.env}={}){this.w=workflow;this.env=Object.fromEntries(Object.entries(env).filter(([k])=>['HOME','PATH','TMPDIR','LANG','HTTPS_PROXY','HTTP_PROXY','ALL_PROXY','NO_PROXY'].includes(k)||k.startsWith('MEEGLE_')));this.provider=provider??new MeegleSource({env:this.env});this.pages=new Map();this.selections=new Map();this.detailReads=new Map();this.detailEpochs=new Map();this.closed=false;}
-  close(){this.closed=true;this.detailReads.clear();this.detailEpochs.clear();this.provider.close();this.pages.clear();this.selections.clear();}
+  close(){this.closed=true;this.browseCache.clear();this.browseReads.clear();this.detailReads.clear();this.detailEpochs.clear();this.provider.close();this.pages.clear();this.selections.clear();}
   preferences() {
     const value=this.w.g.store.db.prepare("SELECT value FROM metadata WHERE key='workbench_meegle_preferences'").get()?.value;
     return value?JSON.parse(value):{profile:'default',space:'',types:[],revision:0};
@@ -29,10 +55,33 @@ export class MeegleCatalog {
     requireValue(['project.feishu.cn','meegle.com','project.larksuite.com'].includes(status.host.toLowerCase()),'invalid_host','当前 Meegle 登录站点不在支持范围内。');s.host=status.host;
     const user=await this.provider.command(s,['user','me']);requireValue(typeof user?.user_key==='string','identity_unverified','未取得飞书项目登录身份。');return {...s,account:user.user_key};
   }
-  async spaces(profile){const s=await this.identity(profile),rows=[];for(let page=1;page<=20;page++){const r=await this.provider.business(s,'project','search',{page_num:page});requireValue(Array.isArray(r?.projects)&&r.pagination?.page_num===page&&typeof r.pagination.has_more==='boolean','source_invalid','飞书空间列表响应无效。',502);rows.push(...r.projects.map(p=>({id:p.project_key,name:p.name})));if(!r.pagination.has_more)return{host:s.host,profile:s.profile,account:s.account,spaces:rows};}throw new WorkbenchError('source_limit','可见空间超过读取预算，请缩小登录配置范围。');}
-  async types(profile,space){const s={...await this.identity(profile),container:space};const r=await this.provider.business(s,'workitem','meta-types',{project_key:space});requireValue(Array.isArray(r?.list),'source_invalid','需求类型响应无效。',502);return r.list.map(t=>({id:t.type_key,name:t.name}));}
+  async metadataRead(profile,scope,options,read){
+    this.cacheOptions(options);const identity=await this.identity(profile);this.checkIdentity(identity,options);
+    const load=async()=>{const value=await read(identity);await this.provider.authenticate(identity);return value;};
+    if(!options.cached)return load();
+    return (await this.cachedRead(this.cacheKey(identity,scope),options.refresh,load)).value;
+  }
+  async spaces(profile,options={}){return this.metadataRead(profile,['spaces'],options,async s=>{
+    const rows=[];for(let page=1;page<=20;page++){const r=await this.provider.business(s,'project','search',{page_num:page});requireValue(Array.isArray(r?.projects)&&r.pagination?.page_num===page&&typeof r.pagination.has_more==='boolean','source_invalid','飞书空间列表响应无效。',502);rows.push(...r.projects.map(p=>({id:p.project_key,name:p.name})));if(!r.pagination.has_more)return{host:s.host,profile:s.profile,account:s.account,spaces:rows};}throw new WorkbenchError('source_limit','可见空间超过读取预算，请缩小登录配置范围。');
+  });}
+  async readTypes(identity,space){const s={...identity,container:space};const r=await this.provider.business(s,'workitem','meta-types',{project_key:space});requireValue(Array.isArray(r?.list),'source_invalid','需求类型响应无效。',502);return r.list.map(t=>({id:t.type_key,name:t.name}));}
+  async types(profile,space,options={}){return this.metadataRead(profile,['types',space],options,s=>this.readTypes(s,space));}
   async states(profile,space,type){const s={...await this.identity(profile),container:space,types:[type]};const fields=await this.provider.metadata(s,type),status=fields.find(f=>f.field_type==='_work_item_status');return (status?.option??[]).map(o=>({id:o.option_id,name:o.option_name??o.label??o.option_id}));}
   async browse(input={}) {
+    this.cacheOptions(input);
+    if(!input.cached||input.selectionId)return this.browseLive(input);
+    requireValue(!input.cursor,'cursor_expired','请重新读取需求列表。');
+    requireValue(typeof input.space==='string'&&/^[\w-]+$/.test(input.space)&&typeof input.type==='string'&&/^[\w-]+$/.test(input.type),'invalid_scope','请选择飞书空间和需求类型。',400);
+    requireValue(typeof (input.query??'')==='string'&&(input.query??'').length<=200,'invalid_query','搜索词过长。',400);
+    for(const flag of ['excludeCompleted','relatedToMe'])requireValue(input[flag]===undefined||typeof input[flag]==='boolean','invalid_query','筛选参数无效。',400);
+    requireValue(input.states===undefined||(Array.isArray(input.states)&&input.states.length<=100&&input.states.every(s=>typeof s==='string'&&/^[\w.-]+$/.test(s))),'invalid_states','需求状态无效。',400);
+    const identity=await this.identity(input.profile);this.checkIdentity(identity,input);
+    const key=this.cacheKey(identity,['list',input.space,input.type,input.states??[],input.query??'',input.excludeCompleted??false,input.relatedToMe??false]);
+    const row=await this.cachedRead(key,input.refresh,()=>this.browseLive(input,identity),
+      value=>this.selections.get(value.selectionId)?.expiresAt>Date.now()&&(!value.nextCursor||this.pages.get(value.nextCursor)?.expiresAt>Date.now()));
+    return {...row.value,items:row.value.items.map(r=>({...r,deliveryId:this.w.db.active(r.sourceKey)?.id??null})),cache:{hit:row.hit,syncedAt:row.syncedAt}};
+  }
+  async browseLive(input={},verifiedIdentity) {
     let selectionId=input.selectionId, source;
     if(selectionId) source=await this.selection(selectionId);
     else {
@@ -40,22 +89,25 @@ export class MeegleCatalog {
       requireValue(typeof input.space==='string'&&/^[\w-]+$/.test(input.space)&&typeof input.type==='string'&&/^[\w-]+$/.test(input.type),'invalid_scope','请选择飞书空间和需求类型。',400);
       const states=input.states??[];
       requireValue(Array.isArray(states)&&states.length<=100&&states.every(s=>typeof s==='string'&&/^[\w.-]+$/.test(s)),'invalid_states','需求状态无效。',400);
-      const identity=await this.identity(input.profile),types=await this.types(input.profile,input.space);
+      const identity=verifiedIdentity??await this.identity(input.profile),types=await this.readTypes(identity,input.space);
       requireValue(types.some(t=>t.id===input.type),'invalid_type','请选择当前空间的实际需求类型。',400);
       requireValue(input.excludeCompleted===undefined||typeof input.excludeCompleted==='boolean','invalid_query','完成状态筛选无效。',400);
+      requireValue(input.relatedToMe===undefined||typeof input.relatedToMe==='boolean','invalid_query','人员范围无效。',400);
+      const scope={...identity,container:input.space,types:[input.type]};
+      const personFields=input.relatedToMe?await this.provider.paged(scope,'workitem','meta-fields',{project_key:input.space,work_item_type:input.type},'list'):null;
       let excludedStates=[];
       if(input.excludeCompleted){
-        const fields=await this.provider.metadata({...identity,container:input.space,types:[input.type]},input.type),status=fields.find(f=>f.field_type==='_work_item_status');
+        const fields=personFields??await this.provider.metadata(scope,input.type),status=fields.find(f=>f.field_type==='_work_item_status');
+        if(personFields)requireValue(new Set(fields.map(f=>f.field_key)).size===fields.length&&fields.some(f=>f.field_key==='description'&&f.field_type==='multi-text')&&fields.some(f=>f.field_key==='name'&&f.field_type==='_name'),'field_metadata','需求字段元数据无效。',502);
         requireValue(Array.isArray(status?.option)&&status.option.length>0,'state_metadata','平台未提供此类型的状态选项，无法确认完成项过滤。',502);
         const terminal=/^(已完成|已结束|已关闭|已终止|已修复|已解决|完成|结束|关闭|终止|done|closed|completed|finished|resolved|cancelled|canceled)$/i;
         excludedStates=status.option.filter(o=>terminal.test(o.option_name??o.label??'')).map(o=>o.option_id);
         requireValue(excludedStates.every(id=>typeof id==='string'&&id.length>0&&!/[\u0000-\u001f]/.test(id)),'state_metadata','平台状态标识无效。',502);
       }
       const config={...identity,provider:'meegle',container:input.space,types:[input.type],filters:{states},excludedStates};
-      requireValue(input.relatedToMe===undefined||typeof input.relatedToMe==='boolean','invalid_query','人员范围无效。',400);
       if(input.relatedToMe){
         const params={project_key:config.container,work_item_type:input.type};
-        const fields=await this.provider.paged(config,'workitem','meta-fields',params,'list'),roles=await this.provider.paged(config,'workitem','meta-roles',params,'list');
+        const fields=personFields,roles=await this.provider.paged(config,'workitem','meta-roles',params,'list');
         const quote=v=>{requireValue(typeof v==='string'&&v.length>0&&!/[`\u0000-\u001f]/.test(v),'person_metadata','人员字段或角色元数据无效。',502);return '`'+v+'`';};
         requireValue(/^[\w-]+$/.test(config.account),'identity_unverified','登录账号身份无效。');
         const member="'<id:"+config.account+">'";
@@ -68,6 +120,7 @@ export class MeegleCatalog {
     }
     const result=await this.readPage(source,input.query??'',input.cursor);
     await this.provider.authenticate(source.config);
+    requireValue(!this.closed,'cancelled','读取已取消。');
     if(!selectionId){
       for(const [key,row] of this.selections)if(row.expiresAt<Date.now())this.selections.delete(key);
       requireValue(this.selections.size<100,'source_limit','打开的需求范围过多，请稍后重新读取。');

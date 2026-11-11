@@ -29,9 +29,9 @@ export class Releases {
   async prepare(id,input){
     const d=this.w.row(id);requireValue(!d.activeAttemptId&&(d.stage==='release'||d.stage==='acceptance'&&d.state==='completed'),'release_busy','先结束当前运行再准备发布。');requireValue(d.revision===input.expectedRevision,'stale_action','交付已变化。');this.assertCode(d);await this.w.sourceCurrent(d);
     requireValue(typeof input.changeContent==='string'&&input.changeContent.trim()&&!input.changeContent.includes('\0')&&input.changeContent.length<=6000,'invalid_release','请填写本次变更与影响。',400);
-    const project=this.w.project(d.project),steps=[],dynamic=input.targets!==undefined;
+    const project=this.w.project(d.project),steps=[],dynamic=input.targets!==undefined,pipeline=input.automatic&&d.autoRelease?.mode==='test_pipeline';
     requireValue(!(dynamic&&input.environmentIds!==undefined),'invalid_release','发布目标不能同时使用两种来源。',400);
-    requireValue(!dynamic||d.directoryMode,'invalid_release','当前交付不支持目录目标选择。',400);
+    requireValue(!dynamic||d.directoryMode||pipeline,'invalid_release','当前交付不支持目录目标选择。',400);
     const targets=dynamic?input.targets:input.environmentIds?.map(id=>project.environments.find(e=>e.id===id));
     requireValue(Array.isArray(targets)&&targets.length>0&&targets.length<=40&&targets.every(Boolean),'invalid_release','请选择准确发布目标。',400);
     const keys=new Set();
@@ -41,31 +41,34 @@ export class Releases {
       const key=JSON.stringify([env.repoIndex,env.environment,env.job]);requireValue(!keys.has(key),'invalid_release','发布目标重复。',400);keys.add(key);
       const cwd=d.workspaces[env.repoIndex]?.path;requireValue(cwd,'workspace_missing','发布仓库工作区缺失。');
       requireValue(!git(cwd,['status','--porcelain','--untracked-files=normal']),'commit_required','验证后的代码尚未提交，请先在代码变更页确认提交。');
-      const commit=git(cwd,['rev-parse','HEAD']),branch=git(cwd,['branch','--show-current']);requireValue(branch,'branch_required','发布需要明确分支。');
-      const inspected=dynamic?await this.adapter.inspectTarget(env.environment,env.job,cwd):env;
+      const commit=git(cwd,['rev-parse','HEAD']),branch=pipeline?this.w.testMerge.targetRef(d,env.repoIndex).slice('refs/heads/'.length):git(cwd,['branch','--show-current']);requireValue(branch,'branch_required','发布需要明确分支。');
+      const inspected=pipeline?env:dynamic?await this.adapter.inspectTarget(env.environment,env.job,cwd):env;
       const target=await this.adapter.target(inspected,cwd);
       requireValue(!dynamic||(target.environment===env.environment&&target.job===env.job&&target.host===inspected.host&&target.tenant===inspected.tenant&&target.serviceId===inspected.serviceId),'target_mismatch','平台目标身份已变化。');
       if(input.automatic){requireValue(d.autoRelease.environments.includes(releaseEnvironment(target.environment)),'invalid_auto_release','自动发布仅允许已授权 test / qa 环境。',403);for(const field of ['host','tenant','serviceId','job','environment'])requireValue(env[field]===target[field],'target_mismatch','自动发布目标变化，请重新核对。');}
+      if(pipeline){requireValue(target.gitRemote,'target_mismatch','平台缺少 Git 仓库身份。');await this.w.autoRelease.test.assertTarget(d,target,env.repoIndex);await this.w.autoRelease.test.assertPromotion(d,{repoIndex:env.repoIndex,cwd,commit,branch});}
       const commands=dynamic?[]:(env.healthCommands??[]);this.w.validateCommands(commands);if(!dynamic){requireValue(commands.length,'checks_missing','发布目标尚未配置上线后检查命令。');requireValue(typeof env.rollback==='string'&&env.rollback.trim(),'rollback_missing','请在项目设置中明确回滚依据。');}
       steps.push({environmentId:env.id??key,repoIndex:env.repoIndex,repository:d.workspaces[env.repoIndex].root,cwd,commit,branch,target,changeContent:input.changeContent,healthCommands:commands,rollback:env.rollback??'未配置自动回滚；需核对平台历史发布记录。',...(dynamic?{verificationMode:'platform'}:{}),state:'pending',codeSnapshot:workspaceSnapshot(cwd).id});
     }
     this.assertCode(this.w.row(d.id));requireValue(this.w.row(d.id).revision===input.expectedRevision&&this.w.project(d.project).revision===project.revision,'stale_action','准备期间交付或目标配置变化。');
-    const payload={snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mappingRevision:dynamic?null:project.revision,...(input.automatic?{automatic:true,authorizationHash:hash(d.autoRelease.authorization)}:{}),steps};const row=this.db.create('release',{kind:'deploy',deliveryId:d.id,state:'prepared',payloadHash:hash(payload),...payload});this.w.changed(d.id);return row;
+    const payload={snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mappingRevision:dynamic?null:project.revision,...(input.automatic?{automatic:true,authorizationHash:hash(d.autoRelease.authorization)}:{}),...(pipeline?{testPipeline:true,promotionId:d.autoRelease.gitId}:{}),steps};const row=this.db.create('release',{kind:'deploy',deliveryId:d.id,state:'prepared',payloadHash:hash(payload),...payload});this.w.changed(d.id);return row;
   }
   async guard(row){
     const d=this.w.row(row.deliveryId);this.assertCode(d);requireValue(d.snapshotId===row.snapshotId&&(row.mappingRevision===null||this.w.project(d.project).revision===row.mappingRevision),'stale_action','需求或发布配置变化，旧授权失效。');await this.w.sourceCurrent(d);
     if(row.automatic){this.w.autoRelease.guard(d);requireValue(hash(d.autoRelease.authorization)===row.authorizationHash,'auto_release_authorization','自动发布授权已变化。');}
     for(const step of row.steps)if(step.verificationMode==='platform'){
       const target=await this.adapter.target(step.target,step.cwd);requireValue(['host','tenant','environment','job','serviceId'].every(key=>target[key]===step.target[key]),'target_mismatch','发布目标身份已变化。');
+      if(row.testPipeline){requireValue(row.promotionId===d.autoRelease.gitId,'test_not_promoted','发布不属于原 test 提升。');await this.w.autoRelease.test.assertTarget(d,target,step.repoIndex);await this.w.autoRelease.test.assertPromotion(d,step);}
       if(row.automatic)requireValue(d.autoRelease.environments.includes(releaseEnvironment(target.environment)),'invalid_auto_release','自动发布不能进入未授权环境。',403);
     }
     for(const step of row.steps)requireValue(git(step.cwd,['rev-parse','HEAD'])===step.commit&&workspaceSnapshot(step.cwd).id===step.codeSnapshot,'snapshot_changed','准备发布后代码发生变化。');
+    if(row.testPipeline)this.w.autoRelease.guard(this.w.row(d.id));
     requireValue(!this.closed&&!this.w.closed,'service_closed','服务正在关闭。');
   }
   async confirm(id,input){
     let row=this.row(id);requireValue(row.revision===input.expectedRevision&&row.state==='prepared'&&row.payloadHash===input.payloadHash,'stale_action','发布预览已变化。');await this.guard(row);
     const resources=row.steps.map(s=>JSON.stringify(['flux',s.target.host,s.target.tenant,s.target.environment,s.target.serviceId]));
-    row=this.db.atomic(()=>{const current=this.row(id);requireValue(current.revision===row.revision&&current.state==='prepared','stale_action','发布状态已变化。');const owners=this.db.reserveResources(id,resources);return this.change(id,{state:'submitting',owners,authorizedAt:Date.now()});});
+    row=this.db.atomic(()=>{const current=this.row(id);requireValue(current.revision===row.revision&&current.state==='prepared','stale_action','发布状态已变化。');const owners=this.db.reserveResources(id,row.testPipeline?[...new Set(resources)]:resources);return this.change(id,{state:'submitting',owners,authorizedAt:Date.now()});});
     this.w.track(this.execute(id).catch(e=>this.unknown(id,e)));return this.row(id);
   }
   async execute(id,onlyIndex){
@@ -147,7 +150,7 @@ export class Releases {
   localEnded(step){if(step.healthStarted)return step.healthEnded===true||!!step.healthPid&&!this.groupAlive(step.healthPid);return step.processEnded===true||!!step.processPid&&!this.groupAlive(step.processPid);}
   settleLocal(step,state){if(!step.runId)return;this.w.g.store.updateRun(step.runId,{executionEnded:true});this.w.g.runs.finish(step.runId,state);this.w.g.runs.slots.delete(step.runId);this.w.g.runs.drain();}
   async inspect(id){
-    let row=this.row(id);if(row.acceptanceAttemptId){const a=this.db.get('attempt',row.acceptanceAttemptId);if(a?.active)await this.w.acceptance.inspect(a);return this.row(id);}if(this.executions.has(id))return row;if(row.state==='finalizing')return this.finalize(id);requireValue(busy.has(row.state),'invalid_release','此发布无需核实。');
+    let row=this.row(id);if(row.acceptanceAttemptId){const a=this.db.get('attempt',row.acceptanceAttemptId);if(a?.active)await this.w.acceptance.inspect(a);return this.row(id);}if(this.executions.has(id))return row;if(row.state==='finalizing')return row.testPipeline?row:this.finalize(id);requireValue(busy.has(row.state),'invalid_release','此发布无需核实。');
     for(let i=0;i<row.steps.length;i++){const step=this.row(id).steps[i];if((step.healthStarted||step.processPid)&&!this.localEnded(step))continue;if(step.runId&&this.localEnded(step))this.settleLocal(step,['unknown','submitting'].includes(step.state)?'unknown':'completed');if(step.state==='unknown'&&step.receiptState&&['deployed','approval_required'].includes(step.receiptState)&&this.localEnded(step)){this.step(id,i,{state:step.receiptState,processEnded:true,healthEnded:step.healthStarted?true:step.healthEnded});continue;}if(['unknown','approval_required','submitting'].includes(step.state)){const result=await this.adapter.inspect(step);this.step(id,i,step.executionRequested&&result.state==='approval_required'?{...result,state:'unknown'}:result);}}
     return this.row(id);
   }

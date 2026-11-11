@@ -228,7 +228,8 @@ function gatewayFixture(t) {
 }
 
 test('group default changes only new topics; pi topics, old Codex and private contexts stay separate', async t => {
-  const f = gatewayFixture(t); await f.input('/bind p');
+  const f = gatewayFixture(t);
+  const settle=async row=>{const thread=f.sessions.get(row.thread_id),turn=thread.turns.at(-1);thread.status.type='idle';turn.status='completed';await f.gateway.agents.get(row.thread_id.startsWith('pi:')?'pi':'codex').eventHandler({type:'completed',sessionId:thread.id,runId:turn.id,status:'completed'});await f.gateway.idle();}; await f.input('/bind p');
   await f.input('/new'); const original = f.store.bindings().at(-1);
   await f.input('/cc pi', { owner: 'member' }); assert.equal(f.store.groupAgent('group'), 'codex');
   await f.input('/cc pi', { mention: false }); assert.equal(f.store.groupAgent('group'), 'codex');
@@ -237,8 +238,8 @@ test('group default changes only new topics; pi topics, old Codex and private co
   await f.input('/new'); const b = f.store.bindings().at(-1);
   assert.notEqual(a.thread_id, b.thread_id); assert.ok(a.thread_id.startsWith('pi:'));
   assert.equal(f.store.selected(a.target), 'pi');
-  await f.input('a', { topic: a.topic_id }); await f.input('b', { topic: b.topic_id });
-  await f.input('/cc codex'); await f.input('old pi', { topic: a.topic_id }); await f.input('old codex', { topic: original.topic_id });
+  await f.input('a', { topic: a.topic_id }); await settle(a); await f.input('b', { topic: b.topic_id }); await settle(b);
+  await f.input('/cc codex'); await f.input('old pi', { topic: a.topic_id }); await settle(a); await f.input('old codex', { topic: original.topic_id });
   assert.deepEqual(f.starts.map(s => s.key), [a.thread_id, b.thread_id, a.thread_id, original.thread_id]);
   await f.input('/status ' + a.thread_id); assert.ok(f.output.some(o => o.target?.topicId === a.topic_id && o.text.includes('当前 agent：pi')));
   await f.input('/death ' + a.thread_id); assert.equal(f.store.route(a.thread_id), undefined); assert.ok(f.store.route(b.thread_id));

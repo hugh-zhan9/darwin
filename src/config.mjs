@@ -46,10 +46,12 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
   for (const key of ['piProvider', 'piModel']) {
     if (config[key] !== undefined && (typeof config[key] !== 'string' || !config[key].trim())) throw new Error(`${key} 必须是非空字符串。`);
   }
-  for (const [key, fallback] of Object.entries({ retentionDays: 7, cacheMaxBytes: 1073741824, maxConcurrentRuns: 2, maxConcurrentPerAgent: 1, maxQueuedRuns: 20 })) {
+  for (const [key, fallback] of Object.entries({ retentionDays: 7, cacheMaxBytes: 1073741824, maxConcurrentRuns: 2, maxQueuedRuns: 20 })) {
     config[key] ??= fallback;
     if (!Number.isSafeInteger(config[key]) || config[key] < (key === 'maxQueuedRuns' ? 0 : 1)) throw new Error(`${key} 必须是有效整数。`);
   }
+  config.maxConcurrentPerAgent ??= config.maxConcurrentRuns;
+  if(!Number.isSafeInteger(config.maxConcurrentPerAgent)||config.maxConcurrentPerAgent<1)throw new Error('maxConcurrentPerAgent 必须是有效整数。');
   config.taskMissedPolicy ??= 'skip';
   if (!['skip', 'once'].includes(config.taskMissedPolicy)) throw new Error('taskMissedPolicy 必须为 skip 或 once。');
   config.sources ??= [];
@@ -83,4 +85,11 @@ export function sourceConfig(source, projects) {
   if (!source.filters || Array.isArray(source.filters) || Object.keys(source.filters).some(k=>!['states','labels','assignees'].includes(k)) || !Array.isArray(source.filters.states) || !source.filters.states.length || Object.values(source.filters).some(v=>!Array.isArray(v) || v.some(x=>typeof x!=='string' || !x))) throw new Error('来源 filters 无效。');
   for (const key of ['pollIntervalSeconds','maxPages','maxItems']) if (!Number.isSafeInteger(source[key]) || source[key]<1 || source[key]>100000) throw new Error(`来源 ${key} 必须为有界正整数。`);
   return {...source,operatorPaused:source.operatorPaused??false};
+}
+
+// A renamed project may retain its old path as a symlink for native sessions.
+export function sameProjectDirectory(left,right){
+  if(typeof left!=='string'||typeof right!=='string'||!left||!right)return false;
+  if(left===right)return true;
+  try{return realpathSync(left)===realpathSync(right);}catch{return false;}
 }

@@ -26,7 +26,7 @@ function fixture(t, kind = 'flux') {
   const installedApp = join(dir, 'Installed.app'), godBuildPath = join(installedApp, 'Contents/Resources/app/build.json');
   if (kind === 'god') {
     const recipe = config.evolution.targets.god;
-    recipe.prepare.push([process.execPath, '-e', 'const fs=require("node:fs"),crypto=require("node:crypto"),root="dist/God.app/Contents/Resources/app",launcher="dist/God.app/Contents/MacOS/god";fs.mkdirSync(root+"/bin",{recursive:true});fs.mkdirSync("dist/God.app/Contents/MacOS",{recursive:true});fs.writeFileSync(root+"/bin/cli.mjs",fs.readFileSync("app.txt"));fs.writeFileSync(root+"/package-lock.json","{}");fs.mkdirSync(root+"/node_modules/dependency",{recursive:true});fs.writeFileSync(root+"/node_modules/dependency/index.js","expected dependency");fs.writeFileSync(launcher,"fixture launcher");const h=crypto.createHash("sha256");for(const entry of fs.readdirSync(root+"/bin").sort())h.update(entry).update(fs.readFileSync(root+"/bin/"+entry));h.update(fs.readFileSync(root+"/package-lock.json")).update(fs.readFileSync(launcher));fs.writeFileSync(root+"/build.json",JSON.stringify({appId:"dev.god.gateway",revision:process.env.GOD_EVOLUTION_COMMIT,dirty:false,platform:process.platform,arch:process.arch,build:h.digest("hex")}))']);
+    recipe.prepare.push([process.execPath, '-e', 'const fs=require("node:fs"),crypto=require("node:crypto"),root="dist/God.app/Contents/Resources/app",launcher="dist/God.app/Contents/MacOS/darwin";fs.mkdirSync(root+"/bin",{recursive:true});fs.mkdirSync("dist/God.app/Contents/MacOS",{recursive:true});fs.writeFileSync(root+"/bin/cli.mjs",fs.readFileSync("app.txt"));fs.writeFileSync(root+"/package-lock.json","{}");fs.mkdirSync(root+"/node_modules/dependency",{recursive:true});fs.writeFileSync(root+"/node_modules/dependency/index.js","expected dependency");fs.writeFileSync(launcher,"fixture launcher");const h=crypto.createHash("sha256");for(const entry of fs.readdirSync(root+"/bin").sort())h.update(entry).update(fs.readFileSync(root+"/bin/"+entry));h.update(fs.readFileSync(root+"/package-lock.json")).update(fs.readFileSync(launcher));fs.writeFileSync(root+"/build.json",JSON.stringify({appId:"dev.god.gateway",revision:process.env.GOD_EVOLUTION_COMMIT,dirty:false,platform:process.platform,arch:process.arch,build:h.digest("hex")}))']);
     recipe.files.push({ from: 'dist/God.app/Contents/Resources/app/build.json', to: godBuildPath, inputs: ['app.txt'] });
     recipe.install.push([process.execPath, '-e', 'require("node:fs").cpSync("dist/God.app",process.argv[1],{recursive:true})', installedApp]);
     recipe.health.push([process.execPath, '-e', 'setTimeout(()=>{},250)']);
@@ -63,7 +63,7 @@ test('real task branch, fixed verification, independent review, commit and detac
   const message = { messageId: 'queued-across-update', senderId: 'owner', text: 'Use the CLI.', imageKeys: [], files: [] };
   f.gateway.inputs.claim(message, 'dm'); await f.input(message.text, 'dm', { ...f.owner, messageId: message.messageId });
   const queued = f.store.runRecords().find(row => row.source === 'chat' && row.sessionId === ordinary.id);
-  assert.equal(queued.state, 'queued'); assert.equal(queued.installedToolVersions, undefined);
+  assert.equal(queued.state, 'running'); const launchedVersions=queued.installedToolVersions;
   await f.finish(candidate.id, JSON.stringify({ snapshotId: collab.reviewSnapshot.id, verdict: 'pass', summary: 'Observed the fix and regression.', findings: [] }));
   assert.equal(f.row(candidate.id).state, 'installing');
   await until(async () => { await f.gateway.evolution.tick(); return f.row(candidate.id).state === 'installed'; });
@@ -71,10 +71,10 @@ test('real task branch, fixed verification, independent review, commit and detac
   assert.equal(git(f.root, ['rev-parse', 'HEAD']), sourceHead); assert.equal(readFileSync(join(f.root, 'app.txt'), 'utf8'), 'before');
   assert.equal(f.store.collaboration(collab.id).projectTicket, null);
   await until(() => f.store.runRecord(queued.id).turnId);
-  assert.equal(f.store.runRecord(queued.id).installedToolVersions.flux, f.row(candidate.id).commit);
+  assert.deepEqual(f.store.runRecord(queued.id).installedToolVersions,launchedVersions);
   const versions = f.gateway.evolution.versions.bind(f.gateway.evolution);
   f.gateway.evolution.versions = () => ({ flux: 'do-not-reset-on-steer' }); await f.input('Follow up on the same turn.'); f.gateway.evolution.versions = versions;
-  assert.equal(f.store.runRecord(queued.id).installedToolVersions.flux, f.row(candidate.id).commit);
+  assert.deepEqual(f.store.runRecord(queued.id).installedToolVersions,launchedVersions);
   const next = f.gateway.evolution.enqueue(f.value, { sourceRunId: 'new', knownVersionSnapshot: true, availableVersions: { flux: f.row(candidate.id).commit } });
   assert.notEqual(next.id, candidate.id); assert.equal(next.state, 'queued');
   assert.equal(f.gateway.evolution.enqueue(f.value).id, next.id);

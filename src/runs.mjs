@@ -1,12 +1,21 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { FileCache } from './cache.mjs';
-import { relative, isAbsolute } from 'node:path';
+import { relative, isAbsolute, resolve, dirname, basename, join } from 'node:path';
+import {realpathSync} from 'node:fs';
 import { sameTarget, isPrivateTarget } from './target.mjs';
 import { recoverInputs, holdUnsubmittedInputs } from './inputs.mjs';
 import { holdUnsubmittedWorkItems } from './workitems.mjs';
 import { logEvent } from './diagnostics.mjs';
 import { usageSnapshot } from './usage.ts';
 
+const activeStates=new Set(['starting','running','waiting','unknown']);
+function canonical(path){
+  if(typeof path!=='string'||!isAbsolute(path))return null;
+  try{return realpathSync(path);}catch(error){if(error.code!=='ENOENT')return null;const parent=dirname(path);if(parent===path)return null;const root=canonical(parent);return root&&join(root,basename(path));}
+}
+const contains=(base,path)=>{const rel=relative(base,path);return rel===''||!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../');};
+const readonly=row=>['inspect','read'].includes(row.access)&&!row.protected;
+const ownerKey=row=>row.source==='workflow'&&row.workflowId?'workflow:'+row.workflowId:row.source==='collaboration'&&row.collaborationId?'collaboration:'+row.collaborationId:row.source==='workitem'&&row.workItemId?'workitem:'+row.workItemId:null;
 const hash = text => createHash('sha256').update(text).digest('hex');
 export class Runs {
   constructor({ store, config, messenger, now = Date.now, log = console.error }) {
@@ -30,7 +39,7 @@ export class Runs {
     this.prune();
   }
   create(data) {
-    const row = this.store.createRun({ id: randomUUID(), state: 'starting', startedAt: this.now(), endedAt: null, model: null, ...data });
+    const row = this.store.createRun({ id: randomUUID(), state: 'starting', startedAt: this.now(), endedAt: null, model: null, ...data, workspacePaths:this.workspacePaths(data) });
     this.diagnostic('run.created', row); return row;
   }
   diagnostic(event, row, error) { logEvent(this.log, event, { ...row, runId: row.id }, error, [this.config.appSecret]); }
@@ -55,24 +64,42 @@ export class Runs {
     const contains = (base, path) => { const rel = relative(base, path); return rel === '' || (!rel.startsWith('..' + '/') && rel !== '..' && !isAbsolute(rel)); };
     return contains(left, right) || contains(right, left);
   }
-  projectOwner(project) {
-    return [...this.store.collaborationRecords().map(row=>({...row,ownerKind:'collaboration',ownerId:row.id})),...this.store.workItemRecords().map(row=>({...row,ownerKind:'workitem',ownerId:row.id})),...this.store.workRows('wb_deliveries').map(row=>({...row,ownerKind:'workflow',ownerId:row.id}))].filter(row => row.projectTicket && this.overlaps(row.project, project))
+  workspacePaths(row){
+    let paths=row.workspacePaths?.length?row.workspacePaths:row.cwd?[row.cwd]:null;
+    if(!paths&&row.source==='collaboration'){const owner=row.evolutionId?row:this.store.collaboration(row.collaborationId);const evolution=owner?.evolutionId&&this.store.evolution(owner.evolutionId);if(evolution?.workspace)paths=[evolution.workspace];}
+    if(!paths&&row.source==='workflow'&&row.workflowId){
+      const d=this.store.workRecord('wb_deliveries',row.workflowId);
+      if(d?.repositories?.length)paths=d.repositories.map((_,i)=>d.workspaces?.[i]?.path??join(this.config.stateDir??this.store.dir,'workbench-worktrees',`${d.id}-${i}`));
+      else if(d?.workspaces?.length&&d.workspaces.every(ws=>ws?.path))paths=d.workspaces.map(ws=>ws.path);
+    }
+    paths??=[this.config.projects[row.project]];
+    const actual=paths.map(canonical);
+    if(actual.length&&actual.every(Boolean))return [...new Set(actual)];
+    const fallback=canonical(this.config.projects[row.project]);return fallback?[fallback]:[];
+  }
+  matchesWorkspace(row,cwd){return JSON.stringify(row.workspacePaths??this.workspacePaths(row))===JSON.stringify(this.workspacePaths({cwd}));}
+  overlapsRuns(a,b){
+    const left=this.workspacePaths(a),right=this.workspacePaths(b);
+    return left.length&&right.length?left.some(x=>right.some(y=>contains(x,y)||contains(y,x))):typeof a.project==='string'&&typeof b.project==='string'&&this.overlaps(a.project,b.project);
+  }
+  projectOwner(query) {
+    const run=typeof query==='string'?{project:query}:query;
+    return [...this.store.collaborationRecords().map(row=>({...row,source:'collaboration',collaborationId:row.id,ownerKind:'collaboration',ownerId:row.id})),...this.store.workItemRecords().map(row=>({...row,source:'workitem',workItemId:row.id,ownerKind:'workitem',ownerId:row.id})),...this.store.workRows('wb_deliveries').map(row=>({...row,source:'workflow',workflowId:row.id,ownerKind:'workflow',ownerId:row.id}))].filter(row => row.projectTicket && this.overlapsRuns(row,run))
       .sort((a, b) => a.projectTicket - b.projectTicket)[0];
   }
   projectAllowed(row) {
-    if (['collaboration','workitem','workflow'].includes(row.source) && row.access === 'inspect' && !row.protected) return true;
-    const owner = this.projectOwner(row.project);
-    if (!owner) return true;
-    if (owner.ownerKind !== row.source || owner.ownerId !== (row.collaborationId ?? row.workItemId ?? row.workflowId)) return false;
-    return !this.store.runRecords().some(other => other.id !== row.id && this.overlaps(other.project, row.project) &&
-      !(other.source === owner.ownerKind && (other.collaborationId ?? other.workItemId ?? other.workflowId) === owner.ownerId) && !(['collaboration','workitem','workflow'].includes(other.source) && other.access === 'inspect') &&
-      !other.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(other.state));
+    const active=this.store.runRecords().filter(other=>other.id!==row.id&&!other.executionEnded&&activeStates.has(other.state)&&(this.slots.has(other.id)||other.external));
+    if(row.sessionId&&active.some(other=>other.sessionId===row.sessionId))return false;
+    if(readonly(row))return true;
+    const owner=this.projectOwner(row),key=ownerKey(row);
+    if(owner&&ownerKey(owner)!==key)return false;
+    return !active.some(other=>!(key&&ownerKey(other)===key)&&!readonly(other)&&this.overlapsRuns(other,row));
   }
   capacity(row) {
     if (this.maintenance) return false;
     if (!this.projectAllowed(row)) return false;
     const active = [...this.slots].map(id => this.store.runRecord(id)).filter(Boolean);
-    return active.length < (this.config.maxConcurrentRuns ?? 2) && active.filter(item => item.backend === row.backend).length < (this.config.maxConcurrentPerAgent ?? 1);
+    return active.length < (this.config.maxConcurrentRuns ?? 2) && active.filter(item => item.backend === row.backend).length < (this.config.maxConcurrentPerAgent ?? this.config.maxConcurrentRuns ?? 2);
   }
   schedule(row, work, valid = () => true) {
     if (this.closed) throw new Error('网关正在关闭。');

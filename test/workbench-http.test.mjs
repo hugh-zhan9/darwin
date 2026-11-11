@@ -121,3 +121,18 @@ test('source pin action requires paired CSRF, exact displayed basis and records 
  const before=f.calls.length,response=await raw(path,{method:'POST',headers,body:JSON.stringify(body)});assert.equal(response.status,200);const view=JSON.parse(response.text);assert.equal(view.sourcePinned,true);assert.equal(view.canKeepSource,false);assert.equal(f.calls.length,before);assert.equal(view.state,'needs_decision');
  assert.equal((await raw(path,{method:'POST',headers,body:JSON.stringify(body)})).status,200);assert.equal(f.w.row(d.id).decisions.filter(r=>r.kind==='source_pin').length,1);
 });
+
+test('paired local recovery resumes the exact held chat input once with original session and CSRF',async t=>{
+ const f=await server(t),auth=await pair(f),g=f.gateway,session=await f.agents[0].create(f.repo,'write');f.store.bind('dm',session.id);g.config.maxConcurrentPerAgent=1;
+ const blocker=g.runs.create({source:'task',project:'p',backend:'codex',cwd:f.repo});await g.runs.schedule(blocker,async()=>{}).done;
+ const messageId='held-original';g.inputs.claim({messageId,senderId:'owner',text:'保留原输入'},'dm');await g.submitInput('dm','保留原输入',{messageId});const input=f.store.input(messageId),runId=input.runId;
+ assert.equal(input.phase,'queued');const {holdUnsubmittedInputs}=await import('../src/inputs.mjs');holdUnsubmittedInputs(f.store);g.runs.cancel(runId);g.runs.finish(blocker.id,'completed');await g.idle();
+ const path='/api/runs/'+runId;assert.equal((await raw(f.s.origin+path+'/input')).status,401);
+ const read=await raw(f.s.origin+path+'/input',{headers:{Cookie:auth.cookie}});assert.equal(read.status,200);const held=JSON.parse(read.text);assert.equal(held.phase,'awaiting_resume');assert.equal(held.payload,undefined);
+ const headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'},body=JSON.stringify({expectedRevision:held.revision});
+ assert.equal((await raw(f.s.origin+path+'/resume-input',{method:'POST',headers:{...headers,'X-God-Csrf':'wrong'},body})).status,403);
+ assert.equal((await raw(f.s.origin+path+'/resume-input',{method:'POST',headers,body:JSON.stringify({expectedRevision:held.revision-1})})).status,409);
+ const response=await raw(f.s.origin+path+'/resume-input',{method:'POST',headers,body});assert.equal(response.status,200,response.text);assert.equal(JSON.parse(response.text).phase,'accepted');
+ const calls=f.calls.filter(c=>c.method==='start');assert.equal(calls.length,1);assert.equal(calls[0].id,session.id);assert.equal(calls[0].input[0].text,'保留原输入');
+ assert.equal((await raw(f.s.origin+path+'/resume-input',{method:'POST',headers,body})).status,409);assert.equal(f.calls.filter(c=>c.method==='start').length,1);
+});

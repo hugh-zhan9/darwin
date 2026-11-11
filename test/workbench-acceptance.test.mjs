@@ -34,10 +34,12 @@ async function released(t,{bad=false,unknown=false,sourceChanged=false,wrongTarg
  d=await f.finish(d.id);d=await f.finish(d.id);await f.w.decide(d.id,{expectedRevision:d.revision,approveImplementation:true,note:'同意',requestKey:randomUUID()});await f.w.idle();d=f.w.view(d.id);
  const cwd=d.workspaces[0].path;mkdirSync(join(cwd,'test/e2e'),{recursive:true});writeFileSync(join(cwd,'test/e2e/test.json'),JSON.stringify({environment:'test',endpoint,targets:[{host:'platform',tenant:'tenant',environment:'test',job:'service',serviceId:'s',endpoint}]}));
  writeFileSync(join(cwd,'test/e2e/runner.mjs'),`import {readFileSync,writeFileSync,renameSync} from 'node:fs';
- const c=JSON.parse(readFileSync(process.argv[process.argv.indexOf('--god-context')+1],'utf8')),env=JSON.parse(readFileSync(c.environmentFile,'utf8'));
+ const arg=name=>process.argv[process.argv.indexOf(name)+1],env=JSON.parse(readFileSync(arg('--environment'),'utf8'));
+ const c={runId:arg('--run-id'),reportPath:arg('--report'),targets:env.targets};
+ if(process.argv.includes('--god-context'))throw Error('platform context leaked');
  const versions=async()=>{const actual=await (await fetch(env.endpoint+'/version')).json();return c.targets.map(t=>({...t,commit:actual.commit,source:env.endpoint+'/version',observedAt:Date.now()}));};
  const before=await versions();const url=env.endpoint+'/'+c.runId;const response=await (await fetch(url,{method:'POST'})).json();
- const report={schema:'god-e2e/v1',runId:c.runId,planDigest:c.planDigest,environment:'test',dataPolicy:'retain',mode:'execute',effectsKnown:true,versions:{before,after:await versions()},scenarios:[{id:'create',actual:{state:response.state},fixtures:[c.runId],calls:[{protocol:'http',endpoint:url,method:'POST',observedAt:Date.now(),response}]}]};
+ const report={schema:'e2e/v1',runId:c.runId,environment:'test',dataPolicy:'retain',mode:'execute',effectsKnown:true,versions:{before,after:await versions()},scenarios:[{id:'create',actual:{state:response.state},fixtures:[c.runId],calls:[{protocol:'http',endpoint:url,method:'POST',observedAt:Date.now(),response}]}]};
  writeFileSync(c.reportPath+'.tmp',JSON.stringify(report));renameSync(c.reportPath+'.tmp',c.reportPath);
  `);
  if(wrongTarget){const config=JSON.parse(readFileSync(join(cwd,'test/e2e/test.json'),'utf8'));config.targets[0].job='other';writeFileSync(join(cwd,'test/e2e/test.json'),JSON.stringify(config));}
@@ -50,15 +52,15 @@ async function released(t,{bad=false,unknown=false,sourceChanged=false,wrongTarg
  const project=f.w.project('p'),target={id:'test',host:'platform',tenant:'tenant',environment:'test',job:'service',serviceId:'s',repoIndex:0,healthCommands:[[process.execPath,'-e','process.exit(0)']],rollback:'previous version'};f.w.saveProject('p',project.revision,{...project,environments:[target]});
  let paused=false,failObservation=false;
  f.w.releases.adapter={target:async()=>{if(failObservation){failObservation=false;throw Error('temporary observation interruption');}if(pausePreflight&&!paused&&f.w.row(d.id).stage==='acceptance'){paused=true;await f.w.pause(d.id,f.w.row(d.id).revision);}return target;},deploy:async step=>{deploys++;commit=step.commit;return {state:'deployed',receipt:{status:'done'}};},close(){}};
- if(sourceChanged||partial||nonzero){const original=f.w.command;let calls=0;f.w.command=async(argv,options)=>{const result=await original(argv,options);if(argv.includes('--god-context')){calls++;if(sourceChanged){const fact=f.fact();fact.body='new requirement';f.setFact(fact);}if(partial&&calls===1)failObservation=true;if(nonzero)throw Object.assign(Error('assertion process failure'),{evidence:{...result,code:1}});}return result;};}
- if(unknown){const original=f.w.command;f.w.command=async(argv,options)=>{if(argv.includes('--god-context')){options.onSpawn?.(999999999);throw Object.assign(Error('lost response'),{uncertain:true});}return original(argv,options);};}
+ if(sourceChanged||partial||nonzero){const original=f.w.command;let calls=0;f.w.command=async(argv,options)=>{const result=await original(argv,options);if(argv.includes('--environment')){calls++;if(sourceChanged){const fact=f.fact();fact.body='new requirement';f.setFact(fact);}if(partial&&calls===1)failObservation=true;if(nonzero)throw Object.assign(Error('assertion process failure'),{evidence:{...result,code:1}});}return result;};}
+ if(unknown){const original=f.w.command;f.w.command=async(argv,options)=>{if(argv.includes('--environment')){options.onSpawn?.(999999999);throw Object.assign(Error('lost response'),{uncertain:true});}return original(argv,options);};}
  const release=await f.w.releases.prepare(d.id,{expectedRevision:f.w.row(d.id).revision,environmentIds:['test'],changeContent:'test fixture'});
  await f.w.releases.confirm(release.id,{expectedRevision:release.revision,payloadHash:release.payloadHash});await f.w.idle();
  return {...f,id:d.id,releaseId:release.id,records,deploys:()=>deploys};
 }
 test('default new workflow reaches completion only after real HTTP business assertions, retaining data',async t=>{
  const f=await released(t),d=f.w.view(f.id),row=f.w.releases.row(f.releaseId);
- assert.equal(d.state,'completed');assert.equal(d.stage,'acceptance');assert.equal(row.acceptanceState,'passed');assert.equal(f.records.size,1);assert.equal(f.deploys(),1);f.w.acceptance.assertCompleted(d);
+ assert.equal(d.state,'completed',d.error);assert.equal(d.stage,'acceptance');assert.equal(row.acceptanceState,'passed');assert.equal(f.records.size,1);assert.equal(f.deploys(),1);f.w.acceptance.assertCompleted(d);
  const a=f.w.db.get('attempt',row.acceptanceAttemptId);assert.equal(f.w.acceptance.evidence(a)[0].report.scenarios[0].passed,true);assert.ok(row.owners.every(o=>!f.w.db.ownership.get(o.resource_key).active));
 });
 test('HTTP 200 with incorrect business state cannot complete and retains fixture data',async t=>{

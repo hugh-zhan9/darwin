@@ -29,7 +29,7 @@ export function createWorkspace(config, deliveryId, repoIndex, root, branch) {
   requireValue(/^[a-f0-9-]{36}$/.test(deliveryId) && Number.isSafeInteger(repoIndex), 'invalid_workspace', '交付工作区身份无效。');
   const parent = join(config.stateDir, 'workbench-worktrees'); mkdirSync(parent, { recursive: true, mode: 0o700 });
   const path = join(parent, `${deliveryId}-${repoIndex}`), base = git(root, ['rev-parse', 'HEAD']);
-  requireValue(branch===undefined||branch===`god-delivery/${deliveryId.slice(0,12)}`,'invalid_workspace','工作区分支身份无效。');
+  requireValue(branch===undefined||[`god-delivery/${deliveryId.slice(0,12)}`,`task/${deliveryId.slice(0,12)}`].includes(branch),'invalid_workspace','工作区分支身份无效。');
   git(root, branch?['worktree','add','-b',branch,path,base]:['worktree', 'add', '--detach', path, base]);
   return { path: grantWorkspace(config, `${deliveryId}-${repoIndex}`, path), root, base, ...(branch?{branch}:{}) };
 }

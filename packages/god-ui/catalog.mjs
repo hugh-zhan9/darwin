@@ -1,11 +1,24 @@
 // Each type retains its own authenticated selection and provider pagination.
-export async function readCatalogGroups(request,scope,query,isCurrent=()=>true) {
- const groups=[];
+export const identityFailure=error=>['identity_changed','identity_unverified','auth_required'].includes(error?.code);
+export async function readCatalogGroups(request,scope,query,isCurrent=()=>true,onUpdate=()=>{},force=false) {
+ const groups=[],updates=[];
+ let identityError;
+ const publish=()=>{if(identityError)for(let i=0;i<groups.length;i++)groups[i]={type:groups[i].type,query,items:[],error:identityError};if(isCurrent())onUpdate([...groups]);};
  for(const type of scope.types){
-  if(!isCurrent())break;
-  try{const page=await request('/catalog/requirements',{profile:scope.profile,space:scope.space,type,query,excludeCompleted:true,relatedToMe:true});groups.push({...page,type,query});}
-  catch(error){groups.push({type,query,items:[],error});}
+  if(!isCurrent()||identityError)break;
+  const input={profile:scope.profile,space:scope.space,type,query,excludeCompleted:true,relatedToMe:true,cached:true,refresh:force,account:scope.account,host:scope.host};
+  try{
+   const page=await request('/catalog/requirements',input),index=groups.length;
+   groups.push({...page,type,query,refreshing:!!page.cache?.hit});publish();
+   if(page.cache?.hit&&isCurrent())updates.push((async()=>{
+    try{const latest=await request('/catalog/requirements',{...input,refresh:true});groups[index]={...latest,type,query};}
+    catch(error){if(identityFailure(error))identityError=error;groups[index]=identityFailure(error)?{type,query,items:[],error}:{...groups[index],refreshing:false,updateError:error};}
+    publish();
+   })());
+  }
+  catch(error){if(identityFailure(error))identityError=error;groups.push({type,query,items:[],error});publish();}
  }
+ await Promise.all(updates);
  return groups;
 }
 

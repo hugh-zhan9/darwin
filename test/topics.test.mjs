@@ -148,7 +148,7 @@ test('legacy project groups migrate without losing routes and repeated startup p
   } finally { store.close(); }
 });
 
-test('same group creates independent topics sharing cwd; only known owner topics accept tasks without @', async t => {
+test('same group keeps independent topics while shared-workspace writes wait; only known owner topics accept tasks without @', async t => {
   const f = fixture(t);
   await f.input('/bind p', { mention: true });
   await f.input('/new');
@@ -165,10 +165,13 @@ test('same group creates independent topics sharing cwd; only known owner topics
   await f.input('unknown topic', { topic: 'unknown', mention: true });
   assert.equal(f.calls.filter(x => x.method.startsWith('turn/')).length, 0);
   await input('task A', a); await input('task B', b); await input('extra A', a);
-  assert.deepEqual(f.calls.filter(x => x.method.startsWith('turn/')).map(x => [x.method, x.params.threadId]), [
-    ['turn/start', a.thread_id], ['turn/start', b.thread_id], ['turn/steer', a.thread_id],
-  ]);
-  for (const row of [a, b]) await f.gateway.agents.get('codex').notification({ method: 'item/completed', params: { threadId: row.thread_id, turnId: f.threads.get(row.thread_id).turns.at(-1).id, item: { type: 'agentMessage', text: row.thread_id } } });
+  assert.equal(f.gateway.runs.queue.length,1);
+  assert.deepEqual(f.calls.filter(x => ['turn/start','turn/steer'].includes(x.method)).map(x => [x.method, x.params.threadId]), [['turn/start',a.thread_id],['turn/steer',a.thread_id]]);
+  await f.gateway.agents.get('codex').notification({method:'item/completed',params:{threadId:a.thread_id,turnId:f.threads.get(a.thread_id).turns.at(-1).id,item:{type:'agentMessage',text:a.thread_id}}});
+  await input('/stop',a);await f.gateway.agents.get('codex').notification({method:'turn/completed',params:{threadId:a.thread_id,turn:f.threads.get(a.thread_id).turns.at(-1)}});await f.gateway.idle();
+  for(let i=0;i<20&&f.threads.get(b.thread_id).status.type!=='active';i++)await new Promise(r=>setImmediate(r));
+  assert.deepEqual(f.calls.filter(x => ['turn/start','turn/steer'].includes(x.method)).map(x => [x.method, x.params.threadId]), [['turn/start',a.thread_id],['turn/steer',a.thread_id],['turn/start',b.thread_id]]);
+  for (const row of [b]) await f.gateway.agents.get('codex').notification({ method: 'item/completed', params: { threadId: row.thread_id, turnId: f.threads.get(row.thread_id).turns.at(-1).id, item: { type: 'agentMessage', text: row.thread_id } } });
   for (const row of [a, b]) assert.ok(sameTarget(f.output.find(x => x.text === row.thread_id).target, row.target));
   await input('/stop', a);
   assert.equal(f.threads.get(b.thread_id).status.type, 'active');

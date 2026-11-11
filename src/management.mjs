@@ -458,7 +458,7 @@ export class Management {
     switch (operation) {
       case 'workflow_list': return workbenchCard(this,scope);
       case 'workflow_detail': return workbenchCard(this,scope,data.id);
-      case 'workflow_open': if(scope.type!=='private')throw new Error('仅本人私聊可打开。');if(data.id)this.g.workflow.row(data.id);await openDesktop(data.id);return this.g.notice(scope.target,'已请求在运行 God 的本机打开工作台；原任务保留。');
+      case 'workflow_open': if(scope.type!=='private')throw new Error('仅本人私聊可打开。');if(data.id)this.g.workflow.row(data.id);await openDesktop(data.id);return this.g.notice(scope.target,'已请求在运行 Darwin 的本机打开工作台；原任务保留。');
       case 'workflow_action': if(scope.type!=='private')throw new Error('仅本人私聊可操作。');if(data.action==='pause')await this.g.workflow.pause(data.id,data.revision);else if(data.action==='continue')await this.g.workflow.continue(data.id,data.revision);else if(data.action==='inspect')await this.g.workflow.inspect(data.id);else throw new Error('该动作须在完整工作台确认。');return workbenchCard(this,scope,data.id);
       case 'startForm': return this.startForm(scope, data.inputId);
       case 'start_task': return this.g.serialize(scope.target, () => this.startTask(scope, data, form));

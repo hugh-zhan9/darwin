@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync,rmSync } from 'node:fs';
 import { join,resolve } from 'node:path';
-import { parse } from '../bin/god.mjs';
+import { parse } from '../bin/darwin.mjs';
 
 test('workbench CLI accepts only explicit UI flags and a bounded delivery ID',()=>{
  const id='01950000-0000-7000-8000-000000000001';assert.equal(parse(['ui']).command,'ui');assert.equal(parse(['ui','--url','--delivery',id]).deliveryId,id);
@@ -17,7 +17,7 @@ test('native desktop navigation stays within the paired loopback origin', {skip:
 });
 
 test('Feishu desktop link uses only the delivery identity, never a local pairing credential',async()=>{
- const {openDesktop}=await import('../packages/god-feishu/workbench.mjs');const calls=[],id='01950000-0000-7000-8000-000000000001';await openDesktop(id,async(...args)=>calls.push(args));assert.equal(calls[0][0],'/usr/bin/open');assert.equal(calls[0][1][0],'god://workbench?delivery='+id);await assert.rejects(openDesktop('https://evil',async()=>{}));
+ const {openDesktop}=await import('../packages/god-feishu/workbench.mjs');const calls=[],id='01950000-0000-7000-8000-000000000001';await openDesktop(id,async(...args)=>calls.push(args));assert.equal(calls[0][0],'/usr/bin/open');assert.equal(calls[0][1][0],'darwin://workbench?delivery='+id);await assert.rejects(openDesktop('https://evil',async()=>{}));
 });
 
 test('Feishu workbench preserves ordinary bindings and refuses group access',async t=>{

@@ -17,7 +17,6 @@
   "retentionDays": 7,
   "cacheMaxBytes": 1073741824,
   "maxConcurrentRuns": 2,
-  "maxConcurrentPerAgent": 1,
   "maxQueuedRuns": 20,
   "taskMissedPolicy": "skip"
 }

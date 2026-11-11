@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Service, plist, parseStatus, LABEL } from '../src/service.mjs';
 import { acquireInstance, mutex } from '../src/instance.mjs';
-import { parse } from '../bin/god.mjs';
+import { parse } from '../bin/darwin.mjs';
 import { socketAvailable } from '../src/service-runner.mjs';
 import { createServer } from 'node:net';
 
@@ -14,7 +14,7 @@ function fixture(t) {
   const dir = realpathSync(mkdtempSync('/tmp/god-service-'));
   const root = join(dir, 'project & space'), home = join(dir, 'home');
   mkdirSync(join(root, 'bin'), { recursive: true }); mkdirSync(home);
-  writeFileSync(join(root, 'bin/god.mjs'), '// fixture');
+  writeFileSync(join(root, 'bin/darwin.mjs'), '// fixture');
   writeFileSync(join(root, '.env'), 'FEISHU_APP_SECRET=fixture-secret\n');
   const stateDir = join(dir, 'state');
   const binaries = join(dir, 'binaries'); mkdirSync(binaries);
@@ -49,10 +49,10 @@ test('god parser rejects unknown options without work; help/version work from ar
   assert.equal(parse(['logs', '--lines', '1000']).lines, 1000);
   for (const args of [['restart', '--force'], ['logs', '--lines', '0'], ['logs', '--lines', '1001'], ['restart', 'other'], ['invalid'], ['status', '--json', '--json']]) assert.throws(() => parse(args), /无效|未知/);
   for (const arg of ['--help', '--version']) {
-    const result = spawnSync(process.execPath, [join(process.cwd(), 'bin/god.mjs'), arg], { cwd: '/tmp', encoding: 'utf8' });
+    const result = spawnSync(process.execPath, [join(process.cwd(), 'bin/darwin.mjs'), arg], { cwd: '/tmp', encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr); assert.ok(result.stdout);
   }
-  const bad = spawnSync(process.execPath, ['bin/god.mjs', 'restart', '--force'], { encoding: 'utf8' });
+  const bad = spawnSync(process.execPath, ['bin/darwin.mjs', 'restart', '--force'], { encoding: 'utf8' });
   assert.equal(bad.status, 1); assert.equal(bad.stdout, '');
 });
 
@@ -101,7 +101,7 @@ test('reinstall refreshes owned launch paths after dependency relocation and pre
 
 test('application services separate executable code from writable configuration and reject a foreign launcher', { skip: process.platform !== 'darwin' }, async t => {
   const f = fixture(t), codeRoot = join(f.dir, 'Gateway.app/Contents/Resources/app');
-  const executable = join(f.dir, 'Gateway.app/Contents/MacOS/god');
+  const executable = join(f.dir, 'Gateway.app/Contents/MacOS/darwin');
   mkdirSync(codeRoot, { recursive: true }); mkdirSync(join(f.dir, 'Gateway.app/Contents/MacOS'));
   writeFileSync(executable, 'fixture');
   const service = new Service({ root: f.root, codeRoot, executable, home: f.home, run: f.service.run, env: f.service.env, platform: 'darwin', timeoutMs: 150 });
@@ -245,4 +245,13 @@ test('source absolute CLI paths and profiles survive reinstall independently of 
  raw.sources=[{id:'external',provider:'github',enabled:true,host:'github.com',account:'U_fixture',profile:'fixture-login',cliPath:'/opt/tools/gh',container:'org/repo',types:['issue'],project:'test',agent:'codex',mode:'inspect',initialSync:'baseline',trustedActors:['U_fixture'],filters:{states:['open']},pollIntervalSeconds:60,maxPages:1,maxItems:1}];writeFileSync(path,JSON.stringify(raw));
  await f.service.mutate('install');f.service.env.PATH='/new/tools:/usr/bin';await f.service.mutate('install');
  assert.equal(f.service.config().sources[0].cliPath,'/opt/tools/gh');assert.equal(f.service.config().sources[0].profile,'fixture-login');assert.deepEqual(JSON.parse(readFileSync(path,'utf8')),raw);assert.doesNotMatch(f.service.descriptor().EnvironmentVariables.PATH,/\/tmp\/|\/private\/tmp\//);
+});
+
+test('source installation accepts its exact legacy entry and creates Darwin commands without adopting foreign scripts',async t=>{
+ const f=fixture(t);mkdirSync(join(f.home,'.local/bin'),{recursive:true});
+ writeFileSync(join(f.root,'bin/god.mjs'),'// historical entry');
+ for(const name of ['god','.god'])symlinkSync(join(f.root,'bin/god.mjs'),join(f.home,'.local/bin',name));
+ await f.service.mutate('install');assert.equal(readlinkSync(join(f.home,'.local/bin/darwin')),join(f.root,'bin/darwin.mjs'));
+ assert.equal(f.service.ownsEntry(join(f.root,'bin/foreign.mjs')),false);assert.equal(f.service.ownsEntry(join(f.root,'bin/god.mjs')),true);
+ f.service.assertLinks();
 });

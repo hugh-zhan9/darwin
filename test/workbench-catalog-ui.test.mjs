@@ -17,3 +17,24 @@ test('a preference conflict cancels queued old choices without overwriting the o
  const writer=preferenceWriter(async(_path,body)=>{if(!body)return external;posts++;throw Object.assign(Error('changed'),{code:'stale_action'});},{profile:'default',space:'A',types:[],revision:0});
  const first=writer.save({profile:'default',space:'A',types:['story']});const second=writer.save({profile:'default',space:'A',types:['story','issue']});await assert.rejects(first,{code:'stale_action'});assert.equal(await second,null);assert.equal(posts,1);assert.deepEqual(writer.current,external);
 });
+
+test('cached results publish before background refresh and each type appears independently',async()=>{
+ let complete;const seen=[];const pending=readCatalogGroups(async(_path,b)=>b.refresh?new Promise(r=>{complete=r;}):{items:[{id:b.type}],selectionId:b.type,cache:{hit:b.type==='story',syncedAt:1}},{types:['story','issue']},'',()=>true,rows=>seen.push(rows));
+ await new Promise(r=>setImmediate(r));assert.equal(seen.at(-1).length,2);assert.equal(seen[0][0].items[0].id,'story');assert.equal(seen[0][0].refreshing,true);
+ complete({items:[{id:'fresh'}],selectionId:'new',cache:{hit:false,syncedAt:2}});const final=await pending;assert.equal(final[0].items[0].id,'fresh');assert.equal(final[1].items[0].id,'issue');
+});
+
+test('refresh failure retains old rows, identity failure clears all rows, and obsolete responses cannot publish',async()=>{
+ for(const code of ['offline','identity_changed']){
+  const rows=await readCatalogGroups(async(_p,b)=>{if(b.refresh)throw Object.assign(Error(code),{code});return{items:[{id:'old'}],cache:{hit:true,syncedAt:1}};},{types:['story']},'');
+  assert.equal(rows[0].items.length,code==='offline'?1:0);assert.equal((rows[0].updateError??rows[0].error).code,code);assert.ok(!rows[0].refreshing);
+ }
+ let complete,current=true,publishes=0;
+ const pending=readCatalogGroups(async(_p,b)=>b.refresh?new Promise(r=>{complete=r;}):{items:[{id:'old'}],cache:{hit:true}},{types:['story']},'',()=>current,()=>publishes++);
+ await new Promise(r=>setImmediate(r));assert.equal(publishes,1);current=false;complete({items:[{id:'late'}]});await pending;assert.equal(publishes,1);
+});
+
+test('manual synchronization bypasses cached data and carries the verified account',async()=>{
+ const calls=[];await readCatalogGroups(async(_p,b)=>{calls.push(b);return{items:[]};},{profile:'p',space:'s',types:['story'],account:'a',host:'h'},'query',()=>true,()=>{},true);
+ assert.equal(calls.length,1);assert.equal(calls[0].refresh,true);assert.equal(calls[0].account,'a');assert.equal(calls[0].host,'h');
+});

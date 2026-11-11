@@ -62,3 +62,46 @@ test('application verification retains doctor failures after the connection is r
     await assert.rejects(verifyAppHealth(service, () => report), /健康检查未通过/);
   }
 });
+
+test('renaming refuses occupied destinations including dangling links and rewrites only old-root paths',async t=>{
+ const {assertRenameTargets,relocatedConfig}=await import('../scripts/install-app.mjs');
+ const {mkdtempSync,symlinkSync,mkdirSync,rmSync}=await import('node:fs');const {join}=await import('node:path');
+ const dir=mkdtempSync('/tmp/darwin-rename-');t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ assertRenameTargets(join(dir,'app'),join(dir,'data'));
+ symlinkSync(join(dir,'missing'),join(dir,'app'));assert.throws(()=>assertRenameTargets(join(dir,'app'),join(dir,'data')),/未覆盖/);rmSync(join(dir,'app'));
+ mkdirSync(join(dir,'data'));assert.throws(()=>assertRenameTargets(join(dir,'app'),join(dir,'data')),/未覆盖/);
+ const old='/old/god',next='/new/darwin',raw={tasksDir:old+'/tasks',stateDir:'/external/state',nested:[old,old+'-other',null]};
+ assert.deepEqual(relocatedConfig(raw,old,next),{tasksDir:next+'/tasks',stateDir:'/external/state',nested:[next,old+'-other',null]});assert.equal(raw.tasksDir,old+'/tasks');
+});
+
+test('rollback restores archived old data before restoring its nested state when alias creation failed',async t=>{
+ const {rollbackAppData}=await import('../scripts/install-app.mjs');const {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,rmSync}=await import('node:fs');const {join}=await import('node:path');
+ const dir=mkdtempSync('/tmp/darwin-data-rollback-');t.after(()=>rmSync(dir,{recursive:true,force:true}));const root=join(dir,'darwin'),oldDataRoot=join(dir,'god'),backup=join(dir,'backup');
+ for(const p of [root,join(backup,'previous-data/.state'),join(backup,'state')])mkdirSync(p,{recursive:true});
+ writeFileSync(join(root,'new-data'),'failed');writeFileSync(join(backup,'previous-data/config.json'),'original-config');writeFileSync(join(backup,'previous-data/.state/sentinel'),'changed');writeFileSync(join(backup,'state/sentinel'),'original');
+ rollbackAppData({root,oldDataRoot,backup,renaming:true,createdData:true,snapshot:true,swapped:true,stateDir:join(oldDataRoot,'.state')});
+ assert.equal(readFileSync(join(oldDataRoot,'config.json'),'utf8'),'original-config');assert.equal(readFileSync(join(oldDataRoot,'.state/sentinel'),'utf8'),'original');assert.equal(existsSync(root),false);assert.equal(readFileSync(join(backup,'failed-app-data/new-data'),'utf8'),'failed');
+});
+
+test('project rename migrates only the exact existing Store scope and preserves session records',async t=>{
+ const {migrateRenamedProjectScope}=await import('../scripts/install-app.mjs');const {Store}=await import('../src/store.mjs');
+ const {mkdtempSync,mkdirSync,renameSync,symlinkSync,rmSync}=await import('node:fs');const {join}=await import('node:path');const {DatabaseSync}=await import('node:sqlite');
+ const dir=mkdtempSync('/tmp/darwin-scope-');t.after(()=>rmSync(dir,{recursive:true,force:true}));const from=join(dir,'god'),to=join(dir,'darwin'),stateDir=join(dir,'state');mkdirSync(from);mkdirSync(join(dir,'foreign'));
+ const config={appId:'app',ownerOpenId:'owner',botOpenId:'bot',allowedGroupIds:[],projects:{god:from},socketPath:join(dir,'backend.sock'),stateDir};
+ const old=new Store(stateDir,config);old.db.prepare('INSERT INTO run_records VALUES (?,?)').run('unknown',JSON.stringify({id:'unknown',state:'unknown',executionEnded:true}));old.close();
+ renameSync(from,to);symlinkSync(to,from);
+ const next=migrateRenamedProjectScope(config,{from,to});assert.equal(next.projects.god,to);
+ const current=new Store(stateDir,next);assert.equal(current.db.prepare("SELECT data FROM run_records WHERE id='unknown'").get().data,JSON.stringify({id:'unknown',state:'unknown',executionEnded:true}));const scope=current.db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value;current.close();
+ await assert.rejects(async()=>migrateRenamedProjectScope({...config,ownerOpenId:'foreign'},{from,to}),/不匹配/);
+ await assert.rejects(async()=>migrateRenamedProjectScope(config,{from,to:join(dir,'foreign')}),/目录身份/);
+ const db=new DatabaseSync(join(stateDir,'gateway.sqlite'),{readOnly:true});assert.equal(db.prepare("SELECT value FROM metadata WHERE key='scope'").get().value,scope);db.close();
+});
+
+test('failed project alias creation restores the project before its nested state and refuses foreign old-path occupants',async t=>{
+ const {rollbackProjectMove,rollbackAppData}=await import('../scripts/install-app.mjs');const {mkdtempSync,mkdirSync,writeFileSync,readFileSync,renameSync,rmSync}=await import('node:fs');const {join}=await import('node:path');
+ const dir=mkdtempSync('/tmp/darwin-project-rollback-');t.after(()=>rmSync(dir,{recursive:true,force:true}));const from=join(dir,'god'),to=join(dir,'darwin'),backup=join(dir,'backup');
+ mkdirSync(join(from,'.state'),{recursive:true});mkdirSync(join(backup,'state'),{recursive:true});writeFileSync(join(from,'.state/sentinel'),'changed');writeFileSync(join(backup,'state/sentinel'),'original');renameSync(from,to);
+ rollbackProjectMove({from,to});rollbackAppData({root:join(dir,'data'),oldDataRoot:join(dir,'data'),backup,renaming:false,createdData:false,snapshot:true,swapped:true,stateDir:join(from,'.state')});
+ assert.equal(readFileSync(join(from,'.state/sentinel'),'utf8'),'original');
+ renameSync(from,to);mkdirSync(from);assert.throws(()=>rollbackProjectMove({from,to}),/占用/);assert.equal(readFileSync(join(to,'.state/sentinel'),'utf8'),'original');
+});

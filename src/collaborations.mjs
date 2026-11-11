@@ -1,3 +1,4 @@
+import {sameProjectDirectory} from './config.mjs';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { backendOf } from './agents/identity.mjs';
 import { sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
@@ -105,7 +106,7 @@ export class Collaborations {
   async accepts(sessionId, turnId) { await this.g.submissions.get(sessionId); const row = this.store.runForTurn(sessionId, turnId); return !!row && row.source === 'collaboration' && this.active(sessionId) && this.row(row.collaborationId).activeRunId === row.id; }
   context(id) {
     const member = this.member(id), row = this.row(member.collaboration_id);
-    return { mode: member.mode, active: this.active(id), acceptsRun: turnId => this.accepts(id, turnId), validate: session => { if (session.cwd !== this.cwd(row)) throw new Error('协作成员项目不匹配。'); } };
+    return { mode: member.mode, active: this.active(id), acceptsRun: turnId => this.accepts(id, turnId), validate: session => { if (!sameProjectDirectory(session.cwd,this.cwd(row))) throw new Error('协作成员项目不匹配。'); } };
   }
   async idle() { while (this.operations.size) await Promise.allSettled([...this.operations]); }
   close() { clearInterval(this.timer); }
@@ -154,7 +155,7 @@ export class Collaborations {
         if (!old) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: binding.thread_id, project: native ?? project, backend: agent.id, state: 'unknown', target: binding.target });
         continue;
       }
-      const name = Object.entries(this.g.config.projects).find(([, cwd]) => cwd === session.cwd)?.[0];
+      const name = Object.entries(this.g.config.projects).find(([, cwd]) => sameProjectDirectory(cwd,session.cwd))?.[0];
       if (!name || !this.runs.overlaps(name, project)) continue;
       const active = this.g.activeTurn(session);
       this.g.settleFailedObservations(session, observed);
@@ -164,8 +165,8 @@ export class Collaborations {
           this.store.updateRun(run.id, { executionEnded: true }); this.runs.finish(run.id, turn?.status ?? 'interrupted');
         }
       }
-      if (active && !this.store.runForTurn(session.id, active.id)) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, turnId: active.id, project: name, backend: agent.id, state: 'running', target: binding.target });
-      else if (!active && !this.g.failedSessionCanLeave(session) && !['idle', 'notLoaded'].includes(session.status.type) && !this.store.runRecords().some(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, project: name, backend: agent.id, state: 'unknown', target: binding.target });
+      if (active && !this.store.runForTurn(session.id, active.id)) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, cwd:session.cwd, turnId: active.id, project: name, backend: agent.id, state: 'running', target: binding.target });
+      else if (!active && !this.g.failedSessionCanLeave(session) && !['idle', 'notLoaded'].includes(session.status.type) && !this.store.runRecords().some(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, cwd:session.cwd, project: name, backend: agent.id, state: 'unknown', target: binding.target });
     }
   }
   async create(scope, project, requirement, options = {}) {
@@ -200,7 +201,7 @@ export class Collaborations {
   stage(id, { backend, role, kind, label, prompt }) {
     let row = this.row(id);
     const generation = (row.generation ?? 0) + 1, access = role === 'execute' ? 'write' : 'inspect';
-    const record = this.runs.create({ source: 'collaboration', collaborationId: id, generation, stage: kind, label, access, protected: !!row.projectTicket, target: row.target, project: row.project, backend, submitted: false, messages: [] });
+    const record = this.runs.create({ source: 'collaboration', cwd:this.cwd(row), collaborationId: id, generation, stage: kind, label, access, protected: !!row.projectTicket, target: row.target, project: row.project, backend, submitted: false, messages: [] });
     row = this.change(id, { generation, activeRunId: record.id, stage: kind, state: kind === 'execute' ? 'waiting_project' : kind === 'review' ? 'reviewing' : 'discussing' });
     const valid = () => this.valid(id, generation, record.id);
     let job;
@@ -227,7 +228,7 @@ export class Collaborations {
     if (!member) {
       this.store.updateRun(record.id, { phase: 'creating' });
       const session = await agent.create(this.cwd(row), record.access);
-      if (!session?.id || session.cwd !== this.cwd(row) || backendOf(session.id) !== record.backend) throw new Error('成员创建返回身份不匹配。');
+      if (!session?.id || !sameProjectDirectory(session.cwd,this.cwd(row)) || backendOf(session.id) !== record.backend) throw new Error('成员创建返回身份不匹配。');
       this.store.addCollaborationMember(id, session.id, record.access, role);
       member = this.member(session.id);
       if (role === 'discuss' && valid()) this.change(id, { discussionMembers: { ...this.row(id).discussionMembers, [record.backend]: session.id } });
@@ -235,7 +236,7 @@ export class Collaborations {
     this.store.updateRun(record.id, { sessionId: member.session_id, phase: 'preparing' });
     if (!valid()) throw new Error('协作已暂停，未提交新任务。');
     const session = await agent.resume(member.session_id);
-    if (!valid() || session.id !== member.session_id || session.cwd !== this.cwd(row) || session.status.type !== 'idle' || this.g.activeTurn(session)) throw new Error('成员不是准确的空闲会话，未提交。');
+    if (!valid() || session.id !== member.session_id || !sameProjectDirectory(session.cwd,this.cwd(row)) || session.status.type !== 'idle' || this.g.activeTurn(session)) throw new Error('成员不是准确的空闲会话，未提交。');
     if (role === 'review' && workspaceSnapshot(session.cwd).id !== this.row(id).reviewSnapshot.id) throw new Error('代码已变化，旧审查材料失效。');
     if (!valid()) throw new Error('协作已暂停。');
     this.change(id, { state: role === 'execute' ? 'executing' : role === 'review' ? 'reviewing' : 'discussing' });
@@ -338,7 +339,7 @@ export class Collaborations {
     if (!['awaiting_plan', 'paused', 'completed'].includes(row.state) || this.outstanding(id).length || this.launchesFor(id)) throw new Error('协作尚未空闲，不能开始或更换分工。');
     if (!['codex', 'claude'].includes(executor)) throw new Error('执行者须为 Codex 或 Claude。');
     plan = text(plan ?? row.plan);
-    row = this.change(id, { state: 'waiting_project', generation: row.generation + 1, executor, reviewer: executor === 'codex' ? 'claude' : 'codex', plan, approvedRevision: row.requirementRevision, repairCount: 0, review: null, error: null, projectTicket: this.store.collaborationTicket() });
+    row = this.change(id, { state: 'waiting_project', generation: row.generation + 1, executor, reviewer: executor === 'codex' ? 'claude' : 'codex', plan, approvedRevision: row.requirementRevision, repairCount: 0, review: null, error: null, workspacePaths:[this.cwd(row)], projectTicket: this.store.collaborationTicket() });
     void this.panel(id);
     await this.observeProject(row.project);
     if (this.row(id).state !== 'waiting_project' || this.row(id).generation !== row.generation) return;

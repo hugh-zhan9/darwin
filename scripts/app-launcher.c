@@ -9,12 +9,12 @@
 int main(int argc, char **argv) {
   char path[PATH_MAX], actual[PATH_MAX], node[PATH_MAX], entry[PATH_MAX], desktop[PATH_MAX];
   uint32_t size = sizeof(path);
-  if (_NSGetExecutablePath(path, &size) || !realpath(path, actual)) { perror("god launcher"); return 1; }
+  if (_NSGetExecutablePath(path, &size) || !realpath(path, actual)) { perror("Darwin launcher"); return 1; }
   char *slash = strrchr(actual, '/');
   if (!slash) return 1;
   *slash = '\0';
   if (snprintf(node, sizeof(node), "%s/../Resources/runtime/node", actual) >= (int)sizeof(node) ||
-      snprintf(entry, sizeof(entry), "%s/../Resources/app/bin/god.mjs", actual) >= (int)sizeof(entry)) return 1;
+      snprintf(entry, sizeof(entry), "%s/../Resources/app/bin/darwin.mjs", actual) >= (int)sizeof(entry)) return 1;
   // SDK subprocesses that invoke `node` must use the bundled runtime as well.
   const char *oldpath = getenv("PATH");
   char *environment = NULL;
@@ -22,8 +22,8 @@ int main(int argc, char **argv) {
   setenv("PATH", environment, 1);
   free(environment);
   if (argc == 1) {
-    if (snprintf(desktop, sizeof(desktop), "%s/god-desktop", actual) >= (int)sizeof(desktop)) return 1;
-    char *gui[] = {desktop, NULL}; execv(desktop, gui); perror("god desktop"); return 1;
+    if (snprintf(desktop, sizeof(desktop), "%s/darwin-desktop", actual) >= (int)sizeof(desktop)) return 1;
+    char *gui[] = {desktop, NULL}; execv(desktop, gui); perror("Darwin desktop"); return 1;
   }
   char **args = calloc((size_t)argc + 3, sizeof(char *));
   if (!args) return 1;
@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
   args[1] = entry;
   for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
   execv(node, args);
-  perror("god bundled runtime");
+  perror("Darwin bundled runtime");
   free(args);
   return 1;
 }

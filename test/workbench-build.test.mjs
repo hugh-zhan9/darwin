@@ -10,13 +10,13 @@ test('format 2 build attests the bundled UI and desktop executable, rejecting ta
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const path of [join(app, 'bin'), join(app, 'ui'), mac]) mkdirSync(path, { recursive: true });
   const hash = createHash('sha256');
-  writeFileSync(join(app, 'bin/god.mjs'), 'code'); hash.update('god.mjs').update('code');
+  writeFileSync(join(app, 'bin/darwin.mjs'), 'code'); hash.update('darwin.mjs').update('code');
   writeFileSync(join(app, 'package-lock.json'), 'lock'); hash.update('lock');
-  writeFileSync(join(mac, 'god'), 'launcher'); hash.update('launcher');
+  writeFileSync(join(mac, 'darwin'), 'launcher'); hash.update('launcher');
   for (const file of ['index.html', 'app.js', 'app.css']) { writeFileSync(join(app, 'ui', file), file); hash.update(file).update(file); }
-  writeFileSync(join(mac, 'god-desktop'), 'desktop'); hash.update('desktop');
+  writeFileSync(join(mac, 'darwin-desktop'), 'desktop'); hash.update('desktop');
   const manifest = { buildFormat: 2, appId: 'dev.god.gateway', revision: 'approved', dirty: false, platform: process.platform, arch: process.arch, build: hash.digest('hex') }, path = join(app, 'build.json');
   writeFileSync(path, JSON.stringify(manifest)); assert.equal(verifyGodBuild(path, 'approved').buildFormat, 2);
-  for (const [file, original] of [[join(app, 'ui/app.js'), 'app.js'], [join(mac, 'god-desktop'), 'desktop']]) { writeFileSync(file, 'changed'); assert.throws(() => verifyGodBuild(path, 'approved'), /哈希/); writeFileSync(file, original); }
+  for (const [file, original] of [[join(app, 'ui/app.js'), 'app.js'], [join(mac, 'darwin-desktop'), 'desktop']]) { writeFileSync(file, 'changed'); assert.throws(() => verifyGodBuild(path, 'approved'), /哈希/); writeFileSync(file, original); }
   writeFileSync(path, JSON.stringify({ ...manifest, buildFormat: 3 })); assert.throws(() => verifyGodBuild(path, 'approved'), /构建格式/);
 });

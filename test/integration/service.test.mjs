@@ -12,7 +12,7 @@ test('real launchd: install, graceful restart, crash recovery, stop and uninstal
   const root = join(dir, 'project space'), home = join(dir, 'home'), stateDir = join(dir, 'state');
   mkdirSync(join(root, 'src'), { recursive: true }); mkdirSync(join(root, 'bin')); mkdirSync(home); mkdirSync(stateDir);
   writeFileSync(join(root, 'config.json'), JSON.stringify({ appId: 'cli_1234567890abcdef', ownerOpenId: 'fixture', botOpenId: 'fixture', projects: { test: root }, stateDir, socketPath: join(dir, 'fixture.sock') }));
-  writeFileSync(join(root, '.env'), 'FEISHU_APP_SECRET=fixture\n'); writeFileSync(join(root, 'bin/god.mjs'), '// fixture');
+  writeFileSync(join(root, '.env'), 'FEISHU_APP_SECRET=fixture\n'); writeFileSync(join(root, 'bin/darwin.mjs'), '// fixture');
   // Stand-in worker exercises launchd itself without Feishu, model or credential access.
   writeFileSync(join(root, 'src/service-runner.mjs'), `import {mkdirSync,writeFileSync,readFileSync,existsSync,rmSync,appendFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';

@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {mkdtempSync,realpathSync,rmSync} from 'node:fs';
+import {mkdtempSync,realpathSync,rmSync,mkdirSync} from 'node:fs';
 import {CodexAgent} from '../src/agents/codex.mjs';
-import {parse,main} from '../bin/god.mjs';
+import {parse,main} from '../bin/darwin.mjs';
 import {executionControl} from '../packages/god-core/client.mjs';
 import {WorkbenchServer} from '../packages/god-core/http.mjs';
 import {workbenchFixture} from './fixtures/workbench.mjs';
 const D='01950000-0000-7000-8000-000000000001', A='01950000-0000-7000-8000-000000000002', C='01950000-0000-7000-8000-000000000003';
-function agent(t,handler){const cwd=realpathSync(mkdtempSync('/tmp/god-control-native-'));t.after(()=>rmSync(cwd,{recursive:true,force:true}));const rpc=new EventEmitter();rpc.request=(method,args)=>handler(method,args,cwd);return new CodexAgent({rpc,config:{projects:{p:cwd}},flux:{close(){}}});}
+function agent(t,handler){const cwd=realpathSync(mkdtempSync('/tmp/god-control-native-'));t.after(()=>rmSync(cwd,{recursive:true,force:true}));mkdirSync(cwd+'/integration');mkdirSync(cwd+'/other');const rpc=new EventEmitter();rpc.request=(method,args)=>handler(method,args,cwd);return new CodexAgent({rpc,config:{projects:{p:cwd,integration:cwd+'/integration',other:cwd+'/other'}},flux:{close(){}}});}
 const parent=cwd=>({id:D,cwd,source:'appServer'});
 const child=cwd=>({id:A,cwd,parentThreadId:D,source:{subAgent:{thread_spawn:{parent_thread_id:D}}},createdAt:123});
 test('CLI strict execution parameters',()=>{assert.deepEqual(parse(['execution','checkpoint','--delivery',D,'--attempt',A]),{command:'execution',operation:'checkpoint',deliveryId:D,attemptId:A});assert.equal(parse(['execution','complete','--attempt',A,'--delivery',D,'--checkpoint',C]).checkpointId,C);for(const flags of [[],['checkpoint'],['bad','--delivery',D,'--attempt',A],['checkpoint','--delivery',D,'--attempt',A,'--checkpoint',C],['complete','--delivery',D,'--attempt',A],['checkpoint','--delivery',D,'--attempt',A,'--attempt',A],['checkpoint','--delivery','../x','--attempt',A],['checkpoint','--delivery',D,'--attempt',A,'--unknown',C]])assert.throws(()=>parse(['execution',...flags]));});
@@ -44,4 +44,51 @@ test('descendant evidence rejects cycles, invalid chains and excessive ancestors
  const a=agent(t,(m,p,cwd)=>({thread:parent(cwd)}));
  for(const ancestors of [[D],[C],[A,A],[''],Array.from({length:17},(_,i)=>'child-'+i),'claimed-chain'])await assert.rejects(a.executionReview(D,C,ancestors),/祖先链/);
  await assert.rejects(a.executionReview(D,C,[A]),/归属或目录/);
+});
+
+
+test('loopx start moves the same native session to its authorized execution cwd before confirming binding',async t=>{
+ const calls=[],accepted=[];let started=false;const a=agent(t,(m,p,cwd)=>{calls.push([m,p]);if(m==='thread/read')return{thread:{...parent(started?cwd+'/integration':cwd),status:{type:started?'active':'idle'}}};if(m==='turn/start'){started=true;return{turn:{id:'turn',status:'inProgress'}};}throw Error(m);});
+ const cwd=a.config.projects.p;a.context=()=>({mode:'write',active:true,sessionCwd:cwd,executionCwd:cwd+'/integration'});
+ await a.start(D,[{type:'text',text:'continue'}],(...args)=>accepted.push(args));
+ assert.equal(calls.find(([m])=>m==='turn/start')[1].cwd,cwd+'/integration');assert.equal(calls.find(([m])=>m==='turn/start')[1].threadId,D);
+ assert.deepEqual(accepted,[['turn','input-accepted'],['turn','cwd-confirmed']]);assert.equal(calls.filter(([m])=>m==='thread/start').length,0);
+});
+test('loopx cwd drift, inactive authorization and readonly mode prevent any turn submission',async t=>{
+ for(const failure of ['drift','inactive','readonly','changed'])await t.test(failure,async t=>{
+  let submitted=false,changed=false;const a=agent(t,(m,p,cwd)=>{if(m==='turn/start'){submitted=true;return{turn:{id:'t'}};}changed=true;return{thread:{...parent(failure==='drift'?cwd+'/other':cwd),status:{type:'idle'}}};});const cwd=a.config.projects.p;
+  a.context=()=>({mode:failure==='readonly'?'inspect':'write',active:failure!=='inactive',sessionCwd:cwd,executionCwd:failure==='changed'&&changed?cwd+'/other':cwd+'/integration'});
+  await assert.rejects(a.start(D,[]),error=>error.submitted===false);assert.equal(submitted,false);
+ });
+});
+test('native acceptance survives unconfirmed cwd without emitting cwd confirmation or resubmitting',async t=>{
+ const phases=[];let starts=0;const a=agent(t,(m,p,cwd)=>m==='turn/start'?(starts++,{turn:{id:'accepted'}}):{thread:{...parent(cwd),status:{type:'idle'}}});const cwd=a.config.projects.p;
+ a.context=()=>({mode:'write',active:true,sessionCwd:cwd,executionCwd:cwd+'/integration'});
+ await assert.rejects(a.start(D,[],(id,phase)=>phases.push([id,phase])),/目录/);assert.equal(starts,1);assert.deepEqual(phases,[['accepted','input-accepted']]);
+});
+
+
+test('loopx can reuse a systemError thread only after observing its latest failed turn',async t=>{
+ for(const status of ['failed','inProgress','completed'])await t.test(status,async t=>{
+  let starts=0;const a=agent(t,(m,p,cwd)=>{if(m==='thread/read')return{thread:{...parent(cwd),status:{type:starts?'active':'systemError'}}};if(m==='thread/turns/list')return{data:[{id:'previous',status}]};if(m==='turn/start'){starts++;return{turn:{id:'retry'}};}throw Error(m);});const cwd=a.config.projects.p;a.context=()=>({mode:'write',active:true,sessionCwd:cwd,executionCwd:cwd});
+  if(status==='failed')await a.start(D,[]);else await assert.rejects(a.start(D,[]),error=>error.submitted===false);
+  assert.equal(starts,status==='failed'?1:0);
+ });
+});
+
+test('task tool registration is explicit and carries no platform routing arguments',async t=>{
+ const calls=[];const a=agent(t,(m,p,cwd)=>{calls.push([m,p]);return{thread:{...parent(cwd),status:{type:'idle'}}};});
+ await a.create(a.config.projects.p,'write',{taskExecution:true});
+ const tool=calls[0][1].dynamicTools[0];assert.equal(tool.name,'prepare_review');assert.deepEqual(tool.inputSchema.properties,{});assert.equal(tool.inputSchema.additionalProperties,false);
+ calls.length=0;await a.create(a.config.projects.p,'write');assert.equal(calls[0][1].dynamicTools,undefined);
+});
+test('task tool checks current write session and turn and does not expose internal errors',async t=>{
+ const a=agent(t,()=>{}),responses=[];a.rpc.respond=(id,value)=>responses.push(value);let calls=0;
+ const valid={active:true,mode:'write',acceptsRun:id=>id==='current',prepareReview:()=>{calls++;return{codeSnapshots:['code'],requiredChecks:[],acceptancePlanDigest:'digest'};}};
+ for(const [context,args,turn,pass] of [[valid,{},'current',true],[valid,{deliveryId:'forged'},'current',false],[valid,{},'old',false],[{...valid,mode:'inspect'}, {},'current',false],[{...valid,prepareReview:undefined},{},'current',false],[{...valid,prepareReview:()=>{throw Error('God private/path/receipt');}},{},'current',false]]){
+  a.context=()=>context;await a.handleRequest({id:'call',method:'item/tool/call',params:{threadId:D,turnId:turn,tool:'prepare_review',arguments:args}});
+  assert.equal(responses.at(-1).success,pass);assert.doesNotMatch(JSON.stringify(responses.at(-1)),/God|private|deliveryId|receiptId|checkpointId/);
+ }
+ assert.equal(calls,1);
+ a.context=()=>({...valid,active:false});const count=responses.length;await a.handleRequest({id:'ignored',method:'item/tool/call',params:{threadId:D,turnId:'current',tool:'prepare_review',arguments:{}}});assert.equal(responses.length,count);
 });

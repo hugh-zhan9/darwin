@@ -372,7 +372,7 @@ test('starting ordinary turn cannot be released by an idle snapshot while its su
   assert.equal(f.row().state, 'executing');
   // Any observed native turn belongs to a separate source and cannot receive a steer under the reservation.
   normal.status.type = 'active'; normal.turns.push({ id: 'external-new-turn', status: 'inProgress', items: [] });
-  await assert.rejects(f.gateway.submitInput('ordinary', 'steer outsider'), /项目由协作占用/);
+  await assert.rejects(f.gateway.submitInput('ordinary', 'steer outsider'), /工作区有冲突执行/);
 });
 test('stale cancellation of a completed child never stops its successor', async t => {
   const f = await fixture(t), old = f.run();

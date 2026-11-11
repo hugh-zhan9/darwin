@@ -151,3 +151,37 @@ test('workitem and collaboration project tickets share persistent ordering acros
  f.store.updateRun(unknown.id,{executionEnded:true});assert.equal(f.runs.projectAllowed({source:'workitem',workItemId:'w',project:'demo'}),true);
  f.store.saveWorkItem({...w,projectTicket:null},w.revision);assert.equal(f.runs.projectOwner('demo').ownerKind,'collaboration');
 });
+
+test('independent workspaces share default capacity even on the same backend and project',async t=>{
+ const f=fixture(t),a=f.runs.create({source:'chat',project:'demo',backend:'codex',sessionId:'a',cwd:join(f.dir,'one')}),b=f.runs.create({source:'chat',project:'demo',backend:'codex',sessionId:'b',cwd:join(f.dir,'two')});let started=[];
+ const first=f.runs.schedule(a,async()=>started.push('a')),second=f.runs.schedule(b,async()=>started.push('b'));assert.equal(second.queued,false);await Promise.all([first.done,second.done]);assert.deepEqual(started,['a','b']);
+});
+test('workflow worktree ticket leaves original project available while protecting all owned workspaces',t=>{
+ const f=fixture(t),worktree=join(f.dir,'isolated'),other=join(f.dir,'isolated-two');
+ f.store.saveWork('wb_deliveries',{id:'d',project:'demo',projectTicket:1,workspaces:[{path:worktree},{path:other}]});
+ assert.equal(f.runs.projectAllowed({source:'chat',project:'demo',cwd:join(f.dir,'original')}),true);
+ for(const cwd of [worktree,other,join(worktree,'sub'),f.dir])assert.equal(f.runs.projectAllowed({source:'chat',project:'demo',cwd}),false);
+});
+test('same workspace writes and same native session wait despite spare capacity',async t=>{
+ const f=fixture(t,{maxConcurrentRuns:4,maxConcurrentPerAgent:4});
+ const a=f.runs.create({source:'chat',project:'demo',backend:'codex',sessionId:'a',cwd:join(f.dir,'one')});await f.runs.schedule(a,async()=>{}).done;
+ const overlap=f.runs.create({source:'chat',project:'demo',backend:'claude',sessionId:'b',cwd:join(f.dir,'one/sub')});assert.equal(f.runs.capacity(overlap),false);
+ const sameSession=f.runs.create({source:'chat',project:'demo',backend:'codex',sessionId:'a',cwd:join(f.dir,'two'),access:'read'});assert.equal(f.runs.capacity(sameSession),false);
+ f.runs.finish(a.id,'unknown');assert.equal(f.runs.capacity(overlap),false);
+ f.store.updateRun(a.id,{executionEnded:true});f.runs.finish(a.id,'completed');assert.equal(f.runs.capacity(overlap),true);
+});
+
+test('real-path aliases conflict and unresolved runs retain their original recorded workspace',async t=>{
+ const {mkdirSync}=await import('node:fs');const f=fixture(t,{maxConcurrentRuns:3});f.runs.finish(f.row.id,'completed');const aDir=join(f.dir,'a'),bDir=join(f.dir,'b'),alias=join(f.dir,'alias');mkdirSync(aDir);mkdirSync(bDir);symlinkSync(aDir,alias);
+ const a=f.runs.create({source:'chat',project:'demo',sessionId:'a',backend:'codex',cwd:alias});await f.runs.schedule(a,async()=>{}).done;
+ const blocked=f.runs.create({source:'chat',project:'demo',sessionId:'b',backend:'codex',cwd:aDir});assert.equal(f.runs.capacity(blocked),false);f.runs.finish(blocked.id,'cancelled');
+ f.runs.finish(a.id,'unknown');const restored=new Runs({store:f.store,config:f.config,messenger:f.messenger,log(){}});assert.equal(restored.capacity({source:'chat',project:'demo',backend:'codex',cwd:bDir}),true);assert.equal(restored.capacity({source:'chat',project:'demo',backend:'codex',cwd:aDir}),false);
+});
+
+test('legacy evolution ticket protects its actual worktree between runs rather than the source project',t=>{
+ const f=fixture(t),original=join(f.dir,'original'),isolated=join(f.dir,'evolution');f.config.projects.demo=original;
+ f.store.saveEvolution({id:'e',project:'demo',workspace:isolated,state:'executing'});
+ f.store.createCollaboration({id:'c',project:'demo',evolutionId:'e',projectTicket:1,state:'executing'});
+ assert.equal(f.runs.projectAllowed({source:'chat',project:'demo',cwd:original}),true);
+ assert.equal(f.runs.projectAllowed({source:'chat',project:'demo',cwd:isolated}),false);
+});

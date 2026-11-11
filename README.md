@@ -1,8 +1,8 @@
-# god：本机研发工作台与飞书编程助手
+# Darwin（达尔文）：本机研发工作台与飞书编程助手
 
-打开 God 应用即可进入任务工作台，也可用 `god ui` 在浏览器打开。直接浏览本机 Meegle 需求，选定后只需选择项目目录与 Agent，支持多仓库父目录；各仓库隔离开发并使用同一分支名，贯通分析、设计、开发、代码审查、发布与业务验证；决定、产物和恢复操作留在同一项交付里。桌面和浏览器共用后台，关闭窗口不会停止任务。首次配置与操作见[研发工作台](docs/usage.md#本机研发工作台)。
+打开 Darwin 应用即可进入任务工作台，也可用 `darwin ui` 在浏览器打开。直接浏览本机 Meegle 需求，选定后只需选择项目目录与 Agent，支持多仓库父目录；各仓库隔离开发并使用同一分支名，贯通分析、设计、开发、代码审查、发布与业务验证；决定、产物和恢复操作留在同一项交付里。桌面和浏览器共用后台，关闭窗口不会停止任务。首次配置与操作见[研发工作台](docs/usage.md#本机研发工作台)。
 
-god 把飞书私聊和群话题连接到本机的编程 agent。你可以创建或恢复会话、发送文字、图片和文档附件、查看进度、补充要求或停止任务。本人让 agent 导出的文件可以直接作为附件发回原聊天，无需运行 Codex 桌面 App 或 Hermes Agent。
+Darwin 把飞书私聊和群话题连接到本机的编程 agent。你可以创建或恢复会话、发送文字、图片和文档附件、查看进度、补充要求或停止任务。本人让 agent 导出的文件可以直接作为附件发回原聊天，无需运行 Codex 桌面 App 或 Hermes Agent。
 
 本人私聊可直接发任务：尚未绑定时会保存正文和附件，选择项目后继续，无需重发。`/new` 也可直接打开项目选择。失败后使用卡片检查恢复，确认原失败会话空闲后可点击“继续原任务”；不会自动重放旧操作。任务面板同时显示自迭代是否启用、处理中和已安装的改进。
 
@@ -36,9 +36,9 @@ npm ci
 cp config.example.json config.json
 ```
 
-示例项目路径 `~/project/god` 按当前用户展开；若仓库不在这里，修改 `projects` 为本机实际目录。每台机器单独配置，不复制另一台机器的 LaunchAgent 或状态库。
+示例项目路径 `~/project/darwin` 按当前用户展开；若仓库不在这里，修改 `projects` 为本机实际目录。每台机器单独配置，不复制另一台机器的 LaunchAgent 或状态库。
 
-Flux 是可选的运维能力，需要另外安装 CLI 和 skill。默认从 PATH 查找 `flux`，读取 `~/.agents/skills/flux/SKILL.md`；安装位置不同时，在 `.env` 设置 `FLUX_BIN` 和 `FLUX_SKILL_PATH` 的绝对路径。`god doctor` 会报告缺失项，普通聊天可继续使用；本机文件检查不代表平台已登录。
+Flux 是可选的运维能力，需要另外安装 CLI 和 skill。默认从 PATH 查找 `flux`，读取 `~/.agents/skills/flux/SKILL.md`；安装位置不同时，在 `.env` 设置 `FLUX_BIN` 和 `FLUX_SKILL_PATH` 的绝对路径。`darwin doctor` 会报告缺失项，普通聊天可继续使用；本机文件检查不代表平台已登录。
 
 ### 配置飞书应用
 
@@ -91,16 +91,16 @@ npm run test:app
 npm run install:app
 ```
 
-产物为 `dist/God Gateway.app` 和对应架构的 ZIP 安装包。应用内置 Node、编译打包后的程序和生产依赖，安装到 `~/Applications/God Gateway.app`；修改仓库源码或运行 `npm ci` 不会改变已安装网关。它是后台应用，双击会启动已安装服务，没有聊天窗口。
+产物为 `dist/Darwin.app` 和对应架构的 ZIP 安装包。应用内置 Node、编译打包后的程序和生产依赖，安装到 `~/Applications/Darwin.app`；修改仓库源码或运行 `npm ci` 不会改变已安装网关。它是后台应用，双击会启动已安装服务，没有聊天窗口。
 
-首次安装会把当前配置、凭据和定时任务迁到 `~/Library/Application Support/god`，保留原 `stateDir` 和会话。之后修改此目录内的 `config.json`、`.env` 和 `tasks/`。安装程序备份旧服务和数据，启动或健康检查失败时自动恢复原安装。应用更新仍执行上面三条命令。
+首次安装会把当前配置、凭据和定时任务迁到 `~/Library/Application Support/darwin`，保留原 `stateDir` 和会话。之后修改此目录内的 `config.json`、`.env` 和 `tasks/`。安装程序备份旧服务和数据，启动或健康检查失败时自动恢复原安装。应用更新仍执行上面三条命令。
 
 安装后会立即启动。`god` 和 `.god` 是等价命令，位于 `~/.local/bin`，指向应用内的原生启动器；请确保该目录在 PATH 中。安装无需 sudo，也不会修改 shell 配置。
 
 ```sh
-.god status
-.god check           # 检查配置和 Codex 连接，不调用模型
-.god logs --lines 50
+.darwin status
+.darwin check           # 检查配置和 Codex 连接，不调用模型
+.darwin logs --lines 50
 ```
 
 最后在飞书私聊机器人发送 `/help`，确认实际收发。前台启动、Codex 终端共享及故障排查见[运维与开发指南](docs/operations.md)。
@@ -155,7 +155,7 @@ npm run install:app
 
 需要文件时直接说“把结果导出成 Excel 发给我”即可。支持本人私聊和可写话题，单文件不超过 30 MB，每轮最多 5 个；群成员问答暂不提供文件导出。
 
-本人私聊 `/runs` 查看各入口运行，`/resend 运行编号` 补发保存的结果，`/queue` 查看等待任务。结果和附件默认保留 7 天，附件缓存上限 1 GiB；`god doctor` 检查连接和运行环境。
+本人私聊 `/runs` 查看各入口运行，`/resend 运行编号` 补发保存的结果，`/queue` 查看等待任务。结果和附件默认保留 7 天，附件缓存上限 1 GiB；`darwin doctor` 检查连接和运行环境。
 
 完整命令、审批、附件限制和问答权限见[使用指南](docs/usage.md)。
 
@@ -164,10 +164,10 @@ npm run install:app
 ## 日常维护与开发
 
 ```sh
-.god restart         # 重启网关
-.god stop            # 停止网关，保留下次登录自启
-.god start           # 启动已安装的网关
-.god uninstall       # 移除自启和命令，保留配置与会话
+.darwin restart         # 重启网关
+.darwin stop            # 停止网关，保留下次登录自启
+.darwin start           # 启动已安装的网关
+.darwin uninstall       # 移除自启和命令，保留配置与会话
 ```
 
 停止或重启网关会中断它拥有的 Claude/pi 任务；Codex 共享后端及任务继续运行。应用安装程序负责停服、备份、替换与启动验证，具体步骤见[运维与开发指南](docs/operations.md)。
@@ -180,3 +180,5 @@ npm run install:app
 飞书消息算法源自 Hermes，保留其 [MIT 许可](src/feishu/HERMES-LICENSE)和[来源说明](src/feishu/SOURCE.md)。
 
 显式配置 `sources` 可接入 GitHub 与 Meegle 工作项，默认空数组不监听。工作项结果进入本人面板，评论及状态/节点动作先完整预览，再由本人确认；unknown 动作不自动重发。Meegle 不监听评论，发布后的评论读取只用于核实原动作。配置及范围见 [使用说明](docs/usage.md#meegle-来源与确认回写)。
+
+项目英文名称为 **Darwin**，中文为 **达尔文**。主命令为 `darwin` / `.darwin`；旧 `god` / `.god` 和 `god://` 入口保留用于历史调用。服务标识、内部协议和历史项目 ID 沿用原值，现有任务无需迁移业务身份。

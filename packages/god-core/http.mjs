@@ -10,13 +10,13 @@ const equal=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;con
 const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
 const select=(row,keys)=>Object.fromEntries(keys.filter(k=>row?.[k]!==undefined).map(k=>[k,row[k]]));
 export const releaseView=row=>({...select(row,['id','kind','revision','deliveryId','state','payloadHash','error','createdAt','verifiedAt','message','push','automatic','acceptanceState']),steps:(row.steps??[]).map(s=>({...select(s,['environmentId','repoIndex','repository','head','snapshotId','commit','branch','remote','state','error','reason','rollback','verification','healthCommands','changeContent','verificationMode']),target:s.target&&select(s.target,['host','tenant','environment','job','serviceId','serviceName']),approval:s.approval&&{canExecute:s.approval.canExecute,status:s.approval.request?.status,requestId:s.approval.request?.requestId}}))});
-export const deliveryView=row=>({...select(row,['id','revision','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions']),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
+export const deliveryView=row=>({...select(row,['id','revision','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','canChangeTestBranch','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions']),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
 export class WorkbenchServer {
   constructor({gateway,assets,port=0,now=Date.now}){this.g=gateway;this.w=gateway.workflow;this.assets=assets;this.port=port;this.now=now;this.bootstrap=secret();this.instance=secret();this.tickets=new Map();this.sessions=new Map();this.streams=new Set();this.server=createServer((req,res)=>void this.handle(req,res));this.server.requestTimeout=30000;this.server.headersTimeout=10000;this.server.on('clientError',(_e,socket)=>socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));}
   async start(){await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(this.port,'127.0.0.1',resolve);});this.port=this.server.address().port;this.origin=`http://127.0.0.1:${this.port}`;this.host=`127.0.0.1:${this.port}`;this.file=join(this.g.config.stateDir,'workbench.json');mkdirSync(this.g.config.stateDir,{recursive:true,mode:0o700});const temp=this.file+'.'+this.instance+'.tmp';writeFileSync(temp,JSON.stringify({version:1,pid:process.pid,origin:this.origin,bootstrap:this.bootstrap,instance:this.instance}),{mode:0o600,flag:'wx'});renameSync(temp,this.file);this.onChange=()=>this.publish();this.w.on('changed',this.onChange);return this.origin;}
   async close(){this.w.off('changed',this.onChange);for(const stream of this.streams)stream.res.end();this.streams.clear();this.tickets.clear();this.sessions.clear();await new Promise(resolve=>{this.server.close(resolve);this.server.closeIdleConnections();});try{if(JSON.parse(readFileSync(this.file,'utf8')).instance===this.instance)rmSync(this.file);}catch{}}
   prune(){for(const map of [this.tickets,this.sessions]){for(const[key,value]of map)if(value.expiresAt<=this.now())map.delete(key);while(map.size>1000)map.delete(map.keys().next().value);}}
-  session(req){this.prune();const cookies=String(req.headers.cookie??'').split(';').map(s=>s.trim().split('='));const id=cookies.find(([name])=>name==='god_workbench')?.[1],row=this.sessions.get(id);requireValue(row,'pair_required','请从本机 God 重新打开工作台。',401);return row;}
+  session(req){this.prune();const cookies=String(req.headers.cookie??'').split(';').map(s=>s.trim().split('='));const id=cookies.find(([name])=>name==='god_workbench')?.[1],row=this.sessions.get(id);requireValue(row,'pair_required','请从本机 Darwin 重新打开工作台。',401);return row;}
   async body(req){requireValue(/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']??''),'invalid_content_type','写请求需要 JSON。',415);let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;requireValue(size<=512*1024,'body_too_large','请求内容过大。',413);chunks.push(chunk);}try{const body=JSON.parse(Buffer.concat(chunks).toString());requireValue(body&&typeof body==='object'&&!Array.isArray(body),'invalid_body','JSON 对象无效。',400);return body;}catch(error){if(error instanceof WorkbenchError)throw error;throw new WorkbenchError('invalid_json','JSON 格式无效。',400);}}
   async handle(req,res){try{
     requireValue(req.headers.host===this.host&&req.url?.startsWith('/')&&req.url.length<=8192,'invalid_host','本机入口身份不匹配。',403);
@@ -28,12 +28,13 @@ export class WorkbenchServer {
       const token=secret();this.tickets.set(token,{expiresAt:this.now()+60000});return json(res,200,{url:this.origin+'/#ticket='+token});
     }
     if(path==='/api/pair'&&req.method==='POST'){
-      requireValue(req.headers.origin===this.origin,'invalid_origin','配对来源无效。',403);const b=await this.body(req);requireValue(typeof b.ticket==='string'&&this.tickets.has(b.ticket),'pair_expired','配对已过期，请从 God 重新打开。',401);this.tickets.delete(b.ticket);const id=secret(),row={csrf:secret(),expiresAt:this.now()+12*3600000};this.sessions.set(id,row);res.setHeader('Set-Cookie',`god_workbench=${id}; Path=/; HttpOnly; SameSite=Strict`);return json(res,200,{csrf:row.csrf});
+      requireValue(req.headers.origin===this.origin,'invalid_origin','配对来源无效。',403);const b=await this.body(req);requireValue(typeof b.ticket==='string'&&this.tickets.has(b.ticket),'pair_expired','配对已过期，请从 Darwin 重新打开。',401);this.tickets.delete(b.ticket);const id=secret(),row={csrf:secret(),expiresAt:this.now()+12*3600000};this.sessions.set(id,row);res.setHeader('Set-Cookie',`god_workbench=${id}; Path=/; HttpOnly; SameSite=Strict`);return json(res,200,{csrf:row.csrf});
     }
     if(path.startsWith('/api/')){
       const session=this.session(req);
       if(req.method==='POST'){requireValue(req.headers.origin===this.origin&&equal(req.headers['x-god-csrf'],session.csrf),'csrf','页面状态已变化，请重新打开。',403);const b=await this.body(req);return json(res,200,await this.command(path,b));}
       requireValue(req.method==='GET','method_not_allowed','不支持的请求方法。',405);
+      const runInput=/^\/api\/runs\/([a-f0-9-]{36})\/input$/.exec(path);if(runInput)return json(res,200,this.runInputView(this.runInput(runInput[1])));
       if(path==='/api/session')return json(res,200,{csrf:session.csrf,eventCursor:this.cursor()});
       if(path==='/api/events')return this.subscribe(req,res,url.searchParams.get('after')??req.headers['last-event-id']);
     if(path==='/api/catalog/preferences')return json(res,200,this.w.catalog.preferences());
@@ -48,7 +49,15 @@ export class WorkbenchServer {
     let bytes;try{bytes=readFileSync(join(this.assets,files[path]));}catch{throw new WorkbenchError('ui_not_built','工作台界面尚未构建。',503);}
     res.writeHead(200,{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':path.endsWith('.css')?'text/css; charset=utf-8':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(bytes);
   }catch(error){if(res.headersSent){res.end();return;}json(res,error instanceof WorkbenchError?error.status:500,{error:{code:error.code??'operation_failed',message:safeError(error),retryAutomatically:false}});}}
+  runInput(id){
+    const run=this.g.store.runRecord(id),input=run?.inputId&&this.g.store.input(run.inputId);
+    requireValue(run?.source==='chat'&&input&&input.runId===run.id&&input.sessionId===run.sessionId,'stale_input','原输入或运行关联已变化，未重发。');return input;
+  }
+  runInputView(input){return select(input,['messageId','revision','phase','runId','sessionId']);}
   async command(path,b){
+    const resumeInput=/^\/api\/runs\/([a-f0-9-]{36})\/resume-input$/.exec(path);
+    if(resumeInput){const input=this.runInput(resumeInput[1]);requireValue(input.phase==='awaiting_resume'&&input.revision===b.expectedRevision,'stale_input','原输入尚未确认可恢复或已变化。');await this.g.resumeInput(input.messageId,b.expectedRevision,this.g.config.ownerOpenId);return this.runInputView(this.g.store.input(input.messageId));}
+
     const execution = /^\/api\/deliveries\/([a-fA-F0-9-]{36})\/execution\/(checkpoint|complete)$/.exec(path);
     if (execution) {
       const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
@@ -64,8 +73,8 @@ export class WorkbenchServer {
     if(path==='/api/catalog/preferences')return this.w.catalog.savePreferences(b);
     if(path==='/api/catalog/requirements')return this.w.catalog.browse(b);
     if(path==='/api/catalog/requirement')return this.w.catalog.preview(b.selectionId,b.objectId,b.refresh);
-    if(path==='/api/catalog/spaces')return this.w.catalog.spaces(b.profile);
-    if(path==='/api/catalog/types')return this.w.catalog.types(b.profile,b.space);
+    if(path==='/api/catalog/spaces')return this.w.catalog.spaces(b.profile,b);
+    if(path==='/api/catalog/types')return this.w.catalog.types(b.profile,b.space,b);
     if(path==='/api/catalog/states')return this.w.catalog.states(b.profile,b.space,b.type);
     if(path==='/api/connections')return this.w.catalog.connect(b.projectId,b);
     if(path==='/api/repositories')return discoverRepositories(this.g.config,b.projectId);
@@ -93,6 +102,11 @@ export class WorkbenchServer {
       case 'answer_native':value=await this.w.answerNative(id,b.expectedRevision,b.token,b.answers);break;
       case 'prepare_git':return releaseView(this.w.gitChanges.prepare(id,b));
       case 'release_targets':return this.w.releases.targets(id);
+      case 'enable_auto_test':value=this.w.autoRelease.test.enable(id,b);break;
+      case 'test_branch_preview':return this.w.autoRelease.test.branchPreview(id,b);
+      case 'test_branch_confirm':value=await this.w.autoRelease.test.branchConfirm(id,b);break;
+      case 'test_delivery_preview':return this.w.autoRelease.test.preview(id,b);
+      case 'test_delivery_confirm':value=this.w.autoRelease.test.confirm(id,b);break;
       case 'auto_release_continue':value=await this.w.autoRelease.run(id,{explicit:true,expectedRevision:b.expectedRevision});break;
       case 'prepare_release':return releaseView(await this.w.releases.prepare(id,b));
       case 'writeback_options':return this.w.writebackContext(id);

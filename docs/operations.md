@@ -4,29 +4,29 @@
 
 ## 本机服务
 
-macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm run install:app` 安装并迁移已有源码服务。LaunchAgent 指向 `~/Applications/God Gateway.app/Contents/MacOS/god`，在用户登录后自动启动。`god` 与 `.god` 等价，可在任意目录使用；应用配置从 `~/Library/Application Support/god` 的 `config.json` 和 `.env` 读取。
+macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm run install:app` 安装并迁移已有源码服务。LaunchAgent 指向 `~/Applications/Darwin.app/Contents/MacOS/god`，在用户登录后自动启动。`god` 与 `.god` 等价，可在任意目录使用；应用配置从 `~/Library/Application Support/darwin` 的 `config.json` 和 `.env` 读取。
 
 | 命令 | 行为 |
 | --- | --- |
-| `god install` | 安装命令及登录自启，立即启动；重复安装不覆盖已有配置 |
-| `god start` | 启动已安装网关；复用可用的 Codex 共享后端；默认地址缺失时调用 daemon start，自定义地址沿用独立启动 |
-| `god stop` | 停止网关，保留下次 start 或登录自启 |
-| `god restart` | 正常停止后重启 |
-| `god status [--json]` | 查看安装、进程、启动就绪状态、退出码和日志路径 |
-| `god ui [--delivery UUID]` | 申请一次性配对并在浏览器打开工作台或指定交付 |
-| `god logs [--lines N]` | 查看最近日志；N 为 1～1000，默认 100 |
-| `god check` | 检查配置及 Codex 协议连接，不连接飞书、不调用模型 |
-| `god uninstall` | 停止网关并移除自启和本安装的命令，保留配置、日志、会话及 Codex 后端 |
+| `darwin install` | 安装命令及登录自启，立即启动；重复安装不覆盖已有配置 |
+| `darwin start` | 启动已安装网关；复用可用的 Codex 共享后端；默认地址缺失时调用 daemon start，自定义地址沿用独立启动 |
+| `darwin stop` | 停止网关，保留下次 start 或登录自启 |
+| `darwin restart` | 正常停止后重启 |
+| `darwin status [--json]` | 查看安装、进程、启动就绪状态、退出码和日志路径 |
+| `darwin ui [--delivery UUID]` | 申请一次性配对并在浏览器打开工作台或指定交付 |
+| `darwin logs [--lines N]` | 查看最近日志；N 为 1～1000，默认 100 |
+| `darwin check` | 检查配置及 Codex 协议连接，不连接飞书、不调用模型 |
+| `darwin uninstall` | 停止网关并移除自启和本安装的命令，保留配置、日志、会话及 Codex 后端 |
 
 网关停止或重启会停止它拥有的 Claude/pi 任务，独立进程组中的 Codex 共享后端及任务继续运行。正常退出超过 30 秒时，macOS 会回收网关进程组。异常退出后 launchd 会重启网关，恢复路由但不重发输入；状态未知的 Claude/pi 任务不会被自动重发或接管。
 
 启动时会尝试恢复已绑定会话以订阅后续输出；恢复失败保留绑定，只记录 `gateway.session_restore_failed` 诊断日志，不主动向聊天发送恢复失败通知。需要继续时可用 `/resume` 手动恢复。
 
-`/new` 创建新的 Codex 会话，但复用网关配置的共享后端进程。终端或桌面的登录变化不保证旧进程立即更新认证。遇到 `401 / invalid_api_key` 时，核对 默认 daemon 的 `~/.codex/app-server-daemon/daemon.stderr.log`（自定义 CODEX_HOME 时相应调整）、旧独立后端的 `.state/codex-app-server.log` 与网关启动日志的 `codex.auth_state`；确认共享后端没有活动任务后再重启该后端；默认地址使用 `codex app-server daemon restart`，旧 god 启动的独立后端需先核对 `.state/codex-app-server.pid`、进程身份和活动任务，完成迁移后由 daemon 接管，并重启网关建立连接。单独 `god restart` 会复用仍存活的旧后端，不能代替后端重启；不要删除状态库或批量终止其他 Codex 进程。
+`/new` 创建新的 Codex 会话，但复用网关配置的共享后端进程。终端或桌面的登录变化不保证旧进程立即更新认证。遇到 `401 / invalid_api_key` 时，核对 默认 daemon 的 `~/.codex/app-server-daemon/daemon.stderr.log`（自定义 CODEX_HOME 时相应调整）、旧独立后端的 `.state/codex-app-server.log` 与网关启动日志的 `codex.auth_state`；确认共享后端没有活动任务后再重启该后端；默认地址使用 `codex app-server daemon restart`，旧 god 启动的独立后端需先核对 `.state/codex-app-server.pid`、进程身份和活动任务，完成迁移后由 daemon 接管，并重启网关建立连接。单独 `darwin restart` 会复用仍存活的旧后端，不能代替后端重启；不要删除状态库或批量终止其他 Codex 进程。
 
 普通私聊的 Codex 会话若本轮明确失败且无活动、排队或未确认运行，可直接 `/cc pi`、`/cc claude` 切换，或 `/death` 解绑；不需要会话 ID。`/stop` 会说明异常原因与退出方式。未知提交、停止超时和新活动轮次仍阻止解绑，原任务不会自动重发。
 
-诊断事件以 JSON 行写入 `.state/gateway.log`，含 `time`、`event`、`backend` 及适用的 `runId`、`sessionId`、`turnId`、`collaborationId`、`method`、`error`。可用 `god logs --lines 200` 查看，或用 `rg '协作或运行编号' .state/gateway.log` 关联创建、提交、结束、RPC、交付和卡片错误。错误会脱敏并限制长度，不记录用户输入、工具参数或完整协议载荷。`codex.connected` 记录版本，`codex.auth_state` 仅记录认证类型，不验证凭据能否调用模型。原始 Codex 后端日志由 Codex 自身维护，不受网关脱敏器控制。
+诊断事件以 JSON 行写入 `.state/gateway.log`，含 `time`、`event`、`backend` 及适用的 `runId`、`sessionId`、`turnId`、`collaborationId`、`method`、`error`。可用 `darwin logs --lines 200` 查看，或用 `rg '协作或运行编号' .state/gateway.log` 关联创建、提交、结束、RPC、交付和卡片错误。错误会脱敏并限制长度，不记录用户输入、工具参数或完整协议载荷。`codex.connected` 记录版本，`codex.auth_state` 仅记录认证类型，不验证凭据能否调用模型。原始 Codex 后端日志由 Codex 自身维护，不受网关脱敏器控制。
 
 默认控制地址（当前 `CODEX_HOME`，未设置时为 `~/.codex` 下的 `app-server-control/app-server-control.sock`）由 Codex daemon 管理。地址缺失或断链时，god 仅调用 `codex app-server daemon start` 并验证协议，不删除链接、不写自己的后端 PID、不回退启动裸 app-server。命令不支持、失败或超时会报错，不自动重启共享任务。自定义 socket 保留原启动方式。
 
@@ -34,33 +34,33 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 
 | 位置 | 内容 |
 | --- | --- |
-| `~/Applications/God Gateway.app` | 原生启动器、内置 Node、编译后的程序、生产依赖；不含用户配置 |
-| `~/Library/Application Support/god/config.json`、`.env` | 身份、项目、后端路径及凭据 |
-| `~/Library/Application Support/god/tasks/` | 当前安装的定时任务实现 |
+| `~/Applications/Darwin.app` | 原生启动器、内置 Node、编译后的程序、生产依赖；不含用户配置 |
+| `~/Library/Application Support/darwin/config.json`、`.env` | 身份、项目、后端路径及凭据 |
+| `~/Library/Application Support/darwin/tasks/` | 当前安装的定时任务实现 |
 | `config.json` 的 `stateDir` | SQLite 绑定、去重、会话索引、运行/交付及定时任务状态 |
 | 同一 SQLite 的 `session_metadata`、`handoffs` | 会话名称/收藏/归档、最后管理范围及绑定代次；交接草稿、来源/目标/运行关联 |
 | `stateDir/.god-cache` | 输入附件与导出快照（默认保留 7 天、上限 1 GiB） |
 | `stateDir/.health.json` | 带 PID 和时间戳的运行快照，不含正文或凭据 |
 | `stateDir/pi-sessions` | pi 对话历史 |
-| `~/Library/Application Support/god/.state/gateway.log` | 网关日志 |
-| `~/Library/Application Support/god/.state/codex-app-server.log` | 由服务启动的 Codex 后端日志 |
+| `~/Library/Application Support/darwin/.state/gateway.log` | 网关日志 |
+| `~/Library/Application Support/darwin/.state/codex-app-server.log` | 由服务启动的 Codex 后端日志 |
 | `~/Library/LaunchAgents/dev.god.gateway.plist` | 当前用户的自启配置，记录路径和运行环境，飞书密钥留在 `.env` |
 
 开发目录的源码和依赖可独立修改，不影响已安装应用。项目仍是 agent 的工作目录，`config.json` 引用的项目路径需要保留。不要直接移动已安装的应用；服务和命令入口使用它的绝对路径。应用更新使用安装脚本，不在运行中手动覆盖。已安装服务时，不要并行手工启动第二个网关。
 
-安装生成的 LaunchAgent 使用当前用户 HOME，PATH 去重并排除临时 shell/Codex 目录。Node/Codex 位置变化后，在含新依赖 PATH 的终端重新运行 `god install`（或重新安装 App）：本安装的启动配置会刷新并重启，失败恢复原描述文件；其他安装仍拒绝覆盖。不要把另一台机器的 plist 直接复制过来。App 内置 Node，但 Codex CLI、模型认证和项目目录仍是本机依赖。
+安装生成的 LaunchAgent 使用当前用户 HOME，PATH 去重并排除临时 shell/Codex 目录。Node/Codex 位置变化后，在含新依赖 PATH 的终端重新运行 `darwin install`（或重新安装 App）：本安装的启动配置会刷新并重启，失败恢复原描述文件；其他安装仍拒绝覆盖。不要把另一台机器的 plist 直接复制过来。App 内置 Node，但 Codex CLI、模型认证和项目目录仍是本机依赖。
 
-`god doctor` 的 `ok` 表示核心检查没有失败，`degraded` 表示仍有需处理项。可选 Flux CLI/skill 缺失和未确认运行会明确列为 warning；模型账号和 Flux 平台权限仍需真实请求才能验证。Flux 可用 `.env` 中的 `FLUX_BIN`、`FLUX_SKILL_PATH` 指定本机绝对路径，不读取其他用户目录。
+`darwin doctor` 的 `ok` 表示核心检查没有失败，`degraded` 表示仍有需处理项。可选 Flux CLI/skill 缺失和未确认运行会明确列为 warning；模型账号和 Flux 平台权限仍需真实请求才能验证。Flux 可用 `.env` 中的 `FLUX_BIN`、`FLUX_SKILL_PATH` 指定本机绝对路径，不读取其他用户目录。
 
 构建使用 esbuild 打包本项目代码，保留 SDK 的生产依赖和原生资源，随应用附带官方 Node 运行时。产物针对当前 macOS 架构，经过本机 ad-hoc 签名，未做 Developer ID 公证。Codex CLI、Flux、模型登录和项目目录仍使用本机配置。打包不会包含 `.env`、会话库、定时任务或开发依赖。`npm run test:app` 将应用复制到临时目录，用内置 Node 检查搬迁、依赖与 worker/SDK 行为，不修改正式产物。
 
 ### 工作台服务与开发
 
-飞书需求文档读取复用本机 `lark-cli docs +fetch --doc <URL> --as user --format json`。CLI 必须能从服务 PATH 找到并已拥有用户授权；God 不执行自动登录或权限扩展。只读 Agent 不直接执行该 CLI，正文由宿主按采用版本提供。CLI 的 `length` 是 UTF-8 字节数，`total_length` / `offset` 是字符位置，分页按 Unicode 字符推进。未完整读取、缺少 CLI 和失败都保留明确状态，不用失败结果冒充正文。
+飞书需求文档读取复用本机 `lark-cli docs +fetch --doc <URL> --as user --format json`。CLI 必须能从服务 PATH 找到并已拥有用户授权；Darwin 不执行自动登录或权限扩展。只读 Agent 不直接执行该 CLI，正文由宿主按采用版本提供。CLI 的 `length` 是 UTF-8 字节数，`total_length` / `offset` 是字符位置，分页按 Unicode 字符推进。未完整读取、缺少 CLI 和失败都保留明确状态，不用失败结果冒充正文。
 
 工作台由同一个网关进程提供，默认监听 `127.0.0.1` 的随机端口。`config.json` 可选配置 `workbench.enabled`（默认 true）、`port`（默认 0）和 `skillRoot`（默认 `~/.agents/skills`，含 clarify/spec）。源码运行前执行 `npm run build:ui`；应用构建会自动打包 React 界面及 Cocoa/WKWebView 薄壳，不需要独立前端服务。
 
-`stateDir/workbench.json` 是权限 0600 的本机握手描述，含只用于申请一次性票据的 bootstrap 凭据；不要复制或分享。票据放在临时 URL fragment，页面配对后移除，建立 HttpOnly/SameSite Strict 会话及 CSRF 校验。服务重启使旧票据和会话失效。`god ui --url` 仅用于本机桌面桥接，输出同样不得发到聊天或日志。不要将本机端口反向代理成团队入口。
+`stateDir/workbench.json` 是权限 0600 的本机握手描述，含只用于申请一次性票据的 bootstrap 凭据；不要复制或分享。票据放在临时 URL fragment，页面配对后移除，建立 HttpOnly/SameSite Strict 会话及 CSRF 校验。服务重启使旧票据和会话失效。`darwin ui --url` 仅用于本机桌面桥接，输出同样不得发到聊天或日志。不要将本机端口反向代理成团队入口。
 
 `packages/god-core` 复用 Store/Runs 与工作区/本机接口，`god-workflow` 拥有交付和发布状态，`god-integrations` 转换 Meegle/Flux/Git 事实，`god-ui`、`god-desktop`、`god-feishu` 提供入口。所有入口使用同一 SQLite 与调度器；手动来源配置、任务、快照、产物、外部操作和事件记录持久化于 `wb_*` 表。现有 WorkItems 自动执行与交付竞争同一来源所有权，发布按准确平台资源预留。
 
@@ -111,16 +111,16 @@ npm run test:app
 npm run install:app
 ```
 
-安装前完成产物签名与可执行性检查，然后停止旧服务，将配置、凭据、定时任务、整个 `stateDir` 和旧应用备份到 `~/.local/state/god-app-backups/` 的独立目录。首次迁移复制配置到应用数据目录，保留身份、项目和会话范围；后续升级沿用应用目录中的配置。服务就绪及 `god doctor` 的连接检查成功后才报告安装成功；失败自动恢复旧应用、服务入口和状态文件，并恢复原先运行的服务。
+安装前完成产物签名与可执行性检查，然后停止旧服务，将配置、凭据、定时任务、整个 `stateDir` 和旧应用备份到 `~/.local/state/god-app-backups/` 的独立目录。首次迁移复制配置到应用数据目录，保留身份、项目和会话范围；后续升级沿用应用目录中的配置。服务就绪及 `darwin doctor` 的连接检查成功后才报告安装成功；失败自动恢复旧应用、服务入口和状态文件，并恢复原先运行的服务。
 
-备份含私有数据，不要分享。部署成功后需要手动回滚时，先 `god stop`，再用匹配的备份同时恢复应用、配置、状态目录、LaunchAgent 与命令入口。不要直接启动旧应用访问升级后的数据库。
+备份含私有数据，不要分享。部署成功后需要手动回滚时，先 `darwin stop`，再用匹配的备份同时恢复应用、配置、状态目录、LaunchAgent 与命令入口。不要直接启动旧应用访问升级后的数据库。
 
-仅开发调试时可以使用源码服务 `./bin/god.mjs install`。它与应用版共用同一服务名，不能同时安装；应用版安装后应使用 `god` 管理。维护尚未迁移的源码服务时：
+仅开发调试时可以使用源码服务 `./bin/darwin.mjs install`。它与应用版共用同一服务名，不能同时安装；应用版安装后应使用 `god` 管理。维护尚未迁移的源码服务时：
 
-1. 使用 `god stop` 正常停止网关。
+1. 使用 `darwin stop` 正常停止网关。
 2. 备份 `config.json`、`.env` 和整个 `stateDir`，保留备份的私有访问权限。
 3. 更新代码，在项目目录执行 `npm ci`。
-4. 使用 `god start` 启动，检查 `god status`、日志和 `god check`。
+4. 使用 `darwin start` 启动，检查 `darwin status`、日志和 `darwin check`。
 5. 在飞书验证受影响的实际操作。进程就绪或协议检查通过，不代表消息、图片、卡片和免 @ 权限均已验收。
 
 状态库迁移会保留原 Codex ID、路由、只读来源和去重记录，并加入后端选择及 Claude/pi 索引。旧程序不能直接处理新版本的多后端或话题路由；回滚须停止新程序，恢复升级前数据库备份，再运行匹配的旧版本。
@@ -149,7 +149,7 @@ npm run install:app
 
 Claude 管理网关创建的独立私聊会话及协作成员会话；协作可从私聊或项目群发起。它不接管其他终端的活动任务，也不提供普通群问答。完整对话由官方 SDK 持久化，SQLite 只保存索引、状态和最近回复摘要。
 
-若本机 Claude 通过 `~/.claude/settings.json` 的 `env` 使用自定义接口，需将连接配置单独放进项目 `.env`：`ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`，以及需要的 `ANTHROPIC_DEFAULT_*_MODEL`。网关不会读取全局 settings；修改 `.env` 后执行 `god restart`。认证失败会明确提示检查这些字段。
+若本机 Claude 通过 `~/.claude/settings.json` 的 `env` 使用自定义接口，需将连接配置单独放进项目 `.env`：`ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_BASE_URL`、`ANTHROPIC_MODEL`，以及需要的 `ANTHROPIC_DEFAULT_*_MODEL`。网关不会读取全局 settings；修改 `.env` 后执行 `darwin restart`。认证失败会明确提示检查这些字段。
 
 Claude 对临时模型接口错误默认最多重试 2 次，可在 `.env` 中用 `CLAUDE_CODE_MAX_RETRIES=0`～`3` 调整。这是同一轮内部的 API 请求重试，不会重新提交任务或重放已执行的工具；认证错误仍直接失败。接口服务错误会显示分类及接口域名。
 
@@ -179,7 +179,7 @@ Flux 需在宿主机安装，沿用本机登录与配置，skill 位于 `~/.agen
 
 ## 运行诊断与容量配置
 
-`god status` 区分进程状态与最近的飞书连接状态。`god doctor`（或 `god doctor --json`）检查配置、目录权限、依赖、Codex 协议连接及飞书应用认证，不发送消息、不调用付费模型。Claude/pi 凭据是否真正可用、飞书资源权限是否生效仍标为“未验证”，须由实际请求确认。运行快照每 15 秒更新，超过 45 秒或 PID 不匹配即视为未知。
+`darwin status` 区分进程状态与最近的飞书连接状态。`darwin doctor`（或 `darwin doctor --json`）检查配置、目录权限、依赖、Codex 协议连接及飞书应用认证，不发送消息、不调用付费模型。Claude/pi 凭据是否真正可用、飞书资源权限是否生效仍标为“未验证”，须由实际请求确认。运行快照每 15 秒更新，超过 45 秒或 PID 不匹配即视为未知。
 
 `config.json` 可调整以下限制，修改后重启生效：
 

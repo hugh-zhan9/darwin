@@ -18,7 +18,7 @@ function redact(value){
  if(typeof value==='string')return value.replace(/\b(?:Bearer|Basic)\s+[^\s,"';]+/gi,'[redacted]').replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g,'[redacted]').replace(/https?:\/\/[^\s<>"']+/g,s=>{try{const u=new URL(s);u.username='';u.password='';u.search='';u.hash='';return u.href;}catch{return '[redacted-url]';}});
  return value;
 }
-export function normalizeAcceptance(input,cwd){
+export function normalizeAcceptance(input,cwd,protocol){
  requireValue(input&&typeof input.reason==='string'&&input.reason.trim()&&Array.isArray(input.commands)&&input.commands.length<=8,'acceptance_plan','开发结果需要 acceptance.commands 与明确的场景依据；缺项不能冒充验收通过。');
  const commands=input.commands.map(c=>{
   requireValue(c&&['node','python3','bash',null,undefined].includes(c.interpreter)&&Array.isArray(c.args)&&c.args.every(x=>typeof x==='string'&&x&&!x.includes('\0'))&&Array.isArray(c.scenarios)&&c.scenarios.length>0&&c.scenarios.length<=100,'acceptance_plan','验收 runner、参数或场景无效。');
@@ -28,7 +28,7 @@ export function normalizeAcceptance(input,cwd){
   requireValue(Buffer.byteLength(JSON.stringify(c.scenarios))<=256*1024,'acceptance_plan','单个验收命令的场景预期超过证据预算，请拆分命令。');
   const timeoutMs=c.timeoutMs??600000;requireValue(Number.isSafeInteger(timeoutMs)&&timeoutMs>=1000&&timeoutMs<=1800000,'acceptance_plan','验收 deadline 必须在 1 秒至 30 分钟内。');
   return {runner:c.runner,interpreter:c.interpreter??null,args:c.args,environmentFile:c.environmentFile,runnerHash:hash(readFileSync(runner,'utf8')),environmentHash:hash(readFileSync(environmentFile,'utf8')),scenarios:c.scenarios,timeoutMs};
- });return {commands,reason:input.reason,environment:'test',dataPolicy:'retain'};
+ });return {commands,reason:input.reason,environment:'test',dataPolicy:'retain',...(protocol==='task/v1'?{runnerProtocol:'e2e/v1'}:{})};
 }
 const targetKey=t=>JSON.stringify([t.host,t.tenant,t.environment,t.job,t.serviceId,t.commit]);
 const identityKey=t=>JSON.stringify([t.host,t.tenant,t.environment,t.job,t.serviceId]);
@@ -37,6 +37,10 @@ function environmentTargets(environment,targets){
  return environment.targets;
 }
 export function validateReport(report,context){
+ if(context.runnerProtocol==='e2e/v1'){
+  requireValue(report?.schema==='e2e/v1'&&!Object.hasOwn(report,'planDigest'),'acceptance_report','独立验收报告格式无效。');
+  report={...report,schema:'god-e2e/v1',planDigest:context.planDigest};
+ }
  requireValue(report?.schema==='god-e2e/v1'&&report.runId===context.runId&&report.planDigest===context.planDigest&&report.environment==='test'&&report.dataPolicy==='retain'&&report.mode==='execute'&&report.effectsKnown===true,'acceptance_report','缺少匹配本次运行的真实执行报告，或写入效果仍未核实。');
  for(const point of ['before','after']){
   const rows=report.versions?.[point];requireValue(Array.isArray(rows)&&rows.length===context.targets.length&&new Set(rows.map(targetKey)).size===rows.length,'acceptance_versions','缺少验证前后的服务版本观测。');
@@ -65,7 +69,7 @@ export class Acceptance {
  readyPlans(d){
   const plans=d.acceptancePlans??{};
   requireValue(d.workspaces.every((_,i)=>plans[i]),'acceptance_plan','缺少经代码审查的业务验收计划。');
-  const commands=d.workspaces.flatMap((_,i)=>plans[i].commands.map(command=>({repoIndex:i,...command})));
+  const commands=d.workspaces.flatMap((_,i)=>plans[i].commands.map(command=>({repoIndex:i,...command,...(plans[i].runnerProtocol?{runnerProtocol:plans[i].runnerProtocol}:{})})));
   requireValue(commands.length>0,'acceptance_plan','尚无可执行的业务验收场景，不能将空计划视为通过。');return commands;
  }
  applies(d,row){return d.workflowContractVersion===2&&row.steps.some(s=>releaseEnvironment(s.target.environment)==='test');}
@@ -73,13 +77,15 @@ export class Acceptance {
   const w=this.w,row=w.releases.row(releaseId),d=w.row(row.deliveryId);
   requireValue(row.steps.every(s=>s.state==='verified'),'release_pending','所需服务尚未全部部署完成。');
   if(row.acceptanceAttemptId)return;
+  if(row.testPipeline&&(d.state==='paused'||d.stopRequested||w.closed)){w.autoRelease.patch(d.id,{status:'needs_inspection',error:'test 已发布，任务暂停，尚未启动新的真实业务验证。'});return;}
+  if(row.testPipeline){w.autoRelease.guard(d);this.readyPlans(d);}
   const attempt=this.db.atomic(()=>{
    const current=w.row(d.id);w.guard(current);requireValue(!current.activeAttemptId&&(current.stage==='release'||current.stage==='acceptance'&&current.state==='completed')&&!current.sourceChanged,'stale_action','交付尚不能进入业务验证。');
    const a=this.db.create('attempt',{deliveryId:d.id,stage:'acceptance',releaseId,repoIndex:0,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mode:'inspect',backend:'local',state:'queued',active:true,submitted:false,generation:d.ownershipGeneration,evidence:priorEvidence});
    const run=w.g.runs.create({source:'workflow',workflowId:d.id,attemptId:a.id,project:d.project,backend:'local',access:'write',protected:true,target:w.g.store.target(w.config.ownerOpenId),purpose:'business-acceptance'});
    const saved=this.db.update('attempt',a.id,a.revision,{runId:run.id});
    w.releases.change(row.id,{state:'accepting',acceptanceAttemptId:a.id});
-   w.update(d.id,{stage:'acceptance',state:'queued',activeAttemptId:a.id,acceptanceReleaseId:row.id,projectTicket:d.projectTicket??w.g.store.collaborationTicket(),summary:'test 已部署，等待真实业务验证；测试数据保留。'});return saved;
+   w.update(d.id,{stage:'acceptance',state:'queued',activeAttemptId:a.id,acceptanceReleaseId:row.id,projectTicket:d.projectTicket??w.g.store.collaborationTicket(),summary:'test 已部署，等待真实业务验证；测试数据保留。',...(row.testPipeline?{autoRelease:{...d.autoRelease,status:'accepting',error:null}}:{})});return saved;
   });
   if(!deferSchedule)this.schedule(attempt);return attempt;
  }
@@ -94,6 +100,7 @@ export class Acceptance {
   for(const step of row.steps){
    requireValue(step.codeSnapshot===workspaceSnapshot(step.cwd).id&&git(step.cwd,['rev-parse','HEAD'])===step.commit,'snapshot_changed','验收代码或发布版本已变化。');
    const actual=await w.releases.adapter.target(step.target,step.cwd);requireValue(['host','tenant','environment','job','serviceId'].every(k=>actual[k]===step.target[k]),'target_mismatch','验收目标身份已变化。');
+   if(row.testPipeline){await w.autoRelease.test.assertTarget(d,actual,step.repoIndex);await w.autoRelease.test.assertPromotion(d,step,{observe});}
   }
   const current=w.row(d.id),latest=this.db.get('attempt',a.id),release=w.releases.row(row.id);
   requireValue((observe?writable(latest,current)&&!w.closed&&!current.sourceChanged:w.valid(a.id))&&current.snapshotId===d.snapshotId&&(current.materialDigest??null)===(d.materialDigest??null)&&release.acceptanceAttemptId===a.id,'stale_action','等待环境核对期间任务已暂停或依据已变化。');
@@ -117,9 +124,17 @@ export class Acceptance {
     await this.guard(this.db.get('attempt',id));const c=commands[i],cwd=d.workspaces[c.repoIndex].path;
     requireValue(hash(readFileSync(file(cwd,c.runner),'utf8'))===c.runnerHash&&hash(readFileSync(file(cwd,c.environmentFile),'utf8'))===c.environmentHash,'snapshot_changed','已审查的验收文件发生变化。');
     const environment=jsonFile(file(cwd,c.environmentFile)),endpoints=environmentTargets(environment,targets);
-    const context={schema:'god-e2e-context/v1',runId:id+'-'+i,planDigest,environment:'test',dataPolicy:'retain',targets,endpoints,scenarios:c.scenarios,environmentFile:file(cwd,c.environmentFile),reportPath:join(folder,i+'.report.json')},contextPath=join(folder,i+'.context.json');
-    writeFileSync(contextPath,JSON.stringify(context),{mode:0o600,flag:'wx'});
-    const argv=[...(c.interpreter?[c.interpreter]:[]),file(cwd,c.runner),...c.args,'--god-context',contextPath];
+    const context={...(c.runnerProtocol?{runnerProtocol:c.runnerProtocol}:{}),schema:'god-e2e-context/v1',runId:id+'-'+i,planDigest,environment:'test',dataPolicy:'retain',targets,endpoints,scenarios:c.scenarios,environmentFile:file(cwd,c.environmentFile),reportPath:join(folder,i+'.report.json')},contextPath=join(folder,i+'.context.json');
+    let runnerArgs;
+    if(c.runnerProtocol==='e2e/v1'){
+     const scenariosPath=join(folder,i+'.scenarios.json');
+     writeFileSync(scenariosPath,JSON.stringify(c.scenarios),{mode:0o600,flag:'wx'});
+     runnerArgs=['--environment',context.environmentFile,'--scenarios',scenariosPath,'--run-id',context.runId,'--report',context.reportPath];
+    }else{
+     writeFileSync(contextPath,JSON.stringify(context),{mode:0o600,flag:'wx'});
+     runnerArgs=['--god-context',contextPath];
+    }
+    const argv=[...(c.interpreter?[c.interpreter]:[]),file(cwd,c.runner),...c.args,...runnerArgs];
     this.patch(id,{commandIndex:i,context,submitted:true,commandEnded:false,commandPid:null});
     let result;
     try{result=await w.command(argv,{cwd,timeoutMs:c.timeoutMs,signal:controller.signal,maxBytes:65536,onSpawn:pid=>this.patch(id,{commandPid:pid})});this.patch(id,{commandEnded:true,commandResult:result});}
@@ -151,15 +166,15 @@ export class Acceptance {
    this.db.create('artifact',{deliveryId:d.id,attemptId:id,stage:'acceptance',snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,valid:true,verdict:passed?'pass':'changes',summary:passed?'test 真实业务验证通过':'test 业务断言未通过',text:JSON.stringify({environment:'test',dataPolicy:'retain',targets:a.targets,evidence:a.evidence},null,2)});
    for(const owner of row.owners)this.db.ownership.release(owner.resource_key,'release',row.id,owner.generation);
    this.w.releases.change(row.id,{state:'verified',acceptanceState:partial?'partial':passed?'passed':'failed',verifiedAt:Date.now()});
-   this.w.update(d.id,{stage:'acceptance',state:basisError?'blocked':partial?'paused':passed?'completed':'needs_decision',activeAttemptId:null,projectTicket:null,stopRequested:false,error:basisError??null,summary:basisError?'原接口结果已保存；需求或版本依据变化，处理后再采纳结论。':partial?'原命令结果已核实，可明确继续剩余场景；不会重跑已完成场景。':passed?'test 业务验证通过；测试数据已保留。':'test 业务断言失败；部署、证据和测试数据已保留。',...(row.automatic?{autoRelease:{...d.autoRelease,status:'published',error:null}}:{})});
+   this.w.update(d.id,{stage:'acceptance',state:basisError?'blocked':partial?'paused':passed?'completed':row.testPipeline?'blocked':'needs_decision',activeAttemptId:null,projectTicket:null,stopRequested:false,error:basisError??(row.testPipeline&&!passed&&!partial?'test 业务断言未通过；请查看真实预期与实际结果。部署和测试数据已保留，未自动重试。':null),summary:basisError?'原接口结果已保存；需求或版本依据变化，处理后再采纳结论。':partial?'原命令结果已核实，可明确继续剩余场景；不会重跑已完成场景。':passed?'test 业务验证通过；测试数据已保留。':'test 业务断言失败；部署、证据和测试数据已保留。',...(row.automatic?{autoRelease:{...d.autoRelease,status:row.testPipeline?(passed&&!partial&&!basisError?'completed':'needs_inspection'):'published',error:row.testPipeline?(basisError??(passed&&!partial?null:'真实业务验证未通过或尚未完整完成，部署和测试数据已保留。')):null}}:{})});
   });this.w.g.store.updateRun(a.runId,{executionEnded:true});this.w.g.runs.finish(a.runId,'completed');
  }
  async fail(id,error){
   const a=this.db.get('attempt',id);if(!a?.active)return;
-  const unknown=a.submitted===true;
+  const unknown=a.submitted===true,pipeline=this.w.row(a.deliveryId).autoRelease?.mode==='test_pipeline';
   this.db.atomic(()=>{
    this.patch(id,{state:unknown?'unknown':'failed',active:unknown,error:this.w.g.safeError(error)});
-   this.w.update(a.deliveryId,{state:unknown?'unknown':this.w.row(a.deliveryId).stopRequested?'paused':'blocked',activeAttemptId:unknown?id:null,stopRequested:unknown?this.w.row(a.deliveryId).stopRequested:false,projectTicket:unknown?this.w.row(a.deliveryId).projectTicket:null,error:this.w.g.safeError(error),summary:unknown?'接口效果需要核实；原数据保留，不会自动重跑。':'业务验证尚未开始，请补齐执行条件。'});
+   this.w.update(a.deliveryId,{state:unknown?'unknown':this.w.row(a.deliveryId).stopRequested?'paused':'blocked',activeAttemptId:unknown?id:null,stopRequested:unknown?this.w.row(a.deliveryId).stopRequested:false,projectTicket:unknown?this.w.row(a.deliveryId).projectTicket:null,error:this.w.g.safeError(error),summary:unknown?'接口效果需要核实；原数据保留，不会自动重跑。':'业务验证尚未开始，请补齐执行条件。',...(pipeline?{autoRelease:{...this.w.row(a.deliveryId).autoRelease,status:'needs_inspection',error:this.w.g.safeError(error)}}:{})});
    if(!unknown){const row=this.w.releases.row(a.releaseId);for(const owner of row.owners)this.db.ownership.release(owner.resource_key,'release',row.id,owner.generation);this.w.releases.change(row.id,{state:'verified',acceptanceState:'blocked'});}
   });
   // An ended local process frees its slot, but unknown external effects keep the release resources.
@@ -181,6 +196,7 @@ export class Acceptance {
  async retry(d){
   const row=this.w.releases.row(d.acceptanceReleaseId);requireValue(!d.activeAttemptId&&['blocked','partial','passed'].includes(row.acceptanceState),'acceptance_unknown','只有已核实的验收可以继续；失败场景请先按需求修复。');
   await this.w.sourceCurrent(d);this.w.releases.assertCode(d,undefined,true);this.readyPlans(d);
+  if(row.testPipeline){await this.w.autoRelease.test.writeGate(d,{allowAcceptance:true,allowStopped:true});for(const step of row.steps)await this.w.autoRelease.test.assertPromotion(d,step,{observe:true});}
   if(row.acceptanceState==='passed'){this.assertCompleted({...d,state:'completed'});this.w.update(d.id,{state:'completed',error:null,summary:'test 业务验证通过；已核实当前采用依据。'});return;}
   const previous=this.db.get('attempt',row.acceptanceAttemptId),evidence=row.acceptanceState==='partial'?previous.evidence:[];
   const attempt=this.db.atomic(()=>{requireValue(this.w.row(d.id).revision===d.revision,'stale_action','任务已变化。');const owners=this.db.reserveResources(row.id,row.owners.map(o=>o.resource_key));this.w.releases.change(row.id,{owners,acceptanceAttemptId:null,acceptanceState:null});this.w.update(d.id,{stage:'release',state:'verified'});return this.begin(row.id,evidence,{deferSchedule:true});});this.schedule(attempt);

@@ -5,7 +5,7 @@ export function ProjectSettings({initialProject,projects,perform,reload}){
  const initial=projects.find(p=>p.id===initialProject)??projects[0];
  const[id,setId]=useState(initial?.id??''),[form,setForm]=useState(initial?{...initial,directory:initial.directory??initial.root}:null);const project=projects.find(p=>p.id===id);
  useEffect(()=>{if(!form&&project)setForm({...project,directory:project.directory??project.root});},[!!project]);
- if(!project||!form)return <div className="empty"><h2>没有配置本机工程项目</h2><p>请先在 God 本机配置中添加允许访问的项目目录。</p></div>;
+ if(!project||!form)return <div className="empty"><h2>没有配置本机工程项目</h2><p>请先在 Darwin 本机配置中添加允许访问的项目目录。</p></div>;
  const patch=value=>setForm(v=>({...v,...value}));
  const save=async()=>{const saved=await api('/projects',{...form,projectId:id,expectedRevision:form.revision,directoryMode:true});setForm({...saved,directory:saved.directory??project.root});reload();};
  return <><header className="page-head"><div><small>PROJECTS</small><h1>项目与连接</h1><p>选项目目录和 Agent，其他交给具体需求。</p></div><select aria-label="工程项目" value={id} onChange={e=>{const next=projects.find(p=>p.id===e.target.value);setId(next.id);setForm({...next,directory:next.directory??next.root});}}>{projects.map(p=><option key={p.id}>{p.id}</option>)}</select></header>

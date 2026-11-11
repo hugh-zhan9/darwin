@@ -1,6 +1,7 @@
 import React,{useId} from 'react';
 import {MermaidDiagram} from './mermaid-diagram.jsx';
 import {marked} from 'marked';
+import {larkMarkdown} from './lark-markdown.mjs';
 
 function safeHref(value){
  if(typeof value!=='string')return null;
@@ -12,6 +13,7 @@ function tokens(rows=[],prefix){
   const content=()=>token.tokens?tokens(token.tokens,prefix):token.text;
   switch(token.type){
    case 'space':return null;
+   case 'larkMedia':return <p className="document-media-note" key={key}>{token.text}</p>;
    case 'heading':return React.createElement('h'+token.depth,{key},content());
    case 'paragraph':return <p key={key}>{content()}</p>;
    case 'text':case 'escape':return <React.Fragment key={key}>{content()}</React.Fragment>;
@@ -44,7 +46,7 @@ function tokens(rows=[],prefix){
   }
  });
 }
-export function Markdown({text=''}){
+export function Markdown({text='',format}){
  const prefix='markdown-'+useId().replace(/[^a-zA-Z0-9_-]/g,'_')+'-';
- return <div className="markdown">{tokens(marked.lexer(String(text),{gfm:true}),prefix)}</div>;
+ return <div className="markdown">{tokens(format==='lark'?larkMarkdown.lexer(String(text)):marked.lexer(String(text),{gfm:true}),prefix)}</div>;
 }

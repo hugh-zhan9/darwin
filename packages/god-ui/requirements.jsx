@@ -4,39 +4,45 @@ import {ScheduleEditor} from './schedule-editor.jsx';
 import React,{useEffect,useRef,useState} from 'react';
 import {RequirementMaterial} from './requirement-material.jsx';
 import {api,requestKey} from './api.mjs';
-import {readCatalogGroups,preferenceWriter} from './catalog.mjs';
+import {readCatalogGroups,preferenceWriter,identityFailure} from './catalog.mjs';
 
 export function RequirementRowActions({row,onView,onDevelop}) {
  return <div className="requirement-row-actions"><button type="button" onClick={()=>onView(row)}>查看需求</button><button type="button" className="primary" onClick={()=>onDevelop(row)}>{row.deliveryId?'继续开发':'转开发'}</button></div>;
 }
 export function Requirements({projects,open,perform,goSettings,error,active=true}) {
  const [scope,setScope]=useState(null),[profileDraft,setProfileDraft]=useState('default'),[catalog,setCatalog]=useState(null),[types,setTypes]=useState([]),[editing,setEditing]=useState(false);
- const [query,setQuery]=useState(''),[groups,setGroups]=useState(null),[preview,setPreview]=useState(null),[project,setProject]=useState(''),[directory,setDirectory]=useState(''),[agent,setAgent]=useState('codex'),[notifyFeishu,setNotifyFeishu]=useState(true),[autoRelease,setAutoRelease]=useState({enabled:false,environments:['test']}),[prepared,setPrepared]=useState(null),[loading,setLoading]=useState(false),[localError,setLocalError]=useState(null),[refresh,setRefresh]=useState(0),[saveError,setSaveError]=useState(null),[metadataRefresh,setMetadataRefresh]=useState(0),[scheduleEdit,setScheduleEdit]=useState(null);
+ const [query,setQuery]=useState(''),[groups,setGroups]=useState(null),[preview,setPreview]=useState(null),[project,setProject]=useState(''),[directory,setDirectory]=useState(''),[agent,setAgent]=useState('codex'),[notifyFeishu,setNotifyFeishu]=useState(true),[autoRelease,setAutoRelease]=useState({enabled:false,mode:'test_pipeline',environments:['test']}),[prepared,setPrepared]=useState(null),[loading,setLoading]=useState(false),[localError,setLocalError]=useState(null),[refresh,setRefresh]=useState(0),[saveError,setSaveError]=useState(null),[metadataRefresh,setMetadataRefresh]=useState(0),[scheduleEdit,setScheduleEdit]=useState(null);
+ const [metadataLoading,setMetadataLoading]=useState(true);
+ const forcedRefresh=useRef(false);
  const generation=useRef(0),metadataGeneration=useRef(0),writer=useRef(null),detailGeneration=useRef(0);
  const projectRevision=projects.find(p=>p.id===prepared?.projectId)?.revision;
  useEffect(()=>{if(prepared&&projectRevision>prepared.mappingRevision)setPrepared(null);},[projectRevision,prepared]);
  useEffect(()=>()=>{generation.current++;metadataGeneration.current++;detailGeneration.current++;},[]);
- useEffect(()=>{if(!active||scope)return;let live=true;api('/catalog/preferences').then(p=>{if(live){writer.current=preferenceWriter(api,p);setScope(p);setProfileDraft(p.profile);}}).catch(e=>{if(live)setLocalError(e);});return()=>{live=false;};},[active,scope]);
+ useEffect(()=>{if(!active||scope)return;let live=true;api('/catalog/preferences').then(p=>{if(live){writer.current=preferenceWriter(api,p);setScope(p);setProfileDraft(p.profile);}}).catch(e=>{if(live){setLocalError(e);setMetadataLoading(false);}});return()=>{live=false;};},[active,scope]);
  const saveScope=next=>{
   generation.current++;detailGeneration.current++;setScheduleEdit(null);setGroups(null);setPreview(null);setPrepared(null);setScope(next);
   setSaveError(null);
   writer.current.save(next).catch(e=>{setSaveError(e);setScope(writer.current.current);setProfileDraft(writer.current.current.profile);});
  };
  useEffect(()=>{
-  if(!active||!scope)return;const gen=++metadataGeneration.current;let live=true;setTypes([]);setLocalError(null);
+  if(!active||!scope)return;const gen=++metadataGeneration.current;let live=true;setTypes([]);setGroups(null);setMetadataLoading(true);setLocalError(null);
   (async()=>{
-   const spaces=await api('/catalog/spaces',{profile:scope.profile});if(!live||gen!==metadataGeneration.current)return;setCatalog(spaces);
+   const spaces=await api('/catalog/spaces',{profile:scope.profile,cached:true,refresh:forcedRefresh.current});if(!live||gen!==metadataGeneration.current)return;setCatalog(spaces);
    if(!scope.space){setEditing(true);return;}
    if(!spaces.spaces.some(s=>s.id===scope.space))throw Error('已保存的飞书空间当前不可访问，请手动切换。');
-   const found=await api('/catalog/types',{profile:scope.profile,space:scope.space});if(!live||gen!==metadataGeneration.current)return;setTypes(found);
+   const found=await api('/catalog/types',{profile:scope.profile,space:scope.space,cached:true,refresh:forcedRefresh.current,account:spaces.account,host:spaces.host});if(!live||gen!==metadataGeneration.current)return;setTypes(found);
    if(scope.types.some(t=>!found.some(v=>v.id===t)))throw Error('已保存的工作项类型当前不可访问，请手动切换。');
-  })().catch(e=>{if(live&&gen===metadataGeneration.current){setLocalError(e);setEditing(true);}});
+  })().catch(e=>{if(live&&gen===metadataGeneration.current){setLocalError(e);setEditing(true);if(identityFailure(e)){detailGeneration.current++;setScheduleEdit(null);setGroups(null);setPreview(null);setPrepared(null);}}}).finally(()=>{if(live&&gen===metadataGeneration.current)setMetadataLoading(false);});
   return()=>{live=false;};
  },[active,scope?.profile,scope?.space,metadataRefresh]);
  useEffect(()=>{
   if(!active||!scope?.space||!scope.types.length||!types.length||scope.types.some(t=>!types.some(v=>v.id===t)))return;
-  const gen=++generation.current;setLoading(true);setLocalError(null);
-  const timer=setTimeout(async()=>{try{const rows=await readCatalogGroups(api,scope,query,()=>gen===generation.current);if(gen===generation.current)setGroups(rows);}finally{if(gen===generation.current)setLoading(false);}},400);
+  const gen=++generation.current;setLoading(true);setLocalError(null);setGroups(null);
+  const force=forcedRefresh.current;forcedRefresh.current=false;
+  const timer=setTimeout(async()=>{try{
+   const publish=rows=>{if(gen!==generation.current)return;setGroups(rows);if(rows.some(g=>identityFailure(g.error))){detailGeneration.current++;setScheduleEdit(null);setPreview(null);setPrepared(null);}};
+   await readCatalogGroups(api,{...scope,account:catalog?.account,host:catalog?.host},query,()=>gen===generation.current,publish,force);
+  }catch(e){if(gen===generation.current)setLocalError(e);}finally{if(gen===generation.current)setLoading(false);}},query?400:0);
   return()=>{clearTimeout(timer);generation.current++;setLoading(false);};
  },[active,scope,types,query,refresh]);
  const more=async group=>{
@@ -60,7 +66,7 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  const choose=async (row,selectionId,intent='view')=>{
   const developmentFocus=intent==='develop';
   if(developmentFocus&&row.deliveryId)return open(row.deliveryId);
-  const gen=++detailGeneration.current;setPrepared(null);setProject('');setAutoRelease({enabled:false,environments:['test']});
+  const gen=++detailGeneration.current;setPrepared(null);setProject('');setAutoRelease({enabled:false,mode:'test_pipeline',environments:['test']});
   setPreview({objectId:row.id,type:row.type,selectionId,requirement:{title:row.title,body:''},loading:true,developmentFocus});
   try{
    const detail=await api('/catalog/requirement',{selectionId,objectId:row.id});if(gen!==detailGeneration.current)return;
@@ -91,7 +97,7 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
   setPreview(null);open(result.id);
  };
  const developmentEntry=preview&&(<section className="development-entry">
- <h3>{preview.existingDeliveryId?'继续现有开发':'转入 God 开发'}</h3><p>选择项目与 Agent，即可开始需求分析。确认方案后再修改代码。</p>{preview.existingDeliveryId?<footer><button className="primary" onClick={()=>open(preview.existingDeliveryId)}>继续开发</button></footer>:<><div className="development-project-controls"><label>工程项目<select autoFocus={preview.developmentFocus} value={project} onChange={e=>{const selected=projects.find(p=>p.id===e.target.value);setProject(e.target.value);setDirectory(selected?.directory??selected?.root??'');setAgent(selected?.executor??'codex');setPrepared(null);}}><option value="">选择工程项目</option>{projects.map(p=><option key={p.id} value={p.id}>{p.id}</option>)}</select></label><AgentPicker value={agent} onChange={setAgent}/></div>
+ <h3>{preview.existingDeliveryId?'继续现有开发':'转入 Darwin 开发'}</h3><p>选择项目与 Agent，即可开始需求分析。确认方案后再修改代码。</p>{preview.existingDeliveryId?<footer><button className="primary" onClick={()=>open(preview.existingDeliveryId)}>继续开发</button></footer>:<><div className="development-project-controls"><label>工程项目<select autoFocus={preview.developmentFocus} value={project} onChange={e=>{const selected=projects.find(p=>p.id===e.target.value);setProject(e.target.value);setDirectory(selected?.directory??selected?.root??'');setAgent(selected?.executor??'codex');setPrepared(null);}}><option value="">选择工程项目</option>{projects.map(p=><option key={p.id} value={p.id}>{p.id}</option>)}</select></label><AgentPicker value={agent} onChange={setAgent}/></div>
  {project&&<DirectoryPicker key={project} project={projects.find(p=>p.id===project)} value={directory} onChange={value=>{setDirectory(value);setPrepared(null);}}/>}
  <label className="check"><input type="checkbox" checked={notifyFeishu} onChange={e=>setNotifyFeishu(e.target.checked)}/>需要我确认、回答或处理时，发飞书提醒</label>
  <AutoReleaseChoice value={autoRelease} onChange={setAutoRelease}/>
@@ -105,9 +111,10 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  {editing&&<><div className="toolbar"><label>本机 Meegle 配置<input value={profileDraft} onChange={e=>setProfileDraft(e.target.value)}/></label><button disabled={!scope||!profileDraft.trim()||profileDraft.trim()===scope.profile} onClick={()=>{setCatalog(null);saveScope({...scope,profile:profileDraft.trim(),space:'',types:[]});}}>使用此配置</button></div>
  {catalog&&<label>飞书空间<select value={scope?.space??''} onChange={e=>saveScope({...scope,space:e.target.value,types:[]})}><option value="">选择空间</option>{catalog.spaces.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label>}</>}
  {types.length>0&&<fieldset className="requirement-types"><legend>工作项类型（可多选）</legend><div className="row">{types.map(t=><label className="check" key={t.id}><input type="checkbox" checked={scope.types.includes(t.id)} onChange={e=>saveScope({...scope,types:e.target.checked?[...scope.types,t.id]:scope.types.filter(v=>v!==t.id)})}/>{t.name}</label>)}</div></fieldset>}
- <div className="toolbar"><label className="grow">需求名称或编号<input value={query} onChange={e=>setQuery(e.target.value)} placeholder="输入后自动搜索"/></label><button disabled={loading} onClick={()=>{setMetadataRefresh(v=>v+1);setRefresh(v=>v+1);}}>{loading?'正在同步…':'刷新'}</button></div><p className="subtle">自动同步 · 仅与我相关 · 已过滤完成、结束、关闭及终止项 · 配置与空间会自动记住</p></section>
- {!groups&&!loading&&<div className="empty"><h2>从实际需求开始</h2><p>选择飞书空间和工作项类型后自动同步，无需关联工程项目。</p></div>}
- {groups&&<>{groups.some(g=>g.error)&&<p className="alert">部分类型读取失败，当前结果不完整。</p>}{groups.map(group=><section className="section" key={group.type}><h2>{types.find(t=>t.id===group.type)?.name??group.type}</h2>{group.error?<p className="alert">{group.error.message}</p>:<><p className="subtle">已显示 {group.items.length} 项 / 共 {group.total??group.items.length} 项</p>{!group.items.length?<p>没有匹配的未完成工作项。</p>:group.items.map(r=><div className="item-row" key={r.sourceKey}><div><h3>{r.title}</h3><small>{r.id} · 状态：{r.platformState||'平台未提供状态'}</small></div><RequirementRowActions row={r} onView={row=>choose(row,group.selectionId,'view')} onDevelop={row=>choose(row,group.selectionId,'develop')}/></div>)}{group.nextCursor&&<button disabled={loading} onClick={()=>more(group)}>加载下一页</button>}</>}</section>)}</>}
+ <div className="toolbar"><label className="grow">需求名称或编号<input value={query} onChange={e=>setQuery(e.target.value)} placeholder="输入后自动搜索"/></label><button disabled={loading||metadataLoading} onClick={()=>{forcedRefresh.current=true;setMetadataRefresh(v=>v+1);}}>{loading||metadataLoading?'正在同步…':'刷新'}</button></div><p className="subtle">自动同步 · 仅与我相关 · 已过滤完成、结束、关闭及终止项 · 配置与空间会自动记住</p></section>
+ {(metadataLoading||loading)&&<p role="status">{metadataLoading?'正在读取飞书空间和工作项类型…':groups?.some(g=>g.refreshing)?'已显示缓存，正在后台更新…':'正在同步需求…'}</p>}
+ {!groups&&!loading&&!metadataLoading&&!localError&&<div className="empty"><h2>从实际需求开始</h2><p>选择飞书空间和工作项类型后自动同步，无需关联工程项目。</p></div>}
+ {groups&&<>{groups.some(g=>g.error)&&<p className="alert">部分类型读取失败，当前结果不完整。</p>}{groups.map(group=><section className="section" key={group.type}><h2>{types.find(t=>t.id===group.type)?.name??group.type}</h2>{group.error?<p className="alert">{group.error.message}</p>:<>{group.cache&&<p className="subtle">{group.cache.hit?'缓存':'已同步'} · {new Date(group.cache.syncedAt).toLocaleString('zh-CN')}{group.refreshing?' · 正在更新…':''}</p>}{group.updateError&&<p className="alert">更新失败，当前显示上次同步结果：{group.updateError.message}</p>}<p className="subtle">已显示 {group.items.length} 项 / 共 {group.total??group.items.length} 项</p>{!group.items.length?<p>没有匹配的未完成工作项。</p>:group.items.map(r=><div className="item-row" key={r.sourceKey}><div><h3>{r.title}</h3><small>{r.id} · 状态：{r.platformState||'平台未提供状态'}</small></div><RequirementRowActions row={r} onView={row=>choose(row,group.selectionId,'view')} onDevelop={row=>choose(row,group.selectionId,'develop')}/></div>)}{group.nextCursor&&<button disabled={loading} onClick={()=>more(group)}>加载下一页</button>}</>}</section>)}</>}
  {preview&&<div className="dialog-backdrop"><section className="dialog requirement-dialog" role="dialog" aria-modal="true" aria-label="需求详情"><header><h2>{preview.requirement.title}</h2><button onClick={()=>{detailGeneration.current++;setScheduleEdit(null);setPreview(null);}}>关闭</button></header>{error&&<p className="alert">{error.message}</p>}{preview.error&&<div className="alert"><p>{preview.error.message}</p><button onClick={()=>{detailGeneration.current++;setPreview(null);setRefresh(v=>v+1);}}>重新同步需求列表</button></div>}<div className="requirement-meta">{preview.loading?<p role="status">首次同步详情，请稍候…</p>:preview.scheduleConfirmedAt?<p>本人排期已同步飞书</p>:preview.checked?<p>已核对本次交付的最新来源</p>:preview.cache&&<p>{preview.cache.hit?'本机副本':'已同步'} · {new Date(preview.cache.syncedAt).toLocaleString('zh-CN')}</p>}{preview.refreshing&&<span className="sync-note" role="status">正在更新最新内容…</span>}{!preview.loading&&!preview.error&&<button className="text-button" disabled={preview.refreshing} onClick={()=>updateDetail(preview,detailGeneration.current)}>更新详情</button>}{preview.sourceUrl&&/^https:\/\/(project\.feishu\.cn|meegle\.com|project\.larksuite\.com)\//i.test(preview.sourceUrl)&&<a className="button source-link" href={preview.sourceUrl} target="_blank" rel="noopener noreferrer">在飞书打开 ↗</a>}{preview.sourceUrlError&&<span className="subtle">{preview.sourceUrlError}</span>}<details className="version-detail"><summary>来源与版本</summary><span>工作项 {preview.objectId}</span><code>{String(preview.requirement.version??'内容快照')}</code></details></div>
  {preview.updateError&&<div className="alert">更新失败，当前显示上次同步内容：{preview.updateError.message}</div>}
  {preview.developmentFocus&&developmentEntry}

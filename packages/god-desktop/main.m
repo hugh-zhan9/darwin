@@ -15,7 +15,7 @@ static BOOL DeliveryID(NSString *value) {
 static NSString *CLIPath(void) {
   char buffer[PATH_MAX]; uint32_t size = sizeof(buffer);
   if (_NSGetExecutablePath(buffer, &size) != 0) return nil;
-  return [[[[NSString stringWithUTF8String:buffer] stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"god"];
+  return [[[[NSString stringWithUTF8String:buffer] stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"darwin"];
 }
 static NSString *RunCLI(NSArray<NSString *> *arguments) {
   NSTask *task = [NSTask new]; task.executableURL = [NSURL fileURLWithPath:CLIPath()]; task.arguments = arguments;
@@ -56,7 +56,7 @@ static NSString *RunCLI(NSArray<NSString *> *arguments) {
   editRoot.submenu = edit; [menu addItem:editRoot];
   NSMenuItem *windowRoot = [[NSMenuItem alloc] initWithTitle:@"窗口" action:nil keyEquivalent:@""]; NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"窗口"];
   NSMenuItem *closeItem = [windowMenu addItemWithTitle:@"关闭窗口（后台继续）" action:@selector(closeWindow:) keyEquivalent:@"w"]; closeItem.target = self; windowRoot.submenu = windowMenu; [menu addItem:windowRoot];
-  self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength]; self.statusItem.button.title = @"god";
+  self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength]; self.statusItem.button.title = @"Darwin";
   NSMenu *tray = [NSMenu new]; NSMenuItem *show = [tray addItemWithTitle:@"打开工作台" action:@selector(openWorkbench:) keyEquivalent:@""]; show.target = self;
   NSMenuItem *browser = [tray addItemWithTitle:@"在浏览器打开" action:@selector(openBrowser:) keyEquivalent:@""]; browser.target = self;
   [tray addItem:NSMenuItem.separatorItem]; [tray addItemWithTitle:@"退出桌面界面（后台继续）" action:@selector(terminate:) keyEquivalent:@""]; self.statusItem.menu = tray;
@@ -67,14 +67,14 @@ static NSString *RunCLI(NSArray<NSString *> *arguments) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag { (void)sender;(void)flag; [self openWorkbench:nil]; return YES; }
 - (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
   (void)app; for (NSURL *url in urls) {
-    if (![url.scheme.lowercaseString isEqualToString:@"god"] || ![url.host isEqualToString:@"workbench"]) continue;
+    if (!([url.scheme.lowercaseString isEqualToString:@"darwin"] || [url.scheme.lowercaseString isEqualToString:@"god"]) || ![url.host isEqualToString:@"workbench"]) continue;
     self.delivery = nil; self.needsPairing = YES; self.requestGeneration++;
     for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) if ([item.name isEqualToString:@"delivery"] && DeliveryID(item.value)) self.delivery = item.value;
     [self openWorkbench:nil];
   }
 }
 - (void)showError {
-  NSAlert *alert = [NSAlert new]; alert.messageText = @"God 工作台暂未连接";
+  NSAlert *alert = [NSAlert new]; alert.messageText = @"Darwin 工作台暂未连接";
   alert.informativeText = @"已有任务与历史保留。请确认本机服务已更新并启动，然后从菜单重新打开工作台。";
   [alert addButtonWithTitle:@"知道了"]; [alert runModal];
 }
@@ -94,7 +94,7 @@ static NSString *RunCLI(NSArray<NSString *> *arguments) {
       self.origin = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%@/",url.port]];
       if (!self.window) {
         self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1180,780) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
-        self.window.title = @"God · 研发工作台"; self.window.minSize = NSMakeSize(540,480); self.window.releasedWhenClosed = NO; self.window.delegate = self; [self.window center];
+        self.window.title = @"Darwin · 研发工作台"; self.window.minSize = NSMakeSize(540,480); self.window.releasedWhenClosed = NO; self.window.delegate = self; [self.window center];
       }
       [self.web.configuration.userContentController removeScriptMessageHandlerForName:@"godNotifications"];
       [self.web.configuration.userContentController removeScriptMessageHandlerForName:@"godDirectories" contentWorld:WKContentWorld.pageWorld];
@@ -113,7 +113,7 @@ static NSString *RunCLI(NSArray<NSString *> *arguments) {
   if (web != self.web) { decision(WKNavigationActionPolicyCancel); return; } NSURL *url = action.request.URL;
   if (SameOrigin(url,self.origin)) { decision(WKNavigationActionPolicyAllow); return; }
   decision(WKNavigationActionPolicyCancel);
-  if ([url.scheme.lowercaseString isEqualToString:@"god"] && action.navigationType == WKNavigationTypeLinkActivated) { [self application:NSApp openURLs:@[url]]; return; }
+  if (([url.scheme.lowercaseString isEqualToString:@"darwin"] || [url.scheme.lowercaseString isEqualToString:@"god"]) && action.navigationType == WKNavigationTypeLinkActivated) { [self application:NSApp openURLs:@[url]]; return; }
   if (action.navigationType == WKNavigationTypeLinkActivated && [@[@"https",@"http"] containsObject:url.scheme.lowercaseString]) [[NSWorkspace sharedWorkspace] openURL:url];
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error { (void)navigation; if (web != self.web) return; if (error.code != NSURLErrorCancelled) { self.needsPairing = YES; self.delivery = self.loadingDelivery; [self showError]; } }

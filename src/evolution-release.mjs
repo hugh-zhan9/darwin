@@ -49,14 +49,14 @@ export function verifyGodBuild(manifestPath, commit) {
     if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('god 运行代码不是普通文件。');
     hash.update(entry).update(readFileSync(file));
   }
-  for (const file of [join(root, 'package-lock.json'), resolve(root, '../../MacOS/god')]) {
+  for (const file of [join(root, 'package-lock.json'), resolve(root, '../../MacOS/darwin')]) {
     if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('god 锁文件或启动器不是普通文件。');
     hash.update(readFileSync(file));
   }
   if (build.buildFormat === 2) {
-    for (const entry of ['index.html','app.js','app.css']) { const file=join(root,'ui',entry);if(!lstatSync(file).isFile()||lstatSync(file).isSymbolicLink())throw new Error('God 界面不是普通文件。');hash.update(entry).update(readFileSync(file)); }
-    const desktop=resolve(root,'../../MacOS/god-desktop');if(!lstatSync(desktop).isFile()||lstatSync(desktop).isSymbolicLink())throw new Error('God 桌面程序无效。');hash.update(readFileSync(desktop));
-  } else if (build.buildFormat !== undefined) throw new Error('不支持的 God 构建格式。');
+    for (const entry of ['index.html','app.js','app.css']) { const file=join(root,'ui',entry);if(!lstatSync(file).isFile()||lstatSync(file).isSymbolicLink())throw new Error('Darwin 界面不是普通文件。');hash.update(entry).update(readFileSync(file)); }
+    const desktop=resolve(root,'../../MacOS/darwin-desktop');if(!lstatSync(desktop).isFile()||lstatSync(desktop).isSymbolicLink())throw new Error('Darwin 桌面程序无效。');hash.update(readFileSync(desktop));
+  } else if (build.buildFormat !== undefined) throw new Error('不支持的 Darwin 构建格式。');
   if (hash.digest('hex') !== build.build) throw new Error('god 实际运行包哈希与版本声明不一致。');
   return { ...build, treeHash: godApplicationDigest(resolve(root, '../../..')) };
 }

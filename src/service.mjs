@@ -51,8 +51,8 @@ export class Service {
     this.executable = executable;
     this.domain = `gui/${uid}`; this.target = `${this.domain}/${label}`;
     this.path = join(home, 'Library/LaunchAgents', `${label}.plist`);
-    this.links = ['god', '.god'].map(name => join(home, '.local/bin', name));
-    this.entry = executable ?? join(this.codeRoot, 'bin/god.mjs');
+    this.links = ['darwin', '.darwin', 'god', '.god'].map(name => join(home, '.local/bin', name));
+    this.entry = executable ?? join(this.codeRoot, 'bin/darwin.mjs');
     this.cliEntry = join(this.codeRoot, executable ? 'bin/cli.mjs' : 'src/cli.mjs');
     this.log = join(this.root, '.state/gateway.log');
   }
@@ -100,10 +100,11 @@ export class Service {
     if (state?.pid) health = readHealth(this.config().stateDir, { pid: state.pid });
     return { installed, autoStart: installed, state: state?.state ?? 'stopped', pid: state?.pid ?? null, ready, health, lastExitCode: state?.lastExitCode ?? null, log: this.log };
   }
+  ownsEntry(entry){return entry===this.entry||(!this.executable&&entry===join(this.codeRoot,'bin/god.mjs'));}
   assertLinks() {
     for (const link of this.links) {
       let stat; try { stat = lstatSync(link); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-      if (!stat.isSymbolicLink() || resolve(dirname(link), readlinkSync(link)) !== this.entry) throw new Error(`命令入口已被其他文件占用，未覆盖：${link}`);
+      if (!stat.isSymbolicLink() || !this.ownsEntry(resolve(dirname(link), readlinkSync(link)))) throw new Error(`命令入口已被其他文件占用，未覆盖：${link}`);
     }
   }
   binary(name) {
@@ -145,13 +146,13 @@ export class Service {
     await this.until(() => !alive(pid), '旧网关停止超时；未强杀或启动第二个实例。');
   }
   async startLoaded() {
-    if (!this.descriptor()) throw new Error('尚未安装，请先 god install。');
+    if (!this.descriptor()) throw new Error('尚未安装，请先 darwin install。');
     if (!this.loaded()) {
       await this.stopLegacy();
       this.launch(['enable', this.target]);
       this.launch(['bootstrap', this.domain, this.path]);
     }
-    await this.until(() => this.status().ready, '网关启动未确认；请运行 god status 和 god logs 查看原因。');
+    await this.until(() => this.status().ready, '网关启动未确认；请运行 darwin status 和 darwin logs 查看原因。');
     return this.status();
   }
   async mutate(command) {
@@ -187,7 +188,7 @@ export class Service {
       }
       if (command === 'start') return await this.startLoaded();
       if (command === 'stop' || command === 'restart' || command === 'uninstall') {
-        if (command === 'restart' && !this.descriptor()) throw new Error('尚未安装，请先 god install。');
+        if (command === 'restart' && !this.descriptor()) throw new Error('尚未安装，请先 darwin install。');
         await this.stopLoaded();
         if (command === 'restart') return await this.startLoaded();
         if (command === 'uninstall') {

@@ -11,7 +11,9 @@ test('hardening limits have explicit defaults, reject invalid boundaries and pre
   const path = join(dir, 'config.json'), raw = { appId: 'cli_1234567890abcdef', ownerOpenId: 'ou_owner', botOpenId: 'ou_bot', projects: { demo: dir }, stateDir: dir };
   const read = patch => { writeFileSync(path, JSON.stringify({ ...raw, ...patch })); return loadConfig(path, {}, false); };
   const defaults = read({});
-  assert.deepEqual([defaults.retentionDays, defaults.cacheMaxBytes, defaults.maxConcurrentRuns, defaults.maxConcurrentPerAgent, defaults.maxQueuedRuns, defaults.taskMissedPolicy], [7, 1073741824, 2, 1, 20, 'skip']);
+  assert.deepEqual([defaults.retentionDays, defaults.cacheMaxBytes, defaults.maxConcurrentRuns, defaults.maxConcurrentPerAgent, defaults.maxQueuedRuns, defaults.taskMissedPolicy], [7, 1073741824, 2, 2, 20, 'skip']);
+  assert.equal(read({maxConcurrentRuns:4}).maxConcurrentPerAgent,4);
+  assert.equal(read({maxConcurrentRuns:4,maxConcurrentPerAgent:1}).maxConcurrentPerAgent,1);
   for (const key of ['retentionDays', 'cacheMaxBytes', 'maxConcurrentRuns', 'maxConcurrentPerAgent']) {
     for (const value of [0, -1, 1.5, '2']) assert.throws(() => read({ [key]: value }), /整数/);
   }
@@ -32,4 +34,13 @@ test('sources default empty and malformed individual sources cannot take down ch
  assert.equal(read([valid]).sources[0].enabled,true);
  for(const patch of [{initialSync:undefined},{mode:'read'},{mode:'inspect',agent:'pi'},{trustedActors:[]},{filters:{}},{cliPath:'gh'},{token:'secret'}])assert.equal(read([{...valid,...patch}]).sources[0].enabled,false);
  const first=new Store(dir,read([valid]));first.bind('dm','retained');first.close();const second=new Store(dir,read([{...valid,trustedActors:['other']} ]));assert.equal(second.binding('dm'),'retained');second.close();
+});
+
+test('renamed project aliases match only the same real directory',async t=>{
+ const {sameProjectDirectory}=await import('../src/config.mjs');const {mkdtempSync,mkdirSync,symlinkSync,rmSync}=await import('node:fs');const {join}=await import('node:path');
+ const dir=mkdtempSync('/tmp/darwin-path-');t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ mkdirSync(join(dir,'darwin'));mkdirSync(join(dir,'other'));symlinkSync(join(dir,'darwin'),join(dir,'god'));
+ assert.equal(sameProjectDirectory(join(dir,'god'),join(dir,'darwin')),true);
+ assert.equal(sameProjectDirectory(join(dir,'god'),join(dir,'other')),false);
+ assert.equal(sameProjectDirectory(join(dir,'missing'),join(dir,'darwin')),false);assert.equal(sameProjectDirectory(undefined,undefined),false);
 });

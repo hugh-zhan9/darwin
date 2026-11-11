@@ -73,6 +73,7 @@ test('private model selection keeps context, persists defaults per agent, restor
     assert.equal(f.store.sessionModel(original), `${backend}-chosen`);
     await f.gateway.dispatch('dm', 'continue', owner);
     assert.equal(f.starts.at(-1).id, original); assert.equal(f.starts.at(-1).model, `${backend}-chosen`);
+    const run=f.store.runRecords().find(r=>r.sessionId===original);f.store.updateRun(run.id,{executionEnded:true});f.gateway.runs.finish(run.id,'completed');f.sessions.get(original).status.type='idle';
   }
   const reopened = new Store(join(f.dir, 'state'), f.config);
   try { for (const backend of ['codex', 'claude', 'pi']) assert.equal(reopened.modelDefault('dm', backend), `${backend}-new`); }

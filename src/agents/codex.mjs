@@ -32,10 +32,10 @@ export class CodexAgent extends EventEmitter {
     try { const server = await this.rpc.initialize(); this.available = true; this.diagnostic('codex.connected', { version: server?.userAgent }); }
     catch (error) { this.diagnostic('codex.initialize_failed', {}, error); this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
   }
-  async create(cwd, mode = 'write') {
+  async create(cwd, mode = 'write', {taskExecution = false} = {}) {
     const options = ['read', 'inspect'].includes(mode)
       ? { ...await readOnlyOptions(this.rpc, cwd, mode === 'inspect'), dynamicTools: mode === 'inspect' ? [QUERY_TOOL] : [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
-      : { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never' };
+      : { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never', ...(taskExecution ? {dynamicTools:[{name:'prepare_review',description:'Freeze the current code and declared checks before final validation and independent review. Returns required checks and review fingerprints.',inputSchema:{type:'object',properties:{},additionalProperties:false}},{name:'verify_review',description:'Verify actual checks and independent reviews before ending this task. Fix any reported problems and retry verification in the same session.',inputSchema:{type:'object',properties:{},additionalProperties:false}}]} : {}) };
     const response = await this.rpc.request('thread/start', options);
     const thread = this.validateThread(response.thread);
     if (['read', 'inspect'].includes(mode)) { if (mode === 'inspect') this.markInspect(thread.id); else this.markRead(thread.id); verifyReadOnly(response); }
@@ -44,9 +44,27 @@ export class CodexAgent extends EventEmitter {
   list(cwd, cursor) { return this.rpc.request('thread/list', { cwd, limit: 10, cursor: cursor ?? null, sourceKinds: ['cli', 'appServer', 'exec', 'vscode'], modelProviders: [] }); }
   async resolveModel(_id, model) { return modelName(model); }
   async start(id, input, onAccepted = () => {}, model) {
+    const context = this.context(id), cwd = context.executionCwd;
+    if (cwd !== undefined) {
+      try {
+        if (!context.active || context.mode !== 'write' || !isAllowedCwd(this.config, cwd)) throw new Error('当前执行目录未获有效写阶段授权。');
+        const { thread } = await this.rpc.request('thread/read', { threadId: id, includeTurns: false });
+        this.validateThread(thread);
+        const idle = thread.status?.type === 'idle' || thread.status?.type === 'systemError' && (await this.recentTurn(thread)).turns?.[0]?.status === 'failed';
+        if (thread.id !== id || thread.active === true || !idle || ![context.sessionCwd, cwd].includes(thread.cwd)) throw new Error('原会话目录或空闲状态与当前执行绑定不符。');
+        const current = this.context(id);
+        if (!current.active || current.mode !== 'write' || current.executionCwd !== cwd || current.sessionCwd !== context.sessionCwd) throw new Error('提交前执行目录授权已变化。');
+      } catch (error) { throw Object.assign(error, { submitted: false }); }
+    }
     if (this.pendingSubscriptions.has(id)) this.catchups.set(id, { turnId: null, items: new Set(), completed: new Set() });
-    const result = await this.rpc.request('turn/start', { threadId: id, input, ...(model ? { model: modelName(model) } : {}), ...(['read', 'inspect'].includes(this.context(id).mode) ? READ_TURN : {}) });
+    const result = await this.rpc.request('turn/start', { threadId: id, input, ...(cwd !== undefined ? { cwd } : {}), ...(model ? { model: modelName(model) } : {}), ...(['read', 'inspect'].includes(this.context(id).mode) ? READ_TURN : {}) });
     onAccepted(result.turn.id, 'input-accepted');
+    if (cwd !== undefined) {
+      const { thread } = await this.rpc.request('thread/read', { threadId: id, includeTurns: false });
+      this.validateThread(thread);
+      if (thread.id !== id || thread.cwd !== cwd) throw new Error('原生轮次已接受，但执行目录尚未确认；请核实原运行。');
+      onAccepted(result.turn.id, 'cwd-confirmed');
+    }
     if (this.pendingSubscriptions.has(id)) await this.attachStarted(id, result.turn.id);
     return result.turn;
   }
@@ -276,6 +294,19 @@ export class CodexAgent extends EventEmitter {
     if (!request.params?.threadId) return;
     const context = this.context(request.params.threadId);
     if (!context.active) return; // Other clients own their unbound sessions and approvals.
+    if (request.method === 'item/tool/call' && ['prepare_review','verify_review'].includes(request.params.tool)) {
+      const p = request.params, run = p.tool==='prepare_review'?context.prepareReview:context.verifyReview;
+      try {
+        if (context.mode !== 'write' || !run || !context.acceptsRun?.(p.turnId) || !p.arguments || typeof p.arguments !== 'object' || Array.isArray(p.arguments) || Object.keys(p.arguments).length) throw new Error('当前任务或参数无效。');
+        const result = await run(p.turnId);
+        const current = this.context(p.threadId);
+        if (!current.active || current.mode !== 'write' || !current.acceptsRun?.(p.turnId)) throw new Error('当前任务已停止。');
+        return this.rpc.respond(request.id, {contentItems:[{type:'inputText',text:JSON.stringify(result)}],success:true});
+      } catch (error) {
+        const detail=['execution_evidence_invalid','snapshot_changed'].includes(error.code)?error.message.replaceAll('god_acceptance','acceptance').replaceAll('god_checks','checks'): '核对当前任务授权、计划中的 checks/acceptance、工作区及必要文件。';
+        return this.rpc.respond(request.id, {contentItems:[{type:'inputText',text:'审查依据未通过核验：'+detail+' 继续修复本轮可解决的问题，不要伪造检查或审查结果。'}],success:false});
+      }
+    }
     if (['read', 'inspect'].includes(context.mode)) {
       if (context.mode === 'inspect' && context.acceptsRun && !await context.acceptsRun(request.params.turnId)) return this.rpc.reject(request.id, '审查轮次已失效。');
       if (context.mode === 'inspect' && (request.method !== 'item/tool/call' || request.params.tool !== QUERY_TOOL.name)) return this.rpc.reject(request.id, '协作讨论和审查仅允许项目只读查询。');
@@ -285,7 +316,7 @@ export class CodexAgent extends EventEmitter {
       const live = () => {
         if (this.requests.get(request.id) !== request) return false;
         const current = this.context(request.params.threadId);
-        if (current.active && current.mode === context.mode) return true;
+        if (current.active && current.mode === context.mode && current.runId === context.runId) return true;
         this.requests.delete(request.id); this.rpc.reject(request.id, '会话已解除绑定。'); return false;
       };
       try {
@@ -294,7 +325,7 @@ export class CodexAgent extends EventEmitter {
         context.validate?.(thread);
         const result = request.params.tool === FLUX_TOOL.name
           ? await this.flux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id)
-          : request.params.tool === FLUX_SKILL_TOOL.name ? this.flux.skill(request.params.arguments) : projectQuery(thread.cwd, request.params.arguments);
+          : request.params.tool === FLUX_SKILL_TOOL.name ? this.flux.skill(request.params.arguments) : projectQuery(context.queryCwd ?? thread.cwd, request.params.arguments);
         if (!live()) return;
         const current = this.context(thread.id);
         current.validate?.(thread);

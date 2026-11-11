@@ -125,3 +125,57 @@ test('a new SQLite connection reuses saved detail without another provider detai
  const disk=new Store(f.config.stateDir,f.config),other=new MeegleCatalog({g:{store:disk},db:{active:()=>null,atomic:fn=>disk.atomic(fn)}},{provider});other.binary=()=>process.execPath;t.after(()=>{other.close();disk.close();});
  provider.read=async()=>{throw Error('must use SQLite');};const next=await other.browse({space:'space',type:'story'});const detail=await other.preview(next.selectionId,'42');assert.equal(detail.cache.hit,true);assert.equal(detail.requirement.body,'明确任务');
 });
+
+test('cached browse reuses authenticated summaries, refreshes explicitly and rechecks delivery associations',async t=>{
+ const f=workbenchFixture(t),{c,provider}=catalog(f);queryProvider(provider);
+ const original=provider.business;let queries=0,id=42;provider.business=async(...args)=>{if(args[2]==='query'){queries++;return{list:[{count:1,group_infos:[{group_id:'g'}]}],session_id:'s',data:{g:[summaryRow(id)]}};}return original(...args);};
+ const input={space:'space',type:'story',cached:true};
+ const first=await c.browse(input);assert.equal(first.cache.hit,false);id=43;
+ const warm=await c.browse(input);assert.equal(warm.cache.hit,true);assert.equal(warm.items[0].id,'42');assert.equal(queries,1);
+ warm.items[0].title='mutated';assert.notEqual((await c.browse(input)).items[0].title,'mutated');
+ const active=f.w.db.active;f.w.db.active=()=>({id:'new-delivery'});assert.equal((await c.browse(input)).items[0].deliveryId,'new-delivery');f.w.db.active=active;
+ const fresh=await c.browse({...input,refresh:true});assert.equal(fresh.cache.hit,false);assert.equal(fresh.items[0].id,'43');assert.equal(queries,2);
+ provider.business=async()=>{throw Error('offline');};await assert.rejects(c.browse({...input,refresh:true}),/offline/);assert.equal((await c.browse(input)).items[0].id,'43');
+ provider.command=async()=>({authenticated:false,host:'project.feishu.cn'});await assert.rejects(c.browse(input),{code:'auth_required'});
+});
+
+test('browse cache partitions identity and filters and refuses invalid inputs before warm hits',async t=>{
+ const f=workbenchFixture(t),{c,provider}=catalog(f);queryProvider(provider);
+ const input={space:'space',type:'story',cached:true};await c.browse(input);
+ for(const delta of [{query:'new'},{states:['open']},{profile:'other'},{excludeCompleted:true}])assert.equal((await c.browse({...input,...delta})).cache.hit,false);
+ provider.command=async(_s,args)=>args[0]==='auth'?{authenticated:true,host:'project.feishu.cn'}:{user_key:'new-owner'};
+ await assert.rejects(c.browse({...input,account:'owner-key'}),{code:'identity_changed'});
+ assert.equal((await c.browse(input)).cache.hit,false);
+ for(const delta of [{states:null},{query:1},{excludeCompleted:'false'},{refresh:'true'}])await assert.rejects(c.browse({...input,...delta}));
+ await assert.rejects(c.browse({...input,cursor:'stale'}),{code:'cursor_expired'});
+});
+
+test('expired cache and selection reload, simultaneous cold reads coalesce and close rejects late results',async t=>{
+ const f=workbenchFixture(t),{c,provider}=catalog(f);queryProvider(provider);const input={space:'space',type:'story',cached:true};
+ const first=await c.browse(input);c.selections.get(first.selectionId).expiresAt=0;assert.equal((await c.browse(input)).cache.hit,false);
+ for(const row of c.browseCache.values())row.syncedAt=0;assert.equal((await c.browse(input)).cache.hit,false);
+ const original=provider.business;let unblock,reads=0;provider.business=async(...args)=>{if(args[2]==='query'){reads++;await new Promise(r=>{unblock=r;});}return original(...args);};
+ const a=c.browse({...input,refresh:true}),b=c.browse({...input,refresh:true});await new Promise(r=>setImmediate(r));assert.equal(reads,1);unblock();assert.deepEqual(await a,await b);
+ const late=c.browse({...input,refresh:true});await new Promise(r=>setImmediate(r));c.close();unblock();await assert.rejects(late,{code:'cancelled'});assert.equal(c.browseCache.size,0);
+});
+
+test('metadata cache is authenticated, bounded, and manual refresh reads current types',async t=>{
+ const f=workbenchFixture(t),{c,provider}=catalog(f);let reads=0;const original=provider.business;provider.business=async(...args)=>{reads++;return original(...args);};
+ await c.spaces('default',{cached:true});await c.types('default','space',{cached:true});const count=reads;
+ await c.spaces('default',{cached:true});await c.types('default','space',{cached:true});assert.equal(reads,count);
+ await c.types('default','space',{cached:true,refresh:true});assert.equal(reads,count+1);
+ provider.command=async()=>({authenticated:false,host:'project.feishu.cn'});await assert.rejects(c.spaces('default',{cached:true}),{code:'auth_required'});
+ for(let i=0;i<105;i++)await c.cachedRead('key'+i,false,async()=>i);assert.equal(c.browseCache.size,100);
+ for(let i=0;i<10;i++)await c.cachedRead('large'+i,false,async()=> 'x'.repeat(1900000));assert.ok([...c.browseCache.values()].reduce((n,r)=>n+r.bytes,0)<=16*1024*1024);
+});
+
+test('personal and completed filters reuse the same complete field metadata read',async t=>{
+ const f=workbenchFixture(t),{c,provider}=catalog(f);queryProvider(provider);let fields=0;
+ provider.metadata=async()=>{throw Error('duplicate metadata read');};
+ provider.paged=async(_s,_r,method)=>method==='meta-roles'?[]:(fields++, [
+  {field_key:'description',field_type:'multi-text'}, {field_key:'name',field_type:'_name'},
+  {field_key:'work_item_status',field_type:'_work_item_status',option:[{option_id:'closed',option_name:'已关闭'}]},
+  {field_key:'owner',field_name:'负责人',field_type:'user'}
+ ]);
+ assert.equal((await c.browse({space:'space',type:'story',relatedToMe:true,excludeCompleted:true,cached:true})).items.length,1);assert.equal(fields,1);
+});

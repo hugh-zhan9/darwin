@@ -11,7 +11,7 @@ import {stringify} from 'yaml';
 import {workbenchFixture} from './fixtures/workbench.mjs';
 import {hash} from '../packages/god-workflow/store.mjs';
 
-async function running(t, {multi = false, modern = false, missingSkill = false, largeBase = false} = {}) {
+async function running(t, {multi = false, modern = false, missingSkill = false, largeBase = false, task = false} = {}) {
   const f = workbenchFixture(t);
   for (const name of ['plan2exec', 'exec', 'code-review']) {
     if (missingSkill && name === 'exec') continue;
@@ -27,7 +27,7 @@ async function running(t, {multi = false, modern = false, missingSkill = false, 
     const project = f.w.project('p'); f.w.saveProject('p', project.revision, {...project, repositories: [f.repo, second]});
   }
   let d = await f.start();
-  if (modern) f.w.update(d.id, {workflowContractVersion: 2});
+  if (modern || task) f.w.update(d.id, {workflowContractVersion: 2, ...(task ? {executionProtocol:"task/v1"} : {})});
   while (!d.approvalReady) d = await f.finish(d.id);
   await f.w.decide(d.id, {expectedRevision: d.revision, approveImplementation: true, note: '批准现有设计并完成执行', requestKey: randomUUID()});
   await f.w.idle(); d = f.w.row(d.id);
@@ -48,13 +48,15 @@ async function receipt(f, mutate = () => {}) {
     }));
   }
   const save = () => writeFileSync(d.execution.planPath, `---\n${stringify(plan)}---\n## P-001 Implement\n\n实现批准需求，保持原有行为。\n\n> writes: main.txt\n> anchors: approved requirement\n> architecture: existing owner\n> verify: declared commands\n`);
-  save(); const cp = f.w.execution.checkpoint(f.id, {attemptId: a.id}), now = Date.now() + 10;
+  const task=d.executionProtocol==='task/v1';
+  if(task){plan.checks=plan.god_checks;delete plan.god_checks;plan.acceptance=plan.god_acceptance;delete plan.god_acceptance;}
+  save(); const cp = f.w.execution.checkpoint(f.id, {attemptId: a.id,...(task?{origin:'tool'}:{})}), now = Date.now() + 10;
   const command = (id, argv, cwd, output, offset) => ({type: 'commandExecution', id, command: quote(['/bin/zsh', '-lc', quote(argv)]), cwd, status: 'completed', exitCode: 0, aggregatedOutput: output, startedAtMs: now + offset, completedAtMs: now + offset + 1});
   const items = [command('checkpoint-native', [...d.execution.controlCommand, 'execution', 'checkpoint', '--delivery', f.id, '--attempt', a.id], d.workspaces[0].path, JSON.stringify(cp), 0), ...checks.map((check, i) => command('check-' + i, check.argv, d.workspaces[i].path, 'native passing output ' + i, 2 + i * 2)), ...['standards', 'spec'].map((axis, i) => ({type: 'subAgentActivity', kind: 'started', agentThreadId: axis, startedAtMs: now + 20 + i * 2}))];
   agent.executionItems = async () => items;
-  agent.executionReview = async (parent, child) => ({thread: {id: child, parentThreadId: parent, status: {type: 'idle'}, cwd: d.workspaces[0].path, createdAtMs: now + 20}, firstTurn: {id: child + '-turn', startedAtMs: now + 20}, turn: {id: child + '-turn', status: 'completed', startedAtMs: now + 20}, items: [{type: 'agentMessage', text: JSON.stringify({kind: 'god-review', axis: child, verdict: 'pass', findings: [], codeSnapshots: cp.codeSnapshots, acceptancePlanDigest: cp.acceptancePlanDigest})}]});
+  agent.executionReview = async (parent, child) => ({thread: {id: child, parentThreadId: parent, status: {type: 'idle'}, cwd: d.workspaces[0].path, createdAtMs: now + 20}, firstTurn: {id: child + '-turn', startedAtMs: now + 20}, turn: {id: child + '-turn', status: 'completed', startedAtMs: now + 20}, items: [{type: 'agentMessage', text: JSON.stringify({kind: task?'code-review':'god-review', axis: child, verdict: 'pass', findings: [], codeSnapshots: cp.codeSnapshots, acceptancePlanDigest: cp.acceptancePlanDigest})}]});
   plan.status = 'complete'; save();
-  const completed = await f.w.execution.complete(f.id, {attemptId: a.id, checkpointId: cp.checkpointId});
+  const completed = task?(await f.w.context(a.sessionId).verifyReview(a.turnId),{}):await f.w.execution.complete(f.id, {attemptId: a.id, checkpointId: cp.checkpointId});
   return {a, cp, plan, save, items, ...completed};
 }
 
@@ -65,7 +67,7 @@ test('exec profile includes full installed skills, exact commands, adopted sourc
   for (const skill of ['plan2exec', 'exec', 'code-review']) assert(prompt.includes(`END ${skill} SKILL`));
   for (const value of [a.id, d.execution.sourcePath, d.execution.planPath, d.workspaces[0].baselineFile, d.execution.baselines[0].baselineFile]) assert(prompt.includes(value));
   assert.match(prompt, /max_workers=1/); assert.match(prompt, /god_acceptance/); assert.match(prompt, /god-e2e\/v1/); assert.match(prompt, /不清理/); assert.match(prompt, /Critical\/Important/); assert.match(prompt, /真实调用宿主子代理/); assert.match(prompt, /不能 commit/);
-  assert.equal(d.execution.controlCommand[0], process.execPath); assert.equal(basename(d.execution.controlCommand[1]), 'god.mjs');
+  assert.equal(d.execution.controlCommand[0], process.execPath); assert.equal(basename(d.execution.controlCommand[1]), 'darwin.mjs');
   assert(prompt.includes(quote([...d.execution.controlCommand, 'execution', 'checkpoint', '--delivery', f.id, '--attempt', a.id])));
   assert.doesNotMatch(prompt, /commandExecution 工具/);
   const call = JSON.parse(prompt.match(/^exec_command 参数=(.+)$/m)[1]);
@@ -211,4 +213,91 @@ test('complete-text validation rejects replacement inode even with identical byt
   const f = workbenchFixture(t), path = join(f.dir, 'replace.txt'), text = 'same approved content'; writeFileSync(path, text); const read = fs.readSync; let replaced = false;
   const mocked = mock.method(fs, 'readSync', (...args) => {const count = read(...args); if (count && !replaced) {replaced = true; fs.renameSync(path, path + '.old'); writeFileSync(path, text);} return count;}); syncBuiltinESMExports();
   try {assert.throws(() => validateWorkspaceTextFile(path, hash(text)), /文件或路径已变化/); assert(replaced);} finally {mocked.mock.restore(); syncBuiltinESMExports();}
+});
+
+
+test('failed native systemError settles as blocked and permits original session continuation',async t=>{
+ const f=await running(t),d=f.w.row(f.id),a=f.w.db.get('attempt',d.activeAttemptId),thread=f.threads.get(a.sessionId),turn=thread.turns.at(-1);
+ thread.status.type='systemError';turn.status='failed';turn.error={message:'Bad Request'};
+ await f.agents[0].eventHandler({type:'completed',sessionId:a.sessionId,runId:a.turnId,status:'failed',error:turn.error});
+ let current=f.w.row(f.id);assert.equal(current.state,'blocked');assert.equal(current.activeAttemptId,null);assert.match(current.error,/Bad Request/);assert.equal(f.store.runRecord(a.runId).executionEnded,true);
+ await f.w.continue(f.id,current.revision);await f.w.idle();current=f.w.row(f.id);assert.equal(current.state,'running',current.error);assert.equal(f.w.db.get('attempt',current.activeAttemptId).sessionId,a.sessionId);
+});
+test('systemError does not release ownership for a nonfailed turn or active child',async t=>{
+ for(const scenario of ['completed','inProgress','active-child'])await t.test(scenario,async t=>{
+  const f=await running(t),a=f.w.db.get('attempt',f.w.row(f.id).activeAttemptId),thread=f.threads.get(a.sessionId);thread.status.type='systemError';thread.turns.at(-1).status=scenario==='active-child'?'failed':scenario;
+  if(scenario==='active-child'){f.agents[0].executionItems=async()=>[{type:'subAgentActivity',kind:'started',agentThreadId:'leaf'}];f.agents[0].executionReview=async()=>({thread:{id:'leaf',parentThreadId:a.sessionId,status:{type:'active'}},turn:{id:'leaf-turn',status:'inProgress'},items:[]});}
+  await f.agents[0].eventHandler({type:'completed',sessionId:a.sessionId,runId:a.turnId,status:'failed',error:{message:'Bad Request'}});
+  assert.equal(f.w.row(f.id).state,'unknown');assert.equal(f.w.row(f.id).activeAttemptId,a.id);
+ });
+});
+
+
+test('test integration display stays in release while the execution engine and stage session remain develop',async t=>{
+ const f=await running(t);f.w.update(f.id,{testDeliveryPurpose:'integration',autoRelease:{enabled:true,mode:'test_pipeline',status:'integration_review'}});
+ const verify=()=>{assert.equal(f.w.row(f.id).stage,'develop');assert.equal(f.w.view(f.id).displayStage,'release');assert.equal(f.w.view(f.id).phaseLabel,'test 整合检查');assert.equal(f.w.list().find(x=>x.id===f.id).phaseLabel,'test 整合检查');assert.equal(f.w.view(f.id).sessions.at(-1).stage,'develop');};
+ verify();await f.finish(f.id,{status:'failed',error:{message:'Bad Request'}});verify();assert.equal(f.w.view(f.id).state,'blocked');
+});
+
+
+test('task execution exposes business context without platform control and collects its receipt automatically', async t => {
+ const f=await running(t,{task:true}),d=f.w.row(f.id),a=f.w.db.get('attempt',d.activeAttemptId);
+ const prompt=f.calls.filter(c=>c.method==='start').at(-1).input[0].text;
+ assert.doesNotMatch(prompt,/God|god-e2e|god_checks|god_acceptance|god-review|D-018|executionReceipt|checkpointId|--delivery|--attempt/);
+ assert(!prompt.includes(a.id));assert.doesNotMatch(prompt,/"deliveryId"|"attemptId"/);
+ assert.match(prompt,/prepare_review/);assert.match(prompt,/e2e\/v1/);
+ const create=f.calls.find(c=>c.method==='create'&&c.id===a.sessionId);assert.equal(create.mode,'write');
+ const r=await receipt(f);
+ const result=await f.finish(f.id,{extra:{executionReceipt:'forged-ignored'}});
+ assert.equal(result.stage,'release',result.error);assert.equal(result.state,'verified',result.error);
+ assert.notEqual(result.acceptedReceiptId,'forged-ignored');assert(result.acceptedReceiptId);
+});
+
+test('task review preparation binds the current session and hides the checkpoint identity',async t=>{
+ const f=await running(t,{task:true});const r=await receipt(f),context=f.w.context(r.a.sessionId);
+ assert.throws(()=>context.prepareReview('old-turn'),/轮次/);
+ const result=context.prepareReview(r.a.turnId);
+ assert(result.codeSnapshots.length);assert.equal(result.checkpointId,undefined);assert.equal(result.receiptId,undefined);
+ assert.throws(()=>f.w.execution.checkpoint(f.id,{attemptId:r.a.id}),/会话工具/);
+ f.w.update(f.id,{stopRequested:true});assert.throws(()=>context.prepareReview(r.a.turnId),/轮次/);
+});
+for(const failure of ['command','snapshot','review','active-child'])test(`task automatic evidence rejects ${failure}`,async t=>{
+ const f=await running(t,{task:true}),r=await receipt(f),d=f.w.row(f.id),agent=f.gateway.agents.get(r.a.backend);
+ if(failure==='command')r.items.find(i=>i.id==='check-0').exitCode=1;
+ if(failure==='snapshot')writeFileSync(join(d.workspaces[0].path,'main.txt'),'changed after review');
+ if(failure==='review'||failure==='active-child'){
+  const original=agent.executionReview;agent.executionReview=async(...args)=>{const e=await original(...args);if(failure==='active-child')e.thread.status.type='active';else e.items[0].text=JSON.stringify({...JSON.parse(e.items[0].text),verdict:'changes',findings:[{severity:'Important',text:'defect'}]});return e;};
+ }
+ const result=await f.finish(f.id,{extra:{executionReceipt:'forged'}});
+ assert.notEqual(result.state,'verified');assert.notEqual(result.stage,'release');assert.equal(result.acceptedReceiptId,undefined);
+});
+
+for(const state of ['pause','close'])test(`task completed evidence survives ${state} without another execution`,async t=>{
+ const f=await running(t,{task:true});await receipt(f);const calls=f.calls.filter(c=>c.method==='start').length;
+ if(state==='pause')await f.w.pause(f.id,f.w.row(f.id).revision);else f.w.closed=true;
+ const d=await f.finish(f.id);assert.equal(d.stage,'release',d.error);assert.equal(d.state,'paused');assert(d.acceptedReceiptId);
+ assert.equal(f.calls.filter(c=>c.method==='start').length,calls);
+});
+
+test('task final verification returns actionable failure while the original turn can still repair it',async t=>{
+ const f=await running(t,{task:true}),r=await receipt(f),context=f.w.context(r.a.sessionId),command=r.items.find(i=>i.id==='check-0');
+ const calls=f.calls.filter(c=>c.method==='start').length;command.exitCode=1;
+ await assert.rejects(context.verifyReview(r.a.turnId),/成功.*回执/);
+ assert.equal(f.w.row(f.id).state,'running');assert.equal(f.w.db.get('attempt',r.a.id).active,true);
+ command.exitCode=0;assert.deepEqual(await context.verifyReview(r.a.turnId),{verified:true});
+ const d=await f.finish(f.id);assert.equal(d.state,'verified',d.error);assert.equal(f.calls.filter(c=>c.method==='start').length,calls);
+});
+
+test('task failed re-verification cannot adopt an older successful receipt',async t=>{
+ const f=await running(t,{task:true}),r=await receipt(f),agent=f.gateway.agents.get(r.a.backend),original=agent.executionReview;
+ r.items.push({type:'subAgentActivity',kind:'started',agentThreadId:'late-review',startedAtMs:Date.now()+100});
+ agent.executionReview=async(parent,child)=>{const e=await original(parent,child);if(child==='late-review')e.items[0].text=JSON.stringify({...JSON.parse(e.items[0].text),axis:'spec',verdict:'changes',findings:[{severity:'Important',text:'new defect'}]});return e;};
+ await assert.rejects(f.w.context(r.a.sessionId).verifyReview(r.a.turnId),/审查未通过/);
+ const d=await f.finish(f.id);assert.notEqual(d.stage,'release');assert.equal(d.acceptedReceiptId,undefined);
+});
+
+test('task cannot finish after adding a review behind the final verification',async t=>{
+ const f=await running(t,{task:true}),r=await receipt(f);
+ r.items.push({type:'subAgentActivity',kind:'started',agentThreadId:'late-review',startedAtMs:Date.now()+100});
+ const d=await f.finish(f.id);assert.notEqual(d.stage,'release');assert.match(d.error,/新的子代理/);
 });

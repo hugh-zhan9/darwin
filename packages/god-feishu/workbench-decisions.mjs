@@ -4,6 +4,18 @@ import {requireValue} from '../god-core/errors.mjs';
 import {cardMarkdown as md,escapeCardText as esc,cardForm,cardInput,cardSelect} from '../../src/feishu/cards.mjs';
 const signature=d=>hash([d.revision,d.stage,d.state,d.snapshotId,d.materialDigest??null,d.questions,d.nativeQuestion,d.approvalReady,d.autoRelease,d.artifacts.filter(a=>a.valid&&a.stage==='design').map(a=>[a.id,a.text])]);
 const choices=q=>(q.options??[]).map(o=>typeof o==='string'?{value:o,text:o}:{value:o.label,text:o.label+(o.description?'：'+o.description:'')});
+function branchScope(d){
+ const proof=d.autoRelease.authorization?.testPipeline,allowed=ref=>['refs/heads/test','refs/heads/release/test'].includes(ref);
+ if(proof?.targetRef!==undefined)requireValue(allowed(proof.targetRef),'invalid_ref','原阶段分支授权无效，请核实后确认。');
+ const remotes=proof?.remotes??[];
+ if(remotes.length||proof?.targetRef){const rows=d.repositories.map((repository,repoIndex)=>{const matches=remotes.filter(r=>r.repoIndex===repoIndex),ref=matches[0]?.targetRef??proof.targetRef;requireValue(matches.length<=1&&allowed(ref)&&(!proof.targetRef||proof.targetRef===ref),'invalid_ref','已冻结阶段分支与原授权不一致。');return `${esc(repository)} → ${esc(ref)}`;});return `仅采用已冻结的远端分支：${rows.join('；')}，不创建新的阶段分支。`;}
+ return '仅合并已有 refs/heads/test 或 refs/heads/release/test；唯一候选自动采用，存在歧义时先选择，不创建新的阶段分支。';
+}
+function approvalScope(d){
+ if(!d.autoRelease?.enabled)return '自动发布未开启。';
+ if(d.autoRelease.mode==='test_pipeline')return `同时授权自动交付到 test：提交并推送本需求来源分支 ${esc(d.branchName)}；在本任务隔离工作区合并或快进远端阶段分支。${branchScope(d)}核实合并结果后正常推送；发布到 test，调用真实接口并核对业务断言。仅使用本次 test 隔离数据，数据保留、不自动清理。不包含 main、生产环境或飞书回写。仓库 ${esc(d.repositories.join('、'))}。`;
+ return `同时沿用已选择的自动发布：${esc(d.autoRelease.environments.join(' / '))}；分支 ${esc(d.branchName)}；仓库 ${esc(d.repositories.join('、'))}。`;
+}
 const title=q=>q.text??q.question??'';
 const pages=text=>{const chars=[...text],out=[];for(let n=0;n<chars.length;n+=2000)out.push(chars.slice(n,n+2000).join(''));return out.length?out:['（无正文）'];};
 function current(manager,scope,data){
@@ -30,7 +42,7 @@ async function sendPage(manager,scope,data){
   ...(!last?[button('下一页','workflow_remote_page',{...data,page:page+1})]:data.kind==='question'?[
    cardForm('workflow_answer',[...(choices(questions[data.index]).length?[cardSelect('choice','选择方向',[...choices(questions[data.index]).map((_,i)=>[String(i),'选项 '+(i+1)]),['custom','自定义回答']])]:[]),cardInput('answer','自定义回答或补充说明','',{max:5000,multiline:true}),button(data.index+1<questions.length?'保存此题，下一题':'核对全部回答','workflow_remote_answer',data,{name:'answer_submit',submit:true,primary:true})]),
   ]:data.kind==='design'?[button('核对设计确认范围','workflow_remote_design_confirm',data,{primary:true})]:[
-   md(data.mode==='approve'?`确认后开始开发。${d.autoRelease?.enabled?`同时沿用已选择的自动发布：${esc(d.autoRelease.environments.join(' / '))}；分支 ${esc(d.branchName)}；仓库 ${esc(d.repositories.join('、'))}。`:'自动发布未开启。'}\n当前快照：${esc(d.snapshotId)}${d.sourcePinned?'\n本任务已明确沿用当前需求版本。':''}`:'提交后继续原任务，不批准新的开发或发布范围。'),
+   md(data.mode==='approve'?`确认后开始开发。${approvalScope(d)}\n当前快照：${esc(d.snapshotId)}${d.sourcePinned?'\n本任务已明确沿用当前需求版本。':''}`:'提交后继续原任务，不批准新的开发或发布范围。'),
    button(data.native?'提交回答并继续原运行':data.mode==='approve'?'确认设计并开始开发':data.mode==='revise'?'保存意见并调整方案':'保存决定并继续','workflow_remote_submit',{...data,requestKey:randomUUID()},{primary:true}),
   ]),
   ...(data.kind==='design'?[button('填写修改意见','workflow_remote_begin',{id:d.id,mode:'revise'})]:[]),button('重新打开当前任务','workflow_detail',{id:d.id}),md('卡片过期或服务重启后，发送 /workbench 重新打开；未确认的表单不会推进任务。'),

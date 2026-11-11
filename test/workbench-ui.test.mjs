@@ -21,7 +21,7 @@ test('requirements UI can start reading local Meegle with no engineering project
  const {Requirements}=await import(pathToFileURL(join(dir,'requirements.mjs')));
  const html=renderToStaticMarkup(React.createElement(Requirements,{projects:[],open(){},perform(){},goSettings(){}}));
  assert.match(html,/自动同步/);assert.doesNotMatch(html,/<label>工程项目/);assert.doesNotMatch(html,/先关联飞书空间与仓库/);
- assert.match(html,/无需关联工程项目/);
+ assert.match(html,/正在读取飞书空间和工作项类型/);assert.doesNotMatch(html,/从实际需求开始/);
 });
 
 test('actual material view shows safe document links, bug descriptions and individual schedules',async t=>{
@@ -62,6 +62,7 @@ test('session UI exposes exact native identity, retains older phases and disting
  const sessions=[{id:'1',backend:'codex',stage:'analyze',repoIndex:0,sessionId:'native-1'},{id:'2',backend:'claude',stage:'develop',repoIndex:0,sessionId:'claude:native-2'}];
  const html=renderToStaticMarkup(React.createElement(SessionIdentity,{attempt:sessions[1],sessions}));assert.match(html,/claude:native-2/);assert.match(html,/native-1/);assert.match(html,/复制会话 ID/);assert.match(html,/所有阶段的会话（2）/);
  const queued=renderToStaticMarkup(React.createElement(SessionIdentity,{attempt:{state:'queued',backend:'codex'},sessions:[]}));assert.match(queued,/正在排队/);assert.doesNotMatch(queued,/复制会话 ID/);
+ const preparing=renderToStaticMarkup(React.createElement(SessionIdentity,{attempt:{state:'preparing',backend:'codex',progress:'正在核对需求'},sessions:[]}));assert.match(preparing,/正在核对需求/);assert.doesNotMatch(preparing,/正在排队/);
 });
 
 test('delivery shows automatic publication progress while waiting for the original external operation',async t=>{

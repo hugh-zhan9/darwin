@@ -6,7 +6,7 @@ import { sessionStatus, turnStatus, sessionEntry, nextAction } from './presentat
 import { CodexAgent } from './agents/codex.mjs';
 import { backendOf, nativeId, sessionId, displayId } from './agents/identity.mjs';
 import { randomBytes } from 'node:crypto';
-import { isAllowedCwd } from './config.mjs';
+import { isAllowedCwd, sameProjectDirectory } from './config.mjs';
 import { chatOf, keyOf, sameTarget, isPrivateTarget, isGroupTarget, nativeMessageId, sameChat, sameAccount } from './target.mjs';
 import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } from './artifacts.mjs';
 import { Runs } from './runs.mjs';
@@ -994,8 +994,8 @@ ${TOPIC_MENTION_HELP}
     }
     this.inputs.prepared(inputId, [...input.filter(item => item.type !== 'image'), ...preparedImages], cachedInputs);
     const inputProject = inputId && this.store.input(inputId)?.project;
-    const project = inputProject || Object.entries(this.config.projects).find(([, cwd]) => cwd === thread.cwd)?.[0];
-    if (inputProject && this.config.projects[inputProject] !== thread.cwd) throw Object.assign(new Error('原输入项目目录已变化，未提交。'), { status: 'failed', submitted: false });
+    const project = inputProject || Object.entries(this.config.projects).find(([, cwd]) => sameProjectDirectory(cwd,thread.cwd))?.[0];
+    if (inputProject && !sameProjectDirectory(this.config.projects[inputProject],thread.cwd)) throw Object.assign(new Error('原输入项目目录已变化，未提交。'), { status: 'failed', submitted: false });
     const publication = this.store.threadMode(thread.id) === 'write' && context.purpose !== 'handoff-summary'
       ? { token: randomBytes(16).toString('hex'), cwd: thread.cwd, target: isPrivateTarget(chatId) ? chatId : { ...chatId } } : null;
     if (publication) input.push({ type: 'text', text: fileInstructions(publication.token) });
@@ -1003,21 +1003,24 @@ ${TOPIC_MENTION_HELP}
     if (context.recovery && (turn || thread.status.type !== 'idle')) throw Object.assign(new Error('恢复准备期间会话已开始其他任务，未追加要求。'), { status: 'failed', submitted: false });
     if (context.purpose?.startsWith('handoff-') && (thread.id !== context.expectedSessionId || turn || thread.status.type !== 'idle')) throw new Error('交接会话或轮次已变化，未提交。');
     if (turn) {
-      if (!this.runs.projectAllowed({ project, source: 'chat' })) throw new Error('项目由协作占用，不能向其他轮次追加写入；请待协作释放后提交。');
+      const prior=this.store.runForTurn(thread.id,turn.id);
+      if(prior&&!this.runs.matchesWorkspace(prior,thread.cwd))throw new Error('原生会话目录与预留工作区不一致，未追加任务。');
+      if (!this.runs.projectAllowed({ ...this.store.runForTurn(thread.id,turn.id), project, source:'chat', sessionId:thread.id, cwd:thread.cwd, access:this.store.threadMode(thread.id) })) throw new Error('当前工作区有冲突执行，不能向其他轮次追加写入。');
       if (!this.agentFor(thread.id).capabilities.steer) throw new Error('当前 agent 不支持执行中追加；请等待完成或 /stop 后再发送。');
-      const record = this.store.runForTurn(thread.id, turn.id) ?? this.runs.create({ source: 'chat', external: true, target: chatId, sessionId: thread.id, turnId: turn.id, state: 'running', project, backend: this.agentFor(thread.id).id });
+      const record = this.store.runForTurn(thread.id, turn.id) ?? this.runs.create({ source: 'chat', external: true, cwd:thread.cwd, access:this.store.threadMode(thread.id), target: chatId, sessionId: thread.id, turnId: turn.id, state: 'running', project, backend: this.agentFor(thread.id).id });
       this.inputs.associate(inputId, record, cachedInputs);
       this.inputs.submitting(inputId, chatId, thread);
       await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).steer(thread.id, turn.id, input, accepted), publication, record, inputId);
       return this.notice(chatId, `已向当前任务 ${turn.id} 补充要求。`);
     }
     if (thread.status.type !== 'idle') throw Object.assign(new Error('当前会话需要恢复，原任务未提交。'), { submitted: false, recoverySession: thread });
-    const record = this.inputs.createRun(inputId, { source: 'chat', target: chatId, sessionId: thread.id, project, backend: this.agentFor(thread.id).id,
+    const record = this.inputs.createRun(inputId, { source: 'chat', cwd:thread.cwd, access:this.store.threadMode(thread.id), target: chatId, sessionId: thread.id, project, backend: this.agentFor(thread.id).id,
       ...(context.purpose ? { purpose: context.purpose, handoffId: context.handoffId } : {}) }, cachedInputs);
     context.onRunCreated?.(record);
     const scheduled = this.runs.schedule(record, async () => {
       const current = await this.current(chatId);
       checkContinuation(current);
+      if (current.cwd!==thread.cwd||!this.runs.matchesWorkspace(record,current.cwd))throw Object.assign(new Error('排队期间原生会话目录已变化，未提交。'),{status:'cancelled',submitted:false});
       if (current.id !== thread.id || current.status.type !== 'idle' || this.activeTurn(current)) { const error = new Error('会话已变化或正在执行，排队任务未提交。'); error.status = 'cancelled'; throw error; }
       this.inputs.submitting(inputId, chatId, current);
       let persistedRunId, receipt;

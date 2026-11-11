@@ -12,7 +12,7 @@ god 可以复盘本人在可写会话中完成的任务，为 god、loopx 或 Fl
 node examples/evolution-config.mjs /absolute/path/to/project > /tmp/god-evolution-config.json
 ```
 
-将项目条目及 `evolution` 合并到当前安装的 `config.json`，保留原身份、其他项目与凭据。核对实际 CLI、npm prefix、skill 目录和安装配方后启用 `evolution.enabled`，按现有方式重启 god。应用配置通常在 `~/Library/Application Support/god/config.json`。
+将项目条目及 `evolution` 合并到当前安装的 `config.json`，保留原身份、其他项目与凭据。核对实际 CLI、npm prefix、skill 目录和安装配方后启用 `evolution.enabled`，按现有方式重启 god。应用配置通常在 `~/Library/Application Support/darwin/config.json`。
 
 示例假设同一父目录下有三个仓库、god 已安装为 macOS 应用、loopx 使用 npm prefix/bin 布局。自定义宿主 home、Flux 路径和其他布局须修改配方。未知/定制的源文件单元会被拒绝，不自动接管覆盖。扩展新 CLI 或输出布局时，也需补齐完整安装映射。
 
