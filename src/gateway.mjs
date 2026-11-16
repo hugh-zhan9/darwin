@@ -1,3 +1,4 @@
+import { assertStateReadable, compatibilityError } from '../packages/god-core/runtime-compat.mjs';
 import { WorkbenchNotices } from '../packages/god-feishu/workbench.mjs';
 import { Workflow } from '../packages/god-workflow/service.mjs';
 import { normalizeMessage, normalizeCallback } from './feishu.mjs';
@@ -159,6 +160,7 @@ export class Gateway {
     this.workbenchNotices = new WorkbenchNotices(this);
     for (const agent of this.agents.values()) {
       agent.context = id => {
+        if (!store.canExecuteSession(id)) return {mode:"inspect",active:false,acceptsRun:()=>false};
         if (store.workflowSession(id)) return this.workflow.context(id);
         if (store.workSession(id)) return this.workitems.context(id);
         if (store.collaborationMember(id)) return this.collaborations.context(id);
@@ -169,6 +171,7 @@ export class Gateway {
       agent.markRead = id => store.markReadThread(id);
       agent.markInspect = id => store.markInspectThread(id);
       agent.eventHandler = event => {
+        if (event.sessionId && !store.canExecuteSession(event.sessionId)) return Promise.resolve();
         if (event.type === 'usage') return (async () => {
           await this.submissions.get(event.sessionId);
           this.runs.recordUsage(agent.id, event);
@@ -197,6 +200,7 @@ export class Gateway {
         });
       };
       agent.interactionHandler = request => {
+        if (!store.canExecuteSession(request.sessionId)) return Promise.resolve();
         if (store.workflowSession(request.sessionId)) return this.workflow.interaction(agent,request);
         if (store.workSession(request.sessionId)) return this.workitems.track((async()=>{if(await this.workitems.accepts(request.sessionId,request.runId))return this.onInteraction(agent,request,this.workitems.target(request.sessionId));})());
         if (store.collaborationMember(request.sessionId)) return this.collaborations.track((async () => {
@@ -218,6 +222,8 @@ export class Gateway {
     return this.isActive(id) && this.store.notifies(id, runId);
   }
   async submitTurn(id, operation, publication, record, inputId, onPersisted) {
+    if (!this.store.canExecuteSession(id)) throw compatibilityError();
+    if (record) this.store.assertRecordWritable(record);
     if (this.runs.maintenance) throw Object.assign(new Error('god 正在更新本机应用，未提交新的模型输入。'), { submitted: false });
     let release, nativeAccepted = false, nativeTurnId, persistedTurnId, closed = false;
     const settled = new Promise(resolve => { release = resolve; });
@@ -271,6 +277,7 @@ export class Gateway {
     return output;
   }
   async read(id, ...args) {
+    this.store.assertSessionWritable(id);
     const observed = new Map(this.store.runRecords().filter(row => row.sessionId === id).map(row => [row.id, JSON.stringify(row)]));
     const session = await this.agentFor(id).read(id, ...args);
     if (session.status?.type === 'idle') for (const row of this.store.runRecords()) {
@@ -284,6 +291,7 @@ export class Gateway {
     return session;
   }
   async resume(id, ...args) {
+    this.store.assertSessionWritable(id);
     if (this.store.workflowSession(id) || this.store.workSession(id) || this.store.collaborationMember(id) || this.store.threadMode(id) === 'inspect') throw new Error('协作成员只能从原协作话题操作。');
     if (this.store.readWake(id)) throw new Error('原空白会话已关闭，请在原话题发问以新建只读会话。');
     const entry = this.readTopics.get(id);
@@ -298,10 +306,11 @@ export class Gateway {
       throw error;
     }
   }
-  interruptAndWait(id, runId) { this.cancelArtifacts(id, runId); return this.agentFor(id).interruptAndWait(id, runId); }
+  interruptAndWait(id, runId) { this.store.assertSessionWritable(id); this.cancelArtifacts(id, runId); return this.agentFor(id).interruptAndWait(id, runId); }
   async close() { clearInterval(this.readIdleTimer); this.workbenchNotices.close(); this.workflow.close(); this.evolution.close(); this.workitems.close();this.collaborations.close(); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
 
   async restore() {
+    assertStateReadable(this.store.dir);
     recoverInputs(this.store);
     this.handoffs.recover();
     this.collaborations.recover();
@@ -322,6 +331,8 @@ export class Gateway {
       catch (error) { this.diagnostic('gateway.session_restore_failed', { backend: backendOf(thread_id), sessionId: thread_id }, error); }
     }
     for (const row of this.previousIncomplete) {
+      const savedInput=this.store.input(row.message_id);
+      if(savedInput&&!this.store.canExecuteInput(savedInput))continue;
       if (row.legacy_suppressed) { this.store.finish(row.message_id,'unknown'); continue; }
       const input = this.store.input(row.message_id);
       if (input?.phase === 'awaiting_resume') {
@@ -548,6 +559,7 @@ export class Gateway {
     if (!this.canLeaveSession(thread)) throw Object.assign(new Error(thread.status?.type === 'systemError' ? this.failedSessionHelp(thread, chatId) : this.activeTurn(thread) ? '当前任务仍在执行，请等待完成或停止任务。' : '后台状态未确认，当前没有可停止的任务；请检查恢复。'), { submitted: false, recoverySession: thread });
   }
   async controlSession(id) {
+    this.store.assertSessionWritable(id);
     let thread = await this.read(id);
     if (backendOf(id) === 'codex' && thread.status?.type === 'notLoaded') {
       await this.resume(id);
@@ -558,6 +570,7 @@ export class Gateway {
 
   async endSession(target) {
     const threadId = this.store.binding(target);
+    if (threadId) this.store.assertSessionWritable(threadId);
     if (threadId) this.cancelArtifacts(threadId);
     if (threadId && !this.store.readWake(threadId)) {
       const thread = await this.read(threadId);
@@ -866,6 +879,7 @@ ${TOPIC_MENTION_HELP}
     }
     if (!id) throw new Error('请先 /new 或 /resume 绑定会话，再设置模型。');
     const check = async () => {
+      this.store.assertSessionWritable(id);
       if (!agent.available || this.stopped || this.store.binding(target) !== id || this.selected(target) !== agent) throw new Error('Agent 不可用或会话已变化，未修改模型。');
       if (this.store.readWake(id)) throw new Error('空白话题已休眠，请先发送问题恢复后再设置模型。');
       if (inFlight(id)) throw new Error('当前会话正在执行、排队或状态未确认，不能切换模型。');
@@ -900,6 +914,7 @@ ${TOPIC_MENTION_HELP}
       await Promise.all([...this.outputs].filter(([, route]) => route === key).map(([output]) => output));
       for (const id of [previous, destination]) {
         if (!id) continue;
+        this.store.assertSessionWritable(id);
         const session = await this.read(id), state = session.status.type;
         // Codex 未加载的历史会话没有活动任务，切回时恢复原会话即可。
         if (!(state === 'idle' && !this.activeTurn(session)) && !(id === previous && this.failedSessionCanLeave(session)) && !(this.agentFor(id).id === 'codex' && state === 'notLoaded')) {

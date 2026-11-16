@@ -3,7 +3,7 @@ import { ExecutionOwnership } from '../god-core/ownership.mjs';
 import { WorkbenchError, requireValue } from '../god-core/errors.mjs';
 
 export const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
-const tables = Object.freeze({ delivery: 'wb_deliveries', attempt: 'wb_attempts', artifact: 'wb_artifacts', snapshot: 'wb_snapshots', release: 'wb_releases', operation: 'wb_operations', project: 'wb_projects', connection: 'wb_connections' });
+const tables = Object.freeze({ delivery: 'wb_deliveries', attempt: 'wb_attempts', artifact: 'wb_artifacts', snapshot: 'wb_snapshots', release: 'wb_releases', operation: 'wb_operations', project: 'wb_projects', connection: 'wb_connections', roomTemplate: 'wb_room_templates', room: 'wb_rooms', roomTask: 'wb_room_tasks', roomMessage: 'wb_room_messages', roomIntegration: 'wb_room_integrations' });
 export class WorkflowStore {
   constructor(store) { this.store = store; this.ownership = new ExecutionOwnership(store); }
   table(kind) { requireValue(Object.hasOwn(tables, kind), 'invalid_record', '未知工作台记录类型。', 400); return tables[kind]; }
@@ -45,6 +45,7 @@ export class WorkflowStore {
   reuseSession(id, attemptId, mode) {
     const member=this.session(id),old=member&&this.get('attempt',member.attempt_id),next=this.get('attempt',attemptId);
     requireValue(old&&!old.active&&next?.active&&old.deliveryId===next.deliveryId&&old.stage===next.stage&&old.backend===next.backend&&member.mode===mode,'session_busy','原阶段会话尚未结束或归属不匹配，未创建替代会话。');
+    if (this.get('delivery', next.deliveryId)?.executionMode === 'room/v1') requireValue(['memberId','purpose','repoIndex','model','cwd'].every(key => old[key] === next[key]) && old.mode === next.mode && this.store.runRecord(old.runId)?.executionEnded, 'session_busy', '原成员会话用途、模型或结束证据不匹配。');
     const result=this.store.db.prepare('UPDATE wb_sessions SET attempt_id=? WHERE session_id=? AND attempt_id=? AND mode=?').run(attemptId,id,member.attempt_id,mode);
     requireValue(result.changes===1,'stale_action','原会话归属已变化。');
   }

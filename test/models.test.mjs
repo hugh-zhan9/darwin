@@ -195,3 +195,31 @@ test('Claude passes an explicit model while resuming the same session and record
   await agent.start(session.id, [{ type: 'text', text: 'task' }]); await Promise.all([...agent.runs.values()].map(run => run.done));
   assert.equal(Object.hasOwn(options[2], 'model'), false); await agent.close();
 });
+
+test('room model lookup reads configured Codex choice without creating sessions and honors explicit identifiers', async () => {
+  const calls = [], rpc = new EventEmitter(); let model = 'configured-v1';
+  rpc.request = async (method, params) => { calls.push({ method, params }); return { config: { model } }; };
+  const agent = new CodexAgent({ rpc, config: {} });
+  assert.equal(await agent.configuredModel('/repo', 'requested-v1'), 'requested-v1'); assert.equal(calls.length, 0);
+  assert.equal(await agent.configuredModel('/repo'), 'configured-v1');
+  assert.deepEqual(calls[0], { method: 'config/read', params: { cwd: '/repo', includeLayers: false } });
+  model = undefined; assert.equal(await agent.configuredModel('/repo'), null);
+  model = 'invalid model'; await assert.rejects(agent.configuredModel('/repo'), /模型名称/);
+  assert.ok(calls.every(c => c.method === 'config/read'));
+});
+
+test('Claude model lookup only pins selected defaults/aliases with explicit mapping, never guesses native defaults', async t => {
+  const f = fixture(t), env = { HOME: f.dir, ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-concrete-v1' };
+  const agent = new ClaudeAgent({ config: f.config, store: f.store, env, queryFn: () => { throw Error('must not start inference'); } });
+  assert.equal(await agent.configuredModel(f.dir), null);
+  assert.equal(await agent.configuredModel(f.dir, 'requested-concrete'), 'requested-concrete');
+  assert.equal(await agent.configuredModel(f.dir, 'sonnet'), 'claude-concrete-v1');
+  assert.equal(await agent.configuredModel(f.dir, 'sonnet[1m]'), 'claude-concrete-v1[1m]');
+  for (const requested of ['default', 'opus', 'haiku', 'opusplan']) assert.equal(await agent.configuredModel(f.dir, requested), null);
+  env.ANTHROPIC_MODEL = 'sonnet'; assert.equal(await agent.configuredModel(f.dir), 'claude-concrete-v1');
+  env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'opus'; assert.equal(await agent.configuredModel(f.dir), null);
+  env.ANTHROPIC_MODEL = 'concrete-v2'; assert.equal(await agent.configuredModel(f.dir), 'concrete-v2');
+  assert.equal(await agent.resolveModel('old-session', 'sonnet'), 'sonnet', 'legacy explicit name behavior is unchanged');
+  assert.equal(f.store.claudeSessions(f.dir).length, 0);
+  await agent.close();
+});

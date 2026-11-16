@@ -1,3 +1,4 @@
+import { assertStateReadable, packageCompatibility } from '../packages/god-core/runtime-compat.mjs';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, symlinkSync, lstatSync, readlinkSync, realpathSync, unlinkSync, openSync, closeSync, statSync, readSync, accessSync, constants } from 'node:fs';
 import { join, dirname, resolve, isAbsolute, delimiter } from 'node:path';
 import { homedir } from 'node:os';
@@ -146,6 +147,7 @@ export class Service {
     await this.until(() => !alive(pid), '旧网关停止超时；未强杀或启动第二个实例。');
   }
   async startLoaded() {
+    assertStateReadable(this.config().stateDir, packageCompatibility(this.codeRoot) ?? {readerVersion:0,executionModes:[]});
     if (!this.descriptor()) throw new Error('尚未安装，请先 darwin install。');
     if (!this.loaded()) {
       await this.stopLegacy();

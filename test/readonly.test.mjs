@@ -37,3 +37,17 @@ test('project queries allow bounded text only and deny traversal, hidden data, s
   assert.equal(projectQuery(cwd, { operation: 'list', path: 'empty' }).results.length, 100);
   assert.equal(projectQuery(cwd, { operation: 'list', path: 'empty' }).truncated, true);
 });
+
+test('host-selected query roots permit only a bounded index and preserve all single-root safety rules', async t => {
+  const { projectQueryRoots } = await import('../src/readonly.mjs');
+  const root=mkdtempSync('/tmp/god-query-roots-');t.after(()=>rmSync(root,{recursive:true,force:true}));
+  for(const name of ['a','b']){mkdirSync(root+'/'+name);writeFileSync(root+'/'+name+'/file.txt',name);}
+  writeFileSync(root+'/outside.txt','private');writeFileSync(root+'/b/.env','secret');symlinkSync(root+'/outside.txt',root+'/b/link');
+  const roots=[root+'/a',root+'/b'];
+  assert.equal(projectQueryRoots(roots[0],{operation:'read',path:'file.txt'},roots).text,'a');
+  assert.equal(projectQueryRoots(roots[0],{operation:'read',path:'file.txt',repoIndex:1},roots).text,'b');
+  for(const repoIndex of [-1,2,0.5,'1'])assert.throws(()=>projectQueryRoots(roots[0],{operation:'list',repoIndex},roots));
+  for(const path of ['../outside.txt','.env','link'])assert.throws(()=>projectQueryRoots(roots[0],{operation:'read',path,repoIndex:1},roots));
+  assert.throws(()=>projectQueryRoots(roots[0],{operation:'list',repoIndex:0}));
+  assert.deepEqual(projectQueryRoots(roots[0],{operation:'list'}),projectQuery(roots[0],{operation:'list'}));
+});

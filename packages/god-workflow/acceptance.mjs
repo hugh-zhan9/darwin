@@ -1,6 +1,7 @@
 import {readFileSync,writeFileSync,mkdirSync,lstatSync,realpathSync,existsSync} from 'node:fs';
 import {join,resolve,isAbsolute} from 'node:path';
 import {hash} from './store.mjs';
+import {roomBasis} from './room/protocol.mjs';
 import {requireValue} from '../god-core/errors.mjs';
 import {within,git} from '../god-core/workspaces.mjs';
 import {workspaceSnapshot} from '../../src/workspace.mjs';
@@ -60,11 +61,12 @@ export function validateReport(report,context){
 
 export class Acceptance {
  constructor(w){this.w=w;this.db=w.db;this.controllers=new Map();}
+ valid(a){const d=this.w.executionRow(a.deliveryId);return a.active&&a.backend==='local'&&a.stage==='acceptance'&&d.activeAttemptId===a.id&&a.snapshotId===d.snapshotId&&a.basis===roomBasis(d)&&a.generation===d.ownershipGeneration&&this.db.ownership.valid(d.sourceKey,'workflow',d.id,a.generation)&&!d.sourceChanged&&!d.stopRequested&&!this.w.roomRunner.inputs.writeBarrier(d)&&!this.w.closed&&!this.w.g.stopped;}
  close(){for(const controller of this.controllers.values())controller.abort();}
  evidence(a){return (a.evidence??[]).map(e=>({...e,report:this.db.get('artifact',e.artifactId)?.report}));}
  assertCompleted(d){
   const row=d.acceptanceReleaseId&&this.w.releases.row(d.acceptanceReleaseId),a=row&&this.db.get('attempt',row.acceptanceAttemptId);
-  requireValue(d.state==='completed'&&row?.acceptanceState==='passed'&&a?.passed&&a.snapshotId===d.snapshotId&&(a.materialDigest??null)===(d.materialDigest??null)&&a.planDigest===hash([d.acceptancePlans,a.targets]),'acceptance_report','缺少当前需求、计划与发布版本的业务验收证据。');
+  requireValue(d.state==='completed'&&row?.acceptanceState==='passed'&&a?.passed&&a.snapshotId===d.snapshotId&&(a.materialDigest??null)===(d.materialDigest??null)&&a.planDigest===hash([d.acceptancePlans,a.targets])&&(d.executionMode!=='room/v1'||a.basis===roomBasis(d)),'acceptance_report','缺少当前需求、计划与发布版本的业务验收证据。');
  }
  readyPlans(d){
   const plans=d.acceptancePlans??{};
@@ -74,18 +76,18 @@ export class Acceptance {
  }
  applies(d,row){return d.workflowContractVersion===2&&row.steps.some(s=>releaseEnvironment(s.target.environment)==='test');}
  begin(releaseId,priorEvidence=[],{deferSchedule=false}={}){
-  const w=this.w,row=w.releases.row(releaseId),d=w.row(row.deliveryId);
+  const w=this.w,row=w.releases.row(releaseId),d=w.executionRow(row.deliveryId);
   requireValue(row.steps.every(s=>s.state==='verified'),'release_pending','所需服务尚未全部部署完成。');
   if(row.acceptanceAttemptId)return;
   if(row.testPipeline&&(d.state==='paused'||d.stopRequested||w.closed)){w.autoRelease.patch(d.id,{status:'needs_inspection',error:'test 已发布，任务暂停，尚未启动新的真实业务验证。'});return;}
   if(row.testPipeline){w.autoRelease.guard(d);this.readyPlans(d);}
   const attempt=this.db.atomic(()=>{
-   const current=w.row(d.id);w.guard(current);requireValue(!current.activeAttemptId&&(current.stage==='release'||current.stage==='acceptance'&&current.state==='completed')&&!current.sourceChanged,'stale_action','交付尚不能进入业务验证。');
-   const a=this.db.create('attempt',{deliveryId:d.id,stage:'acceptance',releaseId,repoIndex:0,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mode:'inspect',backend:'local',state:'queued',active:true,submitted:false,generation:d.ownershipGeneration,evidence:priorEvidence});
+   const current=w.executionRow(d.id);w.guard(current);requireValue(!current.activeAttemptId&&(!this.w.roomRunner.owns(current.id)||!this.w.roomRunner.active(current.id).length)&&(current.stage==='release'||current.stage==='acceptance'&&current.state==='completed')&&!current.sourceChanged,'stale_action','交付尚不能进入业务验证。');
+   const a=this.db.create('attempt',{...(d.executionMode==='room/v1'?{executionMode:'room/v1',basis:roomBasis(d)}:{}),deliveryId:d.id,stage:'acceptance',releaseId,repoIndex:0,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mode:'inspect',backend:'local',state:'queued',active:true,submitted:false,generation:d.ownershipGeneration,evidence:priorEvidence});
    const run=w.g.runs.create({source:'workflow',workflowId:d.id,attemptId:a.id,project:d.project,backend:'local',access:'write',protected:true,target:w.g.store.target(w.config.ownerOpenId),purpose:'business-acceptance'});
    const saved=this.db.update('attempt',a.id,a.revision,{runId:run.id});
    w.releases.change(row.id,{state:'accepting',acceptanceAttemptId:a.id});
-   w.update(d.id,{stage:'acceptance',state:'queued',activeAttemptId:a.id,acceptanceReleaseId:row.id,projectTicket:d.projectTicket??w.g.store.collaborationTicket(),summary:'test 已部署，等待真实业务验证；测试数据保留。',...(row.testPipeline?{autoRelease:{...d.autoRelease,status:'accepting',error:null}}:{})});return saved;
+   w.executionUpdate(d.id,{stage:'acceptance',state:'queued',activeAttemptId:a.id,acceptanceReleaseId:row.id,projectTicket:d.projectTicket??w.g.store.collaborationTicket(),summary:'test 已部署，等待真实业务验证；测试数据保留。',...(row.testPipeline?{autoRelease:{...d.autoRelease,status:'accepting',error:null}}:{})});return saved;
   });
   if(!deferSchedule)this.schedule(attempt);return attempt;
  }
@@ -93,7 +95,7 @@ export class Acceptance {
   try{const job=this.w.g.runs.schedule(this.w.g.store.runRecord(a.runId),()=>this.execute(a.id),()=>this.w.valid(a.id));this.w.track(job.done.catch(e=>this.fail(a.id,e)));}catch(e){this.w.track(this.fail(a.id,e));}
  }
  async guard(a,{observe=false}={}){
-  const w=this.w,d=w.row(a.deliveryId),row=w.releases.row(a.releaseId);
+  const w=this.w,d=w.executionRow(a.deliveryId),row=w.releases.row(a.releaseId);
   requireValue((w.valid(a.id)||observe&&a.active&&d.activeAttemptId===a.id&&d.snapshotId===a.snapshotId&&!d.sourceChanged&&!w.closed)&&row.acceptanceAttemptId===a.id&&row.snapshotId===a.snapshotId&&(row.materialDigest??null)===(a.materialDigest??null),'stale_action','业务验证依据已变化。');
   await w.sourceCurrent(d);w.releases.assertCode(d,undefined,true);
   for(const owner of row.owners)requireValue(this.db.ownership.valid(owner.resource_key,'release',row.id,owner.generation),'stale_action','业务验证的环境资源已变化。');
@@ -102,7 +104,7 @@ export class Acceptance {
    const actual=await w.releases.adapter.target(step.target,step.cwd);requireValue(['host','tenant','environment','job','serviceId'].every(k=>actual[k]===step.target[k]),'target_mismatch','验收目标身份已变化。');
    if(row.testPipeline){await w.autoRelease.test.assertTarget(d,actual,step.repoIndex);await w.autoRelease.test.assertPromotion(d,step,{observe});}
   }
-  const current=w.row(d.id),latest=this.db.get('attempt',a.id),release=w.releases.row(row.id);
+  const current=w.executionRow(d.id),latest=this.db.get('attempt',a.id),release=w.releases.row(row.id);
   requireValue((observe?writable(latest,current)&&!w.closed&&!current.sourceChanged:w.valid(a.id))&&current.snapshotId===d.snapshotId&&(current.materialDigest??null)===(d.materialDigest??null)&&release.acceptanceAttemptId===a.id,'stale_action','等待环境核对期间任务已暂停或依据已变化。');
   w.releases.assertCode(current,undefined,true);
   for(const owner of release.owners)requireValue(this.db.ownership.valid(owner.resource_key,'release',release.id,owner.generation),'stale_action','等待期间资源所有权变化。');
@@ -116,7 +118,7 @@ export class Acceptance {
   const targets=testSteps.map(s=>({...s.target,commit:s.commit,repoIndex:s.repoIndex}));
   const planDigest=hash([d.acceptancePlans,targets]),folder=join(w.config.stateDir,'workbench-evidence',id);mkdirSync(folder,{recursive:true,mode:0o700});
   requireValue(this.evidence(a).every(e=>e.report?.planDigest===planDigest&&e.report.passed),'acceptance_report','原已完成场景与当前计划不一致。');
-  a=this.db.update('attempt',id,a.revision,{state:'running',planDigest,targets,commands,folder});w.update(d.id,{state:'running'});
+  a=this.db.update('attempt',id,a.revision,{state:'running',planDigest,targets,commands,folder});w.executionUpdate(d.id,{state:'running'});
   const controller=new AbortController();this.controllers.set(id,controller);
   try{
    for(let i=0;i<commands.length;i++){
@@ -158,23 +160,23 @@ export class Acceptance {
  async finish(id,passed,{partial=false}={}){
   let a=this.db.get('attempt',id),basisError;
   try{await this.guard(a,{observe:true});}catch(error){basisError=this.w.g.safeError(error);}
-  const d=this.w.row(a.deliveryId),row=this.w.releases.row(a.releaseId);
+  const d=this.w.executionRow(a.deliveryId),row=this.w.releases.row(a.releaseId);
   requireValue(!passed||a.evidence?.length===a.commands.length&&this.evidence(a).every(e=>e.report?.passed),'acceptance_report','必要验收场景尚未全部通过。');
   this.db.atomic(()=>{
-   a=this.db.get('attempt',id);requireValue(writable(a,this.w.row(d.id)),'stale_action','原验收已变化。');
+   a=this.db.get('attempt',id);requireValue(writable(a,this.w.executionRow(d.id)),'stale_action','原验收已变化。');
    this.patch(id,{state:'completed',active:false,passed,partial,basisError});
    this.db.create('artifact',{deliveryId:d.id,attemptId:id,stage:'acceptance',snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,valid:true,verdict:passed?'pass':'changes',summary:passed?'test 真实业务验证通过':'test 业务断言未通过',text:JSON.stringify({environment:'test',dataPolicy:'retain',targets:a.targets,evidence:a.evidence},null,2)});
    for(const owner of row.owners)this.db.ownership.release(owner.resource_key,'release',row.id,owner.generation);
    this.w.releases.change(row.id,{state:'verified',acceptanceState:partial?'partial':passed?'passed':'failed',verifiedAt:Date.now()});
-   this.w.update(d.id,{stage:'acceptance',state:basisError?'blocked':partial?'paused':passed?'completed':row.testPipeline?'blocked':'needs_decision',activeAttemptId:null,projectTicket:null,stopRequested:false,error:basisError??(row.testPipeline&&!passed&&!partial?'test 业务断言未通过；请查看真实预期与实际结果。部署和测试数据已保留，未自动重试。':null),summary:basisError?'原接口结果已保存；需求或版本依据变化，处理后再采纳结论。':partial?'原命令结果已核实，可明确继续剩余场景；不会重跑已完成场景。':passed?'test 业务验证通过；测试数据已保留。':'test 业务断言失败；部署、证据和测试数据已保留。',...(row.automatic?{autoRelease:{...d.autoRelease,status:row.testPipeline?(passed&&!partial&&!basisError?'completed':'needs_inspection'):'published',error:row.testPipeline?(basisError??(passed&&!partial?null:'真实业务验证未通过或尚未完整完成，部署和测试数据已保留。')):null}}:{})});
+   this.w.executionUpdate(d.id,{stage:'acceptance',state:basisError?'blocked':partial?'paused':passed?'completed':row.testPipeline?'blocked':'needs_decision',activeAttemptId:null,projectTicket:null,stopRequested:false,error:basisError??(row.testPipeline&&!passed&&!partial?'test 业务断言未通过；请查看真实预期与实际结果。部署和测试数据已保留，未自动重试。':null),summary:basisError?'原接口结果已保存；需求或版本依据变化，处理后再采纳结论。':partial?'原命令结果已核实，可明确继续剩余场景；不会重跑已完成场景。':passed?'test 业务验证通过；测试数据已保留。':'test 业务断言失败；部署、证据和测试数据已保留。',...(row.automatic?{autoRelease:{...d.autoRelease,status:row.testPipeline?(passed&&!partial&&!basisError?'completed':'needs_inspection'):'published',error:row.testPipeline?(basisError??(passed&&!partial?null:'真实业务验证未通过或尚未完整完成，部署和测试数据已保留。')):null}}:{})});
   });this.w.g.store.updateRun(a.runId,{executionEnded:true});this.w.g.runs.finish(a.runId,'completed');
  }
  async fail(id,error){
   const a=this.db.get('attempt',id);if(!a?.active)return;
-  const unknown=a.submitted===true,pipeline=this.w.row(a.deliveryId).autoRelease?.mode==='test_pipeline';
+  const unknown=a.submitted===true,pipeline=this.w.executionRow(a.deliveryId).autoRelease?.mode==='test_pipeline';
   this.db.atomic(()=>{
    this.patch(id,{state:unknown?'unknown':'failed',active:unknown,error:this.w.g.safeError(error)});
-   this.w.update(a.deliveryId,{state:unknown?'unknown':this.w.row(a.deliveryId).stopRequested?'paused':'blocked',activeAttemptId:unknown?id:null,stopRequested:unknown?this.w.row(a.deliveryId).stopRequested:false,projectTicket:unknown?this.w.row(a.deliveryId).projectTicket:null,error:this.w.g.safeError(error),summary:unknown?'接口效果需要核实；原数据保留，不会自动重跑。':'业务验证尚未开始，请补齐执行条件。',...(pipeline?{autoRelease:{...this.w.row(a.deliveryId).autoRelease,status:'needs_inspection',error:this.w.g.safeError(error)}}:{})});
+   this.w.executionUpdate(a.deliveryId,{state:unknown?'unknown':this.w.executionRow(a.deliveryId).stopRequested?'paused':'blocked',activeAttemptId:unknown?id:null,stopRequested:unknown?this.w.executionRow(a.deliveryId).stopRequested:false,projectTicket:unknown?this.w.executionRow(a.deliveryId).projectTicket:null,error:this.w.g.safeError(error),summary:unknown?'接口效果需要核实；原数据保留，不会自动重跑。':'业务验证尚未开始，请补齐执行条件。',...(pipeline?{autoRelease:{...this.w.executionRow(a.deliveryId).autoRelease,status:'needs_inspection',error:this.w.g.safeError(error)}}:{})});
    if(!unknown){const row=this.w.releases.row(a.releaseId);for(const owner of row.owners)this.db.ownership.release(owner.resource_key,'release',row.id,owner.generation);this.w.releases.change(row.id,{state:'verified',acceptanceState:'blocked'});}
   });
   // An ended local process frees its slot, but unknown external effects keep the release resources.
@@ -197,9 +199,9 @@ export class Acceptance {
   const row=this.w.releases.row(d.acceptanceReleaseId);requireValue(!d.activeAttemptId&&['blocked','partial','passed'].includes(row.acceptanceState),'acceptance_unknown','只有已核实的验收可以继续；失败场景请先按需求修复。');
   await this.w.sourceCurrent(d);this.w.releases.assertCode(d,undefined,true);this.readyPlans(d);
   if(row.testPipeline){await this.w.autoRelease.test.writeGate(d,{allowAcceptance:true,allowStopped:true});for(const step of row.steps)await this.w.autoRelease.test.assertPromotion(d,step,{observe:true});}
-  if(row.acceptanceState==='passed'){this.assertCompleted({...d,state:'completed'});this.w.update(d.id,{state:'completed',error:null,summary:'test 业务验证通过；已核实当前采用依据。'});return;}
+  if(row.acceptanceState==='passed'){this.assertCompleted({...d,state:'completed'});this.w.executionUpdate(d.id,{state:'completed',error:null,summary:'test 业务验证通过；已核实当前采用依据。'});return;}
   const previous=this.db.get('attempt',row.acceptanceAttemptId),evidence=row.acceptanceState==='partial'?previous.evidence:[];
-  const attempt=this.db.atomic(()=>{requireValue(this.w.row(d.id).revision===d.revision,'stale_action','任务已变化。');const owners=this.db.reserveResources(row.id,row.owners.map(o=>o.resource_key));this.w.releases.change(row.id,{owners,acceptanceAttemptId:null,acceptanceState:null});this.w.update(d.id,{stage:'release',state:'verified'});return this.begin(row.id,evidence,{deferSchedule:true});});this.schedule(attempt);
+  const attempt=this.db.atomic(()=>{requireValue(this.w.executionRow(d.id).revision===d.revision,'stale_action','任务已变化。');const owners=this.db.reserveResources(row.id,row.owners.map(o=>o.resource_key));this.w.releases.change(row.id,{owners,acceptanceAttemptId:null,acceptanceState:null});this.w.executionUpdate(d.id,{stage:'release',state:'verified'});return this.begin(row.id,evidence,{deferSchedule:true});});this.schedule(attempt);
  }
 }
-function writable(a,d){return a.active&&d.activeAttemptId===a.id&&d.snapshotId===a.snapshotId;}
+function writable(a,d){return a.active&&d.activeAttemptId===a.id&&d.snapshotId===a.snapshotId&&(d.executionMode!=='room/v1'||a.basis===roomBasis(d));}

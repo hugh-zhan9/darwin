@@ -6,7 +6,7 @@ import {runInNewContext} from 'node:vm';
 function handlers(api){
  const source=readFileSync(new URL('../packages/god-ui/requirements.jsx',import.meta.url),'utf8');
  const code=source.slice(source.indexOf(' const updateDetail=async'),source.indexOf(' const start=async'));
- const env={api,detailGeneration:{current:0},preview:{objectId:'42',type:'story',selectionId:'s',requirement:{body:'A'}},project:'p',directory:'/p',projects:[{id:'p',repositories:['repo']}],repositories:['repo'],prepared:null,setProject(){},setAutoRelease(){},open(){}};
+ const env={api,detailGeneration:{current:0},preview:{objectId:'42',type:'story',selectionId:'s',requirement:{body:'A'}},project:'p',directory:'/p',projects:[{id:'p',repositories:['repo']}],repositories:['repo'],prepared:null,setProject(){},setCollaboration(){},setAutoRelease(){},open(){}};
  env.setPreview=value=>{env.preview=typeof value==='function'?value(env.preview):value;};env.setPrepared=value=>{env.prepared=value;};
  return{env,...runInNewContext(`(()=>{${code};return {updateDetail,prepare,choose};})()`,env)};
 }

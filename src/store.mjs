@@ -1,3 +1,5 @@
+import { requireValue } from '../packages/god-core/errors.mjs';
+import { assertStateReadable, assertExecutable, canExecute } from '../packages/god-core/runtime-compat.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,6 +9,7 @@ import { chatOf, keyOf, normalizeTarget, rootTarget, isPrivateTarget, messageKey
 
 export class Store {
   constructor(dir, config = {}) {
+    assertStateReadable(dir);
     this.dir = dir;
     this.topicScopes = new Map();
     this.legacyGroupIds = new Set(config.allowedGroupIds ?? []);
@@ -21,6 +24,8 @@ export class Store {
     `);
     const scope = createHash('sha256').update(JSON.stringify({ appId: config.appId, owner: config.ownerOpenId, bot: config.botOpenId, groups: config.allowedGroupIds, projects: config.projects, socket: config.socketPath })).digest('hex');
     const canonicalScope = createHash('sha256').update(JSON.stringify({ legacyScope: scope, targetSchema: 1 })).digest('hex');
+    const roomVersion = this.db.prepare("SELECT value FROM metadata WHERE key='room_schema'").get()?.value;
+    if (roomVersion !== undefined && !['1','2'].includes(roomVersion)) { this.db.close(); throw new Error('不支持的小黑屋状态版本。'); }
     const workVersion = this.db.prepare("SELECT value FROM metadata WHERE key='workitem_schema'").get()?.value;
     if (workVersion && !['1','2','3','4'].includes(workVersion)) { this.db.close(); throw new Error('不支持的工作项状态版本。'); }
     const scopeForWorkVersion = version => createHash('sha256').update(JSON.stringify({ targetScope: canonicalScope, workitemSchema: Number(version) })).digest('hex');
@@ -53,6 +58,7 @@ export class Store {
     this.db.exec('BEGIN');
     try {
       this.db.exec(`
+        CREATE INDEX IF NOT EXISTS run_session ON run_records(json_extract(data,'$.sessionId')) WHERE json_extract(data,'$.sessionId') IS NOT NULL;
         CREATE TABLE IF NOT EXISTS wb_ownership (resource_key TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)));
         CREATE TABLE IF NOT EXISTS wb_sessions (session_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, mode TEXT NOT NULL CHECK(mode IN ('inspect','write')));
         CREATE TABLE IF NOT EXISTS wb_deliveries (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -66,6 +72,19 @@ export class Store {
         CREATE TABLE IF NOT EXISTS wb_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_connections (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_projects (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_room_templates (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_rooms (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS wb_room_source ON wb_rooms(json_extract(data,'$.sourceKey'));
+        CREATE TABLE IF NOT EXISTS wb_room_tasks (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS wb_room_task_state ON wb_room_tasks(json_extract(data,'$.deliveryId'),json_extract(data,'$.state'));
+        CREATE INDEX IF NOT EXISTS wb_room_member_state ON wb_room_tasks(json_extract(data,'$.deliveryId'),json_extract(data,'$.memberId'),json_extract(data,'$.state'));
+        CREATE TABLE IF NOT EXISTS wb_room_messages (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS wb_room_message_seq ON wb_room_messages(json_extract(data,'$.deliveryId'),json_extract(data,'$.seq'));
+        CREATE UNIQUE INDEX IF NOT EXISTS wb_room_message_request ON wb_room_messages(json_extract(data,'$.deliveryId'),json_extract(data,'$.requestKey'));
+        CREATE TABLE IF NOT EXISTS wb_room_integrations (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_room_sessions (binding_key TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, delivery_id TEXT NOT NULL, member_id TEXT NOT NULL, stage TEXT NOT NULL, repo_index INTEGER, purpose TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('inspect','write')), model TEXT NOT NULL, cwd TEXT NOT NULL);
+        INSERT OR IGNORE INTO metadata VALUES ('room_schema','2');
+        UPDATE metadata SET value='2' WHERE key='room_schema';
         CREATE TABLE IF NOT EXISTS wb_catalog_details (cache_key TEXT PRIMARY KEY, data TEXT NOT NULL, synced_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0));
         CREATE TABLE IF NOT EXISTS evolution_records (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS external_drafts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -214,27 +233,38 @@ export class Store {
     this.db.exec("DROP INDEX IF EXISTS collaboration_topic; CREATE UNIQUE INDEX collaboration_topic ON collaborations(json_extract(data,'$.target.channel'),json_extract(data,'$.target.accountId'),json_extract(data,'$.target.scope'),json_extract(data,'$.target.chatId'),json_extract(data,'$.target.topicId')) WHERE json_extract(data,'$.target.topicId') IS NOT NULL");
   }
   claim(messageId, target, input = null) {
+    if (input) this.assertInputWritable({...input,target});
     return this.db.prepare("INSERT OR IGNORE INTO inbound (message_id, chat_id, state, received_at, target_json, input_data) VALUES (?, ?, 'received', ?, ?, ?)").run(this.messageKey(messageId,target), this.chatKey(target), Date.now(), JSON.stringify(this.target(target)), input ? JSON.stringify({ ...this.normalizeData(input), messageId: this.messageKey(messageId,target), nativeMessageId: input.nativeMessageId ?? nativeMessageId(messageId,this.target(target)) }) : null).changes === 1;
   }
   input(messageId) { const row = this.db.prepare('SELECT input_data FROM inbound WHERE message_id=?').get(this.messageKey(messageId)); return row?.input_data ? JSON.parse(row.input_data) : undefined; }
   inputs() { return this.db.prepare('SELECT input_data FROM inbound WHERE input_data IS NOT NULL').all().map(row => JSON.parse(row.input_data)); }
   pruneInputs(now) {
-    for (const row of this.inputs()) if (row.expiresAt <= now && row.phase !== 'expired') this.updateInput(row.messageId, row.revision, { payload: null, preparedInput: null, preparedRefs: [], phase: 'expired' });
+    for (const row of this.inputs()) if (row.expiresAt <= now && row.phase !== 'expired' && this.canExecuteInput(row)) this.updateInput(row.messageId, row.revision, { payload: null, preparedInput: null, preparedRefs: [], phase: 'expired' });
   }
+  canExecuteInput(row) {
+    if (!this.canExecuteRecord(row)) return false;
+    const run = row.runId && this.runRecord(row.runId);
+    if (run && !this.canExecuteRecord(run)) return false;
+    const target = row.target ?? (row.messageId && this.messageTarget(row.messageId));
+    const sessions = new Set([row.sessionId, run?.sessionId, target && this.binding(target)].filter(Boolean));
+    return [...sessions].every(id=>this.canExecuteSession(id));
+  }
+  assertInputWritable(row) { if (!this.canExecuteInput(row)) assertExecutable(undefined); }
   inputContentBytes(row) { return [row?.payload, row?.preparedInput].filter(value => value != null).reduce((sum, value) => sum + Buffer.byteLength(JSON.stringify(value)), 0); }
   inputBytes() { return this.inputs().reduce((sum, row) => sum + this.inputContentBytes(row), 0); }
   updateInput(messageId, revision, patch, phases) {
     const old = this.input(messageId);
     if (!old || old.revision !== revision || (phases && !phases.includes(old.phase))) throw new Error('输入状态已变化，未修改。');
+    this.assertInputWritable(old); this.assertInputWritable({...old,...patch});
     const next = this.normalizeData({ ...old, ...patch, messageId: old.messageId, revision: revision + 1 });
     const result = this.db.prepare("UPDATE inbound SET input_data=? WHERE message_id=? AND json_extract(input_data,'$.revision')=? AND json_extract(input_data,'$.phase')=?")
       .run(JSON.stringify(next), this.messageKey(messageId), revision, old.phase);
     if (!result.changes) throw new Error('输入状态已变化，未修改。');
     return next;
   }
-  retarget(messageId, target) { this.db.prepare('UPDATE inbound SET target_json=? WHERE message_id=?').run(JSON.stringify(this.target(target)), this.messageKey(messageId,target)); }
+  retarget(messageId, target) { const input=this.input(messageId); if(input){this.assertInputWritable(input);this.assertInputWritable({...input,target});} this.db.prepare('UPDATE inbound SET target_json=? WHERE message_id=?').run(JSON.stringify(this.target(target)), this.messageKey(messageId,target)); }
   messageTarget(messageId) { const row = this.db.prepare('SELECT chat_id, target_json FROM inbound WHERE message_id=?').get(this.messageKey(messageId)); return row && (row.target_json ? JSON.parse(row.target_json) : this.targetOf({chat_id:row.chat_id})); }
-  finish(messageId, state) { this.db.prepare('UPDATE inbound SET state=? WHERE message_id=?').run(state, this.messageKey(messageId)); }
+  finish(messageId, state) { const input=this.input(messageId); if(input)this.assertInputWritable(input); this.db.prepare('UPDATE inbound SET state=? WHERE message_id=?').run(state, this.messageKey(messageId)); }
   incomplete() { return this.db.prepare("SELECT message_id, chat_id, target_json, legacy_suppressed FROM inbound WHERE state='received'").all(); }
   group(chatId) { return this.db.prepare('SELECT project_name FROM project_groups WHERE chat_id=?').get(this.chatKey(chatId,'group'))?.project_name; }
   bindGroup(chatId, project) {
@@ -300,6 +330,7 @@ export class Store {
     this.db.prepare('INSERT INTO routes (route_key,chat_id,topic_id,root_message_id,mode,backend_id) VALUES (?,?,?,?,?,?)').run(this.targetKey(target), this.chatKey(target), target.topicId, target.rootMessageId, mode, backend);
   }
   bind(target, threadId) {
+    this.assertSessionWritable(threadId);
     target = this.target(target);
     const previousScope = this.sessionMetadata(threadId)?.chat_id;
     if (previousScope) { const previous = JSON.parse(previousScope); if (previous[0] !== target.channel || previous[1] !== target.accountId) throw new Error('会话不能跨渠道账号接管。'); }
@@ -335,6 +366,7 @@ export class Store {
     if (!result.changes) throw new Error('空白话题新建状态未确认，不会重复创建。');
   }
   completeReadWake(previous, next) {
+    this.assertSessionWritable(previous); this.assertSessionWritable(next);
     if (this.workflowSession(next) || this.workSession(next) || this.collaborationMember(next)) throw new Error('不能接管协作成员。');
     if (this.threadMode(next) !== 'read' || backendOf(next) !== backendOf(previous)) throw new Error('替代会话必须保持只读及原后端。');
     this.atomic(() => {
@@ -472,7 +504,29 @@ export class Store {
   evolutionRecords() { return this.workRows('evolution_records'); }
   saveEvolution(row, expected) { return this.saveWork('evolution_records', row, expected); }
   workRows(table) { return this.db.prepare(`SELECT id FROM ${table} ORDER BY rowid`).all().map(row=>this.workRecord(table,row.id)); }
+  canExecuteRecord(row) {
+    if (!canExecute(row)) return false;
+    const deliveryId = row.workflowId ?? row.deliveryId;
+    return !deliveryId || canExecute(this.workRecord('wb_deliveries', deliveryId));
+  }
+  canExecuteSession(id, runs) {
+    if (!id) return true;
+    const member = this.workflowSession(id), attempt = member && this.workRecord('wb_attempts', member.attempt_id);
+    return (!member || !!attempt && this.canExecuteRecord(attempt)) && (runs ?? this.runsForSession(id)).every(r => this.canExecuteRecord(r));
+  }
+  // Record ownership and session ownership are separate checks: session lookup
+  // uses only canExecuteRecord, so this combined guard cannot recurse.
+  canExecuteRun(row) { return this.canExecuteRecord(row) && this.canExecuteSession(row.sessionId); }
+  assertRunWritable(row) { if (!this.canExecuteRun(row)) assertExecutable(undefined); }
+  assertSessionWritable(id) { if (!this.canExecuteSession(id)) assertExecutable(undefined); }
+  assertRecordWritable(row) { assertExecutable(row); if (!this.canExecuteRecord(row)) assertExecutable(undefined); }
   saveWork(table,row,expected) {
+    this.assertRecordWritable(row);
+    const previous = this.workRecord(table, row.id);
+    if (previous) this.assertRecordWritable(previous);
+    if (table === 'wb_deliveries' && previous?.executionMode === 'room/v1') {
+      requireValue(['teamSnapshot','teamHash','roomId','sourceKey','executionMode','minReader'].every(key => JSON.stringify(previous[key]) === JSON.stringify(row[key])), 'team_frozen', '启动后的团队与房间身份不可修改。');
+    }
     const {id,revision,...data}=row;
     if (expected === undefined) this.db.prepare(`INSERT INTO ${table} VALUES (?,0,?)`).run(id,JSON.stringify(data));
     else if (!this.db.prepare(`UPDATE ${table} SET revision=revision+1,data=? WHERE id=? AND revision=?`).run(JSON.stringify(data),id,expected).changes) throw new Error('工作项状态已变化，请刷新。');
@@ -498,6 +552,7 @@ export class Store {
   }
   claudeSession(id) { return this.db.prepare('SELECT * FROM claude_sessions WHERE id=?').get(id); }
   saveClaude(row) {
+    this.assertSessionWritable(`claude:${row.id}`);
     const previous = this.claudeSession(row.id);
     const next = { materialized: 0, state: 'idle', run_status: 'completed', run_id: null, pid: null, last_text: '', last_model: null, error: null, ...previous, ...row, updated_at: Date.now() };
     this.db.prepare(`INSERT INTO claude_sessions (id,cwd,materialized,state,run_id,pid,last_text,error,updated_at,run_status,last_model) VALUES (?,?,?,?,?,?,?,?,?,?,?)
@@ -505,7 +560,7 @@ export class Store {
       .run(next.id,next.cwd,next.materialized,next.state,next.run_id,next.pid,next.last_text,next.error,next.updated_at,next.run_status,next.last_model);
     return next;
   }
-  claudeSessions(cwd) { return this.db.prepare('SELECT * FROM claude_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd); }
+  claudeSessions(cwd) { return this.db.prepare('SELECT * FROM claude_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd).filter(row=>this.canExecuteSession(`claude:${row.id}`)); }
   configurePi(identity) {
     const fingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
     const old = this.db.prepare("SELECT value FROM metadata WHERE key='pi_scope'").get();
@@ -515,26 +570,29 @@ export class Store {
   }
   piSession(id) { return this.db.prepare('SELECT * FROM pi_sessions WHERE id=?').get(id); }
   savePi(row) {
+    this.assertSessionWritable(`pi:${row.id}`);
     const next = { mode: 'write', materialized: 0, session_file: null, state: 'idle', run_status: 'completed', run_id: null, pid: null, last_text: '', last_model: null, error: null, ...this.piSession(row.id), ...row, updated_at: Date.now() };
     this.db.prepare(`INSERT INTO pi_sessions (id,cwd,mode,materialized,session_file,state,run_id,run_status,pid,last_text,error,updated_at,last_model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET materialized=excluded.materialized,session_file=excluded.session_file,state=excluded.state,run_id=excluded.run_id,run_status=excluded.run_status,pid=excluded.pid,last_text=excluded.last_text,error=excluded.error,updated_at=excluded.updated_at,last_model=excluded.last_model`)
       .run(next.id,next.cwd,next.mode,next.materialized,next.session_file,next.state,next.run_id,next.run_status,next.pid,next.last_text,next.error,next.updated_at,next.last_model);
     return next;
   }
-  piSessions(cwd) { return this.db.prepare('SELECT * FROM pi_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd); }
+  piSessions(cwd) { return this.db.prepare('SELECT * FROM pi_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd).filter(row=>this.canExecuteSession(`pi:${row.id}`)); }
   runRecord(id) { const row = this.db.prepare('SELECT data FROM run_records WHERE id=?').get(id); return row && JSON.parse(row.data); }
   runForTurn(sessionId, turnId) { if (!sessionId || !turnId) return undefined; const row = this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? AND json_extract(data,'$.turnId')=?").get(sessionId, turnId); return row && JSON.parse(row.data); }
+  runsForSession(id) { return id ? this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? ORDER BY rowid DESC").all(id).map(row=>JSON.parse(row.data)) : []; }
   runRecords() { return this.db.prepare('SELECT data FROM run_records ORDER BY rowid DESC').all().map(row => JSON.parse(row.data)); }
-  createRun(row) { row = this.normalizeData(row); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }
+  createRun(row) { this.assertRunWritable(row); row = this.normalizeData(row); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }
   updateRun(id, patch, states) {
     const row = this.runRecord(id);
     if (!row || (states && !states.includes(row.state))) return null;
+    this.assertRunWritable(row); this.assertRunWritable({ ...row, ...patch });
     const next = this.normalizeData({ ...row, ...patch, id });
     return this.db.prepare('UPDATE run_records SET data=? WHERE id=? AND data=?').run(JSON.stringify(next), id, JSON.stringify(row)).changes ? next : null;
   }
   delivery(id) { const row = this.db.prepare('SELECT data FROM deliveries WHERE id=?').get(id); return row && JSON.parse(row.data); }
   deliveries(runId) { return this.db.prepare('SELECT data FROM deliveries WHERE run_id=? ORDER BY rowid').all(runId).map(row => JSON.parse(row.data)); }
-  saveDelivery(row) { this.db.prepare('INSERT INTO deliveries VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(row.id, row.runId, JSON.stringify(row)); return row; }
+  saveDelivery(row) { this.assertRunWritable(this.runRecord(row.runId)); this.db.prepare('INSERT INTO deliveries VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(row.id, row.runId, JSON.stringify(row)); return row; }
   cachedFiles() { return this.db.prepare('SELECT data FROM cached_files').all().map(row => JSON.parse(row.data)); }
   cachedFile(id) { const row = this.db.prepare('SELECT data FROM cached_files WHERE id=?').get(id); return row && JSON.parse(row.data); }
   saveCachedFile(row) { this.db.prepare('INSERT INTO cached_files VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(row.id, JSON.stringify(row)); return row; }

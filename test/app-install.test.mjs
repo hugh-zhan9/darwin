@@ -74,13 +74,13 @@ test('renaming refuses occupied destinations including dangling links and rewrit
  assert.deepEqual(relocatedConfig(raw,old,next),{tasksDir:next+'/tasks',stateDir:'/external/state',nested:[next,old+'-other',null]});assert.equal(raw.tasksDir,old+'/tasks');
 });
 
-test('rollback restores archived old data before restoring its nested state when alias creation failed',async t=>{
+test('rollback restores archived configuration while retaining its latest nested state',async t=>{
  const {rollbackAppData}=await import('../scripts/install-app.mjs');const {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,rmSync}=await import('node:fs');const {join}=await import('node:path');
  const dir=mkdtempSync('/tmp/darwin-data-rollback-');t.after(()=>rmSync(dir,{recursive:true,force:true}));const root=join(dir,'darwin'),oldDataRoot=join(dir,'god'),backup=join(dir,'backup');
  for(const p of [root,join(backup,'previous-data/.state'),join(backup,'state')])mkdirSync(p,{recursive:true});
  writeFileSync(join(root,'new-data'),'failed');writeFileSync(join(backup,'previous-data/config.json'),'original-config');writeFileSync(join(backup,'previous-data/.state/sentinel'),'changed');writeFileSync(join(backup,'state/sentinel'),'original');
  rollbackAppData({root,oldDataRoot,backup,renaming:true,createdData:true,snapshot:true,swapped:true,stateDir:join(oldDataRoot,'.state')});
- assert.equal(readFileSync(join(oldDataRoot,'config.json'),'utf8'),'original-config');assert.equal(readFileSync(join(oldDataRoot,'.state/sentinel'),'utf8'),'original');assert.equal(existsSync(root),false);assert.equal(readFileSync(join(backup,'failed-app-data/new-data'),'utf8'),'failed');
+ assert.equal(readFileSync(join(oldDataRoot,'config.json'),'utf8'),'original-config');assert.equal(readFileSync(join(oldDataRoot,'.state/sentinel'),'utf8'),'changed');assert.equal(existsSync(root),false);assert.equal(readFileSync(join(backup,'failed-app-data/new-data'),'utf8'),'failed');
 });
 
 test('project rename migrates only the exact existing Store scope and preserves session records',async t=>{
@@ -102,6 +102,6 @@ test('failed project alias creation restores the project before its nested state
  const dir=mkdtempSync('/tmp/darwin-project-rollback-');t.after(()=>rmSync(dir,{recursive:true,force:true}));const from=join(dir,'god'),to=join(dir,'darwin'),backup=join(dir,'backup');
  mkdirSync(join(from,'.state'),{recursive:true});mkdirSync(join(backup,'state'),{recursive:true});writeFileSync(join(from,'.state/sentinel'),'changed');writeFileSync(join(backup,'state/sentinel'),'original');renameSync(from,to);
  rollbackProjectMove({from,to});rollbackAppData({root:join(dir,'data'),oldDataRoot:join(dir,'data'),backup,renaming:false,createdData:false,snapshot:true,swapped:true,stateDir:join(from,'.state')});
- assert.equal(readFileSync(join(from,'.state/sentinel'),'utf8'),'original');
- renameSync(from,to);mkdirSync(from);assert.throws(()=>rollbackProjectMove({from,to}),/占用/);assert.equal(readFileSync(join(to,'.state/sentinel'),'utf8'),'original');
+ assert.equal(readFileSync(join(from,'.state/sentinel'),'utf8'),'changed');
+ renameSync(from,to);mkdirSync(from);assert.throws(()=>rollbackProjectMove({from,to}),/占用/);assert.equal(readFileSync(join(to,'.state/sentinel'),'utf8'),'changed');
 });

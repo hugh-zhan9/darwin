@@ -4,11 +4,11 @@ import { sameTarget, isPrivateTarget, sameChat, rootTarget } from './target.mjs'
 // Startup classification does not submit, schedule or infer a native turn.
 export function holdUnsubmittedInputs(store, now = Date.now()) {
   store.pruneInputs(now);
-  for (const row of store.inputs()) if (row.formatVersion === 1 && row.inputKind === 'model' && row.submissionPhase === 'not_submitted' && ['received', 'preparing', 'prepared', 'queued'].includes(row.phase)) store.updateInput(row.messageId, row.revision, { phase: 'awaiting_resume' });
+  for (const row of store.inputs()) if (store.canExecuteInput(row) && row.formatVersion === 1 && row.inputKind === 'model' && row.submissionPhase === 'not_submitted' && ['received', 'preparing', 'prepared', 'queued'].includes(row.phase)) store.updateInput(row.messageId, row.revision, { phase: 'awaiting_resume' });
 }
 export function recoverInputs(store, now = Date.now()) {
   holdUnsubmittedInputs(store, now);
-  for (const row of store.inputs()) if (row.formatVersion === 1 && row.inputKind === 'model' && row.phase === 'submitting') store.updateInput(row.messageId, row.revision, { phase: 'unknown', submissionPhase: 'unknown' });
+  for (const row of store.inputs()) if (store.canExecuteInput(row) && row.formatVersion === 1 && row.inputKind === 'model' && row.phase === 'submitting') store.updateInput(row.messageId, row.revision, { phase: 'unknown', submissionPhase: 'unknown' });
 }
 
 // Input facts belong to the existing inbound row. Runs remain the only scheduler.

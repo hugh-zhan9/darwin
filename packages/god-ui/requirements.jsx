@@ -1,4 +1,5 @@
 import {AutoReleaseChoice} from './release-targets.jsx';
+import {RoomSetup} from './room-setup.jsx';
 import {DirectoryPicker,AgentPicker} from './repositories.jsx';
 import {ScheduleEditor} from './schedule-editor.jsx';
 import React,{useEffect,useRef,useState} from 'react';
@@ -12,7 +13,7 @@ export function RequirementRowActions({row,onView,onDevelop}) {
 export function Requirements({projects,open,perform,goSettings,error,active=true}) {
  const [scope,setScope]=useState(null),[profileDraft,setProfileDraft]=useState('default'),[catalog,setCatalog]=useState(null),[types,setTypes]=useState([]),[editing,setEditing]=useState(false);
  const [query,setQuery]=useState(''),[groups,setGroups]=useState(null),[preview,setPreview]=useState(null),[project,setProject]=useState(''),[directory,setDirectory]=useState(''),[agent,setAgent]=useState('codex'),[notifyFeishu,setNotifyFeishu]=useState(true),[autoRelease,setAutoRelease]=useState({enabled:false,mode:'test_pipeline',environments:['test']}),[prepared,setPrepared]=useState(null),[loading,setLoading]=useState(false),[localError,setLocalError]=useState(null),[refresh,setRefresh]=useState(0),[saveError,setSaveError]=useState(null),[metadataRefresh,setMetadataRefresh]=useState(0),[scheduleEdit,setScheduleEdit]=useState(null);
- const [metadataLoading,setMetadataLoading]=useState(true);
+ const [metadataLoading,setMetadataLoading]=useState(true),[collaboration,setCollaboration]=useState('single');
  const forcedRefresh=useRef(false);
  const generation=useRef(0),metadataGeneration=useRef(0),writer=useRef(null),detailGeneration=useRef(0);
  const projectRevision=projects.find(p=>p.id===prepared?.projectId)?.revision;
@@ -66,7 +67,7 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  const choose=async (row,selectionId,intent='view')=>{
   const developmentFocus=intent==='develop';
   if(developmentFocus&&row.deliveryId)return open(row.deliveryId);
-  const gen=++detailGeneration.current;setPrepared(null);setProject('');setAutoRelease({enabled:false,mode:'test_pipeline',environments:['test']});
+  const gen=++detailGeneration.current;setPrepared(null);setProject('');setCollaboration('single');setAutoRelease({enabled:false,mode:'test_pipeline',environments:['test']});
   setPreview({objectId:row.id,type:row.type,selectionId,requirement:{title:row.title,body:''},loading:true,developmentFocus});
   try{
    const detail=await api('/catalog/requirement',{selectionId,objectId:row.id});if(gen!==detailGeneration.current)return;
@@ -97,12 +98,13 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
   setPreview(null);open(result.id);
  };
  const developmentEntry=preview&&(<section className="development-entry">
- <h3>{preview.existingDeliveryId?'继续现有开发':'转入 Darwin 开发'}</h3><p>选择项目与 Agent，即可开始需求分析。确认方案后再修改代码。</p>{preview.existingDeliveryId?<footer><button className="primary" onClick={()=>open(preview.existingDeliveryId)}>继续开发</button></footer>:<><div className="development-project-controls"><label>工程项目<select autoFocus={preview.developmentFocus} value={project} onChange={e=>{const selected=projects.find(p=>p.id===e.target.value);setProject(e.target.value);setDirectory(selected?.directory??selected?.root??'');setAgent(selected?.executor??'codex');setPrepared(null);}}><option value="">选择工程项目</option>{projects.map(p=><option key={p.id} value={p.id}>{p.id}</option>)}</select></label><AgentPicker value={agent} onChange={setAgent}/></div>
+ <h3>{preview.existingDeliveryId?'继续现有开发':'转入 Darwin 开发'}</h3><p>选择项目与 Agent，即可开始需求分析。确认方案后再修改代码。</p>{preview.existingDeliveryId?<footer><button className="primary" onClick={()=>open(preview.existingDeliveryId)}>继续开发</button></footer>:<><div className="development-project-controls"><label>工程项目<select autoFocus={preview.developmentFocus} value={project} onChange={e=>{const selected=projects.find(p=>p.id===e.target.value);setProject(e.target.value);setDirectory(selected?.directory??selected?.root??'');setAgent(selected?.executor??'codex');setPrepared(null);}}><option value="">选择工程项目</option>{projects.map(p=><option key={p.id} value={p.id}>{p.id}</option>)}</select></label>{collaboration==='single'&&<AgentPicker value={agent} onChange={setAgent}/>}</div><label>协作方式<select value={collaboration} onChange={e=>setCollaboration(e.target.value)}><option value="single">普通交付</option><option value="room">小黑屋团队协作</option></select></label>
  {project&&<DirectoryPicker key={project} project={projects.find(p=>p.id===project)} value={directory} onChange={value=>{setDirectory(value);setPrepared(null);}}/>}
  <label className="check"><input type="checkbox" checked={notifyFeishu} onChange={e=>setNotifyFeishu(e.target.checked)}/>需要我确认、回答或处理时，发飞书提醒</label>
  <AutoReleaseChoice value={autoRelease} onChange={setAutoRelease}/>
- {agent==='pi'&&<p className="subtle">Pi 负责开发；分析与设计使用项目设置中的 Agent。</p>}
- <footer><button className="text-button" onClick={()=>goSettings(project)}>项目设置</button><button className="primary" disabled={!project||!directory||(autoRelease.enabled&&!autoRelease.environments.length)||preview.loading||!!preview.error} onClick={()=>perform(start,'正在核对需求并启动分析…')}>开始分析</button></footer>
+ {collaboration==='single'&&agent==='pi'&&<p className="subtle">Pi 负责开发；分析与设计使用项目设置中的 Agent。</p>}
+ {collaboration==='room'&&project&&directory&&!preview.loading&&!preview.error&&<RoomSetup key={preview.objectId+':'+project+':'+directory} projectId={project} directory={directory} requirement={preview} notifyFeishu={notifyFeishu} autoRelease={autoRelease} open={id=>{setPreview(null);open(id);}}/>}
+ <footer><button className="text-button" onClick={()=>goSettings(project)}>项目设置</button>{collaboration==='single'&&<button className="primary" disabled={!project||!directory||(autoRelease.enabled&&!autoRelease.environments.length)||preview.loading||!!preview.error} onClick={()=>perform(start,'正在核对需求并启动分析…')}>开始分析</button>}</footer>
  </>}</section>);
  return <><header className="page-head"><div><small>REQUIREMENTS</small><h1>飞书需求</h1><p>直接读取本机 Meegle；选定需求、开始交付时再选择工程项目。</p></div></header>
  {saveError&&<p className="alert" role="alert">选择未能保存：{saveError.message}</p>}

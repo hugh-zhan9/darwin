@@ -1,6 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {hash} from './store.mjs';
+import {roomBasis} from './room/protocol.mjs';
 import {normalizeAcceptance} from './acceptance.mjs';
 import {releaseEnvironment} from './auto-release.mjs';
 import {git} from '../god-core/workspaces.mjs';
@@ -17,8 +18,8 @@ const recordKeys=['sourceGitId','integrationId','gitId','releaseId'];
 // Git/release/acceptance owners retain all effects and recovery decisions.
 export class TestDelivery{
  constructor(auto){this.auto=auto;this.w=auto.w;}
- basis(d){return{snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,designHash:this.auto.designHash(d),repositories:d.repositories,sourceBranch:this.w.testMerge.sourceBranch(d),sourceId:d.sourceId,sourceBindingRevision:d.sourceBindingRevision,authGeneration:d.authGeneration};}
- capable(d){require(this.w.g.agents.get(d.executor)?.capabilities?.loopxExec===true,'execution_capability_missing','自动 test 交付需要支持原生 exec 完整回执的执行器。');}
+ basis(d){return{...(d.executionMode==='room/v1'?{roomBasis:roomBasis(d),teamHash:d.teamHash}:{}),snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,designHash:this.auto.designHash(d),repositories:d.repositories,sourceBranch:this.w.testMerge.sourceBranch(d),sourceId:d.sourceId,sourceBindingRevision:d.sourceBindingRevision,authGeneration:d.authGeneration};}
+ capable(d){if(d.executionMode==='room/v1'){this.w.roomRunner.row(d.id);return;}require(this.w.g.agents.get(d.executor)?.capabilities?.loopxExec===true,'execution_capability_missing','自动 test 交付需要支持原生 exec 完整回执的执行器。');}
  authorize(d,intent,scope={}){
   this.capable(d);require(scope.fixedTargetRef===undefined||isTestTargetRef(scope.fixedTargetRef),'invalid_ref','旧固定分支授权无效。');
   const refPolicy=scope.fixedTargetRef===undefined?{targetRefPolicy:'existing-test-branch'}:{targetRef:scope.fixedTargetRef};
@@ -38,7 +39,7 @@ export class TestDelivery{
  }
  noRecords(d){return !recordKeys.some(key=>d.autoRelease?.[key]);}
  refinement(d){const p=d.autoRelease?.authorization?.testPipeline;return d.autoRelease?.mode==='test_pipeline'&&d.autoRelease.enabled&&d.autoRelease.status==='needs_target'&&p?.targetPolicy==='unique-test-per-repo'&&!d.autoRelease.targets?.length&&!p.targets?.length&&this.noRecords(d)&&(d.stage==='develop'||d.stage==='release'&&d.state==='verified');}
- idle(d){require(!d.activeAttemptId&&!d.stopRequested&&!this.w.db.all('release').some(r=>r.deliveryId===d.id&&activeStates.has(r.state)),'release_busy','原执行或外部操作仍在进行/待核实，不能建立新授权。');}
+ idle(d){require((d.executionMode!=='room/v1'||!this.w.roomRunner.recovery.unsettled(d.id))&&!d.activeAttemptId&&!d.stopRequested&&!this.w.db.all('release').some(r=>r.deliveryId===d.id&&activeStates.has(r.state)),'release_busy','原执行或外部操作仍在进行/待核实，不能建立新授权。');}
  ready(d){this.w.guard(d);this.w.sourceIdentity(d);this.capable(d);this.idle(d);require(!d.sourceChanged,'source_changed','先核对采用的需求版本。');if(this.refinement(d)){this.guard(d,{allowStopped:true});if(d.stage==='release')this.w.releases.assertCode(d);return;}require(d.stage==='release'&&d.state==='verified','not_verified','先完成当前需求的代码检查和审查。');require(d.autoRelease?.mode!=='test_pipeline'||!d.autoRelease.enabled,'auto_release_authorization','已有自动 test 授权，请核实并继续原操作。');require(!this.w.db.all('release').some(r=>r.deliveryId===d.id&&(r.kind==='test-integration'||r.operation?.startsWith('test_'))),'test_cycle_unsupported','本交付已有 test 整合记录；新的代码修复不能复用原自动合并授权，请核对原记录并使用单独授权的手动流程。');this.w.releases.assertCode(d);}
  allowedRefs(d){const fixed=d.autoRelease?.authorization?.testPipeline?.targetRef;if(fixed!==undefined){require(isTestTargetRef(fixed),'invalid_ref','旧固定分支授权无效。');return[fixed];}return EXISTING_REFS;}
  async candidates(d){
@@ -88,12 +89,12 @@ export class TestDelivery{
  enable(id,input){
   const w=this.w;
   w.db.operation(id+':enable-auto-test',input.requestKey,input,()=>{
-   const d=w.row(id);require(d.revision===input.expectedRevision,'stale_action','任务已更新，请重新读取。');w.guard(d);w.sourceIdentity(d);this.capable(d);
+   const d=w.executionRow(id);require(d.revision===input.expectedRevision,'stale_action','任务已更新，请重新读取。');w.guard(d);w.sourceIdentity(d);this.capable(d);
    require(['develop','verify'].includes(d.stage)&&!['unknown','cancelled','completed'].includes(d.state)&&!d.stopRequested&&!d.sourceChanged,'stale_action','当前阶段或原运行尚未核实，不能新增自动test授权。');
    require(d.decisions.some(row=>row.implementationAuthorized&&row.snapshotId===d.snapshotId),'implementation_approval','先确认当前需求的实施方案。');
    require(!d.autoRelease?.enabled&&this.noRecords(d)&&!w.db.all('release').some(row=>row.deliveryId===id&&row.kind!=='test-delivery-preview'),'auto_release_authorization','已有授权或外部操作记录，请核实原操作。');
    const autoRelease=this.authorize(d,{enabled:true,mode:'test_pipeline'});
-   w.update(id,{autoRelease});return{id};
+   w.executionUpdate(id,{autoRelease});return{id};
   });return w.view(id);
  }
  canChangeBranch(d){
@@ -127,9 +128,9 @@ export class TestDelivery{
   require(missing,'branch_still_exists','原授权分支仍存在，无需替换发布目标。');return{branchCandidates,remotes,previousTargetBranches,sourceCommits};
  }
  async branchPreview(id,input){
-  const w=this.w,d=w.row(id);require(d.revision===input.expectedRevision,'stale_action','任务已更新。');const source=this.branchBasis(d);
+  const w=this.w,d=w.executionRow(id);require(d.revision===input.expectedRevision,'stale_action','任务已更新。');const source=this.branchBasis(d);
   await this.writeGate(d);const scope=await this.branchScope(d,source),remotes=this.chooseBranches(d,scope,input.branches);
-  require(w.row(id).revision===d.revision,'stale_action','核对期间任务已变化。');this.branchBasis(w.row(id));
+  require(w.executionRow(id).revision===d.revision,'stale_action','核对期间任务已变化。');this.branchBasis(w.executionRow(id));
   if(!remotes)return{selectionRequired:true,candidates:d.autoRelease.targets.map(({gitRemote,...t})=>t),branchCandidates:scope.branchCandidates,sourceAlreadyPushed:true};
   const payload={basis:this.basis(d),deliveryRevision:d.revision,previousAuthorization:d.autoRelease.authorization,previousAuthorizationHash:hash(d.autoRelease.authorization),sourceReceipt:{id:source.id,hash:hash(source)},remotes,targets:d.autoRelease.targets,previousTargetBranches:scope.previousTargetBranches,sourceCommits:scope.sourceCommits,sourceAlreadyPushed:true,repositories:d.workspaces.map((ws,repoIndex)=>({repoIndex,repository:ws.root,sourceBranch:this.w.testMerge.sourceBranch(d),targetBranch:remotes[repoIndex].targetRef.slice('refs/heads/'.length),remote:remotes[repoIndex].remote,testHead:remotes[repoIndex].testHead})),title:d.title,changeContent:d.title+'：重新确认现有 test 分支，保留已推送的需求提交。',needsAcceptance:this.needsAcceptance(d,d.autoRelease.targets)};
   const row=w.db.create('release',{kind:'test-branch-preview',deliveryId:id,state:'prepared',...payload,payloadHash:hash(payload)});return this.previewView(row);
@@ -138,20 +139,20 @@ export class TestDelivery{
   const w=this.w,scope=id+':test-branch-confirm';
   const replay=()=>{if(!w.db.get('operation',hash([scope,input.requestKey])))return false;w.db.operation(scope,input.requestKey,input,()=>({id}));return true;};
   if(replay())return w.view(id);
-  const row=w.db.get('release',input.previewId),d=w.row(id),source=this.branchBasis(d);
-  const matches=()=>{const current=w.row(id);this.branchBasis(current);require(row?.kind==='test-branch-preview'&&row.deliveryId===id&&row.state==='prepared'&&row.revision===input.expectedRevision&&row.payloadHash===input.payloadHash&&row.deliveryRevision===current.revision&&row.previousAuthorizationHash===hash(current.autoRelease.authorization)&&row.sourceReceipt.id===source.id&&row.sourceReceipt.hash===hash(w.db.get('release',source.id))&&hash(row.basis)===hash(this.basis(current)),'stale_action','分支确认依据已变化，请重新核对。');};
+  const row=w.db.get('release',input.previewId),d=w.executionRow(id),source=this.branchBasis(d);
+  const matches=()=>{const current=w.executionRow(id);this.branchBasis(current);require(row?.kind==='test-branch-preview'&&row.deliveryId===id&&row.state==='prepared'&&row.revision===input.expectedRevision&&row.payloadHash===input.payloadHash&&row.deliveryRevision===current.revision&&row.previousAuthorizationHash===hash(current.autoRelease.authorization)&&row.sourceReceipt.id===source.id&&row.sourceReceipt.hash===hash(w.db.get('release',source.id))&&hash(row.basis)===hash(this.basis(current)),'stale_action','分支确认依据已变化，请重新核对。');};
   try{matches();await this.writeGate(d);const actual=await this.branchScope(d,source),remotes=this.chooseBranches(d,actual,row.repositories.map(r=>({repoIndex:r.repoIndex,targetBranch:r.targetBranch})));
    require(hash(remotes)===hash(row.remotes),'remote_changed','目标分支已变化，请重新核对后确认。');matches();
   }catch(error){if(replay())return w.view(id);throw error;}
   const result=w.db.operation(scope,input.requestKey,input,()=>{
-   matches();const current=w.row(id),authorized=this.authorize(current,{enabled:true,mode:'test_pipeline'},{targets:row.targets,remotes:row.remotes,sourceReceipt:row.sourceReceipt,changeContent:row.changeContent});
+   matches();const current=w.executionRow(id),authorized=this.authorize(current,{enabled:true,mode:'test_pipeline'},{targets:row.targets,remotes:row.remotes,sourceReceipt:row.sourceReceipt,changeContent:row.changeContent});
    w.db.update('release',row.id,row.revision,{state:'confirmed',confirmedAt:Date.now()});
-   w.update(id,{autoRelease:{...authorized,sourceGitId:source.id,confirmation:{previewId:row.id,requestKey:input.requestKey}},error:null});return{id};
+   w.executionUpdate(id,{autoRelease:{...authorized,sourceGitId:source.id,confirmation:{previewId:row.id,requestKey:input.requestKey}},error:null});return{id};
   });if(!result.duplicate)w.track(this.auto.run(id));return w.view(id);
  }
  async preview(id,input){
-  const w=this.w,d=w.row(id);require(d.revision===input.expectedRevision,'stale_action','任务已更新，请重新读取。');this.ready(d);await w.sourceCurrent(d);const scope=await this.candidates(d),candidates=scope.targets;
-  require(w.row(id).revision===d.revision,'stale_action','读取期间任务已变化。');this.ready(w.row(id));
+  const w=this.w,d=w.executionRow(id);require(d.revision===input.expectedRevision,'stale_action','任务已更新，请重新读取。');this.ready(d);await w.sourceCurrent(d);const scope=await this.candidates(d),candidates=scope.targets;
+  require(w.executionRow(id).revision===d.revision,'stale_action','读取期间任务已变化。');this.ready(w.executionRow(id));
   const targets=this.choose(d,candidates,input.targets),remotes=this.chooseBranches(d,scope,input.branches);
   if(!targets||!remotes)return{selectionRequired:true,candidates:candidates.map(({gitRemote,...target})=>target),branchCandidates:scope.branchCandidates};
   const sourceBranch=w.testMerge.sourceBranch(d),repositories=d.workspaces.map((ws,repoIndex)=>({repoIndex,repository:ws.root,sourceBranch,targetBranch:remotes[repoIndex].targetRef.slice('refs/heads/'.length),remote:remotes[repoIndex].remote,testHead:remotes[repoIndex].testHead}));
@@ -162,7 +163,7 @@ export class TestDelivery{
  previewView(row){return Object.fromEntries(['id','revision','payloadHash','deliveryRevision','title','changeContent','repositories','targets','needsAcceptance','state','sourceAlreadyPushed','previousTargetBranches','sourceCommits'].map(key=>[key,row[key]]));}
  confirm(id,input){
   const w=this.w,result=w.db.operation(id+':test-delivery-confirm',input.requestKey,input,()=>{
-   const row=w.db.get('release',input.previewId),d=w.row(id);this.ready(d);
+   const row=w.db.get('release',input.previewId),d=w.executionRow(id);this.ready(d);
    require(row?.kind==='test-delivery-preview'&&row.deliveryId===id&&row.state==='prepared'&&row.revision===input.expectedRevision&&row.payloadHash===input.payloadHash&&row.deliveryRevision===d.revision&&hash(row.basis)===hash(this.basis(d)),'stale_action','准确 test 预览已过期，请重新核对。');
    require(hash(row.codeSnapshots)===hash(d.workspaces.map(ws=>workspaceSnapshot(ws.path).id))&&hash(row.heads)===hash(d.workspaces.map(ws=>git(ws.path,['rev-parse','HEAD']))),'snapshot_changed','预览后工作区发生变化。');
    const refining=!!row.priorAuthorizationHash;
@@ -170,7 +171,7 @@ export class TestDelivery{
    const authorized=this.authorize(d,{enabled:true,mode:'test_pipeline'},{targets:row.targets,remotes:row.remotes,changeContent:row.changeContent,fixedTargetRef:row.fixedTargetRef});
    const autoRelease={...(refining?{...d.autoRelease,...authorized,status:d.testDeliveryPurpose==='acceptance'?'preparing_acceptance':'idle'}:authorized),confirmation:{previewId:row.id,requestKey:input.requestKey}};
    w.db.update('release',row.id,row.revision,{state:'confirmed',confirmedAt:Date.now()});
-   w.update(id,{autoRelease,error:null,...(refining&&d.stage==='develop'?{state:'ready',stopRequested:false}:{})});return{id,refining:refining&&d.stage==='develop'};
+   w.executionUpdate(id,{autoRelease,error:null,...(refining&&d.stage==='develop'?{state:'ready',stopRequested:false}:{})});return{id,refining:refining&&d.stage==='develop'};
   });
   if(!result.duplicate){if(result.result.refining)w.track(w.schedule(id).catch(error=>w.block(id,error)));else w.track(this.auto.run(id));}
   return w.view(id);
@@ -178,31 +179,32 @@ export class TestDelivery{
  async ensureTargets(d){
   const p=this.guard(d);if(p.targetPolicy==='exact')return d;
   const original=hash(d.autoRelease.authorization),scope=await this.candidates(d),targets=this.choose(d,scope.targets),remotes=this.chooseBranches(d,scope);
-  let current=this.w.row(d.id);this.guard(current);require(hash(current.autoRelease.authorization)===original,'stale_action','读取目标期间授权变化。');
+  let current=this.w.executionRow(d.id);this.guard(current);require(hash(current.autoRelease.authorization)===original,'stale_action','读取目标期间授权变化。');
   if(!targets||!remotes){this.auto.patch(d.id,{status:'needs_target',error:'存在多个既有 test 阶段分支或服务，请选择本次准确范围。'});require(false,'test_target_choice','存在多个既有 test 阶段分支或服务，请通过原任务选择本次准确范围。');}
   return this.auto.patch(d.id,{targets,targetHash:scopeHash(p,targets,remotes),authorization:{testPipeline:{...p,targetPolicy:'exact',targets,remotes}},error:null});
  }
- async beforeDevelopment(d){d=await this.ensureTargets(d);await this.writeGate(d,{code:false});return this.w.row(d.id);}
+ async beforeDevelopment(d){d=await this.ensureTargets(d);await this.writeGate(d,{code:false});return this.w.executionRow(d.id);}
  async writeGate(d,{code=true,ownGitId,allowAcceptance=false,allowStopped=false}={}){
   const p=this.guard(d,{requireTargets:true,allowStopped}),authHash=hash(d.autoRelease.authorization);await this.w.sourceCurrent(d);
   for(const target of p.targets){const ws=d.workspaces[target.repoIndex],remote=git(ws.path,['remote','get-url','origin']),expected=p.remotes.find(r=>r.repoIndex===target.repoIndex);require(expected&&remoteIdentity(remote)===remoteIdentity(expected.remote),'target_mismatch','本次 origin 已变化。');const actual=await this.w.releases.adapter.target(target,ws.path);require(identity({...actual,repoIndex:target.repoIndex})===identity(target)&&remoteIdentity(actual.gitRemote)===remoteIdentity(remote),'target_mismatch','平台 test 服务或 Git 仓库已变化。');}
-  const current=this.w.row(d.id);this.guard(current,{requireTargets:true,allowStopped});require(hash(current.autoRelease.authorization)===authHash,'auto_release_authorization','核对期间授权已变化。');
+  const current=this.w.executionRow(d.id);this.guard(current,{requireTargets:true,allowStopped});require(hash(current.autoRelease.authorization)===authHash,'auto_release_authorization','核对期间授权已变化。');
   if(code)this.w.releases.assertCode(current,ownGitId,allowAcceptance);return current;
  }
- async guardGit(row){const d=await this.writeGate(this.w.row(row.deliveryId),{ownGitId:row.id});require(['test_source','test_promotion'].includes(row.operation)&&row.authorizationHash===hash(d.autoRelease.authorization)&&row.targetHash===d.autoRelease.targetHash,'auto_release_authorization','原 Git 操作与本次 test 授权不匹配。');}
+ async guardGit(row){const d=await this.writeGate(this.w.executionRow(row.deliveryId),{ownGitId:row.id});require(['test_source','test_promotion'].includes(row.operation)&&row.authorizationHash===hash(d.autoRelease.authorization)&&row.targetHash===d.autoRelease.targetHash,'auto_release_authorization','原 Git 操作与本次 test 授权不匹配。');}
  async assertTarget(d,target,repoIndex){const p=this.guard(d,{requireTargets:true,allowStopped:true}),expected=p.targets.find(t=>identity(t)===identity({...target,repoIndex})),remote=p.remotes.find(r=>r.repoIndex===repoIndex)?.remote;require(expected&&remoteIdentity(target.gitRemote)===remoteIdentity(remote),'target_mismatch','发布平台目标或Git远端与授权不一致。');}
  async assertPromotion(d,step,{observe=false}={}){
   const p=this.guard(d,{requireTargets:true,allowStopped:observe}),row=this.w.db.get('release',d.autoRelease.gitId);
   require(row?.kind==='git'&&row.operation==='test_promotion'&&row.deliveryId===d.id&&row.state==='completed'&&row.authorizationHash===hash(d.autoRelease.authorization)&&row.steps.length===d.workspaces.length&&row.steps.every(s=>s.state==='pushed'),'test_not_promoted','全部仓库尚未确认推送到 test。');
   const selected=row.steps.find(s=>s.repoIndex===step.repoIndex),remote=p.remotes.find(r=>r.repoIndex===step.repoIndex)?.remote,targetRef=this.w.testMerge.targetRef(d,step.repoIndex);
   require(selected&&selected.pushRef===targetRef&&step.branch===targetRef.slice('refs/heads/'.length)&&step.commit===selected.commit&&selected.cwd===step.cwd&&remoteIdentity(selected.remote)===remoteIdentity(remote)&&git(step.cwd,['remote','get-url','origin'])===remote,'target_mismatch','发布不属于本次准确 test 提升。');
-  require(await this.w.testMerge.head(step.cwd,remote,targetRef)===step.commit,'remote_changed','远端 '+targetRef+' 已前移，不能发布原计划。');this.guard(this.w.row(d.id),{requireTargets:true,allowStopped:observe});return selected;
+  require(await this.w.testMerge.head(step.cwd,remote,targetRef)===step.commit,'remote_changed','远端 '+targetRef+' 已前移，不能发布原计划。');this.guard(this.w.executionRow(d.id),{requireTargets:true,allowStopped:observe});return selected;
  }
  async prepareAcceptance(d){
   require(!d.autoRelease.acceptancePreparationRequested,'acceptance_plan','本轮验收脚本仍不完整，原结果已保留，请补齐具体缺口后继续。');
-  this.w.db.atomic(()=>{const current=this.w.row(d.id);this.guard(current,{requireTargets:true});this.idle(current);require(current.revision===d.revision,'stale_action','验收准备期间任务变化。');
+  this.w.db.atomic(()=>{const current=this.w.executionRow(d.id);this.guard(current,{requireTargets:true});this.idle(current);require(current.revision===d.revision,'stale_action','验收准备期间任务变化。');
    for(const artifact of this.w.artifacts(d.id).filter(a=>a.valid&&['verify','review-axis','acceptance'].includes(a.stage)))this.w.db.update('artifact',artifact.id,artifact.revision,{valid:false});
-   this.w.update(d.id,{workflowContractVersion:2,stage:'develop',state:'ready',repoIndex:0,verificationSet:null,acceptedReceiptId:null,acceptancePlans:{},acceptanceReleaseId:null,testDeliveryPurpose:'acceptance',autoRelease:{...current.autoRelease,status:'preparing_acceptance',acceptancePreparationRequested:true,error:null},summary:'保留已有实现，补齐本次准确 test 目标的真实验收脚本并审查，随后自动接续。',error:null});
+   if(current.executionMode==='room/v1'){this.w.roomRunner.stages.reopen(current,{purpose:'acceptance'});this.auto.patch(d.id,{status:'preparing_acceptance',acceptancePreparationRequested:true,error:null});return;}
+   this.w.executionUpdate(d.id,{workflowContractVersion:2,stage:'develop',state:'ready',repoIndex:0,verificationSet:null,acceptedReceiptId:null,acceptancePlans:{},acceptanceReleaseId:null,testDeliveryPurpose:'acceptance',autoRelease:{...current.autoRelease,status:'preparing_acceptance',acceptancePreparationRequested:true,error:null},summary:'保留已有实现，补齐本次准确 test 目标的真实验收脚本并审查，随后自动接续。',error:null});
   });this.w.track(this.w.schedule(d.id).catch(error=>this.w.block(d.id,error)));return this.w.view(d.id);
  }
  async observe(d){
@@ -220,15 +222,15 @@ export class TestDelivery{
   row=this.w.db.get('release',row.id);require(row.state==='completed','git_unknown','原 Git 操作尚未完整确认，请核实原记录。');return row;
  }
  async run(id,{explicit=false}={}){
-  const w=this.w;let d=w.row(id);
-  if(explicit)await this.observe(d);d=w.row(id);
-  if(d.activeAttemptId)return w.view(id);
+  const w=this.w;let d=w.executionRow(id);
+  if(explicit)await this.observe(d);d=w.executionRow(id);
+  if(d.activeAttemptId||d.executionMode==='room/v1'&&w.roomRunner.recovery.unsettled(id))return w.view(id);
   if(d.state==='completed'){this.guard(d,{allowStopped:true});await w.sourceCurrent(d);w.acceptance.assertCompleted(d);return this.auto.patch(id,{status:'completed',error:null});}
   this.guard(d,{allowStopped:explicit});
   if(explicit&&['paused','blocked'].includes(d.state)&&d.stage==='develop'){
-   require(!d.questions?.length,'business_decision','请先回答原业务问题。');await w.sourceCurrent(d);this.guard(w.row(id),{allowStopped:true});w.update(id,{state:'ready',stopRequested:false,error:null});w.track(w.schedule(id).catch(error=>w.block(id,error)));return w.view(id);
+   require(!d.questions?.length,'business_decision','请先回答原业务问题。');await w.sourceCurrent(d);this.guard(w.executionRow(id),{allowStopped:true});w.executionUpdate(id,{state:'ready',stopRequested:false,error:null});w.track(w.schedule(id).catch(error=>w.block(id,error)));return w.view(id);
   }
-  if(explicit&&d.state==='paused'&&d.stage==='release'){await w.sourceCurrent(d);w.releases.assertCode({...w.row(id),state:'verified'});w.update(id,{state:'verified',stopRequested:false,error:null});d=w.row(id);}
+  if(explicit&&d.state==='paused'&&d.stage==='release'){await w.sourceCurrent(d);w.releases.assertCode({...w.executionRow(id),state:'verified'});w.executionUpdate(id,{state:'verified',stopRequested:false,error:null});d=w.executionRow(id);}
   if(d.stage==='acceptance'){
    const release=d.autoRelease.releaseId&&w.releases.row(d.autoRelease.releaseId);if(explicit&&release&&['blocked','partial','passed'].includes(release.acceptanceState))await w.acceptance.retry(d);return w.view(id);
   }
@@ -237,21 +239,22 @@ export class TestDelivery{
   if(this.needsAcceptance(d))return this.prepareAcceptance(d);
   const message=(d.title+'：test 交付').slice(0,500);
   if(!d.autoRelease.sourceGitId||w.db.get('release',d.autoRelease.sourceGitId)?.state!=='completed')this.auto.patch(id,{status:'source_committing',error:null});
-  const source=await this.gitStep(w.row(id),'sourceGitId',()=>w.gitChanges.prepareTestSource(id,{expectedRevision:w.row(id).revision,message}),explicit);
-  d=w.row(id);this.guard(d,{requireTargets:true});let integration=d.autoRelease.integrationId&&w.db.get('release',d.autoRelease.integrationId),created=!integration;
+  const source=await this.gitStep(w.executionRow(id),'sourceGitId',()=>w.gitChanges.prepareTestSource(id,{expectedRevision:w.executionRow(id).revision,message}),explicit);
+  d=w.executionRow(id);this.guard(d,{requireTargets:true});let integration=d.autoRelease.integrationId&&w.db.get('release',d.autoRelease.integrationId),created=!integration;
   if(!integration){require(!d.autoRelease.integrationId,'invalid_auto_release','原整合记录缺失。');integration=await w.testMerge.prepare(d,source);this.auto.patch(id,{integrationId:integration.id,status:'integrating'});}
   if(integration.state==='prepared'&&(created||explicit))await w.testMerge.integrate(integration.id);
   integration=w.db.get('release',integration.id);require(integration?.kind==='test-integration'&&integration.deliveryId===id&&integration.snapshotId===d.snapshotId&&integration.authorizationHash===hash(d.autoRelease.authorization)&&integration.sourceGitId===source.id&&integration.state==='completed','integration_unknown','原 test 整合尚未核实。');
-  d=w.row(id);
-  if(d.autoRelease.adoptedIntegrationId!==integration.id){const adoption=w.testMerge.adoption(integration.id);w.db.atomic(()=>{const current=w.row(id);this.guard(current,{requireTargets:true});require(current.revision===d.revision&&!current.activeAttemptId,'stale_action','整合采用期间任务变化。');
+  d=w.executionRow(id);
+  if(d.autoRelease.adoptedIntegrationId!==integration.id){const adoption=w.testMerge.adoption(integration.id);w.db.atomic(()=>{const current=w.executionRow(id);this.guard(current,{requireTargets:true});require(current.revision===d.revision&&!current.activeAttemptId,'stale_action','整合采用期间任务变化。');
     if(adoption.requiresVerification)for(const a of w.artifacts(id).filter(a=>a.valid&&['verify','changes','review-axis'].includes(a.stage)))w.db.update('artifact',a.id,a.revision,{valid:false});
-    w.update(id,{workspaces:adoption.workspaces,workspaceHistory:adoption.workspaceHistory,testIntegration:adoption.context,autoRelease:{...current.autoRelease,adoptedIntegrationId:integration.id,status:adoption.requiresVerification?'integration_review':'promoting_test'},...(adoption.requiresVerification?{stage:'develop',state:'ready',repoIndex:0,verificationSet:null,execution:null,acceptedReceiptId:null,testDeliveryPurpose:'integration',summary:'保留来源提交，在隔离 test 整合工作区核对差异、修复必要冲突并完成检查与双轴审查。',error:null}:{})});
+    if(current.executionMode==='room/v1'&&adoption.requiresVerification){w.roomRunner.stages.reopen(current,{adoption,purpose:'integration'});this.auto.patch(id,{adoptedIntegrationId:integration.id,status:'integration_review'});return;}
+    w.executionUpdate(id,{workspaces:adoption.workspaces,workspaceHistory:adoption.workspaceHistory,testIntegration:adoption.context,autoRelease:{...current.autoRelease,adoptedIntegrationId:integration.id,status:adoption.requiresVerification?'integration_review':'promoting_test'},...(adoption.requiresVerification?{stage:'develop',state:'ready',repoIndex:0,verificationSet:null,execution:null,acceptedReceiptId:null,testDeliveryPurpose:'integration',summary:'保留来源提交，在隔离 test 整合工作区核对差异、修复必要冲突并完成检查与双轴审查。',error:null}:{})});
    });if(adoption.requiresVerification){w.track(w.schedule(id).catch(error=>w.block(id,error)));return w.view(id);}}
-  d=await this.writeGate(w.row(id));if(!d.autoRelease.gitId||w.db.get('release',d.autoRelease.gitId)?.state!=='completed')this.auto.patch(id,{status:'promoting_test',error:null});
-  await this.gitStep(w.row(id),'gitId',()=>w.gitChanges.prepareTestPromotion(id,{expectedRevision:w.row(id).revision,integrationId:integration.id,message}),explicit);
-  d=w.row(id);this.guard(d,{requireTargets:true});let release=d.autoRelease.releaseId&&w.releases.row(d.autoRelease.releaseId);const newRelease=!release;
+  d=await this.writeGate(w.executionRow(id));if(!d.autoRelease.gitId||w.db.get('release',d.autoRelease.gitId)?.state!=='completed')this.auto.patch(id,{status:'promoting_test',error:null});
+  await this.gitStep(w.executionRow(id),'gitId',()=>w.gitChanges.prepareTestPromotion(id,{expectedRevision:w.executionRow(id).revision,integrationId:integration.id,message}),explicit);
+  d=w.executionRow(id);this.guard(d,{requireTargets:true});let release=d.autoRelease.releaseId&&w.releases.row(d.autoRelease.releaseId);const newRelease=!release;
   if(!release){release=await w.releases.prepare(id,{expectedRevision:d.revision,targets:d.autoRelease.targets,automatic:true,changeContent:d.autoRelease.authorization.testPipeline.changeContent??(d.title+'：按已批准范围交付 test 并真实验证。')});this.auto.patch(id,{releaseId:release.id,status:'release_running'});}
-  require(release.deliveryId===id&&release.automatic&&release.testPipeline&&release.promotionId===w.row(id).autoRelease.gitId&&release.authorizationHash===hash(w.row(id).autoRelease.authorization),'auto_release_authorization','原发布记录不属于本次 test 授权。');
+  require(release.deliveryId===id&&release.automatic&&release.testPipeline&&release.promotionId===w.executionRow(id).autoRelease.gitId&&release.authorizationHash===hash(w.executionRow(id).autoRelease.authorization),'auto_release_authorization','原发布记录不属于本次 test 授权。');
   if(release.state==='prepared'&&(newRelease||explicit))await w.releases.confirm(release.id,{expectedRevision:release.revision,payloadHash:release.payloadHash});
   else if(release.state==='finalizing'&&release.steps.every(step=>step.state==='verified')){await w.releases.guard(release);w.releases.finalize(release.id);}
   else if(explicit){for(let i=0;i<release.steps.length;i++){const step=w.releases.row(release.id).steps[i];if(step.state==='approval_required'&&step.approval?.canExecute&&!step.executionRequested){await w.releases.executeApproval(release.id,w.releases.row(release.id).revision,i);break;}if(step.state==='deployed'){await w.releases.verifyAgain(release.id,w.releases.row(release.id).revision,i);break;}}}

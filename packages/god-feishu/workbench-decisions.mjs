@@ -33,7 +33,7 @@ async function sendPage(manager,scope,data){
  const d=current(manager,scope,data),questions=data.native?d.nativeQuestion.questions:d.questions??[];
  let text;
  if(data.kind==='question'){const q=questions[data.index];requireValue(q,'invalid_question','当前问题不存在。');text=title(q)+'\n\n'+choices(q).map((o,i)=>`${i+1}. ${o.text}`).join('\n\n');}
- else if(data.kind==='design'){const rows=d.artifacts.filter(a=>a.stage==='design'&&a.valid);requireValue(rows.length,'design_missing','缺少完整设计产物，不能批准。');text=rows.map(a=>`仓库 ${a.repoIndex+1}\n${a.text}`).join('\n\n');}
+ else if(data.kind==='design'){const rows=d.artifacts.filter(a=>a.stage==='design'&&a.valid);requireValue(rows.length,'design_missing','缺少完整设计产物，不能批准。');text=rows.map(a=>`${Number.isInteger(a.repoIndex)?'仓库 '+(a.repoIndex+1):'完整设计'}\n${a.text}`).join('\n\n');}
  else text=data.note;
  const parts=pages(text),page=data.page??0;requireValue(Number.isInteger(page)&&page>=0&&page<parts.length,'invalid_page','页码无效。');const last=page===parts.length-1;
  return manager.send(scope,data.kind==='design'?'完整设计方案':data.kind==='question'?'回答任务问题':'核对本次决定',button=>[

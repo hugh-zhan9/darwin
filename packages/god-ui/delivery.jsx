@@ -1,4 +1,5 @@
 import {TestDelivery} from './test-delivery.jsx';
+import {RoomPanel} from './room.jsx';
 import {DeliveryProgress,progressView} from './delivery-progress.jsx';
 import {stageNames,stageTabs,selectStage} from './stage-navigation.mjs';
 import {DecisionQuestions,decisionNote} from './decision-questions.jsx';
@@ -27,7 +28,7 @@ export function SessionIdentity({deliveryId,attempt,sessions=emptySessions}){
  const[copied,setCopied]=useState(null),[error,setError]=useState(null);
  const current=attempt??sessions.at(-1),id=current?.sessionId;
  const copy=async value=>{try{await navigator.clipboard.writeText(value);setCopied(value);setError(null);}catch{setError('复制未完成，请选中会话 ID 后复制。');}};
- return <section className="session-identity" aria-label="Agent 会话"><div className="row between"><strong>{attempt?'当前会话':'最近会话'}{current?.backend?' · '+current.backend:''}</strong><SessionSettings session={settings(current)} loading={loading}/>{id&&<button type="button" className="text-button" onClick={()=>copy(id)}>{copied===id?'已复制':'复制会话 ID'}</button>}</div>{id?<code className="session-id">{id}</code>:<p className="subtle">{attempt?.progress|| (attempt?.state==='queued'?'正在排队，会话创建后会显示在这里。':attempt?.backend==='local'?'Darwin 正在执行本机检查或组织独立审查；各审查会话见阶段记录。':'等待 Agent 创建会话，成功后自动显示会话 ID。')}</p>}{error&&<p role="alert">{error}</p>}{sessions.length>1&&<details><summary>所有阶段的会话（{sessions.length}）</summary>{sessions.map(row=><div className="session-record" key={row.id}><small>{names[row.stage]??row.stage} · {row.role==='reviewer'?'独立审查':'主会话'} · 仓库 {row.repoIndex+1} · {row.backend}{row.axis?' · '+(row.axis==='standards'?'代码规范':'需求符合度'):''}</small><SessionSettings session={settings(row)} loading={loading}/><code className="session-id">{row.sessionId}</code><button type="button" className="text-button" onClick={()=>copy(row.sessionId)}>{copied===row.sessionId?'已复制':'复制'}</button></div>)}</details>}</section>;
+ return <section className="session-identity" aria-label="Agent 会话"><div className="row between"><strong>{attempt?'当前会话':'最近会话'}{current?.backend?' · '+current.backend:''}</strong><SessionSettings session={settings(current)} loading={loading}/>{id&&<button type="button" className="text-button" onClick={()=>copy(id)}>{copied===id?'已复制':'复制会话 ID'}</button>}</div>{id?<code className="session-id">{id}</code>:<p className="subtle">{attempt?.progress|| (attempt?.state==='queued'?'正在排队，会话创建后会显示在这里。':attempt?.backend==='local'?'Darwin 正在执行本机检查或组织独立审查；各审查会话见阶段记录。':'等待 Agent 创建会话，成功后自动显示会话 ID。')}</p>}{error&&<p role="alert">{error}</p>}{sessions.length>1&&<details><summary>所有阶段的会话（{sessions.length}）</summary>{sessions.map(row=><div className="session-record" key={row.id}><small>{names[row.stage]??row.stage} · {row.memberId?row.memberId+' · '+({coordinate:'协调',question:'只读问答',review:'独立审查'}[row.purpose]??row.purpose):row.role==='reviewer'?'独立审查':'主会话'}{Number.isInteger(row.repoIndex)?' · 仓库 '+(row.repoIndex+1):''} · {row.backend}{row.axis?' · '+(row.axis==='standards'?'代码规范':'需求符合度'):''}</small><SessionSettings session={settings(row)} loading={loading}/><code className="session-id">{row.sessionId}</code><button type="button" className="text-button" onClick={()=>copy(row.sessionId)}>{copied===row.sessionId?'已复制':'复制'}</button></div>)}</details>}</section>;
 }
 function ArtifactDocument({artifact:a}){
  const[open,setOpen]=useState(a.valid);
@@ -74,13 +75,14 @@ function ReleaseDetails({row,perform,changed}){
 }
 export function Delivery(props){
  const original=props.delivery,d={...original,executionStage:original.stage,stage:original.displayStage??original.stage};
- return <DeliveryView key={JSON.stringify([d.id,d.snapshotId,d.materialDigest,d.stage,d.questions])} {...props} delivery={d}/>;
+ return <DeliveryView key={d.executionMode==='room/v1'?d.id:JSON.stringify([d.id,d.snapshotId,d.materialDigest,d.stage,d.questions])} {...props} delivery={d}/>;
 }
 function DeliveryView({delivery:d,project,perform,refresh,back,error,busy}){
  const[questionAnswers,setQuestionAnswers]=useState({});
  const chooseAnswer=(id,value)=>setQuestionAnswers(previous=>({...previous,[id]:value}));
  const[navigation,setNavigation]=useState(()=>selectStage(d.stage));const {stage,tab}=navigation;const setTab=tab=>setNavigation(value=>({...value,tab}));const setStage=stage=>setNavigation(selectStage(stage));
  const[focus,setFocus]=useState(false),[dialog,setDialog]=useState(null),[note,setNote]=useState(''),[decisionMode,setDecisionMode]=useState('approve'),[approved,setApproved]=useState(false),[answers,setAnswers]=useState({}),[gitMessage,setGitMessage]=useState(''),[push,setPush]=useState(false),[environmentIds,setEnvironments]=useState([]),[changeContent,setChangeContent]=useState(''),[writebackBody,setWritebackBody]=useState(''),[stateOption,setStateOption]=useState('none'),[releaseTargets,setReleaseTargets]=useState([]),[autoRelease,setAutoRelease]=useState(d.autoRelease??{enabled:false,mode:'test_pipeline',environments:['test']});
+ useEffect(()=>{if(d.executionMode==='room/v1'){setNavigation(selectStage(d.stage));setDialog(null);setQuestionAnswers({});setApproved(false);}},[d.id,d.snapshotId,d.materialDigest,d.stage,JSON.stringify(d.questions)]);
  const begin=(kind,data={})=>{setAutoRelease(d.autoRelease??{enabled:false,mode:'test_pipeline',environments:['test']});setApproved(false);setDecisionMode('approve');setNote(kind==='decide'&&data.approvalReady?'确认当前方案范围，按该方案开始开发。':'');setAnswers({});setDialog({kind,expectedRevision:d.revision,snapshotId:d.snapshotId,...data});};
  const action=(action,extra={})=>perform(async()=>{await api('/deliveries/'+d.id+'/actions',{action,expectedRevision:d.revision,...extra});refresh();});
  const decision=decisionNote(dialog?.questions,questionAnswers,note);
@@ -98,6 +100,7 @@ function DeliveryView({delivery:d,project,perform,refresh,back,error,busy}){
  <ReferenceDocuments documents={d.referenceDocuments??[]} hasLinks={d.requirement.requirementContext?.documents?.some(x=>x.links?.length)} busy={!!d.attempt||d.releases.some(r=>['submitting','unknown','running','approval_required','deployed','verifying','finalizing'].includes(r.state))} onRetry={()=>action('retry_documents')}/>
  {d.autoRelease?.enabled&&d.autoRelease.mode!=='test_pipeline'&&<section className="panel auto-release-status" aria-label="自动发布进度"><h3>自动发布 · {d.autoRelease.environments?.join(' / ')}</h3><p role="status">{{awaiting_approval:'等待方案确认',idle:'等待开发与审查通过',planning:'正在核对真实发布目标',git_prepared:'正在处理代码提交与推送',release_prepared:'正在准备本次发布',release_running:'自动发布进行中',needs_inspection:'需要核实原操作',published:'平台发布完成'}[d.autoRelease.status]??'等待当前步骤完成'}</p></section>}
 
+ {d.executionMode==='room/v1'&&<RoomPanel delivery={d} refresh={refresh}/>}
  <SourceStatus delivery={d} refreshSource={()=>action('refresh_source')} adopt={()=>begin('adopt',{newSnapshotId:d.newSnapshotId,incoming:d.incomingRequirement,previous:d.requirement})} keep={()=>begin('keep_source',{issueId:d.sourceIssue.id,materialDigest:d.materialDigest??null,previous:d.requirement,incoming:d.sourceIssue.kind==='changed'?d.incomingRequirement:null})}/>
  <StageNavigation stage={stage} currentStage={d.stage} tab={tab} onStage={setStage} onTab={setTab}/>
  <RecoveryAction delivery={d} viewedStage={stage} showStatus={false} onAction={runPrimary} returnToCurrent={()=>setStage(d.stage)}/>

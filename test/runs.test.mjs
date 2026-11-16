@@ -69,6 +69,28 @@ test('shared capacity bounds execution and queue; sources alternate and cancella
   const cancelled = assert.rejects(chatJob.done, /取消/); f.runs.cancel(nextChat.id); await cancelled;
   assert.deepEqual(order, ['first', 'task']);
 });
+test('execution admission timestamp excludes queued wait and queued cancellation preserves missing start', async t => {
+  const f=fixture(t,{maxConcurrentRuns:1,maxConcurrentPerAgent:1});
+  const create=()=>f.runs.create({source:'chat',project:'demo',backend:'codex',access:'inspect'});
+  const first=create(),second=create(),cancelled=create();
+  await f.runs.schedule(first,async()=>{}).done;
+  f.advance(100);const pending=f.runs.schedule(second,async()=>{}),cancelJob=f.runs.schedule(cancelled,async()=>{});
+  assert.equal(pending.queued,true);assert.equal(f.store.runRecord(second.id).executionStartedAt,undefined);
+  const rejected=assert.rejects(cancelJob.done,/取消/);f.runs.cancel(cancelled.id);await rejected;
+  assert.equal(f.store.runRecord(cancelled.id).executionStartedAt,undefined);
+  f.advance(100);f.store.updateRun(first.id,{executionEnded:true});f.runs.finish(first.id,'completed');await pending.done;f.advance(100);f.store.updateRun(second.id,{executionEnded:true});f.runs.finish(second.id,'completed');
+  f.advance(100);f.runs.finish(first.id,'completed');
+  const a=f.store.runRecord(first.id),b=f.store.runRecord(second.id);
+  assert.equal(a.startedAt,first.startedAt);assert.equal(b.startedAt,second.startedAt);
+  assert.ok(b.startedAt<a.endedAt,'queue lifecycle overlaps even though execution is serial');
+  assert.equal(a.executionStartedAt,1000);assert.equal(b.executionStartedAt,1200);assert.equal(a.executionEndedAt,1200);assert.equal(b.executionEndedAt,1300);
+  assert.equal(a.endedAt,1400,'old finish lifecycle timestamp keeps its existing behavior');assert.ok(a.executionEndedAt<=b.executionStartedAt);
+  const uncertain=create();await f.runs.schedule(uncertain,async()=>{}).done;f.advance(100);f.runs.finish(uncertain.id,'unknown');assert.equal(f.store.runRecord(uncertain.id).executionEndedAt,undefined);
+  f.advance(100);f.store.updateRun(uncertain.id,{executionEnded:true});f.runs.finish(uncertain.id,'completed');assert.equal(f.store.runRecord(uncertain.id).executionEndedAt,1600);
+  f.store.updateRun(f.row.id,{executionEnded:true});f.runs.finish(f.row.id,'completed');assert.equal(f.store.runRecord(f.row.id).executionEndedAt,undefined,'historical unadmitted record has no inferred interval');
+  f.store.updateRun(f.row.id,{executionStartedAt:null,executionEndedAt:null});f.runs.finish(f.row.id,'completed');assert.equal(f.store.runRecord(f.row.id).executionEndedAt,null,'historical null does not become execution evidence');
+});
+
 test('per-agent limits share global capacity, revalidate queued routes and preserve unknown after restart', async t => {
   const f = fixture(t, { maxConcurrentRuns: 2, maxConcurrentPerAgent: 1 });
   const a = f.runs.create({ backend: 'codex' }), b = f.runs.create({ backend: 'pi' }), c = f.runs.create({ backend: 'codex' });
@@ -184,4 +206,13 @@ test('legacy evolution ticket protects its actual worktree between runs rather t
  f.store.createCollaboration({id:'c',project:'demo',evolutionId:'e',projectTicket:1,state:'executing'});
  assert.equal(f.runs.projectAllowed({source:'chat',project:'demo',cwd:original}),true);
  assert.equal(f.runs.projectAllowed({source:'chat',project:'demo',cwd:isolated}),false);
+});
+
+test('room same owner serializes overlapping writes including delivery-derived mode while independent roots run',t=>{
+ const f=fixture(t,{maxConcurrentRuns:4,maxConcurrentPerAgent:4});f.store.saveWork('wb_deliveries',{id:'room-owner',executionMode:'room/v1',active:true});
+ const first=f.runs.create({source:'workflow',workflowId:'room-owner',project:'demo',backend:'codex',access:'write',workspacePaths:[join(f.dir,'member-one')],state:'running'});f.runs.slots.add(first.id);
+ const row={source:'workflow',workflowId:'room-owner',project:'demo',backend:'codex',access:'write'};
+ assert.equal(f.runs.projectAllowed({...row,workspacePaths:[join(f.dir,'member-one')]}),false);assert.equal(f.runs.projectAllowed({...row,workspacePaths:[join(f.dir,'member-one','child')]}),false);assert.equal(f.runs.projectAllowed({...row,workspacePaths:[join(f.dir,'member-two')]}),true);
+ f.store.updateRun(first.id,{state:'unknown'});assert.equal(f.runs.projectAllowed({...row,workspacePaths:[join(f.dir,'member-one')]}),false);
+ f.store.updateRun(first.id,{executionEnded:true});f.store.saveWork('wb_deliveries',{id:'legacy-owner',active:true});const legacy=f.runs.create({...row,workflowId:'legacy-owner',workspacePaths:[join(f.dir,'member-one')],state:'running'});f.runs.slots.add(legacy.id);assert.equal(f.runs.projectAllowed({...row,workflowId:'legacy-owner',workspacePaths:[join(f.dir,'member-one')]}),true);
 });

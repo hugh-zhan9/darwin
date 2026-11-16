@@ -1,4 +1,5 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, lstatSync, readlinkSync, symlinkSync, unlinkSync, renameSync, rmSync, chmodSync, readdirSync, realpathSync, constants } from 'node:fs';
+import { assertInstallationCompatible, packageCompatibility } from '../packages/god-core/runtime-compat.mjs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, lstatSync, readlinkSync, symlinkSync, unlinkSync, renameSync, rmSync, chmodSync, realpathSync, readdirSync, constants } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir, userInfo } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -27,17 +28,6 @@ export function migratedConfig(raw, config, dataDir) {
     ...(config.claudeBin ? { claudeBin: config.claudeBin } : {}), tasksDir: join(dataDir, 'tasks') };
 }
 
-// Restore persistent files without unlinking a shared backend's live Unix socket.
-function restoreState(snapshot, target) {
-  for (const item of readdirSync(target, { withFileTypes: true })) {
-    const path = join(target, item.name);
-    if (item.isSocket()) continue;
-    if (item.isDirectory()) restoreState(snapshot && existsSync(join(snapshot, item.name)) ? join(snapshot, item.name) : '', path);
-    else unlinkSync(path);
-  }
-  if (snapshot) copy(snapshot, target);
-}
-
 export function rollbackProjectMove(move){
   if(present(move.from)){
     if(!lstatSync(move.from).isSymbolicLink()||resolve(dirname(move.from),readlinkSync(move.from))!==move.to)throw new Error('原工程位置已被其他对象占用，保留迁移目录待核实。');
@@ -46,10 +36,63 @@ export function rollbackProjectMove(move){
   renameSync(move.to,move.from);
 }
 
-export function rollbackAppData({root,oldDataRoot,backup,renaming,createdData,snapshot,swapped,stateDir}){
-      if (createdData) renameSync(root, join(backup, 'failed-app-data'));
-      if(renaming&&existsSync(join(backup,'previous-data'))){try{unlinkSync(oldDataRoot);}catch(e){if(e.code!=='ENOENT')throw e;}renameSync(join(backup,'previous-data'),oldDataRoot);}
-      if (snapshot && swapped) restoreState(join(backup, 'state'), stateDir);
+// Keep listening sockets and their directory identities in place. The candidate
+// state is a stopped, coherent snapshot; discard every old ordinary file first
+// (including WAL/SHM sidecars), then adopt the complete new set.
+function replacePersistentState(source, target) {
+  const hasSocket = path => {
+    const stat=lstatSync(path);
+    return stat.isSocket() || stat.isDirectory() && readdirSync(path).some(name=>hasSocket(join(path,name)));
+  };
+  const check = (from,to) => {
+    for(const entry of readdirSync(from,{withFileTypes:true})) {
+      const src=join(from,entry.name),dest=join(to,entry.name);
+      if(entry.isSocket())continue;
+      if(present(dest)) {
+        const old=lstatSync(dest);
+        if(old.isSocket() || !entry.isDirectory() && old.isDirectory() && hasSocket(dest))throw new Error('新状态文件与原监听 socket 路径冲突，未替换状态。');
+        if(entry.isDirectory() && old.isDirectory())check(src,dest);
+      }
+    }
+  };
+  const clear = path => {
+    for(const entry of readdirSync(path,{withFileTypes:true})) {
+      const item=join(path,entry.name);
+      if(entry.isDirectory())clear(item);
+      else if(!entry.isSocket())unlinkSync(item);
+    }
+  };
+  const adopt = (from,to) => {
+    mkdirSync(to,{recursive:true,mode:0o700});
+    for(const entry of readdirSync(from,{withFileTypes:true})) {
+      const src=join(from,entry.name),dest=join(to,entry.name);
+      if(entry.isSocket())continue;
+      if(entry.isDirectory())adopt(src,dest);
+      else { if(present(dest)&&lstatSync(dest).isDirectory())rmSync(dest,{recursive:true});copy(src,dest); }
+    }
+  };
+  mkdirSync(target,{recursive:true,mode:0o700});check(source,target);clear(target);adopt(source,target);
+}
+
+// Rollback only installation-owned paths. The current database is authoritative;
+// an old snapshot must never erase runs created during a failed upgrade.
+export function rollbackAppData({root,oldDataRoot,backup,renaming,createdData,stateDir,liveStateDir=stateDir}){
+  const relocate = createdData && liveStateDir !== stateDir && existsSync(liveStateDir);
+  if (relocate) renameSync(liveStateDir, join(backup, 'live-state'));
+  if (createdData) renameSync(root, join(backup, 'failed-app-data'));
+  if(renaming&&existsSync(join(backup,'previous-data'))){try{unlinkSync(oldDataRoot);}catch(e){if(e.code!=='ENOENT')throw e;}renameSync(join(backup,'previous-data'),oldDataRoot);}
+  if (relocate) {
+    replacePersistentState(join(backup,'live-state'),stateDir);
+  }
+}
+
+export function rollbackScopeMigration(stateDir, before, after) {
+  if (!after || before === after) return;
+  const db = new DatabaseSync(join(stateDir, 'gateway.sqlite'));
+  try {
+    const result = db.prepare("UPDATE metadata SET value=? WHERE key='scope' AND value=?").run(before, after);
+    if (result.changes !== 1) throw new Error('数据库身份已变化，未回退本次 scope 迁移。');
+  } finally { db.close(); }
 }
 
 export async function verifyAppHealth(service, doctor) {
@@ -140,6 +183,8 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     if (migrating && present(root)) throw new Error('应用数据目录已存在；未覆盖，请先核对已有安装。');
     const configRoot = migrating ? sourceRoot : oldDataRoot;
     let config = loadConfig(join(configRoot, 'config.json'), {}, false);
+    const previousCapability = packageCompatibility(oldService?.codeRoot ?? sourceRoot);
+    assertInstallationCompatible(config.stateDir, manifest.runtimeCompatibility, previousCapability);
     if (!existsSync(join(configRoot, '.env'))) throw new Error('缺少 .env。');
     const links = ['darwin', '.darwin', 'god', '.god'].map(name => join(home, '.local/bin', name));
     const oldLinks = links.map(path => {
@@ -157,12 +202,13 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     mkdirSync(backups, { recursive: true, mode: 0o700 });
     const backup = mkdtempSync(join(backups, new Date().toISOString().replaceAll(':', '-') + '-'));
     chmodSync(backup, 0o700);
-    let newService, swapped = false, savedApp = false, touchedService = false, snapshot = false, createdData = false, registrationRecoveryIssue = false,desktopWasRunning=false,projectMoved=false;
+    let newService, swapped = false, savedApp = false, touchedService = false, createdData = false, registrationRecoveryIssue = false,desktopWasRunning=false,projectMoved=false,scopeBefore,scopeAfter,liveStateDir=config.stateDir;
     try {
       await oldService?.stopLoaded();
       if(registerDesktop){desktopWasRunning=desktopPids(oldTarget).length>0;await stopDesktop(oldTarget);}
       if (!oldService) await new Service({ root: sourceRoot, home }).stopLegacy();
-      if (existsSync(config.stateDir)) { copy(config.stateDir, join(backup, 'state')); snapshot = true; }
+      assertInstallationCompatible(config.stateDir, manifest.runtimeCompatibility, previousCapability);
+      if (existsSync(config.stateDir)) { copy(config.stateDir, join(backup, 'state')); }
       copy(join(configRoot, 'config.json'), join(backup, 'config.json'));
       copy(join(configRoot, '.env'), join(backup, '.env'));
       chmodSync(join(backup, '.env'), 0o600);
@@ -172,7 +218,11 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
       if(projectMove){
         if(present(projectMove.to))throw new Error('工程目标已被占用，未移动。');
         renameSync(projectMove.from,projectMove.to);projectMoved=true;symlinkSync(projectMove.to,projectMove.from);
+        const scopeDB = new DatabaseSync(join(config.stateDir,'gateway.sqlite'),{readOnly:true});
+        try { scopeBefore=scopeDB.prepare("SELECT value FROM metadata WHERE key='scope'").get()?.value; } finally { scopeDB.close(); }
         config=migrateRenamedProjectScope(config,projectMove);
+        const migratedDB = new DatabaseSync(join(config.stateDir,'gateway.sqlite'),{readOnly:true});
+        try { scopeAfter=migratedDB.prepare("SELECT value FROM metadata WHERE key='scope'").get()?.value; } finally { migratedDB.close(); }
       }
       if(renaming){
         mkdirSync(root,{mode:0o700});createdData=true;copy(oldDataRoot,root);
@@ -187,6 +237,8 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
         if (existsSync(config.tasksDir)) copy(config.tasksDir, join(root, 'tasks'));
         if (existsSync(join(configRoot, '.state'))) copy(join(configRoot, '.state'), join(root, '.state'));
       }
+      liveStateDir = loadConfig(join(root,'config.json'),{},false).stateDir;
+      assertInstallationCompatible(liveStateDir, manifest.runtimeCompatibility, previousCapability);
       mkdirSync(join(root, '.state'), { recursive: true, mode: 0o700 });
       if (existsSync(oldTarget)) { renameSync(oldTarget, join(backup, 'previous.app')); savedApp = true; }
       renameSync(stagedApp, target); swapped = true;
@@ -206,6 +258,12 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     } catch (error) {
       // Never replace a bundle while its process might still be running.
       if (newService && touchedService) await newService.stopLoaded();
+      // A candidate may have accepted new work before its health check failed.
+      // Refuse unsafe rollback; retain its bundle and live data for inspection.
+      if (swapped) {
+        try { assertInstallationCompatible(liveStateDir, previousCapability, manifest.runtimeCompatibility, {rollback:true}); }
+        catch (rollbackError) { throw new Error(`应用安装失败；未回退，已保留新应用与实时数据。备份：${backup}；原因：${error.message}；${rollbackError.message}`, {cause:error}); }
+      }
       if (swapped) { if(registerDesktop) {try {run(registrar,['-u',target]);} catch { registrationRecoveryIssue = true; }} renameSync(target, join(stage, 'failed.app')); }
       if (savedApp) { renameSync(join(backup, 'previous.app'), oldTarget); if(registerDesktop){try{run(registrar,['-f',oldTarget]);}catch{registrationRecoveryIssue=true;}} }
       if (touchedService) {
@@ -216,8 +274,9 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
           if (oldLinks[index] !== null) symlinkSync(oldLinks[index], path);
         }
       }
+      if(projectMoved)rollbackScopeMigration(liveStateDir,scopeBefore,scopeAfter);
       if(projectMoved)rollbackProjectMove(projectMove);
-      rollbackAppData({root,oldDataRoot,backup,renaming,createdData,snapshot,swapped:swapped||projectMoved,stateDir:config.stateDir});
+      rollbackAppData({root,oldDataRoot,backup,renaming,createdData,stateDir:config.stateDir,liveStateDir});
       if (wasRunning) await oldService.startLoaded();
       if(registerDesktop&&desktopWasRunning)run('/usr/bin/open',[oldTarget]);
       throw new Error(`应用安装失败，已恢复原安装。备份：${backup}；原因：${error.message}${registrationRecoveryIssue ? '；桌面入口注册未确认，需重新核实。' : ''}`, { cause: error });

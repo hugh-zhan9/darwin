@@ -65,9 +65,11 @@ export class FileCache {
   }
   prune() {
     this.check();
+    const protectedRefs=new Set(this.store.inputs().filter(input=>!this.store.canExecuteInput(input)).flatMap(input=>input.preparedRefs??[]));
     for (const row of this.store.cachedFiles()) {
+      if(protectedRefs.has(row.id))continue;
       const run = row.runId && this.store.runRecord(row.runId);
-      if (run && !run.endedAt) continue;
+      if (run && (!this.store.canExecuteRun(run) || !run.endedAt)) continue;
       if (row.expiresAt > this.now()) continue;
       try { unlinkSync(join(this.root, row.id)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
       this.store.deleteCachedFile(row.id);

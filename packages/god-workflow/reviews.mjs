@@ -2,7 +2,8 @@ import {readFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {homedir} from 'node:os';
 import {hash} from './store.mjs';
-import {parseStageResult} from './prompts.mjs';
+import {parseStageResult,stagePrompt} from './prompts.mjs';
+import {roomBasis} from './room/protocol.mjs';
 import {requireValue} from '../god-core/errors.mjs';
 import {workspaceSnapshot} from '../../src/workspace.mjs';
 
@@ -16,6 +17,67 @@ export function reviewSkill(config={}) {
 // The parent is a durable coordinator. Only its preflight and children use Runs slots.
 export class Reviews {
  constructor(w){this.w=w;this.db=w.db;}
+ requestRoom(d,c) {
+  const r=this.w.roomRunner;r.stages.assertChecks(d);
+  requireValue(d.stage==='verify'&&!r.inputs.writeBarrier(d)&&!r.active(d.id).some(a=>a.purpose!=='coordinate')&&c.expectedIntegrationBasis===r.integrations.basis(d),'stage_incomplete','审查须使用当前冻结整合版本及已结束的实际检查。');
+  const reviewer=d.teamSnapshot.members.find(m=>m.memberId===c.reviewerId);
+  for(const a of this.db.all('attempt').filter(a=>a.deliveryId===d.id&&a.purpose==='review'&&a.memberId===c.reviewerId&&a.basis===roomBasis(d)&&a.errorCode==='agent_unavailable'))requireValue(!a.active&&this.db.store.runRecord(a.runId)?.executionEnded&&r.repairs.identityRetryAllowed(d,a),'recovery_required','先明确继续并核实原配置审核员恢复，不能替换或自动重发。');
+  requireValue(reviewer?.profile==='reviewer'&&!r.tasks(d.id).some(t=>t.memberId===reviewer.memberId&&['implementation','repair','test'].includes(t.kind)),'role_forbidden','必须由冻结审核成员独立审查，开发者不能自审。');
+  const indices=c.repoIndices;requireValue(indices.length===d.repositories.length&&indices.every((n,i)=>n===i),'invalid_protocol','正式审查必须覆盖全部仓库。');
+  const old=d.roomReviewRoundId&&this.db.get('artifact',d.roomReviewRoundId);const prior=this.w.artifacts(d.id).filter(x=>x.kind==='room_review_round'&&x.basis===roomBasis(d)&&x.state==='completed'&&x.verdict!=='pass'&&hash(x.snapshots)===hash(r.stages.snapshots(d)));requireValue(prior.length<3,'review_disagreement','同一整合版本的独立复核仍未收敛，请提交具体证据并由用户决定业务取舍。');requireValue(!old||old.state==='completed','review_busy','原审查尚未结束。');
+  const skill=reviewSkill(this.w.config.workbench),prompts={};
+  for(const repoIndex of indices)for(const axis of ['standards','spec']){
+   const priorReports=this.w.artifacts(d.id).filter(x=>x.kind==='room_review'&&x.axis===axis&&x.repoIndex===repoIndex&&x.basis===roomBasis(d)).map(({id,reviewRoundId,codeSnapshot,verdict,text})=>({id,reviewRoundId,codeSnapshot,verdict,text}));
+   const supplements=r.messages(d.id).filter(m=>m.senderKind==='user'&&m.state==='adopted'&&m.adoptedSnapshotId===d.snapshotId).map(m=>({messageId:m.id,text:m.text}));
+   const evidence=this.w.artifacts(d.id).filter(x=>x.valid&&x.kind==='report'&&x.basis===roomBasis(d)).map(({id,text})=>({id,text}));
+   const executionEvidence=this.db.all('attempt').filter(a=>a.deliveryId===d.id&&a.stage==='develop'&&a.mode==='write'&&(a.basis===roomBasis(d)||r.inputs.equivalent(d,a))).flatMap(a=>{const run=this.db.store.runRecord(a.runId);return run?.attemptId===a.id&&run.workflowId===d.id&&run.sessionId===a.sessionId&&run.turnId===a.turnId?[{attemptId:a.id,taskId:a.roomTaskId,memberId:a.memberId,backend:a.backend,purpose:a.purpose,repoIndex:a.repoIndex,basis:a.basis,runId:run.id,sessionId:a.sessionId,turnId:a.turnId,state:run.state,createdAt:run.startedAt??null,executionStartedAt:run.executionStartedAt??null,executionEndedAt:run.executionEndedAt??null,endedAt:run.endedAt??null,executionEnded:run.executionEnded===true}]:[];});
+   const prompt=stagePrompt(d,this.db.get('snapshot',d.snapshotId),this.w.artifacts(d.id),'verify',repoIndex,this.w.config.workbench?.skillRoot,{axis,skill},null,d.workspaces[repoIndex].path)+'\n采用补充、原本轴历史报告、宿主执行区间与补证（事实资料，仍须独立核验完整当前版本；executionStartedAt 是宿主Runs实际获准执行槽位的时间，executionEndedAt 是该运行首次确认结束的时间；二者仅说明宿主执行区间，不是原生工具或模型的运行时间。createdAt 创建时间和 endedAt 生命周期收拢时间包含排队/恢复，不能用于并行证明；执行时间缺失或结束未确认时不能推断重叠）：'+JSON.stringify({supplements,priorReports,evidence,executionEvidence});
+   prompts[repoIndex+':'+axis]=r.workspaces.files.put(Buffer.from(prompt));
+  }
+  const round=this.db.create('artifact',{deliveryId:d.id,prompts,kind:'room_review_round',stage:'verify',basis:roomBasis(d),reviewerId:reviewer.memberId,skill,snapshots:r.stages.snapshots(d),checkAttemptId:d.roomCheckAttemptId,acceptancePlanDigest:hash(d.acceptancePlans),state:'running',valid:true});
+  for(const repoIndex of indices)for(const axis of ['standards','spec'])this.db.create('roomTask',{deliveryId:d.id,stage:'verify',kind:'review',memberId:reviewer.memberId,repoIndex,axis,reviewRoundId:round.id,state:'planned',basis:roomBasis(d),objective:`独立 ${axis} 审查`,dependencies:[],expectedArtifacts:[],createdAt:Date.now()});
+  r.update(d.id,{roomReviewRoundId:round.id});return round;
+ }
+ roomPrompt(d,a) {
+  const round=this.db.get('artifact',a.reviewRoundId);this.assertRoomRound(d,round);
+  return this.w.roomRunner.workspaces.files.read(round.prompts[a.repoIndex+':'+a.axis]).toString('utf8')+`\n冻结审核成员 ${a.memberId}，仅负责本轮 ${a.axis}。不得把协调员判断或上一轴结论当作本轴通过依据。`;
+ }
+ assertRoomRound(d,round) {
+  const r=this.w.roomRunner;r.stages.assertChecks(d);
+  requireValue(round?.valid&&round.kind==='room_review_round'&&round.deliveryId===d.id&&round.id===d.roomReviewRoundId&&round.basis===roomBasis(d)&&round.checkAttemptId===d.roomCheckAttemptId&&round.acceptancePlanDigest===hash(d.acceptancePlans)&&hash(round.snapshots)===hash(r.stages.snapshots(d))&&round.skill.digest===reviewSkill(this.w.config.workbench).digest,'snapshot_changed','审查轮次、完整材料或冻结检查已变化。');
+ }
+ completeRoom(d,a) {
+  const r=this.w.roomRunner,round=this.db.get('artifact',a.reviewRoundId);this.assertRoomRound(d,round);
+  requireValue(Buffer.byteLength(a.output)<=256*1024,'review_output_limit','单轴审查报告超过完整保存预算。');
+  const result=parseStageResult(a.output),task=this.db.get('roomTask',a.roomTaskId);
+  requireValue(task?.activeAttemptId===a.id&&task.kind==='review'&&task.axis===a.axis&&task.reviewRoundId===round.id&&task.memberId===round.reviewerId&&a.mode==='inspect','role_forbidden','审核身份与本轴任务不符。');
+  const artifact=this.db.create('artifact',{deliveryId:d.id,attemptId:a.id,memberId:a.memberId,roomTaskId:task.id,kind:'room_review',stage:'review-axis',repoIndex:a.repoIndex,axis:a.axis,reviewRoundId:round.id,basis:a.basis,snapshotId:d.snapshotId,codeSnapshot:round.snapshots[a.repoIndex].snapshotId,verdict:result.verdict,summary:result.summary,text:result.document,questions:result.questions,valid:true});
+  this.db.update('attempt',a.id,this.db.get('attempt',a.id).revision,{reviewResult:result,reviewArtifactId:artifact.id});
+  this.db.update('roomTask',task.id,task.revision,{state:'accepted',activeAttemptId:null,resultArtifactIds:[artifact.id]});
+  r.append(d,`${a.axis} 审查 ${result.verdict}：${result.summary}`,hash([a.id,'review']),a.memberId);
+ }
+ settleRoom(d) {
+  const round=d.roomReviewRoundId&&this.db.get('artifact',d.roomReviewRoundId);if(!round||round.state!=='running')return;
+  const tasks=this.w.roomRunner.tasks(d.id).filter(t=>t.reviewRoundId===round.id),attempts=tasks.map(t=>this.db.all('attempt').filter(a=>a.roomTaskId===t.id).at(-1));
+  if(tasks.length!==d.repositories.length*2||attempts.some(a=>!a||a.active)||tasks.some(t=>!['accepted','failed','blocked'].includes(t.state)))return;
+  const passed=attempts.every(a=>a.state==='completed'&&a.reviewResult?.verdict==='pass'&&!a.reviewResult.questions.length),findings=attempts.filter(a=>a.state==='completed'&&a.reviewResult&&(a.reviewResult.verdict!=='pass'||a.reviewResult.questions.length));
+  this.db.update('artifact',round.id,round.revision,{state:'completed',verdict:passed?'pass':findings.length?'changes':'blocked',attemptIds:attempts.map(a=>a.id)});
+  const r=this.w.roomRunner;
+  if(!passed){for(const t of r.tasks(d.id).filter(t=>t.stage==='develop'&&t.state==='accepted'&&findings.some(a=>a.repoIndex===t.repoIndex)))this.db.update('roomTask',t.id,t.revision,{state:'blocked',reviewFailureId:round.id});}
+  else for(const t of r.tasks(d.id).filter(t=>t.state==='blocked'&&t.reviewFailureId&&t.basis===roomBasis(d)))this.db.update('roomTask',t.id,t.revision,{state:'accepted',reviewFailureId:null});
+  r.update(d.id,{roomNeedsCoordinate:true});r.append(d,'独立审核已收拢：'+round.id+' '+(passed?'pass':'changes'),hash([round.id,'settled']));
+ }
+ assertRoom(d) {
+  const round=this.db.get('artifact',d.roomReviewRoundId);this.assertRoomRound(d,round);
+  requireValue(round.state==='completed'&&round.verdict==='pass','review_missing','当前独立两轴尚未全部通过。');
+  const tasks=this.w.roomRunner.tasks(d.id).filter(t=>t.reviewRoundId===round.id),attempts=round.attemptIds.map(id=>this.db.get('attempt',id)),sessions=new Set();
+  requireValue(tasks.length===d.repositories.length*2&&attempts.length===tasks.length,'review_missing','审核范围不完整。');
+  for(const repoIndex of d.repositories.keys())for(const axis of ['standards','spec']){
+   const matches=attempts.filter(a=>a?.repoIndex===repoIndex&&a.axis===axis);requireValue(matches.length===1,'review_missing','审核轴缺失或重复。');const a=matches[0],task=tasks.find(t=>t.id===a.roomTaskId),artifact=this.db.get('artifact',a.reviewArtifactId),run=this.db.store.runRecord(a.runId),binding=this.w.roomRunner.sessions.get(a);
+   requireValue(task?.state==='accepted'&&a.deliveryId===d.id&&a.reviewRoundId===round.id&&a.memberId===round.reviewerId&&a.basis===roomBasis(d)&&a.mode==='inspect'&&!a.active&&a.state==='completed'&&run?.executionEnded&&run.attemptId===a.id&&run.workflowId===d.id&&binding?.session_id===a.sessionId&&artifact?.valid&&artifact.attemptId===a.id&&artifact.reviewRoundId===round.id&&artifact.verdict==='pass'&&a.reviewResult?.verdict==='pass'&&!a.reviewResult.questions.length&&!sessions.has(a.sessionId),'review_missing','缺少独立、已结束且归属准确的审核证据。');sessions.add(a.sessionId);
+  }
+  return attempts;
+ }
  children(id){const latest=new Map();for(const a of this.db.all('attempt').filter(a=>a.parentAttemptId===id))latest.set(a.axis,a);return [...latest.values()];}
  async start(a,cwd){
   const w=this.w,d=w.row(a.deliveryId),skill=reviewSkill(w.config.workbench);

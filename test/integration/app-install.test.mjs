@@ -4,6 +4,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readlinkSync, exis
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { Service } from '../../src/service.mjs';
+import { runtimeCompatibility } from '../../packages/god-core/runtime-compat.mjs';
+import { Store } from '../../src/store.mjs';
 import { installApp } from '../../scripts/install-app.mjs';
 
 const supported = process.platform === 'darwin' && spawnSync('/bin/launchctl', ['print', `gui/${process.getuid?.()}`], { stdio: 'ignore' }).status === 0;
@@ -21,14 +23,29 @@ process.on('SIGTERM',()=>{rmSync(lock,{recursive:true});process.exit(0)});setInt
   const service = new Service({ root, home, label, timeoutMs: 2500 });
   t.after(async () => { try { await service.mutate('uninstall'); } finally { rmSync(dir, { recursive: true, force: true }); } });
   const old = await service.mutate('install');
+  new Store(state,JSON.parse(config)).close();
   const bundle = join(dir, 'Broken.app'), contents = join(bundle, 'Contents');
   mkdirSync(join(contents, 'Resources/app'), { recursive: true }); mkdirSync(join(contents, 'MacOS'));
-  writeFileSync(join(contents, 'Resources/app/build.json'), JSON.stringify({ appId: 'dev.god.gateway', platform: process.platform, arch: process.arch, build: 'fixture' }));
+  writeFileSync(join(contents, 'Resources/app/build.json'), JSON.stringify({ appId: 'dev.god.gateway', platform: process.platform, arch: process.arch, build: 'fixture', runtimeCompatibility }));
   writeFileSync(join(contents, 'Info.plist'), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.god.gateway</string><key>CFBundleExecutable</key><string>darwin</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>');
   writeFileSync(join(dir, 'fail.c'), '#include <string.h>\nint main(int n,char**v){return n==2 && !strcmp(v[1],"--version") ? 0 : 1;}\n');
+  // The failing candidate persists a new task before its failed health check.
+  writeFileSync(join(dir,'candidate.mjs'),`import{DatabaseSync}from'node:sqlite';const db=new DatabaseSync(${JSON.stringify(join(state,'gateway.sqlite'))});db.prepare('INSERT OR REPLACE INTO run_records VALUES (?,?)').run('new-task',JSON.stringify({id:'new-task',state:'completed',executionEnded:true,result:'preserve me'}));db.close();process.exit(1);`);
+  writeFileSync(join(dir,'fail.c'),`#include <string.h>\n#include <unistd.h>\nint main(int n,char**v){if(n==2&&!strcmp(v[1],"--version"))return 0;execl(${JSON.stringify(process.execPath)},${JSON.stringify(process.execPath)},${JSON.stringify(join(dir,'candidate.mjs'))},(char*)0);return 1;}\n`);
   assert.equal(spawnSync('/usr/bin/clang', [join(dir, 'fail.c'), '-o', join(contents, 'MacOS/darwin')]).status, 0);
   assert.equal(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', bundle]).status, 0);
+  const initial = new Store(state,JSON.parse(config));
+  initial.db.prepare('INSERT INTO wb_deliveries VALUES (?,0,?)').run('room',JSON.stringify({executionMode:'room/v1',minReader:1}));initial.close();
+  const manifestPath=join(contents,'Resources/app/build.json'),manifest=JSON.parse(readFileSync(manifestPath,'utf8'));
+  delete manifest.runtimeCompatibility;writeFileSync(manifestPath,JSON.stringify(manifest));
+  assert.equal(spawnSync('/usr/bin/codesign',['--force','--sign','-',bundle]).status,0);
+  await assert.rejects(installApp({sourceRoot:root,home,bundle,label,timeoutMs:2500}),/minReader=1/);
+  assert.equal(service.status().pid,old.pid,'reader refusal precedes stopping the old service');
+  const restored = new Store(state,JSON.parse(config));restored.db.prepare("DELETE FROM wb_deliveries WHERE id='room'").run();restored.close();
+  manifest.runtimeCompatibility=runtimeCompatibility;writeFileSync(manifestPath,JSON.stringify(manifest));
+  assert.equal(spawnSync('/usr/bin/codesign',['--force','--sign','-',bundle]).status,0);
   await assert.rejects(installApp({ sourceRoot: root, home, bundle, label, timeoutMs: 2500 }), /已恢复原安装/);
+  const currentState=new Store(state,JSON.parse(config));assert.equal(currentState.runRecord('new-task').result,'preserve me');currentState.close();
   const current = service.status();
   assert.equal(current.ready, true); assert.notEqual(current.pid, old.pid);
   assert.equal(readFileSync(join(state, 'sentinel'), 'utf8'), 'persistent');

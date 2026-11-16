@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, existsSync, readdirSync, lstatSync, statSync } from 'node:fs';
@@ -28,6 +29,7 @@ export const workbenchCwdAllowed = (config, cwd) => [...(grants.get(config)?.val
 export function createWorkspace(config, deliveryId, repoIndex, root, branch) {
   requireValue(/^[a-f0-9-]{36}$/.test(deliveryId) && Number.isSafeInteger(repoIndex), 'invalid_workspace', '交付工作区身份无效。');
   const parent = join(config.stateDir, 'workbench-worktrees'); mkdirSync(parent, { recursive: true, mode: 0o700 });
+  requireValue(realpathSync(parent)===parent,'invalid_workspace','交付工作区父目录不能包含链接。');
   const path = join(parent, `${deliveryId}-${repoIndex}`), base = git(root, ['rev-parse', 'HEAD']);
   requireValue(branch===undefined||[`god-delivery/${deliveryId.slice(0,12)}`,`task/${deliveryId.slice(0,12)}`].includes(branch),'invalid_workspace','工作区分支身份无效。');
   git(root, branch?['worktree','add','-b',branch,path,base]:['worktree', 'add', '--detach', path, base]);
@@ -55,4 +57,32 @@ export function projectDirectory(config,project,path=config.projects[project]) {
 }
 export function grantDirectory(config,project,path) {
   const root=projectDirectory(config,project,path),map=grants.get(config)??new Map();map.set('directory:'+project+':'+root,root);grants.set(config,map);return root;
+}
+
+// Grant one exact member root. Neither the shared parent nor arbitrary descendants
+// are execution roots; validate every ancestor before granting a persisted path.
+export function roomWorkspacePath(config, deliveryId, memberId, repoIndex) {
+  requireValue(/^[a-f0-9-]{36}$/.test(deliveryId) && /^[\w-]{1,100}$/.test(memberId) && Number.isSafeInteger(repoIndex) && repoIndex >= 0, 'invalid_workspace', '成员工作区身份无效。');
+  // Logical member IDs remain case-sensitive. A lowercase content-derived key
+  // keeps their exact private roots distinct on case-insensitive filesystems.
+  const memberKey='m-'+createHash('sha256').update(memberId,'utf8').digest('hex');
+  return join(realpathSync(config.stateDir), 'room-worktrees', deliveryId, memberKey, String(repoIndex));
+}
+export function grantRoomWorkspace(config, deliveryId, memberId, repoIndex, path) {
+  const expected = roomWorkspacePath(config, deliveryId, memberId, repoIndex);
+  requireValue(path === expected && realpathSync(path) === expected, 'invalid_workspace', '成员工作区必须是对应身份的精确私有根。');
+  let parent = config.stateDir;
+  for (const part of relative(config.stateDir, expected).split('/')) {
+    parent = join(parent, part);
+    requireValue(!lstatSync(parent).isSymbolicLink() && lstatSync(parent).isDirectory(), 'invalid_workspace', '成员工作区路径不能包含链接。');
+  }
+  const map = grants.get(config) ?? new Map(); map.set(`room:${deliveryId}:${memberId}:${repoIndex}`, expected); grants.set(config, map); return expected;
+}
+export function createRoomWorkspace(config, deliveryId, memberId, repoIndex, root, base) {
+  const path = roomWorkspacePath(config, deliveryId, memberId, repoIndex);
+  requireValue(/^[a-f0-9]{40,64}$/.test(base) && !existsSync(path), 'workspace_incomplete', '成员目录已存在或基线无效，不能重建覆盖。');
+  let parent = realpathSync(config.stateDir);
+  for(const part of relative(parent,join(path,'..')).split('/')){parent=join(parent,part);if(!existsSync(parent))mkdirSync(parent,{mode:0o700});requireValue(realpathSync(parent)===parent&&lstatSync(parent).isDirectory()&&!lstatSync(parent).isSymbolicLink(),'invalid_workspace','成员目录父路径不能包含链接。');}
+  git(root, ['worktree', 'add', '--detach', path, base]);
+  return { path: grantRoomWorkspace(config, deliveryId, memberId, repoIndex, path), root, base };
 }

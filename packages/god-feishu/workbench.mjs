@@ -5,7 +5,8 @@ import { hash } from '../god-workflow/store.mjs';
 import { cardMarkdown as md, escapeCardText as esc } from '../../src/feishu/cards.mjs';
 import { requireValue } from '../god-core/errors.mjs';
 export function attention(w,d){
-  const questions=d.state==='waiting'?(d.nativeQuestion?.questions??[]).map(q=>q.question??q.text??'').filter(Boolean):(d.questions??[]).map(q=>q.text).filter(Boolean);
+  if(d.executionMode==='room/v1'&&d.roomAttention)return {kind:'room_repair_attention',reason:d.roomAttention.reason,groupId:d.roomAttention.groupId};
+  const questions=d.state==='waiting'?(d.nativeQuestion?.questions??[]).map(q=>q.question??q.text??'').filter(Boolean):(d.questions??[]).map(q=>typeof q==='string'?q:q.text).filter(Boolean);
   let kind=d.state,reason;
   if(['waiting','needs_decision','blocked','unknown','completed'].includes(d.state))reason=questions.length&&['waiting','needs_decision'].includes(d.state)?questions.join('\n'):d.error??(d.approvalReady?'方案已准备，请确认范围后开始开发。':d.summary??'当前事项需要你处理。');
   else if(d.autoRelease?.enabled&&d.autoRelease.status==='needs_inspection'){kind='auto_inspection';reason=d.autoRelease.error??'请核实并继续原自动发布。';}
@@ -49,7 +50,7 @@ export class WorkbenchNotices {
     const w=this.g.workflow,d=w.db.get('delivery',id);if(this.closed||!d||!w.notificationsEnabled(d))return;
     const need=attention(w,d);if(!need)return;const key=noticeKey(d,need);
     const inserted=this.g.store.db.prepare("INSERT INTO wb_notices(id,delivery_id,state,created_at) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET state='sending',created_at=excluded.created_at,message_id=NULL WHERE wb_notices.state='cancelled'").run(key,id,'sending',Date.now());if(!inserted.changes)return;
-    const valid=()=>{if(this.closed||this.g.stopped)return false;const current=w.row(id),now=attention(w,current);return w.notificationsEnabled(current)&&now&&noticeKey(current,now)===key;};
+    const valid=()=>{if(this.closed||this.g.stopped)return false;const current=w.executionRow(id),now=attention(w,current);return w.notificationsEnabled(current)&&now&&noticeKey(current,now)===key;};
     let sendStarted=false;
     try{
       await this.g.ready;if(!valid())throw new Error('通知对应的事项已变化。');

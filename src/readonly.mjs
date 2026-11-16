@@ -5,7 +5,7 @@ export const INSTRUCTIONS = '本话题项目文件仅允许通过 project_query 
 const disabledFeatures = ['apps', 'plugins', 'remote_plugin', 'hooks', 'codex_hooks', 'plugin_hooks', 'memories', 'memory_tool', 'multi_agent', 'multi_agent_v2', 'enable_fanout', 'shell_tool', 'unified_exec', 'shell_snapshot', 'shell_snapshot_v2', 'js_repl', 'code_mode', 'code_mode_host', 'browser_use', 'browser_use_external', 'in_app_browser', 'computer_use', 'image_generation', 'imagegenext', 'view_image', 'goals', 'skill_mcp_dependency_install', 'skill_search', 'tool_search', 'tool_suggest', 'workspace_dependencies', 'search_tool', 'apply_patch_freeform', 'exec_permission_approvals'];
 export const QUERY_TOOL = {
   name: 'project_query', description: 'Read-only project queries: list files, read a UTF-8 file (offset in characters), or search a literal string. Paths are relative to the project; hidden/sensitive files, symlinks and commands are unavailable. Results are bounded and report truncation.',
-  inputSchema: { type: 'object', properties: { operation: { type: 'string', enum: ['list', 'read', 'search'] }, path: { type: 'string' }, query: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: ['operation'], additionalProperties: false },
+  inputSchema: { type: 'object', properties: { operation: { type: 'string', enum: ['list', 'read', 'search'] }, path: { type: 'string' }, query: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, repoIndex: { type: 'integer', minimum: 0 } }, required: ['operation'], additionalProperties: false },
 };
 export const READ_TURN = { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }, environments: [] };
 
@@ -89,4 +89,13 @@ export function projectQuery(cwd, args) {
   }
   visit(path, 0);
   return { results, truncated };
+}
+
+/** A host-selected root list; the model may choose an index, never a root path. */
+export function projectQueryRoots(cwd, args, roots) {
+  if (roots === undefined) return projectQuery(cwd, args);
+  if (!Array.isArray(roots) || !roots.length || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('授权仓库列表或查询参数无效。');
+  const { repoIndex = 0, ...query } = args;
+  if (!Number.isSafeInteger(repoIndex) || repoIndex < 0 || repoIndex >= roots.length) throw new Error('查询仓库索引越界。');
+  return projectQuery(roots[repoIndex], query);
 }

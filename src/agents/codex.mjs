@@ -1,7 +1,8 @@
+import {assertNativeExecutionEnded} from '../../packages/god-core/agent-execution.mjs';
 import { EventEmitter } from 'node:events';
 import { FLUX_TOOL, FLUX_SKILL_TOOL, Flux, FluxError } from '../flux.mjs';
 import { isAllowedCwd } from '../config.mjs';
-import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQuery } from '../readonly.mjs';
+import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQueryRoots } from '../readonly.mjs';
 import { modelName } from './model.ts';
 import { logEvent } from '../diagnostics.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -28,6 +29,7 @@ export class CodexAgent extends EventEmitter {
     rpc.on('disconnect', error => { this.available = false; this.flux.close(); this.requests.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
   }
   diagnostic(event, context, error) { logEvent(this.log, event, { backend: this.id, ...context }, error, [this.config.appSecret]); }
+  assertExecutionEnded(id, turnId) { return assertNativeExecutionEnded(this, {sessionId:id, turnId, submitted:true}); }
   async initialize({ strict = false } = {}) {
     try { const server = await this.rpc.initialize(); this.available = true; this.diagnostic('codex.connected', { version: server?.userAgent }); }
     catch (error) { this.diagnostic('codex.initialize_failed', {}, error); this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
@@ -43,6 +45,11 @@ export class CodexAgent extends EventEmitter {
   }
   list(cwd, cursor) { return this.rpc.request('thread/list', { cwd, limit: 10, cursor: cursor ?? null, sourceKinds: ['cli', 'appServer', 'exec', 'vscode'], modelProviders: [] }); }
   async resolveModel(_id, model) { return modelName(model); }
+  async configuredModel(cwd, requestedModel) {
+    if (requestedModel !== undefined) return modelName(requestedModel);
+    const { config } = await this.rpc.request('config/read', { cwd, includeLayers: false });
+    return config?.model ? modelName(config.model) : null;
+  }
   async start(id, input, onAccepted = () => {}, model) {
     const context = this.context(id), cwd = context.executionCwd;
     if (cwd !== undefined) {
@@ -322,10 +329,20 @@ export class CodexAgent extends EventEmitter {
       try {
         const thread = await this.read(request.params.threadId, false);
         if (!live()) return;
-        context.validate?.(thread);
+        let queryContext = context;
+        if (request.params.tool === QUERY_TOOL.name) {
+          const current = this.context(request.params.threadId);
+          const accepted = current.mode !== 'inspect' || !current.acceptsRun || await current.acceptsRun(request.params.turnId);
+          if (!live()) return;
+          if (!accepted) return this.rpc.reject(request.id, '审查轮次已失效。');
+          // Scope can narrow while native read or turn validation is pending.
+          // Capture it after the last await, immediately before the sync query.
+          queryContext = this.context(request.params.threadId);
+        }
+        queryContext.validate?.(thread);
         const result = request.params.tool === FLUX_TOOL.name
           ? await this.flux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id)
-          : request.params.tool === FLUX_SKILL_TOOL.name ? this.flux.skill(request.params.arguments) : projectQuery(context.queryCwd ?? thread.cwd, request.params.arguments);
+          : request.params.tool === FLUX_SKILL_TOOL.name ? this.flux.skill(request.params.arguments) : projectQueryRoots(queryContext.queryCwd ?? thread.cwd, request.params.arguments, queryContext.queryRoots);
         if (!live()) return;
         const current = this.context(thread.id);
         current.validate?.(thread);

@@ -1,3 +1,4 @@
+import { runtimeCompatibility } from '../packages/god-core/runtime-compat.mjs';
 import { buildUI } from './build-ui.mjs';
 import { build } from 'esbuild';
 import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, rmSync, renameSync, mkdtempSync, readdirSync, lstatSync, existsSync } from 'node:fs';
@@ -18,7 +19,7 @@ const libraries = run('/usr/bin/otool', ['-L', process.execPath], { encoding: 'u
 if (libraries.split('\n').slice(1).some(line => line.trim() && !/^\s+\/(usr\/lib|System\/Library)\//.test(line))) {
   throw new Error('Node 依赖外部动态库，请用 nodejs.org 官方发行版（例如 nvm 安装）构建。');
 }
-const dist = join(root, 'dist');
+const dist = resolve(process.env.DARWIN_BUILD_OUTPUT ?? join(root, 'dist'));
 mkdirSync(dist, { recursive: true });
 const staging = mkdtempSync(join(dist, '.build-'));
 const app = join(staging, 'Darwin.app'), contents = join(app, 'Contents');
@@ -32,7 +33,13 @@ try {
   // Install exactly the locked production dependencies into the artifact; no links to the checkout.
   copyFileSync(join(root, 'package.json'), join(code, 'package.json'));
   copyFileSync(join(root, 'package-lock.json'), join(code, 'package-lock.json'));
-  run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
+  const dependencySource = process.env.DARWIN_BUILD_DEPENDENCIES;
+  if (dependencySource) {
+    const previous = JSON.parse(readFileSync(join(dependencySource,'build.json'),'utf8'));
+    if (previous.node !== process.version || previous.platform !== process.platform || previous.arch !== process.arch ||
+        !['package.json','package-lock.json'].every(name=>readFileSync(join(root,name)).equals(readFileSync(join(dependencySource,name))))) throw new Error('复用生产依赖的锁文件、运行时或架构不匹配。');
+    run('/bin/cp', ['-cR', join(dependencySource,'node_modules'),join(code,'node_modules')]);
+  } else run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
   await buildUI(join(code, 'ui'));
   const bundle = await build({ metafile: true, absWorkingDir: root, entryPoints: {
     'bin/darwin': 'bin/darwin.mjs', 'bin/cli': 'src/cli.mjs',
@@ -62,7 +69,17 @@ try {
   hash.update(readFileSync(join(code, 'package-lock.json'))).update(readFileSync(join(contents, 'MacOS/darwin')));
   for (const file of ['index.html','app.js','app.css']) hash.update(file).update(readFileSync(join(code,'ui',file)));
   hash.update(readFileSync(join(contents,'MacOS/darwin-desktop')));
-  const manifest = { buildFormat: 2, appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
+  const sourceFiles = {};
+  function sourceIdentity(path) {
+    for (const entry of readdirSync(join(root,path),{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))) {
+      const name=join(path,entry.name);
+      if(entry.isDirectory())sourceIdentity(name);
+      else if(entry.isFile())sourceFiles[name]=createHash('sha256').update(readFileSync(join(root,name))).digest('hex');
+    }
+  }
+  for(const path of ['src','bin','packages','scripts','assets'])sourceIdentity(path);
+  for(const name of ['package.json','package-lock.json'])sourceFiles[name]=createHash('sha256').update(readFileSync(join(root,name))).digest('hex');
+  const manifest = { buildFormat: 2, runtimeCompatibility, sourceDigest:createHash('sha256').update(JSON.stringify(sourceFiles)).digest('hex'), sourceFiles, appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
   writeFileSync(join(code, 'build.json'), JSON.stringify(manifest, null, 2) + '\n');
   writeFileSync(join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

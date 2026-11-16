@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { assertStateReadable } from '../packages/god-core/runtime-compat.mjs';
 import { WorkbenchServer } from '../packages/god-core/http.mjs';
 import { dirname } from 'node:path';
 import { realpathSync } from 'node:fs';
@@ -69,6 +70,7 @@ async function main(args) {
     if (!report.ok) process.exitCode = 1;
     return;
   }
+  assertStateReadable(config.stateDir);
   if (command === 'start') instance = acquireInstance(config.stateDir);
   rpc = new CodexRpc(config);
   rpc.on('disconnect', error => {

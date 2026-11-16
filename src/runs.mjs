@@ -1,3 +1,4 @@
+import { assertStateReadable } from '../packages/god-core/runtime-compat.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { FileCache } from './cache.mjs';
 import { relative, isAbsolute, resolve, dirname, basename, join } from 'node:path';
@@ -28,8 +29,10 @@ export class Runs {
     this.closed = false;
   }
   recover() {
+    assertStateReadable(this.store.dir);
     recoverInputs(this.store, this.now());
     for (const row of this.store.runRecords()) {
+      if (!this.store.canExecuteRun(row)) continue;
       const input = row.inputId && this.store.input(row.inputId);
       if (input?.runId === row.id && input.phase === 'awaiting_resume' && !row.turnId) {
         this.finish(row.id, 'cancelled'); this.store.updateRun(row.id, { executionEnded: true, recoveryReason: 'awaiting_input_confirmation' });
@@ -46,13 +49,17 @@ export class Runs {
   accepted(id, sessionId, turnId) { const row = this.store.runRecord(id); const updated = this.store.updateRun(id, { sessionId, turnId, state: row.endedAt ? row.state : 'running' }); this.diagnostic('run.accepted', updated); return updated; }
   recordUsage(backend, event) {
     const row = this.store.runForTurn(event.sessionId, event.runId), scope = event.usage?.scope;
-    if (!row || row.backend !== backend || !['turn', 'session'].includes(scope)) return;
+    if (!row || !this.store.canExecuteRun(row) || row.backend !== backend || !['turn', 'session'].includes(scope)) return;
     this.store.updateRun(row.id, { usage: { ...row.usage, [scope]: usageSnapshot(scope, event.usage) } });
   }
   finish(id, state) {
     const endedAt = this.now(), expiresAt = endedAt + (this.config.retentionDays ?? 7) * 86400000;
-    const row = this.store.updateRun(id, { state, endedAt, expiresAt });
-    for (const input of this.store.inputs()) if (input.runId === id && input.phase === 'queued' && ['cancelled', 'failed'].includes(state)) this.store.updateInput(input.messageId, input.revision, { phase: state });
+    const previous=this.store.runRecord(id);
+    // Lifecycle finish can be replayed during recovery. Preserve the first
+    // confirmed end of an admitted execution separately from that lifecycle.
+    const confirmedEnd=Number.isFinite(previous.executionStartedAt)&&previous.executionEndedAt==null&&previous.executionEnded===true&&['completed','failed','interrupted','cancelled'].includes(state);
+    const row = this.store.updateRun(id, { state, endedAt, expiresAt, ...(confirmedEnd?{executionEndedAt:endedAt}:{}) });
+    for (const input of this.store.inputs()) if (this.store.canExecuteInput(input) && input.runId === id && input.phase === 'queued' && ['cancelled', 'failed'].includes(state)) this.store.updateInput(input.messageId, input.revision, { phase: state });
     if (!this.store.inputs().some(input => input.runId === id && input.phase === 'awaiting_resume')) this.cache.extend(id, expiresAt);
     this.diagnostic('run.finished', row);
     if (state !== 'unknown') { this.slots.delete(id); this.drain(); }
@@ -87,21 +94,23 @@ export class Runs {
     return [...this.store.collaborationRecords().map(row=>({...row,source:'collaboration',collaborationId:row.id,ownerKind:'collaboration',ownerId:row.id})),...this.store.workItemRecords().map(row=>({...row,source:'workitem',workItemId:row.id,ownerKind:'workitem',ownerId:row.id})),...this.store.workRows('wb_deliveries').map(row=>({...row,source:'workflow',workflowId:row.id,ownerKind:'workflow',ownerId:row.id}))].filter(row => row.projectTicket && this.overlapsRuns(row,run))
       .sort((a, b) => a.projectTicket - b.projectTicket)[0];
   }
+  roomRun(row) { return row.executionMode === 'room/v1' || row.source === 'workflow' && this.store.workRecord('wb_deliveries', row.workflowId)?.executionMode === 'room/v1'; }
   projectAllowed(row) {
     const active=this.store.runRecords().filter(other=>other.id!==row.id&&!other.executionEnded&&activeStates.has(other.state)&&(this.slots.has(other.id)||other.external));
     if(row.sessionId&&active.some(other=>other.sessionId===row.sessionId))return false;
     if(readonly(row))return true;
     const owner=this.projectOwner(row),key=ownerKey(row);
     if(owner&&ownerKey(owner)!==key)return false;
-    return !active.some(other=>!(key&&ownerKey(other)===key)&&!readonly(other)&&this.overlapsRuns(other,row));
+    return !active.some(other=>!(key&&ownerKey(other)===key&&!this.roomRun(row)&&!this.roomRun(other))&&!readonly(other)&&this.overlapsRuns(other,row));
   }
   capacity(row) {
-    if (this.maintenance) return false;
+    if (!this.store.canExecuteRun(row) || this.maintenance) return false;
     if (!this.projectAllowed(row)) return false;
     const active = [...this.slots].map(id => this.store.runRecord(id)).filter(Boolean);
     return active.length < (this.config.maxConcurrentRuns ?? 2) && active.filter(item => item.backend === row.backend).length < (this.config.maxConcurrentPerAgent ?? this.config.maxConcurrentRuns ?? 2);
   }
   schedule(row, work, valid = () => true) {
+    this.store.assertRunWritable(row);
     if (this.closed) throw new Error('网关正在关闭。');
     if (this.maintenance) { this.finish(row.id, 'cancelled'); throw Object.assign(new Error('god 正在更新本机应用，本次任务未提交，请稍后重试。'), { submitted: false, status: 'cancelled' }); }
     if (row.sessionId && this.queue.some(job => job.row.sessionId === row.sessionId)) { this.finish(row.id, 'cancelled'); throw new Error('当前会话已有排队任务。'); }
@@ -116,8 +125,9 @@ export class Runs {
     return { queued, done };
   }
   launch(job) {
+    this.store.assertRunWritable(this.store.runRecord(job.row.id));
     this.slots.add(job.row.id); this.lastSource = job.row.source;
-    this.store.updateRun(job.row.id, { state: 'starting' });
+    this.store.updateRun(job.row.id, { state: 'starting', executionStartedAt: this.now() });
     void (async () => {
       if (!job.valid()) { const error = new Error('排队期间会话或任务已变化，未执行。'); error.status = 'cancelled'; throw error; }
       return await job.work();
@@ -147,6 +157,7 @@ export class Runs {
   queued() { return this.queue.map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
   close() { this.closed = true;for(const id of holdUnsubmittedWorkItems(this.store))this.finish(id,'cancelled'); holdUnsubmittedInputs(this.store, this.now()); for (const job of [...this.queue]) this.cancel(job.row.id); }
   validTarget(row) {
+    if (!this.store.canExecuteRun(row)) return false;
     if (row.source === 'workitem') {
       const attempt=this.store.workAttempt(row.attemptId), member=this.store.workSession(row.sessionId);
       return !!attempt && member?.attempt_id===attempt.id && attempt.runId===row.id && sameTarget(row.target,this.store.target(this.config.ownerOpenId)) && !!this.config.projects[row.project];
@@ -216,14 +227,14 @@ export class Runs {
   }
   prune() {
     this.store.pruneInputs(this.now());
-    for (const row of this.store.runRecords()) if (!this.live(row)) {
+    for (const row of this.store.runRecords()) if (this.store.canExecuteRun(row) && !this.live(row)) {
       for (const item of this.store.deliveries(row.id)) if (!this.sending.has(item.id)) {
         const { payload, ...metadata } = item; this.store.saveDelivery({ ...metadata, state: 'expired' });
       }
     }
     for (const [id, state] of Object.entries(this.store.taskRecords())) {
       const row = state.activeRunId && this.store.runRecord(state.activeRunId);
-      if (row && !this.live(row) && (state.lastError || state.lastPreview)) this.store.saveTask(id, { ...state, lastError: null, lastPreview: null });
+      if (row && this.store.canExecuteRun(row) && !this.live(row) && (state.lastError || state.lastPreview)) this.store.saveTask(id, { ...state, lastError: null, lastPreview: null });
     }
     this.cache.prune();
   }

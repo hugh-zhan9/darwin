@@ -68,7 +68,7 @@ function listing(root) {
   };
   walk(root); return { scope: '非 Git 项目：目录内全部文件（不含 .git 内部文件）', paths: paths.sort() };
 }
-function capture(root) {
+function capture(root, includeBytes = false) {
   const { scope, paths } = listing(root);
   if (paths.length > MAX_FILES) throw new Error('项目超过 4000 文件的审查快照限制。');
   let total = 0;
@@ -97,16 +97,16 @@ function capture(root) {
       const after=fstatSync(fd),current=lstatSync(file);
       if(realpathSync(file)!==file||current.dev!==after.dev||current.ino!==after.ino)throw new Error('快照期间路径身份变化。');
       if(length!==before.size||before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ctimeMs!==after.ctimeMs||before.mode!==after.mode)throw new Error('快照期间文件变化。');
-      let text;
-      if(keepText&&length<=MAX_FILE){const bytes=Buffer.concat(parts);try{if(!bytes.includes(0))text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{/* Binary content remains hashed. */}}
-      return {path,kind:'file',mode,hash:hasher.digest('hex'),...(length>MAX_FILE?{textOmitted:'large_file'}:{}),...(text!==undefined?{text}:{})};
+      let text, rawBytes;
+      if(keepText&&length<=MAX_FILE){const bytes=Buffer.concat(parts);try{if(!bytes.includes(0))text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);if(text!==undefined&&includeBytes)rawBytes=bytes.toString('base64');}catch{/* Binary content remains hashed. */}}
+      return {path,kind:'file',mode,hash:hasher.digest('hex'),...(length>MAX_FILE?{textOmitted:'large_file'}:{}),...(text!==undefined?{text}:{}),...(rawBytes!==undefined?{bytes:rawBytes}:{})};
     } finally { closeSync(fd); }
   });
-  const id = digest(JSON.stringify(files.map(({ text, ...identity }) => identity)));
+  const id = digest(JSON.stringify(files.map(({ text, bytes, ...identity }) => identity)));
   return { id, scope, files };
 }
-export function workspaceSnapshot(cwd) {
-  const root = realpathSync(cwd), first = capture(root), second = capture(root);
+export function workspaceSnapshot(cwd, { includeBytes = false } = {}) {
+  const root = realpathSync(cwd), first = capture(root, includeBytes), second = capture(root, includeBytes);
   if (first.id !== second.id || first.scope !== second.scope) throw new Error('快照期间项目内容变化，请确认其他写入已结束。');
   return second;
 }
@@ -116,7 +116,7 @@ export function workspaceChanges(before, after) {
   const result = [];
   for (const path of [...new Set([...previous.keys(), ...current.keys()])].sort()) {
     const old = previous.get(path), next = current.get(path);
-    if (JSON.stringify(old) === JSON.stringify(next)) continue;
+    if (old?.kind === next?.kind && old?.hash === next?.hash && old?.mode === next?.mode && old?.text === next?.text && old?.textOmitted === next?.textOmitted) continue;
     if([old,next].some(file=>file?.textOmitted==='large_file'))throw new Error(`大文件发生变更，尚未取得完整审查材料：${JSON.stringify(path)}（超过 1 MiB）。请拆分变更或提供可完整审查的材料，不能跳过校验。`);
     if ([old, next].some(file => file && file.kind !== 'missing' && (file.kind !== 'file' || file.text === undefined))) throw new Error(`变更包含无法完整审查的链接、敏感或二进制文件：${JSON.stringify(path)}。`);
     result.push({ path, before: old?.kind === 'file' ? { mode: old.mode, text: old.text } : null, after: next?.kind === 'file' ? { mode: next.mode, text: next.text } : null });

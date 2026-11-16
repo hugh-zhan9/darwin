@@ -141,32 +141,36 @@ export class Collaborations {
   }
   async observeProject(project) {
     for (const binding of this.store.bindings().filter(item => item.thread_id)) {
+      const knownRuns=this.store.runsForSession(binding.thread_id);
+      if(!this.store.canExecuteSession(binding.thread_id,knownRuns))continue;
       const agent = this.g.agentFor(binding.thread_id);
       // Find the native project, rather than relying on the route's display label.
-      const observed = new Map(this.store.runRecords().filter(run => run.sessionId === binding.thread_id).map(run => [run.id, JSON.stringify(run)]));
+      const observed = new Map(knownRuns.map(run => [run.id, JSON.stringify(run)]));
       let session;
       try { session = await agent.read(binding.thread_id, true); if (!session || session.id !== binding.thread_id || typeof session.cwd !== 'string') throw new Error('原生会话身份无效。'); }
       catch (error) {
+        if(!this.store.canExecuteSession(binding.thread_id))continue;
         this.g.diagnostic('collaboration.observation_failed', { backend: agent?.id, sessionId: binding.thread_id, project }, error);
-        const known = this.store.runRecords().find(run => run.sessionId === binding.thread_id)?.project;
+        const known = knownRuns[0]?.project;
         const native = known ?? (binding.topic_id ? this.store.group(binding.target) : null);
         if (native && !this.runs.overlaps(native, project)) continue;
-        const old = this.store.runRecords().find(run => run.sessionId === binding.thread_id && run.observation && !run.executionEnded);
+        const old = this.store.runsForSession(binding.thread_id).find(run => run.observation && !run.executionEnded);
         if (!old) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: binding.thread_id, project: native ?? project, backend: agent.id, state: 'unknown', target: binding.target });
         continue;
       }
+      if(!this.store.canExecuteSession(binding.thread_id))continue;
       const name = Object.entries(this.g.config.projects).find(([, cwd]) => sameProjectDirectory(cwd,session.cwd))?.[0];
       if (!name || !this.runs.overlaps(name, project)) continue;
       const active = this.g.activeTurn(session);
       this.g.settleFailedObservations(session, observed);
-      for (const run of this.store.runRecords().filter(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) {
+      for (const run of this.store.runsForSession(session.id).filter(run => !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) {
         const turn = session.turns?.find(turn => turn.id === run.turnId);
         if (observed.get(run.id) === JSON.stringify(run) && !this.g.submissions.has(session.id) && ((run.turnId && (session.status.type === 'idle' || (turn && turn.status !== 'inProgress'))) || (run.observation && !run.turnId && session.status.type === 'idle'))) {
           this.store.updateRun(run.id, { executionEnded: true }); this.runs.finish(run.id, turn?.status ?? 'interrupted');
         }
       }
       if (active && !this.store.runForTurn(session.id, active.id)) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, cwd:session.cwd, turnId: active.id, project: name, backend: agent.id, state: 'running', target: binding.target });
-      else if (!active && !this.g.failedSessionCanLeave(session) && !['idle', 'notLoaded'].includes(session.status.type) && !this.store.runRecords().some(run => run.sessionId === session.id && !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, cwd:session.cwd, project: name, backend: agent.id, state: 'unknown', target: binding.target });
+      else if (!active && !this.g.failedSessionCanLeave(session) && !['idle', 'notLoaded'].includes(session.status.type) && !this.store.runsForSession(session.id).some(run => !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) this.runs.create({ source: 'chat', external: true, observation: true, sessionId: session.id, cwd:session.cwd, project: name, backend: agent.id, state: 'unknown', target: binding.target });
     }
   }
   async create(scope, project, requirement, options = {}) {

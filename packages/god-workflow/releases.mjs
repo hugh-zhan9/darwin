@@ -1,3 +1,4 @@
+import {roomBasis} from './room/protocol.mjs';
 import {releaseEnvironment} from './auto-release.mjs';
 import { randomUUID } from 'node:crypto';
 import { hash } from './store.mjs';
@@ -14,12 +15,14 @@ export class Releases {
   change(id,patch){const old=this.row(id),next=this.db.update('release',id,old.revision,patch);this.w.changed(old.deliveryId);return next;}
   list(deliveryId){return this.db.all('release').filter(r=>r.kind==='deploy'&&r.deliveryId===deliveryId);}
   assertCode(d,ownGitId,allowAcceptance=false){
+    if(d.executionMode==='room/v1'){const r=this.w.roomRunner;requireValue(!r.inputs.writeBarrier(d)&&!d.roomChange&&!r.active(d.id).some(a=>a.stage!=='acceptance'||!allowAcceptance)&&!this.db.all('roomIntegration').some(i=>i.deliveryId===d.id&&['applying','unknown'].includes(i.state)),'not_verified','小黑屋仍有活动或未核实执行。');r.stages.assert(d,'verify');}
     requireValue(!this.db.all('release').some(r=>r.kind==='git'&&r.id!==ownGitId&&r.deliveryId===d.id&&['submitting','unknown'].includes(r.state)),'git_unknown','先核实原代码提交或推送。');
     requireValue((['verified','completed','published'].includes(d.state)&&d.stage==='release'&&!d.activeAttemptId||d.workflowContractVersion===2&&d.stage==='acceptance'&&(allowAcceptance||d.state==='completed'&&!d.activeAttemptId))&&!d.sourceChanged,'not_verified','先完成当前需求的检查和审查。');
+    if(d.executionMode==='room/v1')return;
     for(let i=0;i<d.repositories.length;i++) {const ws=d.workspaces[i],artifact=this.w.artifacts(d.id).filter(a=>a.stage==='verify'&&a.repoIndex===i&&a.valid&&a.snapshotId===d.snapshotId&&a.verdict==='pass').at(-1);requireValue(ws&&artifact?.codeSnapshot===workspaceSnapshot(ws.path).id&&(d.workflowContractVersion!==2||artifact.acceptancePlanDigest===hash(d.acceptancePlans??{})),'snapshot_changed','当前代码与验证结论不一致。');}
   }
   async targets(id){
-    const d=this.w.row(id);this.assertCode(d);const rows=[];
+    const d=this.w.executionRow(id);this.assertCode(d);const rows=[];
     for(const [repoIndex,ws]of d.workspaces.entries())for(const item of await this.adapter.targets(ws.path)){
       requireValue(typeof item.environment==='string'&&typeof item.job==='string','invalid_target','发布目标列表无效。');
       const target=await this.adapter.inspectTarget(item.environment,item.job,ws.path);
@@ -27,7 +30,7 @@ export class Releases {
     }return rows;
   }
   async prepare(id,input){
-    const d=this.w.row(id);requireValue(!d.activeAttemptId&&(d.stage==='release'||d.stage==='acceptance'&&d.state==='completed'),'release_busy','先结束当前运行再准备发布。');requireValue(d.revision===input.expectedRevision,'stale_action','交付已变化。');this.assertCode(d);await this.w.sourceCurrent(d);
+    const d=this.w.executionRow(id);requireValue(!d.activeAttemptId&&(d.stage==='release'||d.stage==='acceptance'&&d.state==='completed'),'release_busy','先结束当前运行再准备发布。');requireValue(d.revision===input.expectedRevision,'stale_action','交付已变化。');this.assertCode(d);await this.w.sourceCurrent(d);
     requireValue(typeof input.changeContent==='string'&&input.changeContent.trim()&&!input.changeContent.includes('\0')&&input.changeContent.length<=6000,'invalid_release','请填写本次变更与影响。',400);
     const project=this.w.project(d.project),steps=[],dynamic=input.targets!==undefined,pipeline=input.automatic&&d.autoRelease?.mode==='test_pipeline';
     requireValue(!(dynamic&&input.environmentIds!==undefined),'invalid_release','发布目标不能同时使用两种来源。',400);
@@ -50,11 +53,11 @@ export class Releases {
       const commands=dynamic?[]:(env.healthCommands??[]);this.w.validateCommands(commands);if(!dynamic){requireValue(commands.length,'checks_missing','发布目标尚未配置上线后检查命令。');requireValue(typeof env.rollback==='string'&&env.rollback.trim(),'rollback_missing','请在项目设置中明确回滚依据。');}
       steps.push({environmentId:env.id??key,repoIndex:env.repoIndex,repository:d.workspaces[env.repoIndex].root,cwd,commit,branch,target,changeContent:input.changeContent,healthCommands:commands,rollback:env.rollback??'未配置自动回滚；需核对平台历史发布记录。',...(dynamic?{verificationMode:'platform'}:{}),state:'pending',codeSnapshot:workspaceSnapshot(cwd).id});
     }
-    this.assertCode(this.w.row(d.id));requireValue(this.w.row(d.id).revision===input.expectedRevision&&this.w.project(d.project).revision===project.revision,'stale_action','准备期间交付或目标配置变化。');
-    const payload={snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mappingRevision:dynamic?null:project.revision,...(input.automatic?{automatic:true,authorizationHash:hash(d.autoRelease.authorization)}:{}),...(pipeline?{testPipeline:true,promotionId:d.autoRelease.gitId}:{}),steps};const row=this.db.create('release',{kind:'deploy',deliveryId:d.id,state:'prepared',payloadHash:hash(payload),...payload});this.w.changed(d.id);return row;
+    this.assertCode(this.w.executionRow(d.id));requireValue(this.w.executionRow(d.id).revision===input.expectedRevision&&this.w.project(d.project).revision===project.revision,'stale_action','准备期间交付或目标配置变化。');
+    const payload={...(d.executionMode==='room/v1'?{roomBasis:roomBasis(d)}:{}),snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,mappingRevision:dynamic?null:project.revision,...(input.automatic?{automatic:true,authorizationHash:hash(d.autoRelease.authorization)}:{}),...(pipeline?{testPipeline:true,promotionId:d.autoRelease.gitId}:{}),steps};const row=this.db.create('release',{kind:'deploy',deliveryId:d.id,state:'prepared',payloadHash:hash(payload),...payload});this.w.changed(d.id);return row;
   }
   async guard(row){
-    const d=this.w.row(row.deliveryId);this.assertCode(d);requireValue(d.snapshotId===row.snapshotId&&(row.mappingRevision===null||this.w.project(d.project).revision===row.mappingRevision),'stale_action','需求或发布配置变化，旧授权失效。');await this.w.sourceCurrent(d);
+    const d=this.w.executionRow(row.deliveryId);this.assertCode(d);requireValue((d.executionMode!=='room/v1'||row.roomBasis===roomBasis(d))&&d.snapshotId===row.snapshotId&&(row.mappingRevision===null||this.w.project(d.project).revision===row.mappingRevision),'stale_action','需求或发布配置变化，旧授权失效。');await this.w.sourceCurrent(d);
     if(row.automatic){this.w.autoRelease.guard(d);requireValue(hash(d.autoRelease.authorization)===row.authorizationHash,'auto_release_authorization','自动发布授权已变化。');}
     for(const step of row.steps)if(step.verificationMode==='platform'){
       const target=await this.adapter.target(step.target,step.cwd);requireValue(['host','tenant','environment','job','serviceId'].every(key=>target[key]===step.target[key]),'target_mismatch','发布目标身份已变化。');
@@ -62,7 +65,7 @@ export class Releases {
       if(row.automatic)requireValue(d.autoRelease.environments.includes(releaseEnvironment(target.environment)),'invalid_auto_release','自动发布不能进入未授权环境。',403);
     }
     for(const step of row.steps)requireValue(git(step.cwd,['rev-parse','HEAD'])===step.commit&&workspaceSnapshot(step.cwd).id===step.codeSnapshot,'snapshot_changed','准备发布后代码发生变化。');
-    if(row.testPipeline)this.w.autoRelease.guard(this.w.row(d.id));
+    if(row.testPipeline)this.w.autoRelease.guard(this.w.executionRow(d.id));
     requireValue(!this.closed&&!this.w.closed,'service_closed','服务正在关闭。');
   }
   async confirm(id,input){
@@ -76,7 +79,7 @@ export class Releases {
   }
   scheduleStep(id,index,purpose,work){
     const row=this.row(id),step=row.steps[index];
-    const run=this.db.atomic(()=>{const run=this.w.g.runs.create({source:'workflow',workflowId:row.deliveryId,project:this.w.row(row.deliveryId).project,backend:'local',target:this.w.g.store.target(this.w.config.ownerOpenId),purpose});this.change(id,{steps:row.steps.map((s,i)=>i===index?{...s,runId:run.id,pendingLocal:true,resumeState:step.state}:s)});return run;});
+    const run=this.db.atomic(()=>{const run=this.w.g.runs.create({source:'workflow',workflowId:row.deliveryId,project:this.w.executionRow(row.deliveryId).project,backend:'local',target:this.w.g.store.target(this.w.config.ownerOpenId),purpose});this.change(id,{steps:row.steps.map((s,i)=>i===index?{...s,runId:run.id,pendingLocal:true,resumeState:step.state}:s)});return run;});
     try{return this.w.g.runs.schedule(run,()=>work(run),()=>!this.closed).done.catch(error=>{this.unstarted(id,index,run.id,error);throw error;});}
     catch(error){this.unstarted(id,index,run.id,error);return Promise.reject(error);}
   }
@@ -117,14 +120,14 @@ export class Releases {
     else if(onlyIndex!==undefined&&row.steps.some(s=>s.state==='pending'))await this.executeSteps(id);
   }
   finalize(id){
-    const candidate=this.row(id),delivery=this.w.row(candidate.deliveryId);
+    const candidate=this.row(id),delivery=this.w.executionRow(candidate.deliveryId);
     if(this.w.acceptance.applies(delivery,candidate)){if(!candidate.acceptanceAttemptId)this.w.acceptance.begin(id);return this.row(id);}
     return this.db.atomic(()=>{
     const row=this.row(id),alreadyVerified=row.state==='verified';
     requireValue(row.steps.every(s=>s.state==='verified'),'release_pending','仍有发布步骤未验收。');
     let result=row;
     if(!alreadyVerified){for(const o of row.owners)this.db.ownership.release(o.resource_key,'release',id,o.generation);result=this.change(id,{state:'verified',verifiedAt:Date.now()});}
-    const d=this.w.row(row.deliveryId);
+    const d=this.w.executionRow(row.deliveryId);
     if(d.snapshotId===row.snapshotId&&!d.sourceChanged&&!d.activeAttemptId&&(d.stage==='release'||d.stage==='acceptance'&&d.state==='completed')&&['verified','published','completed'].includes(d.state)){
       if(alreadyVerified){
         this.assertCode(d);requireValue((row.materialDigest??null)===(d.materialDigest??null),'snapshot_changed','原发布的文档依据与当前采用版本不一致。');
@@ -133,7 +136,7 @@ export class Releases {
       }
       if(d.workflowContractVersion===2&&d.stage==='acceptance'&&d.state==='completed'){this.w.acceptance.assertCompleted(d);return result;}
       const platformOnly=d.workflowContractVersion===2||row.steps.some(s=>s.verificationMode==='platform'),state=platformOnly?'published':'completed';
-      if(d.state!==state||row.automatic&&(d.autoRelease?.status!=='published'||d.autoRelease?.error))this.w.update(row.deliveryId,{state,summary:platformOnly?'所选环境平台发布已完成；尚未执行额外业务验收。':'所选环境发布及验收完成；平台回写单独确认。',...(row.automatic?{autoRelease:{...d.autoRelease,status:'published',error:null}}:{})});
+      if(d.state!==state||row.automatic&&(d.autoRelease?.status!=='published'||d.autoRelease?.error))this.w.executionUpdate(row.deliveryId,{state,summary:platformOnly?'所选环境平台发布已完成；尚未执行额外业务验收。':'所选环境发布及验收完成；平台回写单独确认。',...(row.automatic?{autoRelease:{...d.autoRelease,status:'published',error:null}}:{})});
     }
     return result;
   });}
@@ -169,7 +172,7 @@ export class Releases {
     this.w.track(done.catch(e=>this.unknown(id,e)).finally(()=>this.executions.delete(id)));return this.row(id);
   }
   recover(){
-    for(const row of this.db.all('release').filter(r=>r.kind==='deploy'&&r.state!=='prepared')){
+    for(const row of this.db.all('release').filter(r=>(this.w.supported(r.deliveryId)||this.w.roomRunner.owns(r.deliveryId))&&r.kind==='deploy'&&r.state!=='prepared')){
       if(row.acceptanceAttemptId)continue;
       for(let index=0;index<row.steps.length;index++){
         let step=this.row(row.id).steps[index];
