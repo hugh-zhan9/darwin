@@ -20,12 +20,12 @@ function futureDelivery(store,id='room',mode='room/v2-future') {
 function rawRun(store,row){store.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id,JSON.stringify(row));return row;}
 
 test('minReader rejects Store and CLI startup before schema, lock, backend or recovery side effects',t=>{
-  const {dir,store}=state(t);store.db.prepare("INSERT INTO metadata VALUES ('minReader','2')").run();
+  const {dir,store}=state(t);store.db.prepare("INSERT INTO metadata VALUES ('minReader','3')").run();
   const before=readFileSync(join(dir,'gateway.sqlite'));
-  assert.throws(()=>new Store(dir),/minReader=2/);
+  assert.throws(()=>new Store(dir),/minReader=3/);
   writeFileSync(join(dir,'config.json'),JSON.stringify({appId:'app',ownerOpenId:'owner',botOpenId:'bot',projects:{p:dir},stateDir:dir,socketPath:join(dir,'missing.sock')}));
   const result=spawnSync(process.execPath,[typeof GOD_BUNDLED!=='undefined'&&GOD_BUNDLED?fileURLToPath(new URL('./cli.mjs',import.meta.url)):'src/cli.mjs','start','--config',join(dir,'config.json')],{encoding:'utf8',env:{...process.env,FEISHU_APP_SECRET:'fixture'},timeout:10000});
-  assert.equal(result.status,1);assert.match(result.stderr,/minReader=2/);assert.deepEqual(readFileSync(join(dir,'gateway.sqlite')),before);
+  assert.equal(result.status,1);assert.match(result.stderr,/minReader=3/);assert.deepEqual(readFileSync(join(dir,'gateway.sqlite')),before);
   store.db.prepare("UPDATE metadata SET value='\"invalid\"' WHERE key='minReader'").run();assert.throws(()=>assertStateReadable(dir),/minReader/);
 });
 

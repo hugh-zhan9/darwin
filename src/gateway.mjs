@@ -1,3 +1,4 @@
+import { policyFor, assertPolicyRun, legacyToolPolicy } from './tool-policy.mjs';
 import { assertStateReadable, compatibilityError } from '../packages/god-core/runtime-compat.mjs';
 import { WorkbenchNotices } from '../packages/god-feishu/workbench.mjs';
 import { Workflow } from '../packages/god-workflow/service.mjs';
@@ -168,6 +169,17 @@ export class Gateway {
         return { mode: store.threadMode(id), active: this.isActive(id), acceptsRun: runId => this.acceptsRun(id, runId),
           validate: thread => { if (target && !isPrivateTarget(target)) this.checkGroupProject(target, thread); } };
       };
+      agent.toolPolicy = (cwd,mode='read',id) => {
+        const run=id&&store.runsForSession(id).find(r=>!r.executionEnded&&(r.toolPolicy||legacyToolPolicy(r))&&['starting','running','waiting'].includes(r.state));
+        return run?.toolPolicy??legacyToolPolicy(run)??policyFor(this.workflow,{cwd,access:mode});
+      };
+      agent.saveToolPolicy = (id,p) => store.saveSessionToolPolicy(id,p);
+      agent.sessionToolPolicy = id => store.sessionToolPolicy(id);
+      agent.assertFluxIntegration = (sessionId,turnId,cwd) => {
+        const run=store.runForTurn(sessionId,turnId);
+        if(legacyToolPolicy(run)&&(!this.isActive(sessionId)||!run.project||!Object.hasOwn(config.projects,run.project)||!sameProjectDirectory(config.projects[run.project],cwd)))throw new Error('旧轮次项目或活动归属无法确认。');
+        return assertPolicyRun(run,sessionId,turnId,cwd,store.threadMode(sessionId));
+      };
       agent.markRead = id => store.markReadThread(id);
       agent.markInspect = id => store.markInspectThread(id);
       agent.eventHandler = event => {
@@ -225,6 +237,12 @@ export class Gateway {
     if (!this.store.canExecuteSession(id)) throw compatibilityError();
     if (record) this.store.assertRecordWritable(record);
     if (this.runs.maintenance) throw Object.assign(new Error('god 正在更新本机应用，未提交新的模型输入。'), { submitted: false });
+    if(record&&!record.toolPolicy&&!legacyToolPolicy(record)){
+      const policy=policyFor(this.workflow,{...record,access:record.access??this.store.threadMode(id)});
+      const previous=this.store.sessionToolPolicy(id);
+      if(policy.access==='read'&&(previous?.fluxEnabled??true)!==policy.fluxEnabled){this.store.updateRun(record.id,{executionEnded:true});throw Object.assign(new Error('工具设置已变化，请新建话题；原会话历史保留。'),{submitted:false,status:'cancelled'});}
+      this.store.atomic(()=>{this.store.raiseReader();this.store.updateRun(record.id,{toolPolicy:policy,minReader:2});});record=this.store.runRecord(record.id);
+    }
     let release, nativeAccepted = false, nativeTurnId, persistedTurnId, closed = false;
     const settled = new Promise(resolve => { release = resolve; });
     this.submissions.set(id, settled);

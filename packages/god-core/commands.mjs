@@ -3,8 +3,8 @@ import { setPriority, homedir } from 'node:os';
 import { safeError } from '../../src/diagnostics.mjs';
 import { dirname, basename, isAbsolute, delimiter } from 'node:path';
 
-export function runCommand(argv, { cwd, values = {}, timeoutMs = 600000, signal, maxBytes = 262144, env = process.env, grouped = false, onSpawn } = {}) {
-  const args = argv.map(arg => arg.replace(/\{(workspace|commit|project|release|home)\}/g, (_match, key) => key === 'home' ? homedir() : values[key] ?? ''));
+export function runCommand(argv, { cwd, values = {}, timeoutMs = 600000, signal, maxBytes = 262144, env = process.env, grouped = false, interpolate = true, onSpawn } = {}) {
+  const args = interpolate ? argv.map(arg => arg.replace(/\{(workspace|commit|project|release|home)\}/g, (_match, key) => key === 'home' ? homedir() : values[key] ?? '')) : [...argv];
   if (args.some(arg => !arg || arg.includes('\0'))) throw new Error('自迭代命令参数无效。');
   const allowed = new Set(['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'npm_config_prefix', 'NPM_CONFIG_PREFIX', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR']);
   const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => allowed.has(key)));

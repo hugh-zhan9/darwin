@@ -1,3 +1,4 @@
+import { methodMaterial } from './methods.mjs';
 import {taskExecutionPrompt} from './task-prompt.mjs';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -14,9 +15,10 @@ function skill(root, name) {
 
 export function loopxPrompt(delivery, snapshot, artifacts, skillRoot, {attemptId, reviewSkill}) {
   const execution = delivery.execution;
-  requireValue(execution?.kind === 'loopx' && attemptId && reviewSkill?.text, 'execution_not_prepared', '执行控制器的上下文尚未准备完整。');
-  const planning = skill(skillRoot, 'plan2exec'), execute = skill(skillRoot, 'exec');
-  if (delivery.executionProtocol === 'task/v1') return taskExecutionPrompt(delivery,snapshot,artifacts,{planning,execute,reviewSkill});
+  requireValue(['loopx','native'].includes(execution?.kind) && attemptId && reviewSkill?.text, 'execution_not_prepared', '执行控制器的上下文尚未准备完整。');
+  const selected=methodMaterial(delivery,'develop',{native:true});
+  const planning = selected?.parts[0]??skill(skillRoot, 'plan2exec'), execute = selected?.parts[1]??skill(skillRoot, 'exec');
+  if (delivery.executionProtocol === 'task/v1') return taskExecutionPrompt(delivery,snapshot,artifacts,{planning,execute,reviewSkill,...(selected?{methodText:selected.text,planSchema:selected.id==='builtin/v1'?'task-plan/v1':'loopx-plan/v1'}:{})});
   const checkpoint = [...execution.controlCommand, 'execution', 'checkpoint', '--delivery', delivery.id, '--attempt', attemptId];
   const complete = [...execution.controlCommand, 'execution', 'complete', '--delivery', delivery.id, '--attempt', attemptId, '--checkpoint', 'CHECKPOINT_ID'];
   const context = {

@@ -1,4 +1,4 @@
-import {assertNativeExecutionEnded} from '../god-core/agent-execution.mjs';
+import {assertNativeExecutionEnded,isNativeExecution} from '../god-core/agent-execution.mjs';
 import {lstatSync, readFileSync, realpathSync} from 'node:fs';
 import {requireValue} from '../god-core/errors.mjs';
 import {workspaceSnapshot, workspaceChanges, isSensitiveWorkspacePath, validateWorkspaceText, validateWorkspaceTextFile} from '../../src/workspace.mjs';
@@ -91,7 +91,7 @@ export async function finishLoopxResult(w, attempt, result) {
   }
   w.db.atomic(() => {
     const current = w.row(d.id), a = w.db.get('attempt', attempt.id);
-    requireValue(a.active && a.executionKind === 'loopx' && w.validDeliveryResult(current, a) && a.generation === current.ownershipGeneration && w.db.ownership.valid(current.sourceKey, 'workflow', current.id, current.ownershipGeneration), 'stale_action', '原执行归属已变化，未采用完成回执。');
+    requireValue(a.active && isNativeExecution(a) && w.validDeliveryResult(current, a) && a.generation === current.ownershipGeneration && w.db.ownership.valid(current.sourceKey, 'workflow', current.id, current.ownershipGeneration), 'stale_action', '原执行归属已变化，未采用完成回执。');
     for (const artifact of w.artifacts(d.id).filter(item => item.valid && ['verify', 'changes', 'review-axis'].includes(item.stage))) w.db.update('artifact', artifact.id, artifact.revision, {valid: false});
     w.db.create('artifact', {deliveryId: d.id, attemptId: a.id, stage: 'develop', repoIndex: 0, snapshotId: a.snapshotId, materialDigest: a.materialDigest ?? null, summary: result.summary, text: result.document, verdict: 'pass', valid: true, executionReceiptId: receipt.id});
     for (const record of records) w.db.create('artifact', record);

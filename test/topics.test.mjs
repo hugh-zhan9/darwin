@@ -769,13 +769,14 @@ test('default mention failure is not retried and concurrent followup stays behin
 test('Flux dispatch validates project and active binding, rejects stale output and cancels per run',async t=>{
   const f=fixture(t);await f.input('/bind p',{mention:true});await f.input('/ask',{owner:'member',mention:true});
   const row=f.store.bindings()[0],agent=f.gateway.agents.get('codex');
+  await f.input('query',{owner:'member',topic:row.topic_id});const turnId=f.store.runsForSession(row.thread_id)[0].turnId;
   const invocations=[],cancellations=[];let complete;
   agent.flux={execute:async(...args)=>{invocations.push(args);return new Promise(r=>{complete=r;});},cancel:(...args)=>cancellations.push(args),close:()=>{}};
-  const pending=agent.handleRequest({id:200,method:'item/tool/call',params:{threadId:row.thread_id,turnId:'turn1',tool:'flux',arguments:{args:['service','list','--json']}}});
+  const pending=agent.handleRequest({id:200,method:'item/tool/call',params:{threadId:row.thread_id,turnId,tool:'flux',arguments:{args:['service','list','--json']}}});
   await new Promise(r=>setImmediate(r));assert.equal(invocations[0][0],f.dir);
   f.store.detach(row.target);complete({text:'DO_NOT_DELIVER',truncated:false});await pending;
   assert.deepEqual(f.replies.at(-1),{id:200,error:true});
-  agent.forget(row.thread_id,'turn1');assert.deepEqual(cancellations.at(-1),[row.thread_id,'turn1']);
+  agent.forget(row.thread_id,turnId);assert.deepEqual(cancellations.at(-1),[row.thread_id,turnId]);
   f.store.bind(row.target,row.thread_id);f.threads.get(row.thread_id).cwd=f.config.projects.q;
   await agent.handleRequest({id:201,method:'item/tool/call',params:{threadId:row.thread_id,tool:'flux',arguments:{args:['service','list','--json']}}});
   assert.equal(invocations.length,1);assert.equal(f.replies.at(-1).result.success,false);
@@ -883,14 +884,15 @@ test('gateway restart restores sleeping binding and resets clock; close stops th
 test('resolved/completed read requests cannot start Flux after an awaited read or return late results',async t=>{
   for(const phase of ['reading','executing'])await t.test(phase,async t=>{
     const f=await idleReadTopic(t),agent=f.gateway.agents.get('codex'),id=f.row.thread_id;
+    await f.input('query',{owner:'member',topic:f.row.topic_id});const turnId=f.store.runsForSession(id)[0].turnId;
     let release,entered;const gate=new Promise(r=>{release=r;});const inside=new Promise(r=>{entered=r;});
     const request=f.rpc.request;let block=true,queries=0;const cancelled=[];
     if(phase==='reading')f.rpc.request=async(method,params)=>{if(block&&method==='thread/read'){block=false;entered();await gate;}return request(method,params);};
     agent.flux={execute:async()=>{queries++;entered();await gate;return{text:'LATE_RESULT'};},cancel:()=>{},cancelRequest:requestId=>cancelled.push(requestId),close:()=>{}};
-    const pending=agent.handleRequest({id:202,method:'item/tool/call',params:{threadId:id,turnId:'gone',tool:'flux',arguments:{args:['service','list','--json']}}});
+    const pending=agent.handleRequest({id:202,method:'item/tool/call',params:{threadId:id,turnId,tool:'flux',arguments:{args:['service','list','--json']}}});
     await inside;
     await agent.notification({method:'serverRequest/resolved',params:{threadId:id,requestId:202}});
-    agent.forget(id,'gone');release();await pending;
+    agent.forget(id,turnId);release();await pending;
     assert.equal(queries,phase==='reading'?0:1);assert.deepEqual(cancelled,[202]);
     assert.equal(f.replies.some(reply=>reply.id===202),false);assert.equal(agent.requests.has(202),false);
   });
@@ -958,10 +960,11 @@ test('Flux skill, native exit status and legacy-tool migration are reported with
   const f = fixture(t);
   await f.input('/bind p', { mention: true }); await f.input('/ask', { owner: 'member', mention: true });
   const row = f.store.bindings()[0], agent = f.gateway.agents.get('codex');
+  await f.input('query',{owner:'member',topic:row.topic_id});const turnId=f.store.runsForSession(row.thread_id)[0].turnId;
   let calls = 0;
   agent.flux = { skill: () => ({ text: 'NATIVE_SKILL' }), execute: async () => { calls++; return { exitCode: 7, signal: null, stderr: 'executor missing', stdout: '' }; }, cancel: () => {}, close: () => {} };
   for (const [id, tool, args] of [[301, 'flux_skill', {}], [302, 'flux', { args: ['xxl', 'inspect'] }], [303, 'flux_query', { operation: 'environments' }]]) {
-    await agent.handleRequest({ id, method: 'item/tool/call', params: { threadId: row.thread_id, tool, arguments: args } });
+    await agent.handleRequest({ id, method: 'item/tool/call', params: { threadId: row.thread_id, turnId, tool, arguments: args } });
   }
   assert.equal(f.replies.find(r => r.id === 301).result.success, true);
   assert.match(f.replies.find(r => r.id === 301).result.contentItems[0].text, /NATIVE_SKILL/);
@@ -970,4 +973,41 @@ test('Flux skill, native exit status and legacy-tool migration are reported with
   assert.equal(f.replies.find(r => r.id === 303).result.success, false);
   assert.match(f.replies.find(r => r.id === 303).result.contentItems[0].text, /新建.*原会话历史保留/);
   assert.equal(calls, 1); assert.equal(f.store.binding(row.target), row.thread_id);
+});
+
+test('optional Flux: disabled declarations, denied forged calls, frozen turns and new-topic boundary',async t=>{
+ const {integrationConfig}=await import('../packages/god-core/integrations.mjs');
+ const f=fixture(t);f.gateway.workflow.integrationDefaults=integrationConfig({...f.config,integrations:{schema:'darwin-integrations/v1'}});
+ await f.input('/bind p',{mention:true});await f.input('/ask',{owner:'member',mention:true});
+ const row=f.store.bindings()[0],agent=f.gateway.agents.get('codex'),created=f.calls.findLast(c=>c.method==='thread/start');
+ assert.deepEqual(created.params.dynamicTools.map(x=>x.name),['project_query']);assert.doesNotMatch(created.params.developerInstructions,/flux_skill|Flux 是/);
+ await f.input('query',{owner:'member',topic:row.topic_id});const run=f.store.runsForSession(row.thread_id)[0];let called=0;agent.flux={execute:async()=>{called++;return{};},cancel(){},close(){}};
+ await agent.handleRequest({id:901,method:'item/tool/call',params:{threadId:row.thread_id,turnId:run.turnId,tool:'flux',arguments:{args:[]}}});assert.equal(called,0);assert.equal(f.replies.at(-1).result.success,false);
+ f.gateway.workflow.integrationDefaults=integrationConfig({...f.config,integrations:{schema:'darwin-integrations/v1',flux:{enabled:true}}});
+ assert.equal(f.store.runRecord(run.id).toolPolicy.fluxEnabled,false);
+ assert.throws(()=>agent.assertFluxIntegration(row.thread_id,'forged',f.dir));
+ await agent.notification({method:'turn/completed',params:{threadId:row.thread_id,turn:{id:run.turnId,status:'completed',items:[]}}});f.threads.get(row.thread_id).status.type='idle';f.threads.get(row.thread_id).turns.at(-1).status='completed';
+ const count=f.calls.filter(c=>c.method==='turn/start').length;await f.input('new query',{owner:'member',topic:row.topic_id});assert.equal(f.calls.filter(c=>c.method==='turn/start').length,count);assert.ok(f.output.some(x=>/新建话题/.test(x.text)));
+});
+
+test('historical accepted read turn retains legacy tool semantics after restart with disabled defaults',async t=>{
+ const f=fixture(t);await f.input('/bind p',{mention:true});await f.input('/ask',{owner:'member',mention:true});const row=f.store.bindings()[0];
+ await f.input('query',{owner:'member',topic:row.topic_id});const run=f.store.runsForSession(row.thread_id)[0];
+ const historical={...run};delete historical.toolPolicy;delete historical.minReader;
+ f.store.db.prepare('UPDATE run_records SET data=? WHERE id=?').run(JSON.stringify(historical),run.id);
+ f.store.db.prepare('DELETE FROM metadata WHERE key=?').run('tool-policy:'+row.thread_id);
+ f.config.integrations={schema:'darwin-integrations/v1'};f.restart();
+ const agent=f.gateway.agents.get('codex');const policy=agent.assertFluxIntegration(row.thread_id,run.turnId,f.dir);
+ const newRow=f.store.createRun({...historical,id:'new-read-chat',turnId:'new-turn'});assert.equal(newRow.minReader,2);assert.throws(()=>agent.assertFluxIntegration(row.thread_id,'new-turn',f.dir));for(const minReader of [undefined,null,1,1.5,'2',NaN])assert.throws(()=>f.store.updateRun(newRow.id,{minReader}));assert.equal(f.store.runRecord(newRow.id).minReader,2);f.store.updateRun(newRow.id,{state:'cancelled',executionEnded:true});
+ assert.equal(policy.origin,'legacy');assert.equal(policy.flux,null);assert.equal(policy.fluxEnabled,true);
+ assert.equal(agent.toolPolicy(f.dir,'read',row.thread_id).origin,'legacy');
+ assert.throws(()=>agent.assertFluxIntegration(row.thread_id,'wrong-turn',f.dir));
+ assert.throws(()=>agent.assertFluxIntegration(row.thread_id,run.turnId,f.config.projects.q));
+ f.store.db.prepare('UPDATE run_records SET data=? WHERE id=?').run(JSON.stringify({...historical,project:'q'}),run.id);
+ assert.throws(()=>agent.assertFluxIntegration(row.thread_id,run.turnId,f.dir));
+ f.store.db.prepare('UPDATE run_records SET data=? WHERE id=?').run(JSON.stringify(historical),run.id);
+ await f.input('continue',{owner:'member',topic:row.topic_id});assert.equal(f.calls.at(-1).method,'turn/steer');
+ assert.equal(f.store.runRecord(run.id).toolPolicy,undefined);assert.equal(f.store.runRecord(run.id).turnId,run.turnId);
+ f.store.db.prepare('UPDATE run_records SET data=? WHERE id=?').run(JSON.stringify({...historical,minReader:2}),run.id);
+ assert.throws(()=>agent.assertFluxIntegration(row.thread_id,run.turnId,f.dir));
 });

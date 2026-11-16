@@ -1,3 +1,6 @@
+import {releaseBinding,selectedTargets,freezeRunnerBinding} from './release-preparation.mjs';
+import {targetDigest} from '../god-integrations/release-target.mjs';
+import {relative} from 'node:path';
 import {roomBasis} from './room/protocol.mjs';
 import {TestDelivery} from './test-delivery.mjs';
 import {hash} from './store.mjs';
@@ -18,14 +21,14 @@ export function autoReleaseIntent(input){
 export class AutoRelease{
  constructor(w){this.w=w;this.running=new Set();this.test=new TestDelivery(this);}
  designHash(d){return hash(this.w.artifacts(d.id).filter(a=>a.valid&&a.stage==='design'&&a.snapshotId===d.snapshotId).map(a=>[a.repoIndex,a.text]));}
- authorize(d,intent){if(intent.enabled&&intent.mode==='test_pipeline')return this.test.authorize(d,intent);return{...intent,status:intent.enabled?'idle':'off',...(intent.enabled?{authorization:{...(d.executionMode==='room/v1'?{roomBasis:roomBasis(d),teamHash:d.teamHash}:{}),snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,designHash:this.designHash(d),repositories:d.repositories,branch:d.branchName,environments:intent.environments}}:{})};}
- guard(d){if(d.autoRelease?.mode==='test_pipeline')return this.test.guard(d);requireValue(!d.autoRelease?.authorization?.testPipeline,'auto_release_authorization','旧授权检查不能接收 test 合并授权。');this.w.guard(d);const a=d.autoRelease,proof=a?.authorization;requireValue(a?.enabled&&proof&&(d.executionMode!=='room/v1'||proof.roomBasis===roomBasis(d)&&proof.teamHash===d.teamHash)&&proof.snapshotId===d.snapshotId&&(proof.materialDigest??null)===(d.materialDigest??null)&&proof.designHash===this.designHash(d)&&hash(proof.repositories)===hash(d.repositories)&&proof.branch===d.branchName&&proof.branch&&hash(proof.environments)===hash(a.environments)&&a.environments.every(e=>e==='test'||e==='qa'),'auto_release_authorization','自动发布授权已失效，请在当前方案中重新确认。');return proof;}
+ authorize(d,intent){if(intent.enabled&&intent.mode==='test_pipeline')return this.test.authorize(d,intent);return{...intent,status:intent.enabled?'idle':'off',...(intent.enabled?{authorization:{...(d.integrationSnapshot?{integrationDigest:d.integrationDigest,provider:d.integrationSnapshot.flux.enabled?'flux':'command'}:{}),...(d.executionMode==='room/v1'?{roomBasis:roomBasis(d),teamHash:d.teamHash}:{}),snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,designHash:this.designHash(d),repositories:d.repositories,branch:d.branchName,environments:intent.environments}}:{})};}
+ guard(d){if(d.autoRelease?.mode==='test_pipeline')return this.test.guard(d);requireValue(!d.autoRelease?.authorization?.testPipeline,'auto_release_authorization','旧授权检查不能接收 test 合并授权。');this.w.guard(d);const a=d.autoRelease,proof=a?.authorization;requireValue(a?.enabled&&proof&&(!d.integrationSnapshot||proof.integrationDigest===d.integrationDigest&&proof.provider===(d.integrationSnapshot.flux.enabled?'flux':'command'))&&(d.executionMode!=='room/v1'||proof.roomBasis===roomBasis(d)&&proof.teamHash===d.teamHash)&&proof.snapshotId===d.snapshotId&&(proof.materialDigest??null)===(d.materialDigest??null)&&proof.designHash===this.designHash(d)&&hash(proof.repositories)===hash(d.repositories)&&proof.branch===d.branchName&&proof.branch&&hash(proof.environments)===hash(a.environments)&&a.environments.every(e=>e==='test'||e==='qa'),'auto_release_authorization','自动发布授权已失效，请在当前方案中重新确认。');return proof;}
  patch(id,patch){const d=this.w.executionRow(id);return this.w.executionUpdate(id,{autoRelease:{...d.autoRelease,...patch}});}
  async guardGit(row){
   if(this.w.executionRow(row.deliveryId).autoRelease?.mode==='test_pipeline')return this.test.guardGit(row);
   const d=this.w.executionRow(row.deliveryId);this.guard(d);
   requireValue(row.authorizationHash===hash(d.autoRelease.authorization)&&row.targetHash===d.autoRelease.targetHash&&row.targetHash===hash(d.autoRelease.targets),'auto_release_authorization','自动提交授权或目标已变化。');
-  for(const expected of d.autoRelease.targets){const ws=d.workspaces[expected.repoIndex],actual=await this.w.releases.adapter.target(expected,ws.path);requireValue(['host','tenant','environment','job','serviceId'].every(k=>actual[k]===expected[k])&&d.autoRelease.environments.includes(releaseEnvironment(actual.environment)),'target_mismatch','自动提交前发布目标变化。');}
+  for(const expected of d.autoRelease.targets){const ws=d.workspaces[expected.repoIndex];let actual;if(d.integrationSnapshot){const rows=await selectedTargets(this.w.releases,d,releaseBinding(this.w.releases,d).binding),item=rows.find(x=>x.repoIndex===expected.repoIndex&&targetDigest(x.target)===targetDigest(expected));requireValue(item,'target_mismatch','原绑定目标缺失。');actual=await this.w.releases.adapterFor(d).target({...item,cwd:ws.path});requireValue(targetDigest(actual)===targetDigest(expected),'target_mismatch','准确目标已变化。');}else actual=await this.w.releases.adapter.target(expected,ws.path);requireValue(['host','tenant','environment','job','serviceId'].every(k=>actual[k]===expected[k])&&d.autoRelease.environments.includes(releaseEnvironment(actual.environment)),'target_mismatch','自动提交前发布目标变化。');}
   this.guard(this.w.executionRow(d.id));requireValue(hash(this.w.executionRow(d.id).autoRelease.authorization)===row.authorizationHash,'auto_release_authorization','自动提交授权已变化。');
  }
  async run(id,{explicit=false,expectedRevision}={}){
@@ -48,9 +51,9 @@ export class AutoRelease{
    if(!a.gitId){
     const changed=d.workspaces.map((ws,i)=>git(ws.path,['status','--porcelain','--untracked-files=normal'])?i:null).filter(i=>i!==null);
     requireValue(changed.length,'no_changes','没有需要提交和发布的代码变更。');
-    const options=await w.releases.targets(id),targets=[];
+    const selectedBinding=d.integrationSnapshot?freezeRunnerBinding(releaseBinding(w.releases,d).binding):null;const raw=await w.releases.targets(id),options=d.integrationSnapshot?raw.map(x=>({...x.target,repoIndex:x.repoIndex})):raw,targets=[];
     for(const repoIndex of changed)for(const environment of a.environments){const choices=options.filter(t=>t.repoIndex===repoIndex&&releaseEnvironment(t.environment)===environment);requireValue(choices.length===1,'release_target_choice','发布目标未唯一确定，请到发布页选择本次准确目标。');targets.push(choices[0]);}
-    d=this.patch(id,{targets,targetHash:hash(targets),status:'planning'});this.guard(d);
+    const binding=selectedBinding;const frozen=binding?.providerId==='flux'?{providerId:'flux',runners:[],targets:targets.map(t=>({repoPath:relative(w.config.projects[d.project],d.workspaces[t.repoIndex].root)||'.',target:t,rollback:'原平台人工回滚'}))}:binding;d=this.patch(id,{targets,targetHash:hash(targets),...(frozen?{authorization:{...d.autoRelease.authorization,releaseBinding:frozen}}:{}),status:'planning'});this.guard(d);
     const row=w.gitChanges.prepare(id,{expectedRevision:d.revision,message:d.title,push:true,automatic:true});this.patch(id,{gitId:row.id,status:'git_prepared'});a=w.executionRow(id).autoRelease;
     await w.gitChanges.confirm(row.id,{expectedRevision:row.revision,payloadHash:row.payloadHash});
    }else{

@@ -1,3 +1,4 @@
+import { integrationConfig } from '../packages/god-core/integrations.mjs';
 import { accessSync, constants, existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -60,8 +61,12 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
   add('pi 认证/模型', 'unverified', `${config.piProvider ?? '默认 provider'}/${config.piModel ?? '默认 model'}；${piCredential ? '存在本地凭据' : '凭据未确认'}，未调用模型验证`);
   const runtime = snapshot(config.stateDir);
   add('飞书长连接', runtime.state === 'current' && runtime.feishu === 'connected' ? 'ok' : 'unverified', runtime.state === 'current' ? runtime.feishu : runtime.reason);
-  const flux = new Flux({ env }).inspect();
-  add('Flux 本机工具', flux.available ? 'ok' : 'warning', flux.available ? 'CLI 和 skill 可访问；平台登录和权限未验证' : `可选 Flux 能力不可用：${flux.missing.join('、')}；安装工具与 skill，或在 .env 配置 FLUX_BIN、FLUX_SKILL_PATH 的绝对路径。普通聊天不受影响。`);
+  const integrations=integrationConfig(config,env);
+  const flux = integrations.flux.enabled?new Flux({ env:{...env,FLUX_API_BASE:integrations.flux.apiBase},bin:integrations.flux.bin==='flux'?undefined:integrations.flux.bin,skillPath:integrations.flux.skillPath }).inspect():null;
+  if(!flux)add('Flux 本机工具','disabled','已禁用；未探测外部依赖。');
+  else add('Flux 本机工具', flux.available ? 'ok' : 'warning', flux.available ? 'CLI 和 skill 可访问；平台登录和权限未验证' : `可选 Flux 能力不可用：${flux.missing.join('、')}；安装工具与 skill，或在 .env 配置 FLUX_BIN、FLUX_SKILL_PATH 的绝对路径。普通聊天不受影响。`);
+  if(!integrations.loopx.enabled)add('loopx 方法','disabled','已禁用；使用内置方法，未探测外部材料。');
+  else add('loopx 方法',existsSync(integrations.loopx.skillRoot)?'unverified':'warning',existsSync(integrations.loopx.skillRoot)?'方法目录可访问；按执行组织核验所需材料。':'所选方法目录缺失。');
   if (runtime.state === 'current' && runtime.runs?.unknown) add('未确认运行', 'warning', `${runtime.runs.unknown} 条结果待核实；私聊 /tasks 查看定时任务，/tasks recover 任务ID 核实并恢复；聊天任务用 /status 或 /dashboard。`);
   if (runtime.state === 'current' && runtime.inputs?.awaitingResume) add('待恢复输入', 'warning', `${runtime.inputs.awaitingResume} 条输入等待本人确认；请打开 /dashboard 的待恢复输入，不会自动执行。`);
   if(runtime.state==='current'&&runtime.workitems?.actions?.unknown)add('平台回写未知','warning',`${runtime.workitems.actions.unknown} 个动作待核实；本人私聊 /dashboard → 工作项 → 查看回写／核实；不会自动重发。`);
@@ -79,4 +84,4 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
   }
   return { checks, runtime, ok: checks.every(check => check.state !== 'error'), degraded: checks.some(check => check.state === 'warning'), modelProbe: false };
 }
-export const formatDoctor = report => report.checks.map(check => `${check.name}：${check.state === 'ok' ? '正常' : check.state === 'error' ? '失败' : check.state === 'warning' ? '需处理' : '未验证'} · ${check.detail}`).join('\n');
+export const formatDoctor = report => report.checks.map(check => `${check.name}：${check.state === 'ok' ? '正常' : check.state === 'error' ? '失败' : check.state === 'warning' ? '需处理' : check.state==='disabled'?'已禁用':'未验证'} · ${check.detail}`).join('\n');

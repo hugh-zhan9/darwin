@@ -1,3 +1,4 @@
+import { policyFlux } from '../tool-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -62,6 +63,7 @@ export class PiAgent {
     if (!['write', 'read'].includes(mode)) throw new Error('无效 pi 会话模式。');
     const row = this.store.savePi({ id: randomUUID(), cwd: this.checkCwd(cwd), mode });
     if (mode === 'read') this.markRead(`pi:${row.id}`);
+    const policy=this.toolPolicy?.(row.cwd,mode);if(policy)this.saveToolPolicy?.(`pi:${row.id}`,policy);
     return this.snapshot(row);
   }
   async list(cwd, cursor) {
@@ -100,9 +102,10 @@ export class PiAgent {
     if (row.state !== 'idle') throw new Error('pi 会话仍在执行或状态未知。');
     if (row.materialized && (!row.session_file || !existsSync(row.session_file))) throw new Error('pi 原会话文件缺失；未创建替代会话。');
     if (row.session_file && existsSync(row.session_file) && dirname(realpathSync(row.session_file)) !== realpathSync(this.sessionDir)) throw new Error('pi 会话文件超出网关目录。');
-    const entry = { run: null, tools: new Map(), closing: false };
+    const policy=this.toolPolicy?.(row.cwd,row.mode,id);
+    const entry = { policy, run: null, tools: new Map(), closing: false };
     this.clients.set(id, entry);
-    const options = { cwd: row.cwd, agentDir: this.agentDir, sessionDir: this.sessionDir, id: row.id, mode: row.mode,
+    const options = { cwd: row.cwd, agentDir: this.agentDir, sessionDir: this.sessionDir, id: row.id, mode: row.mode, fluxEnabled:policy?.fluxEnabled??true,
       mcpTools: row.mode === 'read' ? [] : this.mcp.definitions,
       ...(row.session_file && existsSync(row.session_file) ? { file: row.session_file } : {}),
       // Restoring an existing session preserves its saved model.
@@ -116,7 +119,7 @@ export class PiAgent {
       event: event => this.event(id, entry, event),
       ipc: message => {
         if (message?.type === 'god_ready') {
-          const expected = row.mode === 'read' ? ['project_query', 'flux_skill', 'flux'] : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', ...options.mcpTools.map(t => t.name)];
+          const expected = row.mode === 'read' ? (options.fluxEnabled?['project_query', 'flux_skill', 'flux']:['project_query']) : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', ...options.mcpTools.map(t => t.name)];
           if (!Array.isArray(message.tools) || message.tools.length !== expected.length || expected.some(name => !message.tools.includes(name))) readyReject(new Error('pi 工具权限未生效；未提交任务。'));
           else readyResolve();
         } else void this.tool(id, entry, message).catch(() => entry.rpc.fail());
@@ -257,7 +260,7 @@ export class PiAgent {
   }
   respond() { throw new Error('pi 当前没有可处理的审批；请直接发送文字。'); }
   forget(id, runId) {
-    this.flux.cancel(id, runId);
+    (this.policyClients??this.flux).cancel(id, runId);
     const entry = this.clients.get(id);
     if (entry) for (const [key, request] of entry.tools) if (!runId || request.runId === runId) {
       entry.tools.delete(key); entry.rpc.send({ type: 'god_tool_result', id: key, runId: request.runId, error: '会话或任务已失效。' });
@@ -266,7 +269,7 @@ export class PiAgent {
   }
   async tool(id, entry, message) {
     if (!message || this.clients.get(id) !== entry) return;
-    if (message.type === 'god_tool_cancel') { const task = entry.tools.get(message.id); if (task?.runId === message.runId) { this.flux.cancelRequest(task.key); task.controller?.abort(); entry.tools.delete(message.id); } return; }
+    if (message.type === 'god_tool_cancel') { const task = entry.tools.get(message.id); if (task?.runId === message.runId) { (this.policyClients??this.flux).cancelRequest(task.key); task.controller?.abort(); entry.tools.delete(message.id); } return; }
     if (message.type !== 'god_tool' || typeof message.id !== 'string') return;
     const row = this.store.piSession(id.slice(3)), runId = message.runId;
     const mcp = this.mcp.routes.has(message.name);
@@ -278,10 +281,16 @@ export class PiAgent {
     const request = { runId, key: `${id}:${runId}:${message.id}`, controller: new AbortController() }; entry.tools.set(message.id, request);
     try {
       this.checkCwd(row.cwd); this.context(id).validate?.(this.snapshot(row));
+      let toolFlux=this.flux;
+      if (['flux','flux_skill'].includes(message.name)) {
+        try { if(entry.policy?.fluxEnabled===false)throw new FluxError('工具未启用。');
+          this.policyClients??=policyFlux(this.flux);toolFlux=this.policyClients.forPolicy(this.assertFluxIntegration?.(id,runId,row.cwd)); }
+        catch { throw new FluxError('本轮工具未获授权；请核对当前会话和集成设置。'); }
+      }
       const result = mcp ? await this.mcp.call(message.name, message.args, request.controller.signal)
         : message.name === 'project_query' ? projectQuery(row.cwd, message.args)
-        : message.name === 'flux_skill' ? this.flux.skill(message.args)
-          : await this.flux.execute(row.cwd, message.args, id, runId, request.key);
+        : message.name === 'flux_skill' ? toolFlux.skill(message.args)
+          : await toolFlux.execute(row.cwd, message.args, id, runId, request.key);
       if (!valid() || entry.tools.get(message.id) !== request) return;
       this.context(id).validate?.(this.snapshot(row));
       if (mcp && !result.isError) entry.run.mcpSucceeded = true;
@@ -291,7 +300,7 @@ export class PiAgent {
     } finally { if (entry.tools.get(message.id) === request) entry.tools.delete(message.id); }
   }
   async close() {
-    this.available = false; this.flux.close();
+    this.available = false; (this.policyClients??this.flux).close();
     await Promise.allSettled([...this.clients].map(async ([id, entry]) => { entry.closing = true; this.forget(id); await entry.rpc.close(); }));
     await this.mcp.close();
   }

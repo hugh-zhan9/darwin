@@ -9,7 +9,7 @@ import { autoReleaseIntent } from '../auto-release.mjs';
 export class RoomStart {
   constructor(preparation) { this.preparation = preparation; this.w = preparation.w; this.db = this.w.db; }
   async start(input) {
-    fields(input, ['requestKey', 'prepareHash', 'projectId', 'objectId', 'type', 'sourceId', 'selectionId', 'directoryMode', 'directory', 'templateId', 'templateRevision', 'members', 'notifyFeishu', 'autoRelease'], 'invalid_request');
+    fields(input, ['integrationDigest','requestKey', 'prepareHash', 'projectId', 'objectId', 'type', 'sourceId', 'selectionId', 'directoryMode', 'directory', 'templateId', 'templateRevision', 'members', 'notifyFeishu', 'autoRelease'], 'invalid_request');
     requireValue(input.notifyFeishu === undefined || typeof input.notifyFeishu === 'boolean', 'invalid_notification', '提醒开关无效。', 400);
     const intent = autoReleaseIntent(input.autoRelease);
     requireValue(typeof input.requestKey === 'string' && input.requestKey.length >= 8 && input.requestKey.length <= 150, 'invalid_request', '操作标识无效。', 400);
@@ -19,9 +19,10 @@ export class RoomStart {
       requireValue(previous.inputHash === hash(input), 'idempotency_conflict', '同一操作标识对应了不同内容。');
       return { ...previous.result, duplicate: true };
     }
-    const { prepareHash: expected, notifyFeishu, autoRelease, ...request } = input;
+    const { prepareHash: expected, integrationDigest, notifyFeishu, autoRelease, ...request } = input;
     const p = await this.preparation.resolve(request);
     requireValue(!intent.enabled || p.directoryMode, 'invalid_auto_release', '自动发布需要项目目录模式。', 400);
+    requireValue(!p.integrationSnapshot||input.integrationDigest===p.integrationDigest,'integration_snapshot_changed','集成设置已变化。');
     requireValue(expected === p.prepareHash, 'stale_action', '准备内容或有效模型已变化，请重新查看后启动。');
     requireValue(!p.team.missing.length, 'agent_unavailable', '团队存在 Agent 或模型缺项，未启动。');
     return this.#commit(input, p);
@@ -47,7 +48,7 @@ export class RoomStart {
       // claim, room pointer, frozen delivery and operation either all commit or all roll back.
       const owner = this.db.ownership.claim(p.sourceKey, 'workflow', id);
       const now = Date.now();
-      const delivery = { id, workflowContractVersion: 2, executionProtocol: 'task/v1', autoRelease: autoReleaseIntent(input.autoRelease), ...(input.notifyFeishu === undefined ? {} : { notifyFeishu: input.notifyFeishu }), executionMode: 'room/v1', minReader: 1, roomId, project: project.id, sourceId: p.sourceId, sourceKey: p.sourceKey,
+      const delivery = { id, workflowContractVersion: 2, executionProtocol: 'task/v1', autoRelease: autoReleaseIntent(input.autoRelease), ...(input.notifyFeishu === undefined ? {} : { notifyFeishu: input.notifyFeishu }), executionMode: 'room/v1', minReader: p.integrationSnapshot?2:1, ...(p.integrationSnapshot?{integrationSnapshot:p.integrationSnapshot,integrationDigest:p.integrationDigest,releaseBinding:p.releaseBinding}:{}), roomId, project: project.id, sourceId: p.sourceId, sourceKey: p.sourceKey,
         sourceBindingRevision: p.sourceBindingRevision, authGeneration: p.authGeneration, snapshotId: p.snapshotId, mappingRevision: p.mappingRevision,
         title: p.requirement.title, repositories: p.repositories, ...(p.directoryMode ? { directoryMode: true, directory: p.directory, branchName: 'task/' + id.slice(0, 12), scopeSelected: false } : {}),
         verificationCommands: project.verificationCommands, environments: project.environments, teamSnapshot: { templateId: p.templateId, templateRevision: p.templateRevision, members }, teamHash: p.team.teamHash,

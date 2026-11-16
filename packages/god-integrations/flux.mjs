@@ -45,3 +45,11 @@ export class FluxReleases {
     this.identity(result,step);return result.status==='done'?{state:'deployed',requestId:step.requestId,receipt:result}:{state:'unknown',requestId:step.requestId,receipt:result};
   }
 }
+
+// New deliveries retain neutral identities while the installed CLI stays unchanged.
+export class NeutralFluxReleases extends FluxReleases {
+ async target(step){const t=await super.target(step.target.providerRef,step.cwd);const {fluxTarget,targetDigest}=await import('./release-target.mjs');const actual=fluxTarget({...t,endpoint:step.target.endpoint},step.target.targetId);requireValue(targetDigest(actual)===targetDigest(step.target),'release_identity','Flux 目标身份已变化。',502);return actual;}
+ deploy(step,options){return super.deploy({...step,target:step.target.providerRef},options);}
+ inspect(step){return super.inspect({...step,target:step.target.providerRef});}
+ executeApproved(step,options){const base=new FluxReleases({bin:this.bin,env:this.env,cli:this.cli});base.controller=this.controller;return base.executeApproved({...step,target:step.target.providerRef},options);}
+}

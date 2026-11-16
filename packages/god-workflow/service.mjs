@@ -1,8 +1,12 @@
+import { integrationSummary } from './integration-view.mjs';
+import { methodFields, assertMethodCurrent, methodReview } from './methods.mjs';
+import { isNativeExecution, supportsNativeExecution } from '../god-core/agent-execution.mjs';
+import { integrationConfig, resolveIntegrations, validateProjectIntegrations, integrationHash, assertIntegrationConsumer } from '../god-core/integrations.mjs';
 import { RoomStageRunner } from './room/runner.mjs';
 import { RoomPreparation } from './room/prepare.mjs';
 import { assertStateReadable, canExecute, assertExecutable, compatibilityError } from '../god-core/runtime-compat.mjs';
 import {TestMerge} from '../god-integrations/test-merge.mjs';
-import {Acceptance,normalizeAcceptance} from './acceptance.mjs';
+import {Acceptance,normalizeAcceptance,acceptanceProtocol} from './acceptance.mjs';
 import {Reviews,reviewSkill} from './reviews.mjs';
 import {LoopxExecution} from './loopx-execution.mjs';
 import {finishLoopxResult,readLoopxBaseline,assertLoopxExecutionEnded,holdLoopxExecution} from './loopx-result.mjs';
@@ -34,6 +38,8 @@ const presentation = (d, stage = d.stage) => d.testDeliveryPurpose === 'integrat
 export class Workflow extends EventEmitter {
   constructor({ gateway, sources, command = runCommand }) {
     super(); this.availableDisk=availableDisk; this.g = gateway; this.config = gateway.config; this.config.stateDir ??= gateway.store.dir;
+    this.integrationDefaults = integrationConfig(this.config);
+    if(this.integrationDefaults.explicit)gateway.store.atomic(()=>gateway.store.raiseReader());
     this.db = new WorkflowStore(gateway.store); this.rooms = new RoomPreparation(this); this.roomRunner = new RoomStageRunner(this); this.sources = sources ?? new RequirementSources(gateway); this.command = command; this.documents=new LarkDocuments();
     const bundled=typeof GOD_BUNDLED!=='undefined'&&GOD_BUNDLED;
     this.execution=new LoopxExecution(this,{controlCommand:[process.execPath,fileURLToPath(new URL(bundled?'./darwin.mjs':'../../bin/darwin.mjs',import.meta.url))]});
@@ -57,14 +63,15 @@ export class Workflow extends EventEmitter {
   readable(id) { const d = this.db.get('delivery', id); requireValue(d, 'not_found', '交付记录不存在。', 404); return d; }
   supported(id) { const d=this.db.get('delivery',id); return canExecute(d)&&d.executionMode===undefined; }
   row(id) { const d = this.readable(id); assertExecutable(d); requireValue(d.executionMode===undefined,'execution_unavailable','此旧操作尚未支持小黑屋，未改变原交付。'); return d; }
-  executionRow(id) { return this.roomRunner.owns(id)?this.roomRunner.row(id):this.row(id); }
+  executionRow(id) { const row=this.roomRunner.owns(id)?this.roomRunner.row(id):this.row(id); assertIntegrationConsumer(row,'methods'); return row; }
   executionUpdate(id,patch) { return this.roomRunner.owns(id)?this.roomRunner.update(id,patch):this.update(id,patch); }
   update(id, patch) { const d = this.row(id), next = this.db.update('delivery', id, d.revision, patch); this.changed(id); return next; }
   project(id) {
     requireValue(Object.hasOwn(this.config.projects, id), 'project_missing', '项目不在本机授权配置内。', 404);
     return this.db.get('project', id) ?? { id, revision: -1, repositories: [], sourceId: null, executor: 'codex', analyst: 'codex', reviewer: 'claude', verificationCommands: [], environments: [] };
   }
-  projects() { return Object.keys(this.config.projects).map(id => ({ ...this.project(id), root: this.config.projects[id] })); }
+  effectiveIntegrations(project) { return resolveIntegrations(this.integrationDefaults, project); }
+  projects() { return Object.keys(this.config.projects).map(id => ({ ...this.project(id), root: this.config.projects[id],effectiveIntegrations:integrationSummary(this,this.project(id)) })); }
   saveProject(id, expected, input) {
     const old = this.project(id); requireValue(old.revision === expected, 'stale_action', '项目设置已变化。');
     requireValue(input?.notifyFeishu===undefined||typeof input.notifyFeishu==='boolean','invalid_project','通知设置无效。',400);
@@ -86,7 +93,8 @@ export class Workflow extends EventEmitter {
     });
     for (const env of environments) requireValue(env && typeof env.id === 'string' && /^[\w.-]+$/.test(env.id) && typeof env.environment === 'string' && /^[\w.-]+$/.test(env.environment) && typeof env.job === 'string' && /^[\w.-]+$/.test(env.job) && Number.isSafeInteger(env.repoIndex) && repositories[env.repoIndex] && typeof env.host === 'string' && typeof env.tenant === 'string', 'invalid_project', '发布目标须明确环境、job、host、tenant 和仓库。', 400);
     for (const env of environments) this.validateCommands(env.healthCommands ?? []);
-    const data = { id, ...(directory?{directoryMode:true,directory}:{}), notifyFeishu:input.notifyFeishu===true, repositories, sourceId: input.sourceId || null, executor: input.executor, analyst: input.analyst??'codex', reviewer: input.reviewer, verificationCommands: input.verificationCommands ?? [], environments, updatedAt: Date.now() };
+    const integrationFields = validateProjectIntegrations(input,old,this.config,id);
+    const data = { id, ...integrationFields, ...(directory?{directoryMode:true,directory}:{}), notifyFeishu:input.notifyFeishu===true, repositories, sourceId: input.sourceId || null, executor: input.executor, analyst: input.analyst??'codex', reviewer: input.reviewer, verificationCommands: input.verificationCommands ?? [], environments, updatedAt: Date.now() };
     const value = this.db.save('project', data, expected === -1 ? undefined : expected); this.changed(); return value;
   }
   validateCommands(commands) {
@@ -105,31 +113,36 @@ export class Workflow extends EventEmitter {
     if(selectionId) sourceId=(await this.catalog.deliverySource(projectId,selectionId,objectId,type)).id;
     sourceId??=p.sourceId;
     requireValue(this.g.store.sourceBinding(sourceId)?.config.project===projectId,'source_missing','需求来源不属于当前工程项目。');
+    const selection = this.effectiveIntegrations(p);
     const { source, fact, sourceKey } = await this.sources.read(sourceId, objectId, type);
     requireValue(this.project(projectId).revision===p.revision,'stale_action','读取期间项目设置已变化。');
     const snapshot = this.db.snapshot(source, fact), existing = this.db.active(sourceKey);
-    return { projectId, sourceId, mappingRevision: p.revision, snapshotId: snapshot.id, sourceKey, requirement: { title: fact.title, body: fact.body, state: fact.state, requirementContext:fact.requirementContext??null, version: fact.version ?? null }, existingDeliveryId: existing?.id ?? null, ...(directory?{directoryMode:true,directory}:{}), repositories: directory?[]:p.repositories };
+    return { ...selection, ...(selection.integrationSnapshot?{prepareHash:integrationHash([selection,p.revision])}:{}), projectId, sourceId, mappingRevision: p.revision, snapshotId: snapshot.id, sourceKey, requirement: { title: fact.title, body: fact.body, state: fact.state, requirementContext:fact.requirementContext??null, version: fact.version ?? null }, existingDeliveryId: existing?.id ?? null, ...(directory?{directoryMode:true,directory}:{}), repositories: directory?[]:p.repositories };
   }
   async start(input) {
     assertExecutable(input); requireValue(input.executionMode===undefined,'unsupported_execution_mode','小黑屋公开启动尚未启用。');
+    const previous=this.db.get('operation',hash(['start',input.requestKey]));
+    if(previous){requireValue(previous.inputHash===hash(input),'idempotency_conflict','同一操作标识对应了不同内容。');return this.view(previous.result.id);}
     const prepared = await this.prepare(input.projectId, input.objectId, input.type, input.sourceId,undefined,input), p = this.project(input.projectId);
     requireValue(prepared.snapshotId === input.snapshotId && p.revision === input.mappingRevision, 'stale_action', '需求或项目映射已变化，请查看新内容。');
+    if(prepared.integrationSnapshot)requireValue(input.integrationDigest===prepared.integrationDigest && input.prepareHash===prepared.prepareHash,'integration_snapshot_changed','集成设置已变化，请重新准备。');
     const source = this.g.store.sourceBinding(prepared.sourceId);
     const op = this.db.operation('start', input.requestKey, input, () => {
+      requireValue(this.project(p.id).revision===p.revision && this.effectiveIntegrations(this.project(p.id)).integrationDigest===prepared.integrationDigest,'stale_action','启动前配置已变化。');
       const existing = this.db.active(prepared.sourceKey); if (existing) return { id: existing.id, created: false };
       const choice=input.agent??p.executor;
       requireValue(['codex','claude','pi'].includes(choice),'invalid_agent','请选择 Codex、Claude 或 Pi。',400);
       const analyst=input.agent&&choice!=='pi'?choice:(p.analyst??'codex');
       const reviewer=p.reviewer!==choice?p.reviewer:(choice==='codex'?'claude':'codex');
-      const requiredAgents=[[choice,false],[analyst,true],...(this.g.agents.get(choice)?.capabilities?.loopxExec===true?[]:[[reviewer,true]])];
+      const requiredAgents=[[choice,false],[analyst,true],...(supportsNativeExecution(prepared,this.g.agents.get(choice))?[]:[[reviewer,true]])];
       for(const [backend,inspect] of requiredAgents){
         const agent=this.g.agents.get(backend);
         requireValue(agent?.available&&(!inspect||agent.capabilities.inspect),'agent_unavailable','所选 Agent 当前不可用，请检查本机连接或切换 Agent。');
       }
       requireValue(input.notifyFeishu===undefined||typeof input.notifyFeishu==='boolean','invalid_notification','提醒开关无效。',400);
-      const autoRelease=autoReleaseIntent(input.autoRelease);if(autoRelease.mode==='test_pipeline')requireValue(this.g.agents.get(choice)?.capabilities?.loopxExec===true,'execution_capability_missing','自动 test 交付需要原生 exec 执行器。');requireValue(!autoRelease.enabled||prepared.directoryMode,'invalid_auto_release','自动发布需要项目目录模式。',400);
+      const autoRelease=autoReleaseIntent(input.autoRelease);if(autoRelease.mode==='test_pipeline')requireValue(supportsNativeExecution(prepared,this.g.agents.get(choice))||prepared.integrationSnapshot&&this.g.agents.get(reviewer)?.capabilities?.inspect===true,'execution_capability_missing','自动 test 交付需要原生 exec 执行器。');requireValue(!autoRelease.enabled||prepared.directoryMode,'invalid_auto_release','自动发布需要项目目录模式。',400);
       const id = randomUUID(), owner = this.db.ownership.claim(prepared.sourceKey, 'workflow', id);
-      this.db.save('delivery', { id, project: p.id, sourceId: prepared.sourceId, sourceBindingRevision: source.bindingRevision, authGeneration: source.authGeneration, sourceKey: prepared.sourceKey, snapshotId: input.snapshotId,
+      this.db.save('delivery', { id, ...(prepared.integrationSnapshot?{integrationSnapshot:prepared.integrationSnapshot,integrationDigest:prepared.integrationDigest,releaseBinding:prepared.releaseBinding,minReader:2}:{}), project: p.id, sourceId: prepared.sourceId, sourceBindingRevision: source.bindingRevision, authGeneration: source.authGeneration, sourceKey: prepared.sourceKey, snapshotId: input.snapshotId,
         workflowContractVersion:2,executionProtocol:'task/v1',title: prepared.requirement.title, ...(input.notifyFeishu===undefined?{}:{notifyFeishu:input.notifyFeishu}),autoRelease, mappingRevision: p.revision, ...(prepared.directoryMode?{directoryMode:true,directory:prepared.directory,branchName:'task/'+id.slice(0,12),scopeSelected:false}:{}), repositories: prepared.repositories, executor: choice, analyst, reviewer,
         verificationCommands: p.verificationCommands, environments: p.environments, active: true, ownershipGeneration: owner.generation, stage: 'analyze', state: 'ready', repoIndex: 0, activeAttemptId: null, workspaces: [], decisions: [], questions: [], createdAt: Date.now() });
       return { id, created: true };
@@ -137,7 +150,7 @@ export class Workflow extends EventEmitter {
     if (!op.duplicate && op.result.created) this.track(this.schedule(op.result.id).catch(e => this.block(op.result.id, e)));
     this.changed(op.result.id); return this.view(op.result.id);
   }
-  guard(d) { assertExecutable(d); requireValue(!this.closed && !this.g.stopped && d.active && this.db.ownership.valid(d.sourceKey, 'workflow', d.id, d.ownershipGeneration), 'stale_action', '交付所有权或服务状态已变化。'); }
+  guard(d) { assertExecutable(d); assertIntegrationConsumer(d,'methods');  requireValue(!this.closed && !this.g.stopped && d.active && this.db.ownership.valid(d.sourceKey, 'workflow', d.id, d.ownershipGeneration), 'stale_action', '交付所有权或服务状态已变化。'); }
   sourceIdentity(d) {
     const source=this.g.store.sourceBinding(d.sourceId);
     requireValue(source&&source.bindingRevision===d.sourceBindingRevision&&source.authGeneration===d.authGeneration,'identity_changed','需求来源身份或映射已变化。');
@@ -202,7 +215,7 @@ export class Workflow extends EventEmitter {
     const member = this.db.session(sessionId), a = member && this.db.get('attempt', member.attempt_id);
     if(a&&this.roomRunner.owns(a.deliveryId))return this.roomRunner.context(sessionId);
     if (a && !this.supported(a.deliveryId)) return {mode:'inspect',active:false,acceptsRun:()=>false};
-    const execution = a?.executionKind === 'loopx' && a.stage === 'develop' && member.mode === 'write' && this.valid(a.id);
+    const execution = isNativeExecution(a) && a.stage === 'develop' && member.mode === 'write' && this.valid(a.id);
     return { ...(execution && this.row(a.deliveryId).executionProtocol === 'task/v1' ? {prepareReview: turnId => {
       requireValue(this.valid(a.id) && this.db.get('attempt',a.id)?.turnId===turnId, 'stale_action', '执行轮次已变化。');
       const {requiredChecks,codeSnapshots,acceptancePlanDigest}=this.execution.checkpoint(a.deliveryId,{attemptId:a.id,origin:'tool'});
@@ -223,7 +236,7 @@ export class Workflow extends EventEmitter {
     requireValue(backend==='local'||agent?.available && (mode === 'write' || agent.capabilities.inspect), 'agent_unavailable', '所选 Agent 当前不可用，原任务已保留。');
     const reservation = this.db.atomic(() => {
       d = this.row(id); this.guard(d); requireValue(d.state === 'ready' && !d.activeAttemptId, 'stale_action', '已有新的执行。');
-      const attempt = this.db.create('attempt', { deliveryId: id, stage, repoIndex: d.repoIndex, snapshotId: d.snapshotId, materialDigest:d.materialDigest??null, ...(stage==='develop'&&agent?.capabilities?.loopxExec===true?{executionKind:'loopx'}:{}), mode, backend, state: 'queued', active: true, submitted: false, output: '', generation: d.ownershipGeneration });
+      const attempt = this.db.create('attempt', { deliveryId: id, ...methodFields(d,stage,{native:stage==='develop'&&supportsNativeExecution(d,agent)}), stage, repoIndex: d.repoIndex, snapshotId: d.snapshotId, materialDigest:d.materialDigest??null, ...(stage==='develop'&&supportsNativeExecution(d,agent)?{executionKind:d.integrationSnapshot?'native':'loopx'}:{}), mode, backend, state: 'queued', active: true, submitted: false, output: '', generation: d.ownershipGeneration });
       const run = this.g.runs.create({ source: 'workflow', workflowId: id, attemptId: attempt.id, project: d.project, backend, access: mode, protected: mode === 'write', target: this.g.store.target(this.g.config.ownerOpenId) });
       this.db.update('attempt', attempt.id, attempt.revision, { runId: run.id });
       this.update(id, { activeAttemptId: attempt.id, state: 'queued', error: null, projectTicket: mode === 'write' || stage === 'verify' ? (d.projectTicket ?? this.g.store.collaborationTicket()) : null });
@@ -276,6 +289,7 @@ export class Workflow extends EventEmitter {
   async launch(id) {
     const roomAttempt=this.db.get('attempt',id);if(roomAttempt&&this.roomRunner.owns(roomAttempt.deliveryId))return this.roomRunner.launch(id);
     let a = this.db.get('attempt', id), d = this.row(a.deliveryId); requireValue(this.valid(id), 'stale_action', '阶段输入或状态已变化。');
+    assertMethodCurrent(d,a,{native:isNativeExecution(a)});
     this.startupProgress(id,'正在核对需求');
     await this.sourceCurrent(d); requireValue(this.valid(id), 'stale_action', '需求已变化。');
     this.startupProgress(id,'正在读取需求文档');
@@ -283,7 +297,7 @@ export class Workflow extends EventEmitter {
     let cwd = d.directoryMode&&['analyze','design'].includes(a.stage)?grantDirectory(this.config,d.project,d.directory):grantRepository(this.config, d.project, d.repositories[a.repoIndex]);
     if (a.stage === 'develop') {
       this.startupProgress(id,'正在准备开发工作区');
-      const indexes=d.directoryMode||a.executionKind==='loopx'?d.repositories.map((_,i)=>i):[a.repoIndex];
+      const indexes=d.directoryMode||isNativeExecution(a)?d.repositories.map((_,i)=>i):[a.repoIndex];
       for(const index of indexes){
         if(!d.workspaces[index]){
           const root=grantRepository(this.config,d.project,d.repositories[index]),workspaces=[...d.workspaces],workspace=createWorkspace(this.config,d.id,index,root,d.directoryMode?d.branchName:undefined);
@@ -303,8 +317,8 @@ export class Workflow extends EventEmitter {
       }
       for(const ws of d.workspaces)requireValue(ws?.baselineFile,'workspace_incomplete','工作区证据尚未确认，请核实已有工作区，不会重建或覆盖。');
     }
-    if(a.executionKind==='loopx'&&a.stage==='develop'){
-      requireValue(this.g.agents.get(a.backend)?.capabilities?.loopxExec===true,'execution_capability_missing','执行器不再具备原生 exec 能力，不能改为内联执行。');
+    if(isNativeExecution(a)&&a.stage==='develop'){
+      requireValue(supportsNativeExecution(d,this.g.agents.get(a.backend)),'execution_capability_missing','执行器不再具备原生 exec 能力，不能改为内联执行。');
       for(const [index,ws] of d.workspaces.entries()){const path=grantWorkspace(this.config,`${d.id}-${index}`,ws.path);requireValue(git(path,['rev-parse','HEAD'])===ws.base,'unexpected_commit','执行者改变了工作区提交，需核实后继续。');readLoopxBaseline(ws);}
       if(d.autoRelease?.enabled&&d.autoRelease.mode==='test_pipeline')d=await this.autoRelease.test.beforeDevelopment(d);
       this.execution.prepare(d,a);d=this.row(d.id);
@@ -348,7 +362,7 @@ export class Workflow extends EventEmitter {
     }else{
       this.db.update('attempt', id, this.db.get('attempt', id).revision, { state: 'creating' });
       this.startupProgress(id,'正在创建会话');
-      session=await agent.create(cwd,a.mode,{taskExecution:a.executionKind==='loopx'&&d.executionProtocol==='task/v1'});
+      session=await agent.create(cwd,a.mode,{taskExecution:isNativeExecution(a)&&d.executionProtocol==='task/v1'});
       this.db.atomic(()=>{
         this.db.addSession(session.id,id,a.mode);
         a=this.db.update('attempt',id,this.db.get('attempt',id).revision,{state:'preparing',sessionId:session.id,sessionCwd:cwd,cwd,materialDigest:d.materialDigest??null});
@@ -359,10 +373,11 @@ export class Workflow extends EventEmitter {
     this.changed(d.id);
     this.startupProgress(id,saved?'正在恢复阶段原会话':'正在准备会话');
     const ready = await agent.resume(session.id);
-    requireValue(ready.id === session.id && (ready.cwd === session.cwd || a.executionKind === 'loopx' && ready.cwd === cwd) && (ready.status.type === 'idle' || a.executionKind === 'loopx' && ready.status.type === 'systemError' && ready.turns?.[0]?.status === 'failed') && !this.g.activeTurn(ready) && this.valid(id), 'session_not_ready', '原生会话未确认空闲，未提交任务。');
+    requireValue(ready.id === session.id && (ready.cwd === session.cwd || isNativeExecution(a) && ready.cwd === cwd) && (ready.status.type === 'idle' || isNativeExecution(a) && ready.status.type === 'systemError' && ready.turns?.[0]?.status === 'failed') && !this.g.activeTurn(ready) && this.valid(id), 'session_not_ready', '原生会话未确认空闲，未提交任务。');
     this.startupProgress(id,'正在核对最新需求');
     await this.sourceCurrent(this.row(d.id)); requireValue(this.valid(id), 'stale_action', '提交前需求已变化。');
-    const prompt = stagePrompt(this.row(d.id), this.db.get('snapshot', d.snapshotId), this.artifacts(d.id), a.stage, a.repoIndex, this.config.workbench?.skillRoot,a.parentAttemptId?{axis:a.axis,skill:this.db.get('attempt',a.parentAttemptId).skill}:null,a.executionKind==='loopx'?{attemptId:a.id,reviewSkill:reviewSkill(this.config.workbench)}:null,cwd);
+    assertMethodCurrent(d,a,{native:isNativeExecution(a)});
+    const prompt = stagePrompt(this.row(d.id), this.db.get('snapshot', d.snapshotId), this.artifacts(d.id), a.stage, a.repoIndex, this.config.workbench?.skillRoot,a.parentAttemptId?{axis:a.axis,skill:this.db.get('attempt',a.parentAttemptId).skill}:null,isNativeExecution(a)?{attemptId:a.id,reviewSkill:reviewSkill(this.config.workbench,d)}:null,cwd);
     this.db.update('attempt', id, this.db.get('attempt', id).revision, { state: 'submitting', submitted: true, progress:'正在提交执行任务' });
     this.changed(d.id);
     await this.g.submitTurn(session.id, accepted => agent.start(session.id, [{ type: 'text', text: prompt }], accepted), null, this.g.store.runRecord(a.runId), undefined, (turnId, phase) => {
@@ -372,7 +387,7 @@ export class Workflow extends EventEmitter {
   confirmSessionCwd(id, sessionId, turnId, cwd) {
     this.db.atomic(() => {
       const a = this.db.get('attempt', id), d = a && this.row(a.deliveryId), saved = d?.stageSessions?.[a.stage];
-      requireValue(a?.executionKind === 'loopx' && a.stage === 'develop' && a.mode === 'write' && a.sessionId === sessionId && a.turnId === turnId && a.cwd === cwd && this.valid(id) && saved?.sessionId === sessionId && d.workspaces.some(ws => ws.path === cwd), 'session_mismatch', '执行目录确认与当前任务绑定不符，保留原运行等待核实。');
+      requireValue(isNativeExecution(a) && a.stage === 'develop' && a.mode === 'write' && a.sessionId === sessionId && a.turnId === turnId && a.cwd === cwd && this.valid(id) && saved?.sessionId === sessionId && d.workspaces.some(ws => ws.path === cwd), 'session_mismatch', '执行目录确认与当前任务绑定不符，保留原运行等待核实。');
       this.db.update('attempt', id, a.revision, { sessionCwd: cwd });
       this.update(d.id, { stageSessions: { ...d.stageSessions, [a.stage]: { ...saved, cwd } } });
     });
@@ -449,19 +464,19 @@ export class Workflow extends EventEmitter {
   async settleAttempt(a,event){
     const agent=this.g.agents.get(a.backend);
     let scheduleNext=false;
-    if(a.executionKind==='loopx'){try{await assertLoopxExecutionEnded(this,a);}catch(error){holdLoopxExecution(this,a,error);return;}}
+    if(isNativeExecution(a)){try{await assertLoopxExecutionEnded(this,a);}catch(error){holdLoopxExecution(this,a,error);return;}}
     try {
       if(event.status!=='completed'){
         this.db.atomic(()=>{const current=this.db.get('attempt',a.id);this.db.update('attempt',a.id,current.revision,{state:event.status,active:false,error:event.error?this.g.agentError(event.error,agent.id):'原运行已停止。'});this.update(a.deliveryId,{state:event.status==='interrupted'?'paused':'blocked',activeAttemptId:null,projectTicket:null,stopRequested:false,nativeQuestion:null,error:event.error?this.g.agentError(event.error,agent.id):'原运行已停止，可核对后继续。'});});
       } else {
         const result=parseStageResult(a.output);
-        if(a.executionKind==='loopx'&&a.stage==='develop'&&result.verdict==='pass'&&!result.questions.length){
+        if(isNativeExecution(a)&&a.stage==='develop'&&result.verdict==='pass'&&!result.questions.length){
           await finishLoopxResult(this,a,result);
         }else{
         if((this.row(a.deliveryId).directoryMode||this.row(a.deliveryId).workflowContractVersion===2)&&a.stage==='verify')this.assertVerificationSet(this.row(a.deliveryId));
         if(a.codeSnapshot)requireValue(workspaceSnapshot(a.cwd).id===a.codeSnapshot,'snapshot_changed','审查期间代码变化，旧结论不再有效。');
         let selected,plan,acceptancePlan;
-        if(this.row(a.deliveryId).workflowContractVersion===2&&a.stage==='develop'&&result.verdict==='pass'&&!result.questions.length)acceptancePlan=normalizeAcceptance(result.acceptance,a.cwd,this.row(a.deliveryId).executionProtocol);
+        if(this.row(a.deliveryId).workflowContractVersion===2&&a.stage==='develop'&&result.verdict==='pass'&&!result.questions.length)acceptancePlan=normalizeAcceptance(result.acceptance,a.cwd,this.row(a.deliveryId).executionProtocol,acceptanceProtocol(this.row(a.deliveryId)));
         if(this.row(a.deliveryId).directoryMode&&a.stage==='develop'&&result.verdict==='pass'&&!result.questions.length){this.validateCommands(result.checks);requireValue(typeof result.checkReason==='string'&&result.checkReason.trim(),'checks_missing','实现结果需要说明检查依据；无适用检查也须明确说明。');plan={commands:result.checks,reason:result.checkReason};}
         if(this.row(a.deliveryId).directoryMode&&a.stage==='analyze'&&result.verdict==='pass'&&!result.questions.length)selected=this.scopeRepositories(this.row(a.deliveryId),result.repositories);
         this.db.atomic(()=>{
@@ -483,7 +498,7 @@ export class Workflow extends EventEmitter {
         }
       }
     }catch(error){
-      if(a.executionKind==='loopx'){try{await assertLoopxExecutionEnded(this,a);}catch(closureError){holdLoopxExecution(this,a,closureError);return;}}
+      if(isNativeExecution(a)){try{await assertLoopxExecutionEnded(this,a);}catch(closureError){holdLoopxExecution(this,a,closureError);return;}}
       if(error.code==='verification_set_changed')this.resetVerification(a.deliveryId);
       this.db.atomic(()=>{const current=this.db.get('attempt',a.id);if(current.active)this.db.update('attempt',a.id,current.revision,{active:false,state:'failed'});this.db.create('artifact',{deliveryId:a.deliveryId,attemptId:a.id,stage:a.stage,repoIndex:a.repoIndex,snapshotId:a.snapshotId,text:a.output||'未收到完整阶段输出。',summary:'阶段输出未通过核对',valid:false,verdict:'blocked'});this.update(a.deliveryId,{state:'blocked',activeAttemptId:null,projectTicket:null,nativeQuestion:null,error:this.g.safeError(error)});});
     }
@@ -500,7 +515,7 @@ export class Workflow extends EventEmitter {
     if(error.nativeAccepted&&error.nativeSessionId===a.sessionId&&typeof error.nativeTurnId==='string'){this.g.store.updateRun(a.runId,{sessionId:a.sessionId,turnId:error.nativeTurnId});a=this.db.update('attempt',id,a.revision,{turnId:error.nativeTurnId,submitted:true});}
     if(a.parentAttemptId)return this.reviews.fail(id,error);
     if(a.stage==='acceptance')return this.acceptance.fail(id,error);
-    if(a.executionKind==='loopx'&&a.sessionId&&a.turnId){try{await assertLoopxExecutionEnded(this,a);}catch(closureError){holdLoopxExecution(this,a,closureError);return;}}
+    if(isNativeExecution(a)&&a.sessionId&&a.turnId){try{await assertLoopxExecutionEnded(this,a);}catch(closureError){holdLoopxExecution(this,a,closureError);return;}}
     for(const [token,request]of this.requests)if(request.attemptId===id)this.requests.delete(token);
     const unknown = a.submitted || a.state === 'creating' || error.uncertain === true;
     this.db.update('attempt', id, a.revision, { state: unknown ? 'unknown' : error.status==='cancelled'?'cancelled':'failed', active: unknown, error: this.g.safeError(error) });
@@ -580,8 +595,8 @@ export class Workflow extends EventEmitter {
     }
     requireValue(a.sessionId, 'creation_unknown', '原生会话创建结果未确认，不能再次创建；请核实后端会话。');
     const agent = this.g.agents.get(a.backend);let thread = await agent.read(a.sessionId, true, true);
-    if(thread.status?.type==='notLoaded'&&a.executionKind!=='loopx'){await agent.resume(a.sessionId);thread=await agent.read(a.sessionId,true,true);}
-    if(a.executionKind==='loopx'&&a.state==='unknown'&&a.submitted&&!this.row(id).stopRequested&&thread.status?.type==='active'&&thread.turns?.[0]?.id===a.turnId&&thread.turns[0].status==='inProgress'){
+    if(thread.status?.type==='notLoaded'&&!isNativeExecution(a)){await agent.resume(a.sessionId);thread=await agent.read(a.sessionId,true,true);}
+    if(isNativeExecution(a)&&a.state==='unknown'&&a.submitted&&!this.row(id).stopRequested&&thread.status?.type==='active'&&thread.turns?.[0]?.id===a.turnId&&thread.turns[0].status==='inProgress'){
       await agent.resume(a.sessionId,a.turnId);thread=await agent.read(a.sessionId,true,true);
       const current=this.db.get('attempt',a.id);
       if(current?.active&&current.state==='unknown'&&this.valid(a.id)&&!this.row(id).stopRequested&&thread.id===a.sessionId&&thread.cwd===a.cwd&&thread.status?.type==='active'&&thread.turns?.[0]?.id===a.turnId&&thread.turns[0].status==='inProgress'){
@@ -686,7 +701,7 @@ export class Workflow extends EventEmitter {
     requireValue(source.config.enabled&&!source.config.operatorPaused,'source_paused','平台回写要求该来源已启用且未暂停。');
     if(d.workflowContractVersion===2)this.acceptance.assertCompleted(d);
     const {item,revision}=this.g.workitems.captureWorkflowFact(source,fact);
-    const attempt=this.db.all('attempt').filter(a=>a.deliveryId===id&&a.snapshotId===d.snapshotId&&(a.materialDigest??null)===(d.materialDigest??null)&&a.state==='completed'&&!a.parentAttemptId&&(d.workflowContractVersion===2?a.stage==='acceptance':d.acceptedReceiptId?a.stage==='develop'&&a.executionKind==='loopx'&&a.acceptedReceiptId===d.acceptedReceiptId:a.stage==='verify')).at(-1);
+    const attempt=this.db.all('attempt').filter(a=>a.deliveryId===id&&a.snapshotId===d.snapshotId&&(a.materialDigest??null)===(d.materialDigest??null)&&a.state==='completed'&&!a.parentAttemptId&&(d.workflowContractVersion===2?a.stage==='acceptance':d.acceptedReceiptId?a.stage==='develop'&&isNativeExecution(a)&&a.acceptedReceiptId===d.acceptedReceiptId:a.stage==='verify')).at(-1);
     requireValue(attempt,'evidence_missing','缺少对应的验证运行。');
     const releases=this.releases.list(id).filter(r=>r.state==='verified'),footprint={itemId:item.id,sourceRevision:revision.id,snapshotId:d.snapshotId,releaseHash:hash(releases.map(r=>[r.id,r.revision,r.payloadHash])),bindingRevision:source.bindingRevision,policyRevision:source.policyRevision,authGeneration:source.authGeneration,codeSnapshot:hash(d.workspaces.map(ws=>workspaceSnapshot(ws.path).id)),result:{summary:d.summary,releases:releases.map(r=>({id:r.id,steps:r.steps.map(step=>({target:step.target,commit:step.commit,verifiedAt:step.verifiedAt}))}))}};
     this.g.store.updateRun(attempt.runId,{workflowWriteback:footprint});
@@ -719,7 +734,7 @@ export class Workflow extends EventEmitter {
     const uniqueSessions=new Map();for(const a of this.db.all('attempt').filter(a=>a.deliveryId===id&&a.sessionId)){uniqueSessions.delete(a.sessionId);uniqueSessions.set(a.sessionId,{id:a.id,sessionId:a.sessionId,backend:a.backend,axis:a.axis,role:a.parentAttemptId?'reviewer':'main',stage:a.stage,repoIndex:a.repoIndex,state:a.state});}const sessions=[...uniqueSessions.values()];
     const incoming=d.newSnapshotId&&this.db.get('snapshot',d.newSnapshotId);
     const acceptanceEvidence=this.db.all('attempt').filter(a=>a.deliveryId===id&&a.stage==='acceptance').map(a=>({id:a.id,state:a.state,error:a.error,targets:a.targets,evidence:this.acceptance.evidence(a)}));
-    const displayedStage=d.stage==='develop'&&attempt?.active&&attempt.executionKind==='loopx'&&d.execution?.phase==='verify'?'verify':d.stage;
+    const displayedStage=d.stage==='develop'&&attempt?.active&&isNativeExecution(attempt)&&d.execution?.phase==='verify'?'verify':d.stage;
     return {...d,canChangeTestBranch:this.autoRelease.test.canChangeBranch(d),state:displayedState,stage:displayedStage,acceptanceEvidence,sourcePinned:this.pinnedSource(d),canKeepSource:!!d.sourceIssue&&!this.pinnedSource(d)&&!d.activeAttemptId&&!this.sourcePinBusy(id)&&this.g.store.sourceBinding(d.sourceId)?.authGeneration===d.authGeneration&&this.g.store.sourceBinding(d.sourceId)?.bindingRevision===d.sourceBindingRevision,notifyFeishu:this.notificationsEnabled(d),queueReason,sessions,incomingRequirement:incoming?{title:incoming.fact.title,body:incoming.fact.body,requirementContext:incoming.fact.requirementContext??null,version:incoming.platformVersion,id:incoming.id}:null,...presentation(d,displayedStage),requirement:{title:source.fact.title,body:source.fact.body,requirementContext:source.fact.requirementContext??null,version:source.platformVersion},attempt:attempt?{id:attempt.id,sessionId:attempt.sessionId??null,backend:attempt.backend,state:starting&&attempt.state==='queued'?'preparing':attempt.state,progress:attempt.progress,error:attempt.error}:null,artifacts:this.artifacts(id),releases:this.db.all('release').filter(r=>r.deliveryId===id),availableActions:actions.map(a=>({...a,expectedRevision:d.revision})),permissionNote:'test 业务验证允许隔离造数和接口调用，数据保留、不自动清理。开发 Agent 沿用本机 write 权限；独立工作区不等于 OS 隔离。工作台管理的 Git、部署和平台回写另行确认。'};
   }
   async sessionDetails(id) {

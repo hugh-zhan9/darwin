@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { requireValue } from '../../god-core/errors.mjs';
 import { grantWorkspace } from '../../god-core/workspaces.mjs';
 import { workspaceSnapshot } from '../../../src/workspace.mjs';
-import { normalizeAcceptance } from '../acceptance.mjs';
+import { normalizeAcceptance, acceptanceProtocol } from '../acceptance.mjs';
 import { hash } from '../store.mjs';
 import { roomBasis } from './protocol.mjs';
 
@@ -38,8 +38,8 @@ export class RoomStages {
       const reason=candidates.map(c=>c.checkReason??'').filter(Boolean).join('\n');requireValue(commands.length||reason.trim(),'checks_missing','无实际检查须说明理由。');plans[i]={commands,reason};
       const proposed=candidates.map(c=>c.acceptance).filter(Boolean);
       requireValue(proposed.length,'acceptance_plan','开发结果缺少业务验收计划及缺项说明。');
-      const normalized=proposed.map(p=>normalizeAcceptance(p,ws.path,d.executionProtocol));
-      const merged={commands:[...new Map(normalized.flatMap(p=>p.commands).map(c=>[hash(c),c])).values()],reason:normalized.map(p=>p.reason).join('\n'),environment:'test',dataPolicy:'retain',...(d.executionProtocol==='task/v1'?{runnerProtocol:'e2e/v1'}:{})};
+      const normalized=proposed.map(p=>normalizeAcceptance(p,ws.path,d.executionProtocol,acceptanceProtocol(d)));
+      const merged={commands:[...new Map(normalized.flatMap(p=>p.commands).map(c=>[hash(c),c])).values()],reason:normalized.map(p=>p.reason).join('\n'),environment:'test',dataPolicy:'retain',...(acceptanceProtocol(d)?{runnerProtocol:acceptanceProtocol(d)}:{})};
       requireValue(merged.commands.length<=8,'acceptance_plan','合并验收命令超过限制。');acceptance[i]=merged;
     }
     return {verificationPlans:plans,acceptancePlans:acceptance};

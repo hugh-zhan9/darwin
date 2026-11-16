@@ -1,3 +1,4 @@
+import { integrationHash, validateIntegrations, validateRunners } from '../packages/god-core/integrations.mjs';
 import { requireValue } from '../packages/god-core/errors.mjs';
 import { assertStateReadable, assertExecutable, canExecute } from '../packages/god-core/runtime-compat.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +11,8 @@ import { chatOf, keyOf, normalizeTarget, rootTarget, isPrivateTarget, messageKey
 export class Store {
   constructor(dir, config = {}) {
     assertStateReadable(dir);
+    if (Object.hasOwn(config, 'integrations')) validateIntegrations(config.integrations);
+    validateRunners(config.releaseRunners);
     this.dir = dir;
     this.topicScopes = new Map();
     this.legacyGroupIds = new Set(config.allowedGroupIds ?? []);
@@ -163,6 +166,7 @@ export class Store {
       this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('workitem_schema','4')").run();
       this.db.prepare("UPDATE metadata SET value='4' WHERE key='workitem_schema'").run();
       this.db.prepare("UPDATE metadata SET value=? WHERE key='scope'").run(workScope);
+      if (Object.hasOwn(config,'integrations') || Object.hasOwn(config,'releaseRunners')) this.raiseReader();
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); this.db.close(); throw error; }
   }
@@ -520,13 +524,30 @@ export class Store {
   assertRunWritable(row) { if (!this.canExecuteRun(row)) assertExecutable(undefined); }
   assertSessionWritable(id) { if (!this.canExecuteSession(id)) assertExecutable(undefined); }
   assertRecordWritable(row) { assertExecutable(row); if (!this.canExecuteRecord(row)) assertExecutable(undefined); }
+  sessionToolPolicy(id) { const row=this.db.prepare('SELECT value FROM metadata WHERE key=?').get('tool-policy:'+id);return row?JSON.parse(row.value):null; }
+  saveSessionToolPolicy(id,policy) { this.atomic(()=>{this.raiseReader();this.db.prepare('INSERT INTO metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('tool-policy:'+id,JSON.stringify(policy));}); }
+  bindRelease(release){return this.atomic(()=>{const original=this.workRecord('wb_releases',release.id);requireValue(original?.state==='prepared'&&original.revision===release.revision&&integrationHash(original.releaseBinding)===integrationHash(release.releaseBinding),'stale_action','原发布预览已变化。');const d=this.workRecord('wb_deliveries',release.deliveryId),p=this.workRecord('wb_projects',d.project),binding=release.releaseBinding;
+    requireValue(d.integrationSnapshot&&d.revision===release.deliveryRevision&&p?.revision===release.projectRevision&&!d.releaseBinding?.targets.length&&d.releaseBinding?.providerId===binding.providerId&&!d.autoRelease?.targets?.length&&!this.workRows('wb_releases').some(r=>r.deliveryId===d.id&&r.id!==release.id&&(r.bindingConfirmed||['submitting','unknown','running','approval_required','deployed','accepting'].includes(r.state))),'stale_action','首次发布绑定已变化或已有操作。');
+    return this.#saveWorkAtomic('wb_deliveries',{...d,releaseBinding:binding},d.revision,true);
+  });}
+  raiseReader(minimum=2) { this.db.prepare("INSERT INTO metadata(key,value) VALUES ('minReader',?) ON CONFLICT(key) DO UPDATE SET value=CAST(MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)").run(String(minimum)); }
   saveWork(table,row,expected) {
+    return this.atomic(() => this.#saveWorkAtomic(table,row,expected));
+  }
+  #saveWorkAtomic(table,row,expected,binding=false) {
     this.assertRecordWritable(row);
     const previous = this.workRecord(table, row.id);
     if (previous) this.assertRecordWritable(previous);
     if (table === 'wb_deliveries' && previous?.executionMode === 'room/v1') {
       requireValue(['teamSnapshot','teamHash','roomId','sourceKey','executionMode','minReader'].every(key => JSON.stringify(previous[key]) === JSON.stringify(row[key])), 'team_frozen', '启动后的团队与房间身份不可修改。');
     }
+    if (table === 'wb_deliveries') {
+      if (previous) requireValue(['integrationSnapshot','integrationDigest',...(binding?[]:['releaseBinding'])].every(k=>JSON.stringify(previous[k])===JSON.stringify(row[k])), 'integration_snapshot_changed', '交付集成选择不可修改。');
+      if (row.integrationSnapshot) { requireValue(row.integrationDigest===integrationHash(row.integrationSnapshot)&&row.minReader===2,'integration_snapshot_changed','交付集成摘要或 reader 下限无效。'); this.raiseReader(); }
+    }
+    if (table === 'wb_projects' && ['integrations','deliveryRules','releaseTargets'].some(k=>Object.hasOwn(row,k))) { if(Object.hasOwn(row,'integrations'))validateIntegrations(row.integrations,{project:true}); this.raiseReader(); }
+    if (table === 'wb_attempts' && row.deliveryId) { const owner=this.workRecord('wb_deliveries',row.deliveryId); if(owner?.integrationSnapshot){requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');row={...row,integrationDigest:owner.integrationDigest,minReader:2};this.raiseReader();} }
+    if (table === 'wb_releases' && row.providerId === 'command') this.raiseReader();
     const {id,revision,...data}=row;
     if (expected === undefined) this.db.prepare(`INSERT INTO ${table} VALUES (?,0,?)`).run(id,JSON.stringify(data));
     else if (!this.db.prepare(`UPDATE ${table} SET revision=revision+1,data=? WHERE id=? AND revision=?`).run(JSON.stringify(data),id,expected).changes) throw new Error('工作项状态已变化，请刷新。');
@@ -582,11 +603,15 @@ export class Store {
   runForTurn(sessionId, turnId) { if (!sessionId || !turnId) return undefined; const row = this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? AND json_extract(data,'$.turnId')=?").get(sessionId, turnId); return row && JSON.parse(row.data); }
   runsForSession(id) { return id ? this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? ORDER BY rowid DESC").all(id).map(row=>JSON.parse(row.data)) : []; }
   runRecords() { return this.db.prepare('SELECT data FROM run_records ORDER BY rowid DESC').all().map(row => JSON.parse(row.data)); }
-  createRun(row) { this.assertRunWritable(row); row = this.normalizeData(row); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }
+  createRun(row) { return this.atomic(()=>{ this.assertRunWritable(row); if(row.source==='chat'&&row.access==='read'){this.raiseReader();row={...row,minReader:Math.max(row.minReader??0,2)};} row=this.bindRunIntegrations(row); row = this.normalizeData(row); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }); }
+  bindRunIntegrations(row) { const owner=row.workflowId&&this.workRecord('wb_deliveries',row.workflowId); if(!owner?.integrationSnapshot)return row;requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');this.raiseReader();return {...row,integrationDigest:owner.integrationDigest,minReader:2}; }
   updateRun(id, patch, states) {
     const row = this.runRecord(id);
     if (!row || (states && !states.includes(row.state))) return null;
     this.assertRunWritable(row); this.assertRunWritable({ ...row, ...patch });
+    requireValue(['integrationDigest','minReader','workflowId'].every(k=>row.integrationDigest===undefined||!Object.hasOwn(patch,k)||patch[k]===row[k]),'integration_snapshot_changed','运行集成归属不可修改。');
+    if(row.source==='chat'&&row.access==='read'&&row.minReader>=2)requireValue(!Object.hasOwn(patch,'minReader')||Number.isSafeInteger(patch.minReader)&&patch.minReader>=row.minReader,'integration_snapshot_changed','工具策略 reader 下限不可降低。');
+    if(row.toolPolicy)requireValue(!Object.hasOwn(patch,'toolPolicy')||JSON.stringify(row.toolPolicy)===JSON.stringify(patch.toolPolicy),'integration_snapshot_changed','工具策略不可修改。');
     const next = this.normalizeData({ ...row, ...patch, id });
     return this.db.prepare('UPDATE run_records SET data=? WHERE id=? AND data=?').run(JSON.stringify(next), id, JSON.stringify(row)).changes ? next : null;
   }

@@ -1,3 +1,4 @@
+import { methodFields, assertMethodCurrent } from '../methods.mjs';
 import { autoReleaseIntent } from '../auto-release.mjs';
 import { RoomStages } from './stages.mjs';
 import { RoomMessages } from './messages.mjs';
@@ -133,7 +134,7 @@ export class RoomStageRunner {
       if(write){requireValue(!this.inputs.writeBarrier(d),'message_pending','待分流消息暂停新写任务。');this.workspaces.assertApproved(d);requireValue(member.profile==='developer','role_forbidden','只有开发成员可写入。');}
       if (task) { task = this.db.get('roomTask', task.id); requireValue(task?.basis === roomBasis(d) && task.stage === d.stage && !task.activeAttemptId && ['planned', 'waiting_dependency'].includes(task.state) && task.dependencies.every(id => this.db.get('roomTask', id)?.state === 'accepted'), 'stale_action', '任务依赖或版本尚未就绪。'); }
       if(task){this.repairs.reserve(d,task);task=this.db.get('roomTask',task.id);}
-      const a = this.db.create('attempt', { deliveryId: d.id, executionMode: 'room/v1', memberId: member.memberId, model: member.model, backend: member.backend, purpose, mode: write ? 'write' : 'inspect', stage: d.stage, repoIndex,
+      const a = this.db.create('attempt', { deliveryId: d.id, ...methodFields(d,d.stage), executionMode: 'room/v1', memberId: member.memberId, model: member.model, backend: member.backend, purpose, mode: write ? 'write' : 'inspect', stage: d.stage, repoIndex,
         ...(purpose==='review'?{reviewRoundId:task.reviewRoundId,axis:task.axis}:{}), roomTaskId: task?.id ?? null, roomMessageId: question?.id ?? null, state: 'queued', active: true, submitted: false, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, basis: roomBasis(d), roomEpoch: d.roomEpoch, generation: d.ownershipGeneration,
         expectedPlanVersion: d.planVersion, maxSeq: this.messages(d.id).at(-1)?.seq ?? 0, output: '' });
       const roots = this.roots(d, a), saved = this.sessions.get(a);
@@ -184,6 +185,7 @@ export class RoomStageRunner {
     let a = this.db.get('attempt', id), d = this.row(a.deliveryId);
     requireValue(this.valid(id), 'stale_action', '运行意图已变化。');
     this.agent(a);
+    assertMethodCurrent(d,a);
     await this.w.sourceCurrent(d); requireValue(this.valid(id), 'stale_action', '需求依据已变化。');
     d = await this.w.loadDocuments(id);
     a = this.db.update('attempt', id, this.db.get('attempt', id).revision, { basis: roomBasis(d), materialDigest: d.materialDigest ?? null });
@@ -200,6 +202,7 @@ export class RoomStageRunner {
     await this.w.sourceCurrent(this.row(d.id)); requireValue(this.valid(id), 'stale_action', '提交前依据已变化。');
     d = this.row(d.id); a = this.db.get('attempt', id);
     const agent = this.agent(a);
+    assertMethodCurrent(d,a);
     a = this.db.update('attempt', id, a.revision, { expectedPlanVersion: d.planVersion, maxSeq: this.messages(d.id).at(-1)?.seq ?? 0, state: 'submitting', submitted: true });
     const prompt = a.purpose==='review'?this.w.reviews.roomPrompt(d,a):roomPrompt(d, a, this.db.get('snapshot', d.snapshotId), this.tasks(d.id), this.w.artifacts(d.id), this.messages(d.id), this.db.all('roomIntegration').filter(i=>i.deliveryId===d.id),a.purpose==='coordinate'?this.repairs.failures(d):[]);
     await this.g.submitTurn(a.sessionId, accepted => agent.start(a.sessionId, [{ type: 'text', text: prompt }], accepted, a.model), null, this.db.store.runRecord(a.runId));

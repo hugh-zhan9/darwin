@@ -1,3 +1,5 @@
+import { methodId, assertMethodCurrent } from './methods.mjs';
+import { isNativeExecution } from '../god-core/agent-execution.mjs';
 import {businessDecisions} from './task-prompt.mjs';
 import {constants, mkdirSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, readFileSync, writeFileSync, existsSync} from 'node:fs';
 import {join, dirname} from 'node:path';
@@ -8,7 +10,7 @@ import {workspaceSnapshot} from '../../src/workspace.mjs';
 import {requireValue} from '../god-core/errors.mjs';
 import {checkBuildDisk} from '../god-core/build-budget.mjs';
 import {hash} from './store.mjs';
-import {normalizeAcceptance} from './acceptance.mjs';
+import {normalizeAcceptance,acceptanceProtocol} from './acceptance.mjs';
 
 const MAX_PLAN = 256 * 1024, OUTPUT_LIMIT = 8192;
 const assert = (ok, message, code = 'execution_evidence_invalid') => requireValue(ok, code, message);
@@ -80,7 +82,9 @@ export class LoopxExecution {
     this.w.sourceIdentity(d);
     assert(this.w.db.ownership.valid(d.sourceKey, 'workflow', d.id, d.ownershipGeneration), '执行所有权已变化。');
     assert(a.snapshotId === d.snapshotId && (a.materialDigest ?? null) === (d.materialDigest ?? null), '执行采用的需求材料已变化。');
-    assert(d.execution?.kind === 'loopx' && same(d.execution.basis, this.basis(d)), '执行依据已变化。');
+    assert(!d.integrationSnapshot || isNativeExecution(a) && a.methodId===methodId(d)&&d.execution.methodId===a.methodId&&d.execution.methodDigest===a.methodDigest, '执行方法归属不匹配。');
+    assertMethodCurrent(d,a,{native:true});
+    assert(d.execution?.kind === (d.integrationSnapshot?'native':'loopx') && same(d.execution.basis, this.basis(d)), '执行依据已变化。');
     const expectedDir = join(realpathSync(this.w.config.stateDir), 'workbench-execution', d.id, hash(d.execution.basis));
     assert(d.execution.dir === expectedDir && d.execution.planPath === join(expectedDir, 'plan.md') && d.execution.sourcePath === join(expectedDir, 'approved.md'), '执行文件路径与采用依据不匹配。');
     assert(hash(safeRead(d.execution.sourcePath, 2 * 1024 * 1024)) === d.execution.sourceHash, '批准材料文件已变化。');
@@ -112,7 +116,7 @@ export class LoopxExecution {
       writeFileSync(file, data, {mode: 0o600, flag: 'wx'});
       return {repoIndex, path: ws.path, baselineFile: file, codeSnapshot: snapshot.id, hash: hash(data)};
     });
-    const execution = {kind: 'loopx', basis, planPath, sourcePath, sourceHash: hash(source), dir, baselines, controlCommand: [...this.controlCommand], maxWorkers: 1, phase: 'develop'};
+    const execution = {kind: d.integrationSnapshot?'native':'loopx', ...(d.integrationSnapshot?{methodId:methodId(d),methodDigest:a.methodDigest}:{}), basis, planPath, sourcePath, sourceHash: hash(source), dir, baselines, controlCommand: [...this.controlCommand], maxWorkers: 1, phase: 'develop'};
     this.w.update(d.id, {execution});
     return execution;
   }
@@ -127,7 +131,7 @@ export class LoopxExecution {
       assert(!Object.hasOwn(plan,'god_checks') && !Object.hasOwn(plan,'god_acceptance'), '任务计划须使用 checks/acceptance。');
       plan.god_checks=plan.checks; plan.god_acceptance=plan.acceptance;
     }
-    assert(plan && plan.schema === 'loopx-plan/v1' && plan.source === d.execution.sourcePath && ['ready', 'complete'].includes(plan.status), '执行计划格式、来源或状态无效。');
+    assert(plan && plan.schema === (d.execution.methodId==='builtin/v1'?'task-plan/v1':'loopx-plan/v1') && plan.source === d.execution.sourcePath && ['ready', 'complete'].includes(plan.status), '执行计划格式、来源或状态无效。');
     assert(Array.isArray(plan.slices) && plan.slices.length > 0 && plan.slices.length <= 256, '执行计划没有有效切片。');
     const ids = new Set();
     for (const slice of plan.slices) {
@@ -156,7 +160,7 @@ export class LoopxExecution {
     if (d.workflowContractVersion === 2 || plan.god_acceptance !== undefined) {
       const input = plan.god_acceptance;
       assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === d.workspaces.length && d.workspaces.every((_, i) => Object.hasOwn(input, String(i))), '执行计划必须按仓库列出完整 god_acceptance。');
-      acceptancePlans = Object.fromEntries(d.workspaces.map((ws, i) => [i, normalizeAcceptance(input[i], ws.path,d.executionProtocol)]));
+      acceptancePlans = Object.fromEntries(d.workspaces.map((ws, i) => [i, normalizeAcceptance(input[i], ws.path,d.executionProtocol,acceptanceProtocol(d))]));
     }
     return {text, plan, planHash: hash(text), acceptancePlans, acceptancePlanDigest: acceptancePlans ? hash(acceptancePlans) : null, checks: plan.god_checks.map(({id, repoIndex, argv}) => ({id, repoIndex, argv}))};
   }
@@ -172,13 +176,14 @@ export class LoopxExecution {
     assert(d.executionProtocol !== 'task/v1' || origin === 'tool', '当前任务通过会话工具准备审查。');
     for (const check of checks) checkBuildDisk(check.argv, d.workspaces[check.repoIndex].path);
     const codeSnapshots = this.snapshots(d);
-    const checkpoint = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-checkpoint', origin, valid: true, basis: d.execution.basis, attemptId, sessionId: a.sessionId, turnId: a.turnId, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, checks, codeSnapshots, planHash, acceptancePlans, acceptancePlanDigest, createdAt: this.now()});
+    const checkpoint = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-checkpoint', ...(d.integrationSnapshot?{methodId:a.methodId,methodDigest:a.methodDigest}:{}), origin, valid: true, basis: d.execution.basis, attemptId, sessionId: a.sessionId, turnId: a.turnId, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, checks, codeSnapshots, planHash, acceptancePlans, acceptancePlanDigest, createdAt: this.now()});
     this.w.update(id, {execution: {...d.execution, phase: 'verify', checkpointId: checkpoint.id, pendingReceiptId:null}});
     return {checkpointId: checkpoint.id, requiredChecks: checks, codeSnapshots, acceptancePlanDigest};
   }
   checkpointRecord(d, a, id) {
     const checkpoint = this.w.db.get('artifact', id);
     assert(checkpoint && checkpoint.stage === 'execution-checkpoint' && checkpoint.valid && checkpoint.deliveryId === d.id && checkpoint.attemptId === a.id && checkpoint.sessionId === a.sessionId && checkpoint.turnId === a.turnId && same(checkpoint.basis, d.execution.basis), '检查点不属于本次执行。');
+    assert(!d.integrationSnapshot||checkpoint.methodId===a.methodId&&checkpoint.methodDigest===a.methodDigest,'检查点方法材料归属已变化。');
     assert(d.execution.checkpointId === checkpoint.id, '检查点已被替换。');
     assert(same(checkpoint.codeSnapshots, this.snapshots(d)), '检查点之后代码已变化，请建立新检查点。', 'snapshot_changed');
     return checkpoint;
@@ -227,7 +232,7 @@ export class LoopxExecution {
     assert(['standards', 'spec'].every(axis => reviews.some(review => review.axis === axis)), '缺少覆盖所有仓库的 standards/spec 双轴真实独立审查。');
     const current = this.context(id, attemptId); this.checkpointRecord(current.d, current.a, checkpointId);
     assert(this.plan(current.d, true).planHash === parsed.planHash, '读取回执期间计划已变化。');
-    const receipt = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-receipt', ...(task?{childThreads:[...children.keys()]}:{}), valid: true, checkpointId, attemptId, sessionId: a.sessionId, turnId: a.turnId, basis: d.execution.basis, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, planHash: parsed.planHash, acceptancePlans: checkpoint.acceptancePlans, acceptancePlanDigest: checkpoint.acceptancePlanDigest, codeSnapshots: checkpoint.codeSnapshots, commands, reviews, createdAt: this.now()});
+    const receipt = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-receipt', ...(d.integrationSnapshot?{methodId:a.methodId,methodDigest:a.methodDigest}:{}), ...(task?{childThreads:[...children.keys()]}:{}), valid: true, checkpointId, attemptId, sessionId: a.sessionId, turnId: a.turnId, basis: d.execution.basis, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, planHash: parsed.planHash, acceptancePlans: checkpoint.acceptancePlans, acceptancePlanDigest: checkpoint.acceptancePlanDigest, codeSnapshots: checkpoint.codeSnapshots, commands, reviews, createdAt: this.now()});
     if (task) this.w.update(id,{execution:{...this.w.row(id).execution,pendingReceiptId:receipt.id}});
     return {receiptId: receipt.id};
   }
@@ -240,6 +245,7 @@ export class LoopxExecution {
     };
     await terminalParent();
     assert(receipt?.stage === 'execution-receipt' && receipt.valid && receipt.deliveryId === d.id && receipt.attemptId === a.id && receipt.sessionId === current.a.sessionId && receipt.turnId === current.a.turnId && same(receipt.basis, current.d.execution.basis), '完成回执不属于当前执行。');
+    assert(!current.d.integrationSnapshot||receipt.methodId===current.a.methodId&&receipt.methodDigest===current.a.methodDigest,'回执方法材料归属已变化。');
     const checkpoint = this.checkpointRecord(current.d, current.a, receipt.checkpointId);
     assert(receipt.planHash === this.plan(current.d, true).planHash && same(receipt.codeSnapshots, checkpoint.codeSnapshots), '完成回执之后计划或代码已变化。');
     // The controller may have emitted more native activity after complete returned.

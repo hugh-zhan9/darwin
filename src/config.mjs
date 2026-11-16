@@ -1,3 +1,4 @@
+import { integrationConfig, loadedIntegrations } from '../packages/god-core/integrations.mjs';
 import { workbenchCwdAllowed } from '../packages/god-core/workspaces.mjs';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -64,6 +65,7 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
     catch (error) { return {id:source.id,enabled:false,configError:error.message}; }
   });
   if(config.workbench!==undefined){const value=config.workbench;if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['enabled','port','skillRoot','reviewSkillPath'].includes(k))||(value.enabled!==undefined&&typeof value.enabled!=='boolean')||(value.port!==undefined&&(!Number.isInteger(value.port)||value.port<0||value.port>65535))||(value.reviewSkillPath!==undefined&&(typeof value.reviewSkillPath!=='string'||!isAbsolute(value.reviewSkillPath)))||(value.skillRoot!==undefined&&(typeof value.skillRoot!=='string'||!isAbsolute(value.skillRoot))))throw new Error('workbench 配置无效。');}
+  Object.defineProperty(config,loadedIntegrations,{value:integrationConfig(config,env)});
   evolutionSettings(config);
   return config;
 }

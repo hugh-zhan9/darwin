@@ -1,3 +1,4 @@
+import { integrationConfig } from '../packages/god-core/integrations.mjs';
 import test, {mock} from 'node:test';
 import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
@@ -11,7 +12,7 @@ import {stringify} from 'yaml';
 import {workbenchFixture} from './fixtures/workbench.mjs';
 import {hash} from '../packages/god-workflow/store.mjs';
 
-async function running(t, {multi = false, modern = false, missingSkill = false, largeBase = false, task = false} = {}) {
+async function running(t, {multi = false, modern = false, missingSkill = false, largeBase = false, task = false, builtin=false, external=false} = {}) {
   const f = workbenchFixture(t);
   for (const name of ['plan2exec', 'exec', 'code-review']) {
     if (missingSkill && name === 'exec') continue;
@@ -26,6 +27,7 @@ async function running(t, {multi = false, modern = false, missingSkill = false, 
     const second = join(f.dir, 'second'); cpSync(f.repo, second, {recursive: true}); f.config.projects.p = f.dir;
     const project = f.w.project('p'); f.w.saveProject('p', project.revision, {...project, repositories: [f.repo, second]});
   }
+  if(builtin||external){f.w.integrationDefaults=integrationConfig({...f.config,integrations:{schema:'darwin-integrations/v1',...(external?{loopx:{enabled:true}}:{})}});f.agents[0].capabilities.nativeExecutionEvidence=true;f.start=async()=>{const p=await f.w.prepare('p','42','story');const d=await f.startModern({...p,objectId:'42',type:'story',requestKey:randomUUID()});await f.w.idle();return f.w.view(d.id);};}
   let d = await f.start();
   if (modern || task) f.w.update(d.id, {workflowContractVersion: 2, ...(task ? {executionProtocol:"task/v1"} : {})});
   while (!d.approvalReady) d = await f.finish(d.id);
@@ -39,11 +41,15 @@ async function receipt(f, mutate = () => {}) {
   let d = f.w.row(f.id); const a = f.w.db.get('attempt', d.activeAttemptId), agent = f.gateway.agents.get(a.backend);
   const checks = d.workspaces.map((ws, repoIndex) => {writeFileSync(join(ws.path, 'main.txt'), `implemented ${repoIndex}\n`); return {id: `check-${repoIndex}`, repoIndex, argv: [process.execPath, '-e', 'process.exit(0)']};});
   mutate(d);
-  const plan = {schema: 'loopx-plan/v1', source: d.execution.sourcePath, status: 'ready', slices: [{id: 'P-001', status: 'done', depends: []}], god_checks: checks};
+  const plan = {schema: d.execution.methodId==='builtin/v1'?'task-plan/v1':'loopx-plan/v1', source: d.execution.sourcePath, status: 'ready', slices: [{id: 'P-001', status: 'done', depends: []}], god_checks: checks};
   if (d.workflowContractVersion === 2) {
     plan.god_acceptance = Object.fromEntries(d.workspaces.map((ws, i) => {
       writeFileSync(join(ws.path, 'runner.mjs'), '// approved runner');
-      writeFileSync(join(ws.path, 'targets.json'), JSON.stringify({environment: 'test', targets: [{host: 'host', tenant: 'tenant', environment: 'test', job: 'service', serviceId: 'id', endpoint: 'https://test.example'}]}));
+      const endpoint = 'https://test.example';
+      const environment = d.integrationSnapshot?.flux.enabled === false
+        ? {schema: 'e2e-environment/v2', environment: 'test', targets: [{target: {provider: 'command', targetId: 'service', environment: 'test', resource: {authority: 'host', namespace: 'tenant', id: 'id'}, gitRemote: 'https://git.example/service.git', endpoint, providerRef: {runnerId: 'fixture', targetName: 'service'}}, endpoint}]}
+        : {environment: 'test', targets: [{host: 'host', tenant: 'tenant', environment: 'test', job: 'service', serviceId: 'id', endpoint}]};
+      writeFileSync(join(ws.path, 'targets.json'), JSON.stringify(environment));
       return [i, {reason: '验证批准的业务场景', commands: [{runner: 'runner.mjs', interpreter: 'node', args: ['--approved'], environmentFile: 'targets.json', scenarios: [{id: 'happy', requirement: '明确任务', expected: {state: 'done'}}]}]}];
     }));
   }
@@ -300,4 +306,31 @@ test('task cannot finish after adding a review behind the final verification',as
  const f=await running(t,{task:true}),r=await receipt(f);
  r.items.push({type:'subAgentActivity',kind:'started',agentThreadId:'late-review',startedAtMs:Date.now()+100});
  const d=await f.finish(f.id);assert.notEqual(d.stage,'release');assert.match(d.error,/新的子代理/);
+});
+
+test('builtin native execution selects task-plan and preserves real command and independent review evidence',async t=>{
+ const f=await running(t,{builtin:true,task:true}),d=f.w.row(f.id),a=f.w.db.get('attempt',d.activeAttemptId);
+ assert.equal(a.executionKind,'native');assert.equal(a.methodId,'builtin/v1');assert.equal(d.execution.kind,'native');
+ const prompt=f.calls.filter(c=>c.method==='start').at(-1).input[0].text;
+ assert.match(prompt,/task-plan\/v1/);assert.doesNotMatch(prompt,/FULL exec SKILL|FULL plan2exec SKILL/);
+ assert.ok(!prompt.includes(a.id));assert.ok(!prompt.includes('"deliveryId"'));assert.ok(!prompt.includes('"attemptId"'));
+ const result=await receipt(f);assert.equal(result.plan.schema,'task-plan/v1');
+ result.plan.schema='loopx-plan/v1';result.save();assert.throws(()=>f.w.execution.plan(f.w.row(f.id)),/格式/);result.plan.schema='task-plan/v1';result.save();
+ const ended=await f.finish(f.id);assert.equal(ended.state,'verified');assert.equal(ended.stage,'release');assert.ok(f.w.row(f.id).acceptedReceiptId);
+ assert.equal(f.w.artifacts(f.id).filter(x=>x.stage==='review-axis'&&x.valid).length,2);
+});
+
+test('native method drift blocks checkpoint and receipt adoption without replacing ended session',async t=>{
+ const f=await running(t,{external:true}),r=await receipt(f),d=f.w.row(f.id),path=join(f.config.workbench.skillRoot,'code-review/SKILL.md');
+ writeFileSync(path,'changed after native review');
+ assert.throws(()=>f.w.execution.checkpoint(f.id,{attemptId:r.a.id,origin:'tool'}),/已变化/);
+ const result=await f.finish(f.id);assert.notEqual(result.state,'verified');
+ const current=f.w.db.get('attempt',r.a.id);assert.equal(current.sessionId,r.a.sessionId);assert.equal(current.turnId,r.a.turnId);assert.equal(f.store.runRecord(current.runId).executionEnded,true);
+});
+
+for(const kind of ['execution-checkpoint','execution-receipt'])test(`native ${kind} cannot adopt another method digest`,async t=>{
+ const f=await running(t,{builtin:true}),r=await receipt(f),d=f.w.row(f.id),id=kind==='execution-checkpoint'?r.cp.checkpointId:d.execution.pendingReceiptId,artifact=f.w.db.get('artifact',id);
+ assert.equal(artifact.methodDigest,r.a.methodDigest);assert.equal(artifact.methodId,r.a.methodId);
+ f.w.db.update('artifact',id,artifact.revision,{methodDigest:'wrong'});
+ const result=await f.finish(f.id);assert.notEqual(result.state,'verified');assert.equal(f.store.runRecord(r.a.runId).executionEnded,true);
 });

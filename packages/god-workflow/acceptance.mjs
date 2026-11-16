@@ -1,3 +1,4 @@
+import { targetDigest } from '../god-integrations/release-target.mjs';
 import {readFileSync,writeFileSync,mkdirSync,lstatSync,realpathSync,existsSync} from 'node:fs';
 import {join,resolve,isAbsolute} from 'node:path';
 import {hash} from './store.mjs';
@@ -19,27 +20,31 @@ function redact(value){
  if(typeof value==='string')return value.replace(/\b(?:Bearer|Basic)\s+[^\s,"';]+/gi,'[redacted]').replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g,'[redacted]').replace(/https?:\/\/[^\s<>"']+/g,s=>{try{const u=new URL(s);u.username='';u.password='';u.search='';u.hash='';return u.href;}catch{return '[redacted-url]';}});
  return value;
 }
-export function normalizeAcceptance(input,cwd,protocol){
+function endpointEqual(a,b){try{return ['http:','https:','grpc:','grpcs:'].includes(new URL(a).protocol)&&new URL(a).href===new URL(b).href;}catch{return false;}}
+export const acceptanceProtocol=d=>d.integrationSnapshot&&!d.integrationSnapshot.flux.enabled?'e2e/v2':d.executionProtocol==='task/v1'?'e2e/v1':undefined;
+export function normalizeAcceptance(input,cwd,protocol,runnerProtocol=protocol==='task/v1'?'e2e/v1':undefined){
  requireValue(input&&typeof input.reason==='string'&&input.reason.trim()&&Array.isArray(input.commands)&&input.commands.length<=8,'acceptance_plan','开发结果需要 acceptance.commands 与明确的场景依据；缺项不能冒充验收通过。');
  const commands=input.commands.map(c=>{
   requireValue(c&&['node','python3','bash',null,undefined].includes(c.interpreter)&&Array.isArray(c.args)&&c.args.every(x=>typeof x==='string'&&x&&!x.includes('\0'))&&Array.isArray(c.scenarios)&&c.scenarios.length>0&&c.scenarios.length<=100,'acceptance_plan','验收 runner、参数或场景无效。');
   const runner=file(cwd,c.runner),environmentFile=file(cwd,c.environmentFile),environment=jsonFile(environmentFile);
-  requireValue(environment.environment==='test'&&Array.isArray(environment.targets)&&environment.targets.length>0&&environment.targets.every(t=>['host','tenant','environment','job','serviceId','endpoint'].every(k=>typeof t[k]==='string'&&t[k])&&releaseEnvironment(t.environment)==='test'),'acceptance_environment','业务验证配置必须明确 test 目标身份和服务 endpoint。');
+  requireValue(environment.environment==='test'&&Array.isArray(environment.targets)&&environment.targets.length>0&&environment.targets.every(t=>runnerProtocol==='e2e/v2'?environment.schema==='e2e-environment/v2'&&t.target?.provider==='command'&&targetDigest(t.target)&&endpointEqual(t.endpoint,t.target.endpoint)&&releaseEnvironment(t.target.environment)==='test':['host','tenant','environment','job','serviceId','endpoint'].every(k=>typeof t[k]==='string'&&t[k])&&releaseEnvironment(t.environment)==='test'),'acceptance_environment','业务验证配置必须明确 test 目标身份和服务 endpoint。');
   const ids=new Set();for(const s of c.scenarios){requireValue(s&&typeof s.id==='string'&&/^[\w.-]{1,100}$/.test(s.id)&&!ids.has(s.id)&&typeof s.requirement==='string'&&s.requirement.trim()&&s.expected&&typeof s.expected==='object'&&!Array.isArray(s.expected)&&Object.keys(s.expected).length,'acceptance_plan','每个场景必须关联需求并声明独立业务预期值。');ids.add(s.id);}
   requireValue(Buffer.byteLength(JSON.stringify(c.scenarios))<=256*1024,'acceptance_plan','单个验收命令的场景预期超过证据预算，请拆分命令。');
   const timeoutMs=c.timeoutMs??600000;requireValue(Number.isSafeInteger(timeoutMs)&&timeoutMs>=1000&&timeoutMs<=1800000,'acceptance_plan','验收 deadline 必须在 1 秒至 30 分钟内。');
   return {runner:c.runner,interpreter:c.interpreter??null,args:c.args,environmentFile:c.environmentFile,runnerHash:hash(readFileSync(runner,'utf8')),environmentHash:hash(readFileSync(environmentFile,'utf8')),scenarios:c.scenarios,timeoutMs};
- });return {commands,reason:input.reason,environment:'test',dataPolicy:'retain',...(protocol==='task/v1'?{runnerProtocol:'e2e/v1'}:{})};
+ });return {commands,reason:input.reason,environment:'test',dataPolicy:'retain',...(runnerProtocol?{runnerProtocol}:{})};
 }
-const targetKey=t=>JSON.stringify([t.host,t.tenant,t.environment,t.job,t.serviceId,t.commit]);
-const identityKey=t=>JSON.stringify([t.host,t.tenant,t.environment,t.job,t.serviceId]);
-function environmentTargets(environment,targets){
- requireValue(environment.environment==='test'&&Array.isArray(environment.targets)&&environment.targets.length===targets.length&&new Set(environment.targets.map(identityKey)).size===targets.length&&targets.every(t=>environment.targets.some(e=>identityKey(e)===identityKey(t)&&typeof e.endpoint==='string'&&/^(https?|grpcs?):\/\//.test(e.endpoint))),'acceptance_environment','runner 配置的目标身份与本次 test 发布不一致。');
+const targetKey=t=>JSON.stringify([identityKey(t),t.commit]);
+const identityKey=t=>t.target?targetDigest(t.target):t.provider?targetDigest(t):JSON.stringify([t.host,t.tenant,t.environment,t.job,t.serviceId]);
+function environmentTargets(environment,targets,protocol){
+ if(protocol==='e2e/v2')requireValue(environment.schema==='e2e-environment/v2','acceptance_environment','验收环境版本不匹配。');
+ requireValue(environment.environment==='test'&&Array.isArray(environment.targets)&&environment.targets.length===targets.length&&new Set(environment.targets.map(identityKey)).size===targets.length&&targets.every(t=>environment.targets.some(e=>identityKey(e)===identityKey(t)&&(protocol!=='e2e/v2'||endpointEqual(e.endpoint,t.endpoint))&&typeof e.endpoint==='string'&&/^(https?|grpcs?):\/\//.test(e.endpoint))),'acceptance_environment','runner 配置的目标身份与本次 test 发布不一致。');
  return environment.targets;
 }
 export function validateReport(report,context){
- if(context.runnerProtocol==='e2e/v1'){
-  requireValue(report?.schema==='e2e/v1'&&!Object.hasOwn(report,'planDigest'),'acceptance_report','独立验收报告格式无效。');
+ if(context.runnerProtocol==='e2e/v2'&&context.endpoints)requireValue(context.endpoints.every(e=>context.targets.some(t=>endpointEqual(e.endpoint,t.endpoint))),'acceptance_environment','报告调用地址不属于冻结目标。');
+ if(['e2e/v1','e2e/v2'].includes(context.runnerProtocol)){
+  requireValue(report?.schema===context.runnerProtocol&&!Object.hasOwn(report,'planDigest'),'acceptance_report','独立验收报告格式无效。');
   report={...report,schema:'god-e2e/v1',planDigest:context.planDigest};
  }
  requireValue(report?.schema==='god-e2e/v1'&&report.runId===context.runId&&report.planDigest===context.planDigest&&report.environment==='test'&&report.dataPolicy==='retain'&&report.mode==='execute'&&report.effectsKnown===true,'acceptance_report','缺少匹配本次运行的真实执行报告，或写入效果仍未核实。');
@@ -53,7 +58,8 @@ export function validateReport(report,context){
   requireValue(actual&&Object.hasOwn(actual,'actual')&&Array.isArray(actual.fixtures)&&actual.fixtures.every(x=>typeof x==='string'&&x)&&Array.isArray(actual.calls)&&actual.calls.length>0,'acceptance_report','缺少实际业务结果、数据标识或接口调用。');
   for(const call of actual.calls){
    requireValue(['http','grpc'].includes(call.protocol)&&typeof call.endpoint==='string'&&call.endpoint.trim()&&typeof call.method==='string'&&call.method.trim()&&Number.isFinite(call.observedAt)&&Object.hasOwn(call,'response'),'acceptance_report','接口调用证据不完整。');
-   if(context.endpoints)requireValue(context.endpoints.some(t=>{const allowed=new URL(t.endpoint),actual=new URL(call.endpoint);return allowed.protocol===actual.protocol&&allowed.host===actual.host;}),'acceptance_environment','接口调用不属于冻结的 test 服务地址。');
+   const endpoints=context.runnerProtocol==='e2e/v2'?context.targets:context.endpoints;
+   if(endpoints)requireValue(endpoints.some(t=>{const allowed=new URL(t.endpoint),actual=new URL(call.endpoint);return allowed.protocol===actual.protocol&&allowed.host===actual.host;}),'acceptance_environment','接口调用不属于冻结的 test 服务地址。');
   }
   return {...actual,expected:expected.expected,passed:isDeepStrictEqual(actual.actual,expected.expected)};
  });return {...report,scenarios,passed:scenarios.every(s=>s.passed)};
@@ -69,7 +75,7 @@ export class Acceptance {
   requireValue(d.state==='completed'&&row?.acceptanceState==='passed'&&a?.passed&&a.snapshotId===d.snapshotId&&(a.materialDigest??null)===(d.materialDigest??null)&&a.planDigest===hash([d.acceptancePlans,a.targets])&&(d.executionMode!=='room/v1'||a.basis===roomBasis(d)),'acceptance_report','缺少当前需求、计划与发布版本的业务验收证据。');
  }
  readyPlans(d){
-  const plans=d.acceptancePlans??{};
+  const plans=d.acceptancePlans??{};if(d.integrationSnapshot)requireValue(Object.values(plans).every(p=>p.runnerProtocol===acceptanceProtocol(d)),'acceptance_plan','验收协议与冻结provider不一致。');
   requireValue(d.workspaces.every((_,i)=>plans[i]),'acceptance_plan','缺少经代码审查的业务验收计划。');
   const commands=d.workspaces.flatMap((_,i)=>plans[i].commands.map(command=>({repoIndex:i,...command,...(plans[i].runnerProtocol?{runnerProtocol:plans[i].runnerProtocol}:{})})));
   requireValue(commands.length>0,'acceptance_plan','尚无可执行的业务验收场景，不能将空计划视为通过。');return commands;
@@ -101,7 +107,7 @@ export class Acceptance {
   for(const owner of row.owners)requireValue(this.db.ownership.valid(owner.resource_key,'release',row.id,owner.generation),'stale_action','业务验证的环境资源已变化。');
   for(const step of row.steps){
    requireValue(step.codeSnapshot===workspaceSnapshot(step.cwd).id&&git(step.cwd,['rev-parse','HEAD'])===step.commit,'snapshot_changed','验收代码或发布版本已变化。');
-   const actual=await w.releases.adapter.target(step.target,step.cwd);requireValue(['host','tenant','environment','job','serviceId'].every(k=>actual[k]===step.target[k]),'target_mismatch','验收目标身份已变化。');
+   const actual=d.integrationSnapshot?await w.releases.adapterFor(d,row).target(step):await w.releases.adapter.target(step.target,step.cwd);requireValue(identityKey(actual)===identityKey(step.target),'target_mismatch','验收目标身份已变化。');
    if(row.testPipeline){await w.autoRelease.test.assertTarget(d,actual,step.repoIndex);await w.autoRelease.test.assertPromotion(d,step,{observe});}
   }
   const current=w.executionRow(d.id),latest=this.db.get('attempt',a.id),release=w.releases.row(row.id);
@@ -115,7 +121,7 @@ export class Acceptance {
   const w=this.w;let a=this.db.get('attempt',id);const {d,row}=await this.guard(a),commands=this.readyPlans(d);
   const testSteps=row.steps.filter(s=>releaseEnvironment(s.target.environment)==='test');
   const requiredRepos=[...new Set(commands.map(c=>c.repoIndex))];requireValue(requiredRepos.every(i=>testSteps.some(s=>s.repoIndex===i)),'acceptance_environment','验收脚本涉及的仓库尚未部署到本次 test 目标。');
-  const targets=testSteps.map(s=>({...s.target,commit:s.commit,repoIndex:s.repoIndex}));
+  const targets=testSteps.map(s=>({...((d.integrationSnapshot&&d.integrationSnapshot.flux.enabled)?s.target.providerRef:s.target),commit:s.commit,repoIndex:s.repoIndex}));
   const planDigest=hash([d.acceptancePlans,targets]),folder=join(w.config.stateDir,'workbench-evidence',id);mkdirSync(folder,{recursive:true,mode:0o700});
   requireValue(this.evidence(a).every(e=>e.report?.planDigest===planDigest&&e.report.passed),'acceptance_report','原已完成场景与当前计划不一致。');
   a=this.db.update('attempt',id,a.revision,{state:'running',planDigest,targets,commands,folder});w.executionUpdate(d.id,{state:'running'});
@@ -125,10 +131,10 @@ export class Acceptance {
     if(this.evidence(a).some(e=>e.index===i&&e.report.passed))continue;
     await this.guard(this.db.get('attempt',id));const c=commands[i],cwd=d.workspaces[c.repoIndex].path;
     requireValue(hash(readFileSync(file(cwd,c.runner),'utf8'))===c.runnerHash&&hash(readFileSync(file(cwd,c.environmentFile),'utf8'))===c.environmentHash,'snapshot_changed','已审查的验收文件发生变化。');
-    const environment=jsonFile(file(cwd,c.environmentFile)),endpoints=environmentTargets(environment,targets);
+    const environment=jsonFile(file(cwd,c.environmentFile)),endpoints=environmentTargets(environment,targets,c.runnerProtocol);
     const context={...(c.runnerProtocol?{runnerProtocol:c.runnerProtocol}:{}),schema:'god-e2e-context/v1',runId:id+'-'+i,planDigest,environment:'test',dataPolicy:'retain',targets,endpoints,scenarios:c.scenarios,environmentFile:file(cwd,c.environmentFile),reportPath:join(folder,i+'.report.json')},contextPath=join(folder,i+'.context.json');
     let runnerArgs;
-    if(c.runnerProtocol==='e2e/v1'){
+    if(['e2e/v1','e2e/v2'].includes(c.runnerProtocol)){
      const scenariosPath=join(folder,i+'.scenarios.json');
      writeFileSync(scenariosPath,JSON.stringify(c.scenarios),{mode:0o600,flag:'wx'});
      runnerArgs=['--environment',context.environmentFile,'--scenarios',scenariosPath,'--run-id',context.runId,'--report',context.reportPath];
@@ -205,3 +211,5 @@ export class Acceptance {
  }
 }
 function writable(a,d){return a.active&&d.activeAttemptId===a.id&&d.snapshotId===a.snapshotId&&(d.executionMode!=='room/v1'||a.basis===roomBasis(d));}
+
+export const acceptanceInstructionsFor=d=>acceptanceProtocol(d)==='e2e/v2'?'本次使用 e2e/v2 独立业务报告与 e2e-environment/v2 环境文件。环境 targets 每项为 {target:ReleaseTarget/v1,endpoint}；报告 versions.before/after 每项为 {target,commit,source,observedAt}，须实际观测。CLI --environment/--scenarios/--run-id/--report 不变；runner 不得提交 planDigest。场景、独立 expected/actual、fixtures、真实 HTTP/gRPC calls 及 dataPolicy=retain、effectsKnown 要求不变。以下旧身份示例仅适用于旧协议，本次必须使用上述中性目标身份。':'';

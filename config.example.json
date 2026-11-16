@@ -18,5 +18,14 @@
   "cacheMaxBytes": 1073741824,
   "maxConcurrentRuns": 2,
   "maxQueuedRuns": 20,
-  "taskMissedPolicy": "skip"
+  "taskMissedPolicy": "skip",
+  "integrations": {
+    "schema": "darwin-integrations/v1",
+    "flux": {
+      "enabled": false
+    },
+    "loopx": {
+      "enabled": false
+    }
+  }
 }

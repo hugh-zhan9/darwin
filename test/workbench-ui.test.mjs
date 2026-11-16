@@ -54,7 +54,7 @@ test('project settings use a non-Git parent directory and Agent without preset c
  const dir=mkdtempSync('/tmp/god-project-render-');t.after(()=>rmSync(dir,{recursive:true,force:true}));symlinkSync(resolve('node_modules'),join(dir,'node_modules'));
  buildSync({entryPoints:['packages/god-ui/projects.jsx'],outfile:join(dir,'projects.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});const {ProjectSettings}=await import(pathToFileURL(join(dir,'projects.mjs')));
  const html=renderToStaticMarkup(React.createElement(ProjectSettings,{projects:[{id:'p',root:'/repo',revision:-1,repositories:[],executor:'codex',analyst:'codex',reviewer:'claude',environments:[]}],sources:[],perform(){},reload(){}}));
- assert.match(html,/支持包含多个 Git 仓库的父目录/);assert.match(html,/<label>Agent<select/);assert.doesNotMatch(html,/项目检查命令|发布目标<|JSON 参数数组/);assert.doesNotMatch(html,/已选仓库（每行|可填授权目录|查找目录中的 Git/);
+ assert.match(html,/支持包含多个 Git 仓库的父目录/);assert.match(html,/<label>Agent<select/);assert.doesNotMatch(html,/项目检查命令|JSON 参数数组/);assert.match(html,/命令发布目标/);assert.doesNotMatch(html,/已选仓库（每行|可填授权目录|查找目录中的 Git/);
 });
 
 test('session UI exposes exact native identity, retains older phases and distinguishes queueing',async t=>{

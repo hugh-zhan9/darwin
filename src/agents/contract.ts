@@ -14,7 +14,7 @@ export type ManagedExecution = { evidence: AgentExecutionGroup | null; persist: 
 export interface Agent {
   id: string;
   label: string;
-  capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean; inspect?: boolean; loopxExec?: boolean };
+  capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean; inspect?: boolean; loopxExec?: boolean; nativeExecutionEvidence?: boolean };
   available: boolean;
   context: (id: string) => { mode: string; active: boolean; queryCwd?: string; queryRoots?: string[]; executionCwd?: string; sessionCwd?: string; runId?: string; managedExecution?: ManagedExecution; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void };
   eventHandler: (event: AgentEvent) => Promise<unknown>;

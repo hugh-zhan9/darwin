@@ -1,3 +1,4 @@
+import { methodReview, methodFields, assertMethodCurrent } from './methods.mjs';
 import {readFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {homedir} from 'node:os';
@@ -7,7 +8,8 @@ import {roomBasis} from './room/protocol.mjs';
 import {requireValue} from '../god-core/errors.mjs';
 import {workspaceSnapshot} from '../../src/workspace.mjs';
 
-export function reviewSkill(config={}) {
+export function reviewSkill(config={},delivery) {
+ if(delivery?.integrationSnapshot)return methodReview(delivery);
  const candidates=config.reviewSkillPath?[config.reviewSkillPath]:[join(config.skillRoot??join(homedir(),'.agents/skills'),'code-review/SKILL.md'),join(homedir(),'.codex/skills/code-review/SKILL.md')];
  const path=candidates.find(existsSync);requireValue(path,'review_skill_missing','未找到完整 code-review skill，请配置 workbench.reviewSkillPath。');
  const text=readFileSync(path,'utf8');requireValue(text.trim()&&Buffer.byteLength(text)<=256*1024,'review_skill_invalid','code-review skill 为空或超过可完整读取的大小。');
@@ -25,7 +27,7 @@ export class Reviews {
   requireValue(reviewer?.profile==='reviewer'&&!r.tasks(d.id).some(t=>t.memberId===reviewer.memberId&&['implementation','repair','test'].includes(t.kind)),'role_forbidden','必须由冻结审核成员独立审查，开发者不能自审。');
   const indices=c.repoIndices;requireValue(indices.length===d.repositories.length&&indices.every((n,i)=>n===i),'invalid_protocol','正式审查必须覆盖全部仓库。');
   const old=d.roomReviewRoundId&&this.db.get('artifact',d.roomReviewRoundId);const prior=this.w.artifacts(d.id).filter(x=>x.kind==='room_review_round'&&x.basis===roomBasis(d)&&x.state==='completed'&&x.verdict!=='pass'&&hash(x.snapshots)===hash(r.stages.snapshots(d)));requireValue(prior.length<3,'review_disagreement','同一整合版本的独立复核仍未收敛，请提交具体证据并由用户决定业务取舍。');requireValue(!old||old.state==='completed','review_busy','原审查尚未结束。');
-  const skill=reviewSkill(this.w.config.workbench),prompts={};
+  const skill=reviewSkill(this.w.config.workbench,d),prompts={};
   for(const repoIndex of indices)for(const axis of ['standards','spec']){
    const priorReports=this.w.artifacts(d.id).filter(x=>x.kind==='room_review'&&x.axis===axis&&x.repoIndex===repoIndex&&x.basis===roomBasis(d)).map(({id,reviewRoundId,codeSnapshot,verdict,text})=>({id,reviewRoundId,codeSnapshot,verdict,text}));
    const supplements=r.messages(d.id).filter(m=>m.senderKind==='user'&&m.state==='adopted'&&m.adoptedSnapshotId===d.snapshotId).map(m=>({messageId:m.id,text:m.text}));
@@ -44,7 +46,7 @@ export class Reviews {
  }
  assertRoomRound(d,round) {
   const r=this.w.roomRunner;r.stages.assertChecks(d);
-  requireValue(round?.valid&&round.kind==='room_review_round'&&round.deliveryId===d.id&&round.id===d.roomReviewRoundId&&round.basis===roomBasis(d)&&round.checkAttemptId===d.roomCheckAttemptId&&round.acceptancePlanDigest===hash(d.acceptancePlans)&&hash(round.snapshots)===hash(r.stages.snapshots(d))&&round.skill.digest===reviewSkill(this.w.config.workbench).digest,'snapshot_changed','审查轮次、完整材料或冻结检查已变化。');
+  requireValue(round?.valid&&round.kind==='room_review_round'&&round.deliveryId===d.id&&round.id===d.roomReviewRoundId&&round.basis===roomBasis(d)&&round.checkAttemptId===d.roomCheckAttemptId&&round.acceptancePlanDigest===hash(d.acceptancePlans)&&hash(round.snapshots)===hash(r.stages.snapshots(d))&&round.skill.digest===reviewSkill(this.w.config.workbench,d).digest,'snapshot_changed','审查轮次、完整材料或冻结检查已变化。');
  }
  completeRoom(d,a) {
   const r=this.w.roomRunner,round=this.db.get('artifact',a.reviewRoundId);this.assertRoomRound(d,round);
@@ -80,14 +82,14 @@ export class Reviews {
  }
  children(id){const latest=new Map();for(const a of this.db.all('attempt').filter(a=>a.parentAttemptId===id))latest.set(a.axis,a);return [...latest.values()];}
  async start(a,cwd){
-  const w=this.w,d=w.row(a.deliveryId),skill=reviewSkill(w.config.workbench);
+  const w=this.w,d=w.row(a.deliveryId),skill=reviewSkill(w.config.workbench,d);
   const children=this.db.atomic(()=>{
    requireValue(w.valid(a.id),'stale_action','审查准备已失效。');
    const parent=this.db.get('attempt',a.id);
    requireValue(!parent.reviewGroup,'stale_action','原审查组已创建。');
    this.db.update('attempt',a.id,parent.revision,{reviewGroup:true,cwd,state:'running',skill,materialDigest:d.materialDigest??null});
    return ['standards','spec'].map(axis=>{
-    const child=this.db.create('attempt',{parentAttemptId:a.id,deliveryId:d.id,stage:'verify',repoIndex:a.repoIndex,axis,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,codeSnapshot:parent.codeSnapshot,cwd,mode:'inspect',backend:d.reviewer,state:'queued',active:true,submitted:false,output:'',generation:d.ownershipGeneration});
+    const child=this.db.create('attempt',{parentAttemptId:a.id,deliveryId:d.id,...methodFields(d,'verify'),stage:'verify',repoIndex:a.repoIndex,axis,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,codeSnapshot:parent.codeSnapshot,cwd,mode:'inspect',backend:d.reviewer,state:'queued',active:true,submitted:false,output:'',generation:d.ownershipGeneration});
     const run=w.g.runs.create({source:'workflow',workflowId:d.id,attemptId:child.id,project:d.project,backend:d.reviewer,access:'inspect',target:w.g.store.target(w.config.ownerOpenId)});
     return this.db.update('attempt',child.id,child.revision,{runId:run.id});
    });
@@ -112,12 +114,18 @@ export class Reviews {
   this.w.syncQuestions(a.deliveryId);
   await this.aggregate(a.parentAttemptId);
  }
+ assertMaterials(d,parent,children=[]) {
+  if(!d.integrationSnapshot)return;
+  assertMethodCurrent(d,parent);
+  requireValue(parent.skill?.digest===methodReview(d).digest,'integration_dependency_changed','审查材料已变化，未采用旧轮次结论。');
+  for(const child of children){assertMethodCurrent(d,child);requireValue(child.methodId===parent.methodId&&child.methodDigest===parent.methodDigest,'integration_dependency_changed','审查材料归属已变化。');}
+ }
  async complete(a,event){
   let result,error;
   try{
    requireValue(event.status==='completed','review_interrupted',event.error?.message??'审查未完成。');
    requireValue(Buffer.byteLength(a.output)<=256*1024,'review_output_limit','单轴审查报告超过完整保存预算，请缩小报告；未截断或采用结论。');
-   const d=this.w.row(a.deliveryId);this.w.assertVerificationSet(d);
+   const d=this.w.row(a.deliveryId);this.w.assertVerificationSet(d);this.assertMaterials(d,this.db.get('attempt',a.parentAttemptId),[a]);
    requireValue(workspaceSnapshot(a.cwd).id===a.codeSnapshot,'snapshot_changed','审查期间代码变化。');
    result=parseStageResult(a.output);
   }catch(e){error=this.w.g.safeError(e);}
@@ -139,8 +147,9 @@ export class Reviews {
   if(d.stopRequested||children.some(a=>['interrupted','cancelled'].includes(a.state))){
    this.db.atomic(()=>{this.db.update('attempt',id,parent.revision,{state:'interrupted',active:false});w.update(d.id,{state:'paused',activeAttemptId:null,reviewResumeId:id,stopRequested:false,projectTicket:null,nativeQuestion:null});});return;
   }
-  const ok=children.length===2&&children.every(a=>a.result);
-  const result={summary:ok?'代码规范与需求审查已完成':'审查证据不完整',document:children.map(a=>`## ${a.axis==='standards'?'Standards':'Spec'}\n\n${a.result?.document??a.error??'缺少结果'}`).join('\n\n'),questions:children.flatMap(a=>(a.result?.questions??[]).map((q,i)=>({...q,id:a.axis+'-'+i}))),verdict:ok&&children.every(a=>a.result.verdict==='pass')?'pass':children.some(a=>a.result?.verdict==='changes')?'changes':'blocked'};
+  let materialError;try{this.assertMaterials(d,parent,children);}catch(error){materialError=w.g.safeError(error);}
+  const ok=!materialError&&children.length===2&&children.every(a=>a.result);
+  const result={summary:ok?'代码规范与需求审查已完成':materialError??'审查证据不完整',document:children.map(a=>`## ${a.axis==='standards'?'Standards':'Spec'}\n\n${a.result?.document??a.error??'缺少结果'}`).join('\n\n'),questions:children.flatMap(a=>(a.result?.questions??[]).map((q,i)=>({...q,id:a.axis+'-'+i}))),verdict:materialError?'blocked':ok&&children.every(a=>a.result.verdict==='pass')?'pass':children.some(a=>a.result?.verdict==='changes')?'changes':'blocked'};
   this.db.update('attempt',id,parent.revision,{output:JSON.stringify(result)});
   await w.completeAttempt(this.db.get('attempt',id),{status:'completed'});
  }
@@ -168,14 +177,14 @@ export class Reviews {
  }
  async resume(d){
   const w=this.w,parent=this.db.get('attempt',d.reviewResumeId);requireValue(parent?.reviewGroup&&!parent.active,'stale_action','没有可恢复的原审查组。');
-  let unchanged=true;try{w.assertVerificationSet(d);unchanged=reviewSkill(w.config.workbench).digest===parent.skill.digest;}catch{unchanged=false;}
+  let unchanged=true;try{w.assertVerificationSet(d);unchanged=reviewSkill(w.config.workbench,d).digest===parent.skill.digest;}catch{unchanged=false;}
   if(!unchanged){w.resetVerification(d.id);w.update(d.id,{reviewResumeId:null,state:'ready'});await w.schedule(d.id);return;}
   const children=this.db.atomic(()=>{
    requireValue(w.row(d.id).revision===d.revision,'stale_action','审查恢复依据已变化。');
    this.db.update('attempt',parent.id,parent.revision,{active:true,state:'running'});w.update(d.id,{activeAttemptId:parent.id,reviewResumeId:null,state:'running',stopRequested:false,projectTicket:d.projectTicket??w.g.store.collaborationTicket()});
    return this.children(parent.id).filter(a=>a.state!=='completed').map(old=>{
     requireValue(!old.active,'stale_action','原子审查尚未结束。');
-    const child=this.db.create('attempt',{parentAttemptId:parent.id,deliveryId:d.id,stage:'verify',repoIndex:parent.repoIndex,axis:old.axis,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,codeSnapshot:parent.codeSnapshot,cwd:parent.cwd,mode:'inspect',backend:d.reviewer,state:'queued',active:true,submitted:false,output:'',generation:d.ownershipGeneration});
+    const child=this.db.create('attempt',{parentAttemptId:parent.id,deliveryId:d.id,...methodFields(d,'verify'),stage:'verify',repoIndex:parent.repoIndex,axis:old.axis,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,codeSnapshot:parent.codeSnapshot,cwd:parent.cwd,mode:'inspect',backend:d.reviewer,state:'queued',active:true,submitted:false,output:'',generation:d.ownershipGeneration});
     const run=w.g.runs.create({source:'workflow',workflowId:d.id,attemptId:child.id,project:d.project,backend:d.reviewer,access:'inspect',target:w.g.store.target(w.config.ownerOpenId)});return this.db.update('attempt',child.id,child.revision,{runId:run.id});
    });
   });this.scheduleChildren(children);await this.aggregate(parent.id);

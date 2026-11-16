@@ -28,7 +28,7 @@ export class RoomPreparation {
     // Platform status, schedules and raw versions do not change adopted content.
     // snapshotId already binds the existing source contentDigest contract.
     const basis = { projectId: result.projectId, sourceId: result.sourceId, sourceKey: result.sourceKey,
-      snapshotId: result.snapshotId, materialDigest: result.materialDigest ?? null, mappingRevision: result.mappingRevision, ...identity,
+      integrationDigest:result.integrationDigest, releaseBinding:result.releaseBinding??null, snapshotId: result.snapshotId, materialDigest: result.materialDigest ?? null, mappingRevision: result.mappingRevision, ...identity,
       templateId: result.templateId, templateRevision: result.templateRevision, configuredMembers: members, teamHash: team.teamHash,
       repositories: result.repositories, directory: result.directory ?? null, directoryMode: result.directoryMode === true };
     return { ...result, prepareHash: hash(basis) };
@@ -38,10 +38,11 @@ export class RoomPreparation {
     requireValue(source && source.bindingRevision === p.sourceBindingRevision && source?.authGeneration === p.authGeneration, 'identity_changed', '准备期间需求来源身份已变化。', 403);
     const snapshot = this.db.get('snapshot', p.snapshotId);
     requireValue(snapshot?.sourceId === source.id && snapshot.sourceIdentity && snapshot.sourceIdentity.account === source.config.account && sourceObjectKey(snapshot.sourceIdentity, snapshot.fact) === sourceObjectKey(source.config, snapshot.fact), 'identity_changed', '需求快照属于其他来源身份，请重新核对连接。', 403);
+    requireValue(this.w.effectiveIntegrations(this.w.project(p.projectId)).integrationDigest===p.integrationDigest,'integration_snapshot_changed','集成设置已变化，请重新准备。');
     requireValue(this.w.project(p.projectId).revision === p.mappingRevision && this.templates.get(p.templateId).revision === p.templateRevision, 'stale_action', '项目或团队模板已变化，请重新准备。');
   }
   view(p) {
-    return { roomId: this.room(p.sourceKey)?.id ?? null, projectId: p.projectId, sourceId: p.sourceId, snapshotId: p.snapshotId, mappingRevision: p.mappingRevision,
+    return { integrationDigest:p.integrationDigest,integrations:p.integrationSnapshot?{flux:{enabled:p.integrationSnapshot.flux.enabled},loopx:{enabled:p.integrationSnapshot.loopx.enabled},origin:p.origin}:{origin:'legacy'},roomId: this.room(p.sourceKey)?.id ?? null, projectId: p.projectId, sourceId: p.sourceId, snapshotId: p.snapshotId, mappingRevision: p.mappingRevision,
       requirement: p.requirement, repositories: p.repositories, ...(p.directoryMode ? { directoryMode: true, directory: p.directory } : {}), existingDeliveryId: p.existingDeliveryId,
       templateId: p.templateId, templateRevision: p.templateRevision, members: p.team.members ?? p.configuredMembers, teamHash: p.team.teamHash, prepareHash: p.prepareHash,
       missing: p.team.missing, frozen: false, canStart: p.team.missing.length === 0, unavailableReason: p.team.missing.length ? '请补齐所选成员的 Agent 或模型配置。' : null };

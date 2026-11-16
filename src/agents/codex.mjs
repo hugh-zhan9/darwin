@@ -2,6 +2,7 @@ import {assertNativeExecutionEnded} from '../../packages/god-core/agent-executio
 import { EventEmitter } from 'node:events';
 import { FLUX_TOOL, FLUX_SKILL_TOOL, Flux, FluxError } from '../flux.mjs';
 import { isAllowedCwd } from '../config.mjs';
+import { policyFlux } from '../tool-policy.mjs';
 import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQueryRoots } from '../readonly.mjs';
 import { modelName } from './model.ts';
 import { logEvent } from '../diagnostics.mjs';
@@ -11,7 +12,7 @@ import { usageSnapshot } from '../usage.ts';
 export class CodexAgent extends EventEmitter {
   id = 'codex';
   label = 'Codex';
-  capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true, inspect: true, loopxExec: true };
+  capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true, inspect: true, loopxExec: true, nativeExecutionEvidence: true };
   requests = new Map();
   fileChanges = new Map();
   pendingSubscriptions = new Set();
@@ -23,10 +24,11 @@ export class CodexAgent extends EventEmitter {
   interactionHandler = async () => {};
   constructor({ rpc, config, log = console.error, flux = new Flux() }) {
     super(); Object.assign(this, { rpc, config, log, flux });
+
     this.available = !rpc.closed;
     rpc.on('notification', event => this.notification(event).catch(error => this.diagnostic('codex.notification_failed', { method: event.method, sessionId: event.params?.threadId, turnId: event.params?.turnId ?? event.params?.turn?.id }, error)));
     rpc.on('request', request => this.handleRequest(request).catch(error => this.diagnostic('codex.interaction_failed', { method: request.method, sessionId: request.params?.threadId, turnId: request.params?.turnId }, error)));
-    rpc.on('disconnect', error => { this.available = false; this.flux.close(); this.requests.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
+    rpc.on('disconnect', error => { this.available = false; (this.policyClients??this.flux).close(); this.requests.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
   }
   diagnostic(event, context, error) { logEvent(this.log, event, { backend: this.id, ...context }, error, [this.config.appSecret]); }
   assertExecutionEnded(id, turnId) { return assertNativeExecutionEnded(this, {sessionId:id, turnId, submitted:true}); }
@@ -35,11 +37,13 @@ export class CodexAgent extends EventEmitter {
     catch (error) { this.diagnostic('codex.initialize_failed', {}, error); this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
   }
   async create(cwd, mode = 'write', {taskExecution = false} = {}) {
+    const policy=this.toolPolicy?.(cwd,mode);
     const options = ['read', 'inspect'].includes(mode)
-      ? { ...await readOnlyOptions(this.rpc, cwd, mode === 'inspect'), dynamicTools: mode === 'inspect' ? [QUERY_TOOL] : [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
+      ? { ...await readOnlyOptions(this.rpc, cwd, mode === 'inspect',policy?.fluxEnabled??true), dynamicTools: mode === 'inspect'||policy?.fluxEnabled===false ? [QUERY_TOOL] : [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
       : { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never', ...(taskExecution ? {dynamicTools:[{name:'prepare_review',description:'Freeze the current code and declared checks before final validation and independent review. Returns required checks and review fingerprints.',inputSchema:{type:'object',properties:{},additionalProperties:false}},{name:'verify_review',description:'Verify actual checks and independent reviews before ending this task. Fix any reported problems and retry verification in the same session.',inputSchema:{type:'object',properties:{},additionalProperties:false}}]} : {}) };
     const response = await this.rpc.request('thread/start', options);
     const thread = this.validateThread(response.thread);
+    if(policy)this.saveToolPolicy?.(thread.id,policy);
     if (['read', 'inspect'].includes(mode)) { if (mode === 'inspect') this.markInspect(thread.id); else this.markRead(thread.id); verifyReadOnly(response); }
     return thread;
   }
@@ -84,9 +88,9 @@ export class CodexAgent extends EventEmitter {
   }
   interrupt(id, runId) { return this.rpc.request('turn/interrupt', { threadId: id, turnId: runId }); }
   unsubscribe(id) { return this.rpc.request('thread/unsubscribe', { threadId: id }); }
-  close() { this.flux.close(); this.rpc.close(); }
+  close() { (this.policyClients??this.flux).close(); this.rpc.close(); }
   forget(id, runId) {
-    this.flux.cancel(id, runId);
+    (this.policyClients??this.flux).cancel(id, runId);
     for (const [key, entry] of this.fileChanges) if (entry.threadId === id && (runId === undefined || entry.turnId === runId)) this.fileChanges.delete(key);
     for (const [key, entry] of this.requests) if (entry.params.threadId === id && (runId === undefined || entry.params.turnId === runId)) this.requests.delete(key);
     if (runId === undefined) { this.pendingSubscriptions.delete(id); this.catchups.delete(id); }
@@ -184,10 +188,11 @@ export class CodexAgent extends EventEmitter {
   async resume(threadId, turnId) {
     const summary = await this.read(threadId, false); // Validate before loading or subscribing.
     try {
-      const options = ['read', 'inspect'].includes(this.context(threadId).mode) ? await readOnlyOptions(this.rpc, summary.cwd, this.context(threadId).mode === 'inspect') : {};
+      const options = ['read', 'inspect'].includes(this.context(threadId).mode) ? await readOnlyOptions(this.rpc, summary.cwd, this.context(threadId).mode === 'inspect',this.toolPolicy?.(summary.cwd,this.context(threadId).mode,threadId)?.fluxEnabled??true) : {};
       const response = await this.rpc.request('thread/resume', { threadId, ...options, excludeTurns: true });
       if (['read', 'inspect'].includes(this.context(threadId).mode)) verifyReadOnly(response);
       const thread = this.validateThread(response.thread);
+
       this.pendingSubscriptions.delete(threadId);
       return await this.recentTurn(thread, true, turnId);
     }
@@ -265,7 +270,7 @@ export class CodexAgent extends EventEmitter {
   async notification({ method, params: p }) {
     if (method === 'serverRequest/resolved') {
       this.requests.delete(p.requestId);
-      this.flux.cancelRequest(p.requestId);
+      (this.policyClients??this.flux).cancelRequest(p.requestId);
       await this.eventHandler({ type: 'requestResolved', sessionId: p.threadId, requestId: p.requestId });
       return;
     }
@@ -340,9 +345,14 @@ export class CodexAgent extends EventEmitter {
           queryContext = this.context(request.params.threadId);
         }
         queryContext.validate?.(thread);
+        let toolFlux=this.flux;
+        if ([FLUX_TOOL.name,FLUX_SKILL_TOOL.name].includes(request.params.tool)) {
+          try { this.policyClients??=policyFlux(this.flux);toolFlux=this.policyClients.forPolicy(this.assertFluxIntegration?.(thread.id,request.params.turnId,thread.cwd)); }
+          catch { throw new FluxError('本轮工具未获授权；请核对当前会话和集成设置。'); }
+        }
         const result = request.params.tool === FLUX_TOOL.name
-          ? await this.flux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id)
-          : request.params.tool === FLUX_SKILL_TOOL.name ? this.flux.skill(request.params.arguments) : projectQueryRoots(queryContext.queryCwd ?? thread.cwd, request.params.arguments, queryContext.queryRoots);
+          ? await toolFlux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id)
+          : request.params.tool === FLUX_SKILL_TOOL.name ? toolFlux.skill(request.params.arguments) : projectQueryRoots(queryContext.queryCwd ?? thread.cwd, request.params.arguments, queryContext.queryRoots);
         if (!live()) return;
         const current = this.context(thread.id);
         current.validate?.(thread);

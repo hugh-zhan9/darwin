@@ -183,6 +183,13 @@ test('real pi: persisted RPC sessions, read boundary, Flux, images, steering, st
   await start(unreleased.id, 'text'); assert.equal(count, beforeRelease + 1);
 
 
+  agent.rpcFactory=recoveryFactory;
+  agent.toolPolicy=()=>({fluxEnabled:false});
+  const disabled=await agent.create(project,'read');await start(disabled.id,'query');
+  assert.deepEqual(bodies.at(-1).tools.map(t=>t.name),['project_query']);
+  assert.ok(!JSON.stringify(bodies.at(-1).system).includes('flux_skill'));
+  await start(disabled.id,'flux');assert.match(JSON.stringify(bodies.at(-1).messages),/not found|not available|Unknown tool|工具/);
+  delete agent.toolPolicy;
   const previousContext = agent.context, previousHandler = agent.eventHandler;
   const delivered = [], shown = [];
   const gateway = new Gateway({ config, store, agents: [agent], messenger: {

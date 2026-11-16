@@ -29,7 +29,7 @@ function fixture(t, overrides = {}) {
       close: async () => { if (!client.closed) { client.closed = true; handlers.exited(); } },
     };
     clients.push(client);
-    queueMicrotask(() => handlers.ipc({ type: 'god_ready', tools: options.mode === 'read' ? ['project_query', 'flux_skill', 'flux'] : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'] }));
+    queueMicrotask(() => handlers.ipc({ type: 'god_ready', tools: options.mode === 'read' ? (options.fluxEnabled===false?['project_query']:['project_query', 'flux_skill', 'flux']) : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'] }));
     return client;
   };
   const agent = new PiAgent({ config, store, rpcFactory, env: { HOME: dir }, timeoutMs: 40, ...(overrides.flux ? { flux: overrides.flux } : {}) });
@@ -362,4 +362,13 @@ test('Pi reserved ID does not acknowledge rejected or failed prompt; successful 
     assert.equal(receipts.length, outcome === 'success' ? 1 : 0);
     gateway.runs.close();
   });
+});
+
+test('disabled Pi worker declaration and forged IPC share the same allowlist',async t=>{
+ let calls=0;const f=fixture(t,{flux:{execute:async()=>{calls++;return{};},cancel(){},close(){}}});f.agent.toolPolicy=()=>({fluxEnabled:false});
+ const session=await f.agent.create(f.dir,'read');const turn=await f.agent.start(session.id,[{type:'text',text:'query'}]);
+ assert.equal(f.clients[0].options.fluxEnabled,false);
+ const entry=f.agent.clients.get(session.id);
+ await f.agent.tool(session.id,entry,{type:'god_tool',id:'forged',runId:turn.id,name:'flux',args:{args:[]}});
+ assert.equal(calls,0);assert.ok(f.calls.find(x=>x.type==='ipc'&&x.message.id==='forged').message.error);
 });

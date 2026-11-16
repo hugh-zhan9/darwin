@@ -47,3 +47,9 @@ export async function assertAgentExecutionEnded(agent, attempt) {
   }
   return assertNativeExecutionEnded(agent, attempt);
 }
+
+export const isNativeExecution = a => ['loopx','native'].includes(a?.executionKind);
+export function supportsNativeExecution(d,agent) {
+  if(!d.integrationSnapshot)return agent?.capabilities?.loopxExec===true;
+  return agent?.capabilities?.nativeExecutionEvidence===true && ['read','executionItems','executionReview'].every(k=>typeof agent[k]==='function');
+}

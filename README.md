@@ -182,3 +182,48 @@ npm run install:app
 显式配置 `sources` 可接入 GitHub 与 Meegle 工作项，默认空数组不监听。工作项结果进入本人面板，评论及状态/节点动作先完整预览，再由本人确认；unknown 动作不自动重发。Meegle 不监听评论，发布后的评论读取只用于核实原动作。配置及范围见 [使用说明](docs/usage.md#meegle-来源与确认回写)。
 
 项目英文名称为 **Darwin**，中文为 **达尔文**。主命令为 `darwin` / `.darwin`；旧 `god` / `.god` 和 `god://` 入口保留用于历史调用。服务标识、内部协议和历史项目 ID 沿用原值，现有任务无需迁移业务身份。
+
+## 可选的 Flux 与 loopx
+
+新示例配置明确关闭两项集成；Darwin 仍提供内置分析、设计、开发、检查与独立审查，小黑屋仍沿原团队执行。是否启用 Flux 与是否使用 loopx 方法互相独立：
+
+```json
+"integrations": {
+  "schema": "darwin-integrations/v1",
+  "flux": {"enabled": false},
+  "loopx": {"enabled": false}
+}
+```
+
+完全没有 `integrations` 的旧配置保留“旧版默认”，无快照的旧交付也保留原语义。显式新格式省略的开关默认为关闭。全局配置按原启动生命周期加载，修改后需重启；项目设置可选择继承、启用或禁用，只影响新交付。已启动交付冻结选择，暂停、恢复、审查和验收不会改用最新默认值。旧任务依赖卸载后会明确阻塞，不替换会话或自动切换方法。
+
+全局 Flux 可配置 `bin`、`skillPath`（绝对路径）和不含凭据的 HTTPS `apiBase`；loopx 可配置 `skillRoot`、`reviewSkillPath` 与 `rules`。项目仅覆盖开关、loopx 补充规则及 `deliveryRules`，不配置可执行入口。规则最多 32 KiB UTF-8；省略继承，空字符串清除补充，null 和未知字段拒绝。补充规则不能修改宿主权限、角色或证据合同。启用侧依赖失败会显示缺项，禁用侧不会探测依赖；原生开发需适用的 plan2exec/exec 材料，小黑屋不要求未使用的 exec 控制器。
+
+### 不使用 Flux 时发布
+
+先在本机配置中登记受信 runner，再在项目设置中引用它。以下仅示意配置形状，路径和目标必须换成已核实的真实值；保存配置不授权部署。
+
+```json
+"releaseRunners": [{
+  "id": "team-release",
+  "command": ["/absolute/path/to/node", "/absolute/path/to/release-runner.mjs"],
+  "timeoutMs": 600000,
+  "supportsApproval": false
+}]
+```
+
+`command` 是固定 argv，不运行 shell 字符串或替换占位符。入口及解释器脚本必须是固定绝对路径，内容摘要在准备/授权后核对。最多 32 个 runner；命令 1～64 项，超时 1 秒～30 分钟。凭据由 runner 原登录方式管理，不通过项目 UI 传秘密或任意环境变量。
+
+项目的命令目标包含 `id`、项目内 Git 根的相对 `repoPath`、`runnerId`、`targetName`、准确 `environment`、`resource:{authority,namespace,id}`、`gitRemote`、服务 `endpoint` 和人工 `rollback` 说明，最多 40 项。资源身份描述真实被部署服务；两个 provider 指向同一服务时必须使用相同身份。没有目标仍能分析开发，但发布和要求发布的交付不能完成。启动时尚缺目标的任务，只能通过准确预览/确认补齐同一 provider 的首次绑定，不能借补配置切换发布方式。
+
+runner 接收追加的 `--request <JSON路径>`，读取 `darwin-release-request/v1`：`action` 为 `inspect-target`、`deploy`、`inspect-operation` 或 `execute-approved`，另含原 `operationId`、`requestId`、`target`、准确 `commit`、`branch`、变更说明及 `reportPath`。目标采用 `ReleaseTarget/v1` 的 provider、目标 ID、环境、物理资源、Git remote、endpoint 和 providerRef 身份。只读核实不得提交部署。
+
+runner 原子写入 `darwin-release-report/v1`，报告不超过 1 MiB，必须是普通非链接文件，包含匹配的 action/operationId/target、state、effectsKnown、observedAt 和证据 source；部署报告还须含 commit、原 requestId 和实际观测的 versions。状态可以是 running、approval_required、deployed、failed 或 unknown。exit 0、复述输入提交和健康检查都不能代替部署证据。审批必须保留原申请；不支持审批或效果未知时不执行下一次写操作。
+
+超时、取消、错误身份或丢失报告可能发生在外部已提交之后，因此保留 unknown 与资源占用。使用“核实原操作”查询原身份，不能重发 deploy、自动重试或回滚。多目标部分成功会保留已部署结果；业务验收失败也不重新部署。原脚本丢失或变化时恢复准确入口后再核实。
+
+### 业务验收与兼容
+
+新 command 交付使用 `e2e-environment/v2` 和 `e2e/v2`；Flux 与旧记录保持原 v1。环境文件包含 `environment:test` 和 `targets:[{target:ReleaseTarget/v1,endpoint}]`，endpoint 必须属于冻结目标。验收 runner 的参数为 `--environment/--scenarios/--run-id/--report`；报告须提供真实 before/after 版本观测、场景 actual、fixtures 和 HTTP/gRPC 调用证据，由宿主比较预先独立 expected。runner 不提交宿主 planDigest，测试数据按 retain 保留。准确协议见[已接受设计 D-007/D-008](docs/loopx/design/2026-11-16-optional-integrations/需求设计文档.md#D-007)。
+
+自动 test 仍核对既有 test 或 release/test 分支、准确 remote、实际整合树、检查和独立审查，之后才发布并执行业务断言。配置变化不会重算旧授权。新语义写入后状态 reader 下限为 2，旧运行时必须拒绝接管；不要删除快照或降低下限来回退。首期没有第三方插件加载、下载市场、热加载或自动重启。
