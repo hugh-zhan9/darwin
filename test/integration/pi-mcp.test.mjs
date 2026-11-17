@@ -54,9 +54,13 @@ test('real pi worker and HTTP MCP: discovery, scoped credentials, tool result, c
   const until = async check => { const end = Date.now() + 10000; while (Date.now() < end) { if (check()) return; await delay(20); } throw new Error('fixture timeout'); };
   const session = await agent.create(root);
   const start = async mode => { scenario = mode; callSent = false; return agent.start(session.id, [{ type: 'text', text: mode }]); };
-  const finished = () => until(() => store.piSession(session.id.slice(3)).state === 'idle');
-  await start('ok'); await finished();
-  assert.equal(events.at(-1).status, 'completed');
+  const finished = async turn => {
+    const matching = () => events.filter(event => event.type === 'completed' && event.sessionId === session.id && event.runId === turn.id);
+    await until(() => store.piSession(session.id.slice(3)).state === 'idle' && matching().length > 0);
+    assert.equal(matching().length, 1, 'one completion for the exact original session and turn');
+    return matching()[0];
+  };
+  assert.equal((await finished(await start('ok'))).status, 'completed');
   assert.deepEqual(mcpCalls.map(call => call.name), ['get_runs']);
   assert.ok(JSON.stringify(modelRequests.at(-1).messages).includes('ran 7 km'));
   assert.ok(!JSON.stringify(modelRequests).includes('mcp-private-key'));
@@ -64,19 +68,18 @@ test('real pi worker and HTTP MCP: discovery, scoped credentials, tool result, c
   assert.ok(modelRequests[0].tools.some(tool => tool.function.name === 'mcp__fixture__get_runs'));
   assert.ok(!modelRequests[0].tools.some(tool => tool.function.name.includes('delete_runs')));
   for (const mode of ['skip', 'bad']) {
-    await start(mode); await finished();
-    assert.equal(events.at(-1).status, 'failed');
-    assert.match(events.at(-1).error.message, /未成功读取 MCP/);
+    const result = await finished(await start(mode));
+    assert.equal(result.status, 'failed');
+    assert.match(result.error.message, /未成功读取 MCP/);
   }
   const turn = await start('hold'); await until(() => pendingCall);
-  await agent.interruptAndWait(session.id, turn.id); await finished();
-  assert.equal(events.at(-1).status, 'interrupted');
+  await agent.interruptAndWait(session.id, turn.id);
+  assert.equal((await finished(turn)).status, 'interrupted');
   assert.equal(agent.clients.get(session.id).tools.size, 0);
   pendingCall.end();
   await agent.unsubscribe(session.id);
   assert.equal(agent.clients.size, 0);
-  await start('ok'); await finished();
-  assert.equal(events.at(-1).status, 'completed', 'MCP reconnects after releasing the last owned worker');
+  assert.equal((await finished(await start('ok'))).status, 'completed', 'MCP reconnects after releasing the last owned worker');
   const denied = new PiMcp({ fixture: { type: 'http', url: url + '/mcp', headers: { Authorization: 'mcp-private-key' } } }, ['mcp__fixture__absent']);
   await assert.rejects(denied.open(), /工具发现失败/);
   await denied.close();

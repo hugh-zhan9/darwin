@@ -1,7 +1,7 @@
 ---
 schema: loopx-plan/v1
 source: docs/loopx/design/2026-11-17-agent-discovery-continuity/概要设计.md
-status: ready
+status: complete
 slices:
   - id: P-001
     status: done
@@ -28,7 +28,7 @@ slices:
     status: done
     depends: [P-006]
   - id: P-009
-    status: in_progress
+    status: done
     depends: [P-007, P-008]
 ---
 
@@ -329,3 +329,17 @@ P009补丁SHA256 `de61807c2543a333cfe42e6cb8a411f3cb02f57c2e3bf781a853ac803fb991
 独立候选app正在构建，路径记录 `/tmp/darwin-claude-final-app-path.txt`，日志 `/tmp/darwin-claude-final-app-build.log`；只复用已锁定依赖，不npm ci、不安装替换。P009新增app验收覆盖发现/历史/reader/三owner HTTP及原生聊天3、交付3、房间4条真实本地协议续接。P009准确差异独立审查无Important，测试未放宽；候选构建exit0，产物 `/tmp/darwin-continuity-app-final-IrtmOt/Darwin.app`，build `0206e1552ec760519365d4f53c1e4dfb400f26ed8f840228cf0f95e52d9b02f3`，Node24.22.1/reader3。178个bundle源输入与当前工作区hash一致。实际搬迁验证运行中（`/tmp/darwin-claude-final-app-test.log`），未宣称通过。
 
 用户于2026-11-18新增明确授权“代码提交并push”。本次仅提交本功能97个代码/测试/需求设计计划/使用文档文件，排除原有About Darwin.md、exports/、ref/。从main创建 `feature/agent-discovery-continuity` 推送至origin同名分支，不合并main、不安装或部署。提交/推送授权不改变P009仍需实际搬迁验收的完成门槛。
+
+随后用户明确“就推main”。提交 `538f7e8aaaf3f0e8a6635e0fcf95d8ba0c1bdfeb` 已快进本地main并推送origin/main，远端HEAD核对一致；最初功能分支push因GitHub443连接超时失败，无强推。
+
+实际搬迁首轮967项：965通过/2失败/0跳过，exit1，日志 `/tmp/darwin-claude-final-app-test.log`。失败在loopx-execution仍假定Node24具备仅26.8.2取证的syntax profile，以及Pi MCP使用events.at(-1)而新增contextHealth可后到；尚未执行后续10条原生续接。P009 leaf定向修复这两份验收测试，保留26正向继承及Pi准确原session/turn完成断言。原965未变产物输入通过证据保留，不重新构建相同应用；修复文件及尚未跑的原生10条须在同候选搬迁副本fresh验证。
+
+两测试修正patch SHA256 `f257510f4f15a04c27a8203c0695c25fca3917cb40d95628370a81409b3053b0` 已整合；Node24原两失败先复现，Node26主工作区受影响文件84/84通过、0跳过（`/tmp/darwin-claude-app-repair-integrated.log`）。原26正向资格断言保留，24拒绝继承且要求新原生命令回执；Pi按准确session+turn查唯一完成事件，不依赖事件末尾。生产owner及候选bundle输入未变。同候选的定向搬迁（原签名/隔离/副本校验保留，选择修正2文件与原生10条）已结束exit0：受影响84/84、聊天3/3、交付及房间7/7，均0跳过，日志 `/tmp/darwin-claude-final-app-focused.log`。这是定向验证，非整套967重跑；与首轮未变965项通过证据合并后，967项搬迁范围及额外10条原生正常续接均有通过证据。
+
+## Final acceptance · 2026-11-18
+
+原需求AC01～10已按行为重新核对：三后端安装/项目历史/按需分析；外部恢复准确unverified并禁止替代；可信当前窗口监控；Chat/Workflow/Room正常检查点/摘要/创建/采用/单次续接；取消、幂等、历史启用、原生身份/权限/证据与reader3保护均已通过对应源码/联合HTTP及真实本地协议验证。P001～P009全部done，overall complete。真实外部用户历史、付费模型账户、安装替换与业务部署仍未执行，也未以fixture声称完成真实账户联调。
+
+源码root全套1889项的初次1877通过与后续受影响75项、84项fresh通过合并覆盖最终状态；错误日志保留，无删除或放宽断言。JS syntax/TypeScript、独立UI构建、独立app构建/签名/搬迁、原生续接10条通过；原native/host继承证据、独立风险审查未变部分复用，全部确认Important均已修复并定向复审。最终候选build `0206e1552ec7` 与当前生产源178项hash一致，Node24下可选syntax profile保持unverified并要求新检查，Node26正向证据继承验证保留。
+
+最终可搬迁候选：`/tmp/darwin-continuity-app-final-IrtmOt/Darwin.app`；压缩包同目录 `Darwin-arm64.zip`。测试与执行记录补充提交按用户明确授权快进推送main，不触及原有About/exports/ref；没有安装或部署。
