@@ -16,7 +16,7 @@ const base=()=>({id:'d',title:'需求',project:'p',revision:4,snapshotId:'snapsh
 const button=(name,scope=document)=>{const node=[...scope.querySelectorAll('button')].find(b=>b.textContent===name);assert.ok(node,'button: '+name);return node;};
 const click=async node=>act(async()=>{node.click();});
 async function mount(t,d=base()){
- const calls=[];globalThis.fetch=async(url,options)=>{if(options?.body)calls.push(JSON.parse(options.body));return{ok:true,json:async()=>({sessions:[]})};};
+ const calls=[];globalThis.fetch=async(url,options)=>{if(options?.body)calls.push(JSON.parse(options.body));return{ok:true,json:async()=>url.endsWith('/continuity')?{entries:[]}:{sessions:[]}};};
  const root=createRoot(document.getElementById('root'));await act(async()=>root.render(React.createElement(Delivery,{delivery:d,perform:fn=>fn(),refresh(){},back(){}})));t.after(async()=>{await act(async()=>root.unmount());});return{calls,root};
 }
 test('stage clicks change only the viewed content and keep the running-stage marker truthful',async t=>{

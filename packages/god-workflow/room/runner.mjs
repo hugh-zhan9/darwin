@@ -1,6 +1,7 @@
 import { methodFields, assertMethodCurrent } from '../methods.mjs';
 import { autoReleaseIntent } from '../auto-release.mjs';
 import { RoomStages } from './stages.mjs';
+import { RoomContinuity } from './continuity.mjs';
 import { RoomMessages } from './messages.mjs';
 import { RoomRecovery } from './recovery.mjs';
 import { RoomRepairs } from './repairs.mjs';
@@ -20,7 +21,7 @@ import { roomWorkspacePath, grantRoomWorkspace, grantWorkspace } from '../../god
 
 const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
 export class RoomStageRunner {
-  constructor(workflow) { this.w = workflow; this.db = workflow.db; this.g = workflow.g; this.sessions = new RoomSessions(this); this.completions = new Map(); this.workspaces = new RoomWorkspaces(this); this.integrations = new RoomIntegrations(this); this.inputs=new RoomMessages(this); this.recovery=new RoomRecovery(this); this.repairs=new RoomRepairs(this); this.stages=new RoomStages(this); }
+  constructor(workflow) { this.w = workflow; this.db = workflow.db; this.g = workflow.g; this.sessions = new RoomSessions(this); this.completions = new Map(); this.workspaces = new RoomWorkspaces(this); this.integrations = new RoomIntegrations(this); this.inputs=new RoomMessages(this); this.recovery=new RoomRecovery(this); this.repairs=new RoomRepairs(this); this.stages=new RoomStages(this); this.continuity=new RoomContinuity(this); }
   view(id) {
     const d=this.row(id),source=this.db.get('snapshot',d.snapshotId),incoming=d.newSnapshotId&&this.db.get('snapshot',d.newSnapshotId),active=this.active(id),actions=[];
     if(d.state==='unknown'||active.some(a=>a.state==='unknown')||d.roomChange||!active.length&&this.recovery.unsettled(id))actions.push({id:'inspect',label:'核实原运行'},{id:'pause',label:'暂停小黑屋'});
@@ -91,6 +92,8 @@ export class RoomStageRunner {
     return agent;
   }
   executionEvidence(a) {
+    const nativeTurn=a.backend==='claude'&&this.db.store.claudeSession(a.sessionId?.slice(7))?.run_id,summary=nativeTurn&&this.db.store.runForTurn(a.sessionId,nativeTurn);
+    if(summary?.purpose==='continuity-summary'&&summary.executionMode==='room/v1')return summary.executionGroup??null;
     // A new turn's evidence, even incomplete, must never fall back to an older
     // execution. The previous record only bridges the idle native row before
     // start persists the new turn identity.
@@ -104,12 +107,15 @@ export class RoomStageRunner {
   context(sessionId) {
     const route = this.db.session(sessionId), a = route && this.db.get('attempt', route.attempt_id);
     if (!a) return { mode: 'inspect', active: false };
+    const summary=this.db.store.runsForSession(sessionId).find(run=>run.purpose==='continuity-summary'&&run.executionMode==='room/v1'&&!run.executionEnded);
+    if(summary){const op=this.db.store.continuation(summary.continuationId);return {mode:a.mode,queryCwd:a.cwd,queryRoots:a.queryRoots,runId:summary.turnId,active:this.valid(a.id)&&op?.state==='summarizing',acceptsRun:turnId=>this.db.store.runRecord(summary.id)?.turnId===turnId,managedExecution:{evidence:summary.turnId||summary.executionGroup?summary.executionGroup??null:this.executionEvidence(a),persist:evidence=>{const run=this.db.store.runRecord(summary.id);requireValue(!run.turnId||run.turnId===evidence.turnId,'stale_action','摘要结束证据身份不匹配。');this.db.store.updateRun(run.id,{executionGroup:evidence});}}};}
     const d=this.row(a.deliveryId),queryRoots=a.mode==='inspect'&&d.directoryMode&&d.scopeSelected&&a.stage==='analyze'&&a.repoIndex===null?d.repositories.map(path=>grantRepository(this.w.config,d.project,path)):a.queryRoots;
     return { mode: a.mode, queryCwd: a.cwd, queryRoots, runId: a.turnId, active: this.valid(a.id), acceptsRun: turnId => this.valid(a.id) && this.db.get('attempt', a.id).turnId === turnId,
       managedExecution: { evidence: this.executionEvidence(a), persist: evidence => {
         const current = this.db.get('attempt', a.id);
         requireValue(current?.sessionId === sessionId && (!current.turnId || current.turnId === evidence.turnId), 'stale_action', '结束证据不属于当前成员轮次。');
         this.db.update('attempt', a.id, current.revision, { executionEvidence: evidence });
+        this.db.store.updateRun(current.runId,{executionGroup:evidence});
       } } };
   }
   coordinatorBlocked(d) {
@@ -205,9 +211,11 @@ export class RoomStageRunner {
     assertMethodCurrent(d,a);
     a = this.db.update('attempt', id, a.revision, { expectedPlanVersion: d.planVersion, maxSeq: this.messages(d.id).at(-1)?.seq ?? 0, state: 'submitting', submitted: true });
     const prompt = a.purpose==='review'?this.w.reviews.roomPrompt(d,a):roomPrompt(d, a, this.db.get('snapshot', d.snapshotId), this.tasks(d.id), this.w.artifacts(d.id), this.messages(d.id), this.db.all('roomIntegration').filter(i=>i.deliveryId===d.id),a.purpose==='coordinate'?this.repairs.failures(d):[]);
-    await this.g.submitTurn(a.sessionId, accepted => agent.start(a.sessionId, [{ type: 'text', text: prompt }], accepted, a.model), null, this.db.store.runRecord(a.runId));
+    const text=this.continuity.firstPrompt(a,prompt);
+    await this.g.submitTurn(a.sessionId, accepted => agent.start(a.sessionId, [{ type: 'text', text }], accepted, a.model), null, this.db.store.runRecord(a.runId));
   }
   accepted(record, sessionId, turnId) {
+    if(this.continuity.accepted(record,sessionId,turnId))return;
     const a = this.db.get('attempt', record.attemptId);
     requireValue(a?.active && a.runId === record.id && a.sessionId === sessionId && (!a.turnId || a.turnId === turnId), 'stale_action', '原生轮次不属于当前成员意图。');
     this.db.update('attempt', a.id, a.revision, { turnId, state: this.valid(a.id)?'running':'unknown' });
@@ -215,6 +223,7 @@ export class RoomStageRunner {
   }
   async event(agent, event) {
     await this.g.submissions.get(event.sessionId);
+    if(await this.continuity.event(agent,event))return;
     const route = this.db.session(event.sessionId), a = route && this.db.get('attempt', route.attempt_id);
     if (!a?.active || a.backend !== agent.id || a.turnId !== event.runId || a.sessionId !== event.sessionId) return;
     if (event.type === 'message') { requireValue(typeof event.text === 'string' && Buffer.byteLength(event.text) <= 1024 * 1024, 'output_limit', '输出超过保存限制。'); this.db.update('attempt', a.id, a.revision, { output: event.text }); return; }
@@ -324,7 +333,7 @@ export class RoomStageRunner {
     // Only release the actual Runs slot after durable terminal evidence. The
     // next coordinator/member never waits for a slot held by its predecessor.
     this.g.runs.finish(a.runId, this.db.get('attempt', id).state);
-    if(a.sessionId){this.g.forget(a.sessionId,a.turnId);this.db.store.finishTurn(a.sessionId,a.turnId);}
+    if(a.sessionId){this.g.forget(a.sessionId,a.turnId);this.db.store.finishTurn(a.sessionId,a.turnId);await this.g.continuityOwners.reconcileHistorical(a.sessionId);}
     if(this.row(a.deliveryId).state==='verified'&&this.row(a.deliveryId).autoRelease?.enabled&&!this.w.closed)this.w.track(this.w.autoRelease.run(a.deliveryId));
     if (shouldSchedule && !this.w.closed) this.w.track(this.schedule(a.deliveryId).catch(error => this.block(a.deliveryId, error)));
   }
@@ -371,6 +380,7 @@ export class RoomStageRunner {
     const roots=this.roots(d,a);requireValue(roots.includes(a.cwd),'session_unavailable','原只读会话目录不属于本轮范围。');return a.cwd;
   }
   async inspectAttempt(a) {
+    const continuation=this.continuity.pending(a);if(continuation)return this.continuity.inspect(continuation.id);
     if(a.purpose==='checks')return this.stages.inspect(a);
     if(a.stage==='acceptance'&&a.backend==='local')return this.w.acceptance.inspect(a);
     this.authorizeAttempt(a);
@@ -388,6 +398,7 @@ export class RoomStageRunner {
     this.integrations.recover(); this.workspaces.recover();
     for (let a of this.db.all('attempt').filter(a => this.owns(a.deliveryId)&&!(a.stage==='acceptance'&&a.backend==='local'))) {
       const run = this.db.store.runRecord(a.runId); if (!run) continue;
+      if(this.continuity.pending(a))continue;
       if(a.sessionId){try{this.authorizeAttempt(a);}catch(error){a=this.db.update('attempt',a.id,a.revision,{error:this.g.safeError(error)});}}
       if(a.purpose==='checks'&&a.active){this.stages.fail(a.id,Object.assign(Error('服务重启，核实原宿主检查，不自动重发。'),{uncertain:a.submitted||!!a.commandPid&&!a.commandEnded}));continue;}
       if (!a.active) { if(a.state==='cancelled'&&!a.submitted&&!a.turnId)this.recovery.cancelUnsent(a);else if (run.executionEnded && terminal.has(a.state)) this.g.runs.finish(run.id, a.state); continue; }

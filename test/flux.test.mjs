@@ -106,3 +106,17 @@ test('Flux concurrency, scoped cancellation and close do not affect other runs o
   f.flux.close(); await two; assert.equal(f.flux.active.size, 0);
   await assert.rejects(f.execute({ args: [] }), /关闭/); assert.throws(() => f.flux.skill({}), /关闭/);
 });
+
+test('Flux persists registered process-group facts after close and active-map cleanup',async t=>{
+ const f=fixture(t),events=[];
+ writeFileSync(f.root+'/background.mjs',`setTimeout(()=>process.exit(0),700);`);
+ writeFileSync(f.flux.bin,`#!${f.root}/node\nimport{spawn}from'node:child_process';const c=spawn(process.execPath,[${JSON.stringify(f.root+'/background.mjs')}],{stdio:'ignore'});c.unref();console.log('parent complete');\n`,{mode:0o700});
+ const result=await f.flux.execute(f.root,{args:[]},'source','turn','request',event=>events.push(event));
+ assert.equal(result.exitCode,0);assert.equal(f.flux.active.size,0);assert.deepEqual(events.map(e=>e.state),['starting','running','exited']);assert.equal(events[0].processGroupId,null);assert.equal(events[1].processGroupId,events[2].processGroupId);
+ assert.doesNotThrow(()=>process.kill(-events[1].processGroupId,0),'the registered group must not be forgotten when the CLI closes');
+ await until(()=>{try{process.kill(-events[1].processGroupId,0);return false;}catch(e){return e.code==='ESRCH';}});
+});
+test('Flux refuses asynchronous registration before spawning and preserves uncertain execution facts after a recording failure',async t=>{
+ const f=fixture(t);await assert.rejects(f.flux.execute(f.root,{args:[]},'source','turn','request',async()=>{}),/同步/);assert.equal(f.calls().length,0);
+ const events=[];await assert.rejects(f.flux.execute(f.root,{args:[]},'source','turn','request',event=>{events.push(event);if(event.state==='running')throw Error('storage failed');}),/未确认/);assert.equal(f.calls().length,1);assert.equal(events[0].state,'starting');assert.equal(events.at(-1).state,'exited');
+});

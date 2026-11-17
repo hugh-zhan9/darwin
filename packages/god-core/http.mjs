@@ -36,6 +36,12 @@ export class WorkbenchServer {
       const session=this.session(req);
       if(req.method==='POST'){requireValue(req.headers.origin===this.origin&&equal(req.headers['x-god-csrf'],session.csrf),'csrf','页面状态已变化，请重新打开。',403);const b=await this.body(req);return json(res,200,await this.command(path,b));}
       requireValue(req.method==='GET','method_not_allowed','不支持的请求方法。',405);
+      if(path==='/api/agents/discovery')return json(res,200,await this.management().discovery(this.management().localScope()));
+      if(path==='/api/sessions/entries')return json(res,200,await this.management().entry(this.management().localScope()));
+      if(path==='/api/sessions/continuity')return json(res,200,{entries:await this.management().entries(this.management().localScope(),{})});
+      const continuityEntries=/^\/api\/deliveries\/([\w-]+)\/continuity$/.exec(path);if(continuityEntries)return json(res,200,{entries:await this.management().entries(this.management().localScope(),{deliveryId:continuityEntries[1]})});
+      const continuity=/^\/api\/continuity\/([\w-]+)$/.exec(path);if(continuity)return json(res,200,await this.management().describe(this.management().localScope(),continuity[1]));
+      const historyRun=/^\/api\/runs\/([\w-]+)$/.exec(path);if(historyRun)return json(res,200,await this.management().analysis(this.management().localScope(),historyRun[1]));
       const runInput=/^\/api\/runs\/([a-f0-9-]{36})\/input$/.exec(path);if(runInput)return json(res,200,this.runInputView(this.runInput(runInput[1])));
       if(path==='/api/session')return json(res,200,{csrf:session.csrf,eventCursor:this.cursor()});
       if(path==='/api/events')return this.subscribe(req,res,url.searchParams.get('after')??req.headers['last-event-id']);
@@ -62,7 +68,13 @@ export class WorkbenchServer {
     requireValue(run?.source==='chat'&&input&&input.runId===run.id&&input.sessionId===run.sessionId,'stale_input','原输入或运行关联已变化，未重发。');return input;
   }
   runInputView(input){return select(input,['messageId','revision','phase','runId','sessionId']);}
+  management(){requireValue(this.g.management?.continuityManagement,'management_unavailable','会话管理尚未接通。',503);return this.g.management.continuityManagement;}
   async command(path,b){
+    if(path==='/api/agents/discovery/refresh'){requireValue(Object.keys(b).length===0,'invalid_request','刷新不接受配置修改。',400);return this.management().discovery(this.management().localScope(),true);}
+    const historyAction={'/api/sessions/discover':'discover','/api/sessions/read':'read','/api/sessions/analyze':'analyze','/api/sessions/resume':'resume'}[path];
+    if(historyAction)return this.management()[historyAction](this.management().localScope(),b);
+    if(path==='/api/continuity/enable')return this.management().enable(this.management().localScope(),b);
+    const continuityAction=/^\/api\/continuity\/([\w-]+)\/actions$/.exec(path);if(continuityAction)return this.management().action(this.management().localScope(),continuityAction[1],b);
     const roomMessages=/^\/api\/deliveries\/([\w-]+)\/room\/messages$/.exec(path);if(roomMessages)return this.w.roomRunner.inputs.post(roomMessages[1],b);
 
     if(path==='/api/room-templates')return this.w.rooms.templates.save(b);

@@ -1,4 +1,6 @@
-import {assertNativeExecutionEnded} from '../../packages/god-core/agent-execution.mjs';
+import {ContextObservations} from './context-health.mjs';
+import {validateCreatedSession} from './identity.mjs';
+import {assertNativeExecutionEnded,assertNativeRegisteredWorkEnded} from '../../packages/god-core/agent-execution.mjs';
 import { EventEmitter } from 'node:events';
 import { FLUX_TOOL, FLUX_SKILL_TOOL, Flux, FluxError } from '../flux.mjs';
 import { isAllowedCwd } from '../config.mjs';
@@ -10,6 +12,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { usageSnapshot } from '../usage.ts';
 
 export class CodexAgent extends EventEmitter {
+  observations = new ContextObservations();
+  contextModels = new Map();
   id = 'codex';
   label = 'Codex';
   capabilities = { steer: true, readOnly: true, sharedTerminal: true, images: true, inspect: true, loopxExec: true, nativeExecutionEvidence: true };
@@ -19,32 +23,52 @@ export class CodexAgent extends EventEmitter {
   catchups = new Map();
   context = () => ({ mode: 'write', active: false });
   markRead = () => {};
+  markFailedReadOrigin = () => {};
   markInspect = () => {};
   eventHandler = async () => {};
   interactionHandler = async () => {};
   constructor({ rpc, config, log = console.error, flux = new Flux() }) {
     super(); Object.assign(this, { rpc, config, log, flux });
 
+    this.discoveryInstance=rpc.connectionIdentity??null;
     this.available = !rpc.closed;
     rpc.on('notification', event => this.notification(event).catch(error => this.diagnostic('codex.notification_failed', { method: event.method, sessionId: event.params?.threadId, turnId: event.params?.turnId ?? event.params?.turn?.id }, error)));
     rpc.on('request', request => this.handleRequest(request).catch(error => this.diagnostic('codex.interaction_failed', { method: request.method, sessionId: request.params?.threadId, turnId: request.params?.turnId }, error)));
     rpc.on('disconnect', error => { this.available = false; (this.policyClients??this.flux).close(); this.requests.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
   }
+  discoveryIdentity(){return this.discoveryInstance;}
   diagnostic(event, context, error) { logEvent(this.log, event, { backend: this.id, ...context }, error, [this.config.appSecret]); }
-  assertExecutionEnded(id, turnId) { return assertNativeExecutionEnded(this, {sessionId:id, turnId, submitted:true}); }
+  async assertExecutionEnded(id, turnId) { await assertNativeExecutionEnded(this, {sessionId:id, turnId, submitted:true});this.assertHostExecutionEnded?.(id,turnId); }
+  async assertSegmentExecutionEnded(id,currentTurnId) {
+    const current=async()=>{const thread=await this.read(id,true);if(thread.id!==id||thread.status.type!=='idle'||thread.turns?.[0]?.id!==currentTurnId||!['completed','failed','interrupted','cancelled'].includes(thread.turns[0].status))throw Object.assign(new Error('原会话或最新轮次在核实期间已变化。'),{code:'execution_children_unknown'});};
+    await current();const budget={rows:0,bytes:0};
+    const turns=await this.executionPage('thread/turns/list',{threadId:id,itemsView:'notLoaded'},budget);
+    if(!turns.length)throw Object.assign(new Error('缺少完整原生轮次登记。'),{code:'execution_children_unknown'});
+    for(const turn of turns){
+      if(typeof turn.id!=='string'||!['completed','failed','interrupted','cancelled'].includes(turn.status))throw Object.assign(new Error('历史原生轮次终态未确认。'),{code:'execution_children_unknown'});
+      const items=await this.executionPage('thread/items/list',{threadId:id,turnId:turn.id},budget,row=>{if(!row?.item||typeof row.item.type!=='string')throw new Error('登记工具记录不完整。');return row.item;});
+      await assertNativeRegisteredWorkEnded(this,{sessionId:id,turnId:turn.id},items,{tools:true});
+    }
+    await current();
+  }
   async initialize({ strict = false } = {}) {
     try { const server = await this.rpc.initialize(); this.available = true; this.diagnostic('codex.connected', { version: server?.userAgent }); }
     catch (error) { this.diagnostic('codex.initialize_failed', {}, error); this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
   }
-  async create(cwd, mode = 'write', {taskExecution = false} = {}) {
+  async create(cwd, mode = 'write', {taskExecution = false,validateCreated,reserveCreated,model} = {}) {
     const policy=this.toolPolicy?.(cwd,mode);
     const options = ['read', 'inspect'].includes(mode)
       ? { ...await readOnlyOptions(this.rpc, cwd, mode === 'inspect',policy?.fluxEnabled??true), dynamicTools: mode === 'inspect'||policy?.fluxEnabled===false ? [QUERY_TOOL] : [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
       : { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never', ...(taskExecution ? {dynamicTools:[{name:'prepare_review',description:'Freeze the current code and declared checks before final validation and independent review. Returns required checks and review fingerprints.',inputSchema:{type:'object',properties:{},additionalProperties:false}},{name:'verify_review',description:'Verify actual checks and independent reviews before ending this task. Fix any reported problems and retry verification in the same session.',inputSchema:{type:'object',properties:{},additionalProperties:false}}]} : {}) };
+    if(model!==undefined)options.model=modelName(model);
     const response = await this.rpc.request('thread/start', options);
+    validateCreatedSession(reserveCreated,{...response.thread,model:response.model??response.thread?.model??null});
     const thread = this.validateThread(response.thread);
+    if(model!==undefined){if(response.model&&response.model!==model)throw Object.assign(new Error('新会话模型与原模型不匹配。'),{candidateSessionId:thread.id});thread.model=response.model??model;}
+    if(['read','inspect'].includes(mode)){try{verifyReadOnly(response);}catch(error){if(mode==='read')this.markFailedReadOrigin(thread.id);throw Object.assign(error,{candidateSessionId:thread.id});}}
+    validateCreatedSession(validateCreated,thread);
     if(policy)this.saveToolPolicy?.(thread.id,policy);
-    if (['read', 'inspect'].includes(mode)) { if (mode === 'inspect') this.markInspect(thread.id); else this.markRead(thread.id); verifyReadOnly(response); }
+    if (['read', 'inspect'].includes(mode)) { if (mode === 'inspect') this.markInspect(thread.id); else this.markRead(thread.id); }
     return thread;
   }
   list(cwd, cursor) { return this.rpc.request('thread/list', { cwd, limit: 10, cursor: cursor ?? null, sourceKinds: ['cli', 'appServer', 'exec', 'vscode'], modelProviders: [] }); }
@@ -68,6 +92,7 @@ export class CodexAgent extends EventEmitter {
       } catch (error) { throw Object.assign(error, { submitted: false }); }
     }
     if (this.pendingSubscriptions.has(id)) this.catchups.set(id, { turnId: null, items: new Set(), completed: new Set() });
+    if(model)this.contextModels.set(id,model);
     const result = await this.rpc.request('turn/start', { threadId: id, input, ...(cwd !== undefined ? { cwd } : {}), ...(model ? { model: modelName(model) } : {}), ...(['read', 'inspect'].includes(this.context(id).mode) ? READ_TURN : {}) });
     onAccepted(result.turn.id, 'input-accepted');
     if (cwd !== undefined) {
@@ -156,13 +181,14 @@ export class CodexAgent extends EventEmitter {
     if (parent.id !== threadId || typeof turnId !== 'string' || !turnId) throw new Error('执行证据归属无效。');
     return this.executionItemPages(threadId, turnId, { rows: 0, bytes: 0 });
   }
-  executionItemPages(threadId, turnId, budget) {
+  executionItemPages(threadId, turnId, budget, {includeRegisteredTools=false}={}) {
     return this.executionPage('thread/items/list', { threadId, turnId }, budget, row => {
       if (!row?.item || typeof row.item.type !== 'string') throw new Error('原生执行证据项目无效。');
-      return ['commandExecution','agentMessage','fileChange','collabAgentToolCall','subAgentActivity'].includes(row.item.type) ? row.item : null;
+      return includeRegisteredTools||['commandExecution','agentMessage','fileChange','collabAgentToolCall','subAgentActivity'].includes(row.item.type) ? row.item : null;
     });
   }
-  async executionReview(parentId, childId, ancestorIds = []) {
+  executionClosureReview(parentId,childId,ancestorIds=[]) {return this.executionReview(parentId,childId,ancestorIds,{includeRegisteredTools:true});}
+  async executionReview(parentId, childId, ancestorIds = [], {includeRegisteredTools=false}={}) {
     const parent = this.validateThread((await this.rpc.request('thread/read', { threadId: parentId, includeTurns: false })).thread);
     if (parent.id !== parentId || !childId || childId === parentId) throw new Error('原生子代理归属无效。');
     if (!Array.isArray(ancestorIds) || ancestorIds.length > 16 || ancestorIds.some(id => typeof id !== 'string' || !id || id === parentId || id === childId) || new Set(ancestorIds).size !== ancestorIds.length) throw new Error('原生子代理祖先链无效。');
@@ -177,7 +203,7 @@ export class CodexAgent extends EventEmitter {
     const ids = new Set(), items = [];
     for (const turn of turns) {
       if (typeof turn.id !== 'string' || !turn.id || ids.has(turn.id)) throw new Error('原生子代理轮次无效。');
-      ids.add(turn.id); items.push(...await this.executionItemPages(childId, turn.id, budget));
+      ids.add(turn.id); items.push(...await this.executionItemPages(childId, turn.id, budget,{includeRegisteredTools}));
     }
     return { thread, firstTurn: turns[0] ?? null, turn: turns.at(-1) ?? null, latestTurn: turns.at(-1) ?? null, items };
   }
@@ -275,8 +301,10 @@ export class CodexAgent extends EventEmitter {
       return;
     }
     if (!p?.threadId) return;
+    if (method === 'item/started' && p.item?.type === 'contextCompaction') await this.eventHandler(this.observations.event(this,p.threadId,p.turnId,this.contextModels.get(p.threadId)??null,{},true));
     if (method === 'thread/tokenUsage/updated') {
       if (p.turnId && p.tokenUsage?.total) await this.eventHandler({ type: 'usage', sessionId: p.threadId, runId: p.turnId, usage: usageSnapshot('session', p.tokenUsage.total) });
+      if(p.turnId)await this.eventHandler(this.observations.event(this,p.threadId,p.turnId,this.contextModels.get(p.threadId)??p.model??null,{source:'codex_last',quality:'backend_estimate',usedTokens:p.tokenUsage?.last?.totalTokens,limitTokens:p.tokenUsage?.modelContextWindow}));
       return;
     }
     if (!this.context(p.threadId).active) return;
@@ -351,7 +379,7 @@ export class CodexAgent extends EventEmitter {
           catch { throw new FluxError('本轮工具未获授权；请核对当前会话和集成设置。'); }
         }
         const result = request.params.tool === FLUX_TOOL.name
-          ? await toolFlux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id)
+          ? await toolFlux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id,this.toolExecution?event=>this.toolExecution(thread.id,request.params.turnId,event):undefined)
           : request.params.tool === FLUX_SKILL_TOOL.name ? toolFlux.skill(request.params.arguments) : projectQueryRoots(queryContext.queryCwd ?? thread.cwd, request.params.arguments, queryContext.queryRoots);
         if (!live()) return;
         const current = this.context(thread.id);

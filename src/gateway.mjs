@@ -1,3 +1,7 @@
+import {matchesContinuityAgent} from '../packages/god-core/continuity-execution.mjs';
+import {ChatContinuity} from './chat-continuity.mjs';
+import {ContinuityOwners} from './continuity-owners.mjs';
+import {contextInstanceId} from './agents/context-health.mjs';
 import { policyFor, assertPolicyRun, legacyToolPolicy } from './tool-policy.mjs';
 import { assertStateReadable, compatibilityError } from '../packages/god-core/runtime-compat.mjs';
 import { WorkbenchNotices } from '../packages/god-feishu/workbench.mjs';
@@ -7,7 +11,7 @@ import { isChannelMessage, isChannelCallback } from './channels/index.mjs';
 import { sessionStatus, turnStatus, sessionEntry, nextAction } from './presentation.mjs';
 import { CodexAgent } from './agents/codex.mjs';
 import { backendOf, nativeId, sessionId, displayId } from './agents/identity.mjs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { isAllowedCwd, sameProjectDirectory } from './config.mjs';
 import { chatOf, keyOf, sameTarget, isPrivateTarget, isGroupTarget, nativeMessageId, sameChat, sameAccount } from './target.mjs';
 import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } from './artifacts.mjs';
@@ -159,14 +163,27 @@ export class Gateway {
     this.evolution = new Evolution({ gateway: this });
     this.workflow = new Workflow({ gateway: this });
     this.workbenchNotices = new WorkbenchNotices(this);
+    this.continuity = new ChatContinuity(this);
+    this.continuityOwners = new ContinuityOwners(this);
+    queueMicrotask(()=>{for(const intent of this.continuityOwners.intents())this.workflow.track(this.continuityOwners.reconcileHistorical(intent.identity.native));});
+    this.inputs.continuationReady=(id,exit)=>{const op=store.continuation(id);if(op?.state==='draining')this.continuity.track(this.continuity.continue(id),op.sourceTarget);else if(op?.state==='active'&&exit?.released)this.continuity.completed({sessionId:exit.sessionId});};
     for (const agent of this.agents.values()) {
       agent.context = id => {
         if (!store.canExecuteSession(id)) return {mode:"inspect",active:false,acceptsRun:()=>false};
+        if (this.management.history.run(id)) return this.management.history.context(id);
         if (store.workflowSession(id)) return this.workflow.context(id);
         if (store.workSession(id)) return this.workitems.context(id);
         if (store.collaborationMember(id)) return this.collaborations.context(id);
         const target = store.route(id);
-        return { mode: store.threadMode(id), active: this.isActive(id), acceptsRun: runId => this.acceptsRun(id, runId),
+        const run=store.runsForSession(id)[0];
+        const nativeTurn=agent.id==='claude'?store.claudeSession(id.slice(7))?.run_id:agent.id==='pi'?store.piSession(id.slice(3))?.run_id:null;
+        const evidenceRun=nativeTurn?store.runForTurn(id,nativeTurn)??run:run;
+        const managedExecution=run?.source==='chat'&&!run.external&&['claude','pi'].includes(agent.id)&&(run.logicalSessionId||run.managedExecutionRequired||store.continuityEnableIntent('new-chat',id)||this.continuityOwners.hasHistoricalIntent(id))?{evidence:evidenceRun?.executionGroup??null,persist:evidence=>{
+          const current=store.runRecord(run.id);
+          if(!current||current.sessionId!==id||current.backend!==agent.id||(current.turnId&&current.turnId!==evidence.turnId)||(current.executionGroup&&current.executionGroup.turnId!==evidence.turnId))throw new Error('受管执行事实归属已变化。');
+          store.updateRun(run.id,{executionGroup:evidence});
+        }}:undefined;
+        return { ...(managedExecution?{managedExecution}:{}), mode: store.threadMode(id), active: this.isActive(id), acceptsRun: runId => this.acceptsRun(id, runId),
           validate: thread => { if (target && !isPrivateTarget(target)) this.checkGroupProject(target, thread); } };
       };
       agent.toolPolicy = (cwd,mode='read',id) => {
@@ -180,10 +197,32 @@ export class Gateway {
         if(legacyToolPolicy(run)&&(!this.isActive(sessionId)||!run.project||!Object.hasOwn(config.projects,run.project)||!sameProjectDirectory(config.projects[run.project],cwd)))throw new Error('旧轮次项目或活动归属无法确认。');
         return assertPolicyRun(run,sessionId,turnId,cwd,store.threadMode(sessionId));
       };
+      agent.toolExecution = (sessionId,turnId,event) => {
+        const row=store.runForTurn(sessionId,turnId);
+        if(!row||row.backend!==agent.id||row.sessionId!==sessionId||typeof event.id!=='string')throw new Error('宿主工具执行归属未确认。');
+        const groups=row.hostToolGroups??[],old=groups.find(g=>g.id===event.id);
+        if(event.state==='starting'){if(old||event.processGroupId!==null)throw new Error('重复工具登记。');}
+        else if(event.state==='running'){if(old?.state!=='starting'||!Number.isSafeInteger(event.processGroupId)||event.processGroupId<=1)throw new Error('工具进程组身份未确认。');}
+        else if(event.state==='exited'){if(old?.state!=='running'||old.processGroupId!==event.processGroupId||!(Number.isInteger(event.exitCode)||typeof event.exitSignal==='string'))throw new Error('工具结束事实未确认。');}
+        else throw new Error('无效工具执行事实。');
+        store.updateRun(row.id,{hostToolGroups:[...groups.filter(g=>g.id!==event.id),{...event}]});
+      };
+      agent.assertHostExecutionEnded = (sessionId,turnId) => {
+        const row=store.runForTurn(sessionId,turnId);
+        if(!row||row.backend!==agent.id)throw Object.assign(new Error('宿主原运行身份未确认。'),{code:'execution_children_unknown'});
+        for(const group of row.hostToolGroups??[]){
+          if(group.state!=='exited'||!Number.isSafeInteger(group.processGroupId)||group.processGroupId<=1)throw Object.assign(new Error('宿主工具执行结束未确认。'),{code:'execution_children_unknown'});
+          let absent=false;try{process.kill(-group.processGroupId,0);}catch(error){absent=error.code==='ESRCH';}
+          if(!absent)throw Object.assign(new Error('宿主工具进程组仍活动或未知。'),{code:'execution_children_unknown'});
+        }
+      };
       agent.markRead = id => store.markReadThread(id);
+      agent.markFailedReadOrigin = id => store.markFailedReadOrigin(id);
       agent.markInspect = id => store.markInspectThread(id);
       agent.eventHandler = event => {
         if (event.sessionId && !store.canExecuteSession(event.sessionId)) return Promise.resolve();
+        if (event.sessionId && this.management.history.run(event.sessionId)) return this.management.history.event(agent,event);
+        if (event.type === 'contextHealth') return (async () => { await this.submissions.get(event.sessionId); const record=store.recordContext(agent.id,event,contextInstanceId(agent.id,agent.discoveryIdentity?.()));if(record?.executionMode==='room/v1')this.workflow.roomRunner.continuity.observe(record);else if(record?.source==='workflow')this.workflow.continuity.observe(record);else this.continuity.observe(record); })();
         if (event.type === 'usage') return (async () => {
           await this.submissions.get(event.sessionId);
           this.runs.recordUsage(agent.id, event);
@@ -224,6 +263,7 @@ export class Gateway {
     }
   }
   agentFor(id) { return this.agents.get(backendOf(id)); }
+  continuityAgent(id) { const agent=this.agentFor(id),binding=this.store.continuityForSession(id);if(binding&&!matchesContinuityAgent(agent,binding.logical.backend,binding.segment.instanceId))throw Object.assign(new Error('原Agent实例不可用或已变化，未访问该逻辑会话。'),{code:'continuity_identity_changed',submitted:false,status:'failed'});return agent; }
   selected(target) { return this.agents.get(this.store.selected(target)); }
   sessionTarget(id) { if(this.store.workSession(id))return this.workitems.target(id);return this.store.collaborationMember(id) ? this.collaborations.target(id) : this.store.route(id); }
   isActive(id) { if(this.store.workSession(id))return this.workitems.active(id);if (this.store.collaborationMember(id)) return this.collaborations.active(id); const target = this.store.route(id); return !this.stopped && this.store.readWake(id) === 0 && !['sleeping', 'suspending'].includes(this.readTopics.get(id)?.state) && target != null && !this.switching.has(keyOf(target)) && this.store.binding(target) === id; }
@@ -236,12 +276,18 @@ export class Gateway {
   async submitTurn(id, operation, publication, record, inputId, onPersisted) {
     if (!this.store.canExecuteSession(id)) throw compatibilityError();
     if (record) this.store.assertRecordWritable(record);
+    if(this.store.hasContinuityBinding(record??{})||this.store.continuityForSession(id)){
+      const current=record?.id&&this.store.runRecord(record.id),binding=current&&this.store.continuityRunBinding(current,{current:true}),agent=current&&this.agents.get(current.backend);
+      const identity=['sessionId','logicalSessionId','segmentEpoch','backend','instanceId','model','access'];
+      if(!current||!binding||current.sessionId!==id||identity.some(key=>record[key]!==current[key])||current.project!==binding.logical.project||current.access!==binding.segment.mode||this.store.threadMode(id)!==binding.segment.mode||!matchesContinuityAgent(agent,binding.logical.backend,binding.segment.instanceId))throw Object.assign(new Error('逻辑运行与当前Agent实例、模型、权限或分段身份不匹配，未提交原生调用。'),{code:'continuity_identity_changed',submitted:false,status:'failed'});
+    }
+    this.continuity.validateMaterial(record);
     if (this.runs.maintenance) throw Object.assign(new Error('god 正在更新本机应用，未提交新的模型输入。'), { submitted: false });
     if(record&&!record.toolPolicy&&!legacyToolPolicy(record)){
       const policy=policyFor(this.workflow,{...record,access:record.access??this.store.threadMode(id)});
       const previous=this.store.sessionToolPolicy(id);
       if(policy.access==='read'&&(previous?.fluxEnabled??true)!==policy.fluxEnabled){this.store.updateRun(record.id,{executionEnded:true});throw Object.assign(new Error('工具设置已变化，请新建话题；原会话历史保留。'),{submitted:false,status:'cancelled'});}
-      this.store.atomic(()=>{this.store.raiseReader();this.store.updateRun(record.id,{toolPolicy:policy,minReader:2});});record=this.store.runRecord(record.id);
+      this.store.atomic(()=>{this.store.raiseReader();this.store.updateRun(record.id,{toolPolicy:policy,minReader:Math.max(2,record.minReader??0)});});record=this.store.runRecord(record.id);
     }
     let release, nativeAccepted = false, nativeTurnId, persistedTurnId, closed = false;
     const settled = new Promise(resolve => { release = resolve; });
@@ -251,6 +297,7 @@ export class Gateway {
       release();
     };
     try {
+      if(record?.continuationMaterial){const current=this.store.runRecord(record.id);if(current.nativeSubmissionStartedAt)throw Object.assign(new Error('首次材料已经提交，只能核实原Run。'),{code:'continuity_inspection_required'});this.store.updateRun(record.id,{nativeSubmissionStartedAt:Date.now()});}
       return await operation((runId, phase) => {
         // Adapters must report during start, never mutate a settled submission.
         if (closed) return;
@@ -264,7 +311,7 @@ export class Gateway {
         this.store.atomic(() => {
           this.inputs.accepted(inputId, id, runId);
           this.store.trackTurn(id, runId);
-          if (record) this.runs.accepted(record.id, id, runId);
+          if (record) {this.runs.accepted(record.id, id, runId);this.store.updateRun(record.id,{nativeAcceptance:'confirmed'});this.store.acceptSegmentMaterial(record.id,runId);}
           if(record?.source==='workitem')this.workitems.accepted(record,id,runId);
           if(record?.source==='workflow')this.workflow.accepted(record,id,runId);
         });
@@ -283,6 +330,7 @@ export class Gateway {
       });
     } catch (error) {
       // Once the adapter reports acceptance, later errors cannot prove non-submission.
+      if (record) this.store.unknownSegmentMaterial(record.id);
       if (nativeAccepted) Object.assign(error, { submitted: true, status: 'unknown', nativeAccepted:true,nativeSessionId:id,nativeTurnId });
       throw error;
     } finally { closed = true; finish(); }
@@ -297,7 +345,7 @@ export class Gateway {
   async read(id, ...args) {
     this.store.assertSessionWritable(id);
     const observed = new Map(this.store.runRecords().filter(row => row.sessionId === id).map(row => [row.id, JSON.stringify(row)]));
-    const session = await this.agentFor(id).read(id, ...args);
+    const session = await this.continuityAgent(id).read(id, ...args);
     if (session.status?.type === 'idle') for (const row of this.store.runRecords()) {
       if (observed.get(row.id) !== JSON.stringify(row) || this.submissions.has(id) || row.sessionId !== id || (!row.turnId && row.state !== 'unknown') || !this.runs.slots.has(row.id)) continue;
       const turn = session.turns?.find(turn => turn.id === row.turnId);
@@ -309,13 +357,14 @@ export class Gateway {
     return session;
   }
   async resume(id, ...args) {
+    this.store.assertContinuitySubmission(id);
     this.store.assertSessionWritable(id);
     if (this.store.workflowSession(id) || this.store.workSession(id) || this.store.collaborationMember(id) || this.store.threadMode(id) === 'inspect') throw new Error('协作成员只能从原协作话题操作。');
     if (this.store.readWake(id)) throw new Error('原空白会话已关闭，请在原话题发问以新建只读会话。');
     const entry = this.readTopics.get(id);
     if (entry) entry.state = 'waking';
     try {
-      const result = await this.agentFor(id).resume(id, ...args);
+      const result = await this.continuityAgent(id).resume(id, ...args);
       if (entry) entry.state = 'awake';
       this.touchReadTopic(this.store.route(id));
       return result;
@@ -468,7 +517,7 @@ export class Gateway {
   }
   diagnostic(event, context, error) { logEvent(this.log, event, context, error, [this.config.appSecret]); }
   agentError(error, backend) { return agentError(error, backend, [this.config.appSecret]); }
-  async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); await Promise.allSettled(this.management.operations); await this.collaborations.idle();await this.workitems.idle(); await this.evolution.idle(); await this.workflow.idle(); }
+  async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); await Promise.allSettled(this.management.operations); await this.collaborations.idle();await this.workitems.idle(); await this.evolution.idle(); await this.workflow.idle(); await Promise.allSettled(this.management.history.pending); }
   async say(chatId, text) { const receipt=await this.messenger.send(chatId, text); this.touchReadTopic(chatId);return receipt; }
   async notice(target, text, title = '系统通知', template = 'blue') {
     await this.messenger.card(target, markdownCard({ title, body: text, template }));
@@ -529,6 +578,7 @@ export class Gateway {
         this.checkGroupProject(target, thread);
         this.store.setSessionModel(thread.id, this.store.sessionModel(id));
         this.store.completeReadWake(id, thread.id);
+        if(this.store.continuityEnableIntent('new-chat',id))this.continuity.created(thread,target);
         this.readTopics.delete(id); this.forget(id);
         this.touchReadTopic(target);
         await this.notice(target, `原空白会话已关闭，已新建只读会话 ${displayId(thread.id)}。`);
@@ -634,6 +684,7 @@ export class Gateway {
         this.store.setSessionModel(thread.id, this.store.modelDefault(target, agent.id));
       }
       this.store.bind(target, thread.id);
+      if(!existing)this.continuity.created(thread,target);
       // Bind before resume: the backend may replay outstanding approvals immediately.
       if (existing) await this.resume(thread.id);
       if (mode === 'read') {
@@ -816,6 +867,7 @@ ${TOPIC_MENTION_HELP}
       this.store.setSessionModel(thread.id, this.store.modelDefault(chatId, this.store.selected(chatId)));
       const previous = this.store.binding(chatId);
       this.store.bind(chatId, thread.id);
+      this.continuity.created(thread,chatId);
       if (previous) this.forget(previous);
       if (previous) await this.agentFor(previous).unsubscribe(previous);
       return this.notice(chatId, `已新建并绑定 ${displayId(thread.id)}\n项目：${args[0]}\n发文字即可开始任务。`);
@@ -862,6 +914,7 @@ ${TOPIC_MENTION_HELP}
       return this.say(chatId, `当前 agent：${this.agentFor(thread.id).id}\n会话 ID：${displayId(thread.id)}\n会话状态：${sessionStatus(thread.status)}\n推送范围：${this.store.syncAll(thread.id) ? '全部会话输出' : '仅飞书发起或补充的任务'}\n最近一轮：${turn ? turnStatus(turn.status) : '尚未开始任务'}${pending.length ? `\n待处理请求码：${pending.join(', ')}` : ''}\n\n最近回复：\n${messages.at(-1) || '暂无回复。'}\n\n${nextAction(thread, this.agentFor(thread.id).capabilities.steer)}`);
     }
     if (command === '/stop') {
+      this.continuity.cancelSource(this.store.binding(chatId));
       const bound = this.store.binding(chatId);
       const thread = bound ? await this.controlSession(bound) : await this.current(chatId);
       this.cancelArtifacts(thread.id);
@@ -973,17 +1026,21 @@ ${TOPIC_MENTION_HELP}
       if (expected && (current.id !== expected.sessionId || this.store.binding(chatId) !== expected.sessionId || this.store.sessionMetadata(current.id)?.binding_revision !== expected.bindingRevision || current.turns?.at(-1)?.id !== expected.turnId || current.turns?.at(-1)?.status !== 'failed')) throw Object.assign(new Error('原失败任务已变化，未提交继续请求。'), { status: 'cancelled', submitted: false });
     };
     checkContinuation(thread);
+    await this.continuity.enable(thread,chatId);
     if (context.recovery && (thread.status?.type !== 'idle' || this.activeTurn(thread))) throw Object.assign(new Error('恢复要求原会话空闲，未追加到当前任务。'), { status: 'failed', submitted: false });
     const reserved = this.handoffs.reservedTarget(thread.id);
     if (reserved && (context.purpose !== 'handoff-target' || context.handoffId !== reserved.id)) throw new Error('此会话正在接收交接，请等待首次提交完成后再发送任务。');
     if (context.purpose?.startsWith('handoff-') && (thread.id !== context.expectedSessionId || thread.status.type !== 'idle' || this.activeTurn(thread))) throw new Error('交接要求准确且空闲的原会话，未追加到其他轮次。');
     const preparing = this.handoffs.preparing(thread.id);
     if (preparing && (context.purpose !== 'handoff-summary' || context.handoffId !== preparing.id)) throw new Error('此会话正在生成交接摘要，请等待完成或停止后再发送任务。');
-    const inputId = this.inputs.begin(context.messageId, chatId, thread, { initialBinding: !context.recovery && this.isActive(thread.id) });
+    if(context.messageId && this.inputs.holdForContinuation(context.messageId,thread.id)) return this.notice(chatId,'输入已保留，等待当前会话安全续接；未发送到原轮次。');
+    const bootstrapOperation=this.continuity.inputOperation(context.messageId,thread.id);
+    if(bootstrapOperation&&bootstrapOperation.state!=='bound')return this.notice(chatId,'输入已保留，等待原接棒提交核实或较早输入处理；未重复注入材料。');
+    const inputId = this.inputs.begin(context.messageId, chatId, thread, { initialBinding: !context.recovery && this.isActive(thread.id),continuityReplay:context.continuityReplay===true });
     const cachedInputs = [];
     const preparedImages = [];
     let input = [{ type: 'text', text: text || (context.files?.length ? '请分析这些附件。' : '请分析这些图片。') }];
-    const savedInput = inputId && context.recovery && this.store.input(inputId);
+    const savedInput = inputId && (context.recovery||context.continuityReplay) && this.store.input(inputId);
     if (savedInput?.preparedInput) {
       input = this.inputs.materialize(savedInput);
       cachedInputs.push(...savedInput.preparedRefs);
@@ -1032,9 +1089,12 @@ ${TOPIC_MENTION_HELP}
     const publication = this.store.threadMode(thread.id) === 'write' && context.purpose !== 'handoff-summary'
       ? { token: randomBytes(16).toString('hex'), cwd: thread.cwd, target: isPrivateTarget(chatId) ? chatId : { ...chatId } } : null;
     if (publication) input.push({ type: 'text', text: fileInstructions(publication.token) });
+    const bootstrap=this.continuity.bootstrap(thread.id,input,inputId);if(bootstrap?.held)return this.notice(chatId,'输入已保留，等待原接棒提交核实。');if(bootstrap)input=bootstrap.input;
     const turn = this.activeTurn(thread);
+    if(bootstrap&&(turn||thread.turns?.length))throw Object.assign(new Error('待初始化目标已有未归属轮次，未提交。'),{status:'failed',submitted:false});
     if (context.recovery && (turn || thread.status.type !== 'idle')) throw Object.assign(new Error('恢复准备期间会话已开始其他任务，未追加要求。'), { status: 'failed', submitted: false });
     if (context.purpose?.startsWith('handoff-') && (thread.id !== context.expectedSessionId || turn || thread.status.type !== 'idle')) throw new Error('交接会话或轮次已变化，未提交。');
+    this.inputs.assertContinuationAdmission(inputId,{automatic:context.continuityReplay===true});
     if (turn) {
       const prior=this.store.runForTurn(thread.id,turn.id);
       if(prior&&!this.runs.matchesWorkspace(prior,thread.cwd))throw new Error('原生会话目录与预留工作区不一致，未追加任务。');
@@ -1047,14 +1107,14 @@ ${TOPIC_MENTION_HELP}
       return this.notice(chatId, `已向当前任务 ${turn.id} 补充要求。`);
     }
     if (thread.status.type !== 'idle') throw Object.assign(new Error('当前会话需要恢复，原任务未提交。'), { submitted: false, recoverySession: thread });
-    const record = this.inputs.createRun(inputId, { source: 'chat', cwd:thread.cwd, access:this.store.threadMode(thread.id), target: chatId, sessionId: thread.id, project, backend: this.agentFor(thread.id).id,
+    const record = this.inputs.createRun(inputId, { source: 'chat', ...(context.continuityReplay?{continuityReplay:true}:{}), cwd:thread.cwd, access:this.store.threadMode(thread.id), target: chatId, sessionId: thread.id, project, backend: this.agentFor(thread.id).id,managedExecutionRequired:!!this.store.continuityEnableIntent('historical-chat',thread.id)||this.continuityOwners.hasHistoricalIntent(thread.id),...this.continuity.runBinding(thread.id),...(bootstrap?{continuationBootstrap:bootstrap.metadata}:{}),...(!inputId&&context.purpose==='handoff-summary'?{hostSubmission:{kind:'handoff-summary',handoffId:context.handoffId,promptDigest:createHash('sha256').update(text).digest('hex')}}:{}),
       ...(context.purpose ? { purpose: context.purpose, handoffId: context.handoffId } : {}) }, cachedInputs);
     context.onRunCreated?.(record);
     const scheduled = this.runs.schedule(record, async () => {
       const current = await this.current(chatId);
       checkContinuation(current);
       if (current.cwd!==thread.cwd||!this.runs.matchesWorkspace(record,current.cwd))throw Object.assign(new Error('排队期间原生会话目录已变化，未提交。'),{status:'cancelled',submitted:false});
-      if (current.id !== thread.id || current.status.type !== 'idle' || this.activeTurn(current)) { const error = new Error('会话已变化或正在执行，排队任务未提交。'); error.status = 'cancelled'; throw error; }
+      if (current.id !== thread.id || current.status.type !== 'idle' || this.activeTurn(current)||bootstrap&&current.turns?.length) { const error = new Error('会话已变化或正在执行，排队任务未提交。'); error.status = 'cancelled'; throw error; }
       this.inputs.submitting(inputId, chatId, current);
       let persistedRunId, receipt;
       const acknowledge = () => {
@@ -1076,17 +1136,18 @@ ${TOPIC_MENTION_HELP}
       });
       // Reserved IDs alone are insufficient; other adapters retain their successful
       // start path, with the returned identity matching the persisted association.
-      if (persistedRunId && started?.id === persistedRunId) await acknowledge();
+      if (persistedRunId && started?.id === persistedRunId) {this.continuity.accepted(record.id,persistedRunId);await acknowledge();}
     }, () => this.isActive(thread.id) && this.store.binding(chatId) === thread.id);
     if (scheduled.queued) {
       void scheduled.done.catch(error => {
+        this.continuity.submissionFailed(record);
         this.inputs.failed(inputId, error);
         if (record.purpose === 'handoff-summary') this.handoffs.failed(this.store.runRecord(record.id), error);
         return this.notice(chatId, `运行 ${record.id}：${this.safeError(error)}`).catch(() => {});
       });
       return this.notice(chatId, `任务已排队：${record.id}。本人可在私聊 /queue 查看或取消。`);
     }
-    await scheduled.done;
+    try{await scheduled.done;}catch(error){this.continuity.submissionFailed(record);throw error;}
   }
 
   cancelArtifacts(id, runId) {
@@ -1155,6 +1216,7 @@ ${TOPIC_MENTION_HELP}
 
   async onEvent(agent, event, target) {
     const { sessionId: id, runId } = event;
+    if(this.continuity.event(this.store.runForTurn(id,runId),event))return;
     if (event.type === 'requestResolved') {
       for (const [token, request] of this.pending) if (request.id === event.requestId && request.sessionId === id) this.pending.delete(token);
     } else if (event.type === 'message') await this.publishMessage(event, target);
@@ -1168,6 +1230,7 @@ ${TOPIC_MENTION_HELP}
         if (record) this.store.updateRun(record.id, { error: this.agentError(event.error, agent.id) });
       }
       if (record) this.runs.finish(record.id, event.status ?? 'completed');
+      if(record&&event.status==='completed')this.continuity.completed(record);
       if (record) this.evolution.track(this.evolution.observe(this.store.runRecord(record.id))).catch(error => this.diagnostic('evolution.observe_failed', {}, error));
       if (record?.purpose === 'handoff-summary') await this.handoffs.completed(this.store.runRecord(record.id), event);
       this.forget(id, runId);

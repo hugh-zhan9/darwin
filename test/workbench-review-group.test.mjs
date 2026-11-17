@@ -5,8 +5,8 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {workbenchFixture} from './fixtures/workbench.mjs';
 
-async function reviewing(t){
- const f=workbenchFixture(t);f.config.maxConcurrentPerAgent=2;
+async function reviewing(t,{continuity=false}={}){
+ const f=workbenchFixture(t);f.config.maxConcurrentPerAgent=2;if(continuity)for(const agent of f.agents){agent.discoveryIdentity=()=>({kind:'connection',socketPath:'/review-fixture/'+agent.id});agent.configuredModel=async()=>agent.id+'-fixture-model';}
  const path=join(f.config.workbench.skillRoot,'code-review');mkdirSync(path);writeFileSync(join(path,'SKILL.md'),'FULL REVIEW '+ 'x'.repeat(21000)+' END OF SKILL');
  f.config.workbench.reviewSkillPath=join(path,'SKILL.md');
  let d=await f.start();f.w.update(d.id,{workflowContractVersion:2});d=await f.finish(d.id);d=await f.finish(d.id);
@@ -39,12 +39,12 @@ test('review group recovery keeps completed axis and does not create another tur
  await finishChild(f,children[1]);assert.equal(f.w.row(f.d.id).state,'verified');
 });
 test('continuation resumes only an interrupted axis and retains the completed report',async t=>{
- const f=await reviewing(t),parentId=f.d.activeAttemptId,children=f.w.reviews.children(parentId);
+ const f=await reviewing(t,{continuity:true}),parentId=f.d.activeAttemptId,children=f.w.reviews.children(parentId);
  await finishChild(f,children[0]);const a=children[1],thread=f.threads.get(a.sessionId);thread.status.type='idle';thread.turns.at(-1).status='interrupted';
  await f.gateway.agents.get(a.backend).eventHandler({type:'completed',sessionId:a.sessionId,runId:a.turnId,status:'interrupted'});
  let d=f.w.view(f.d.id);assert.equal(d.state,'paused');assert.equal(d.reviewResumeId,parentId);
  const count=f.calls.filter(c=>c.method==='start').length;await f.w.continue(d.id,d.revision);await f.w.idle();assert.equal(f.calls.filter(c=>c.method==='start').length,count+1);
- const next=f.w.reviews.children(parentId);assert.equal(next[0].id,children[0].id);assert.notEqual(next[1].id,children[1].id);await finishChild(f,next[1]);assert.equal(f.w.row(d.id).state,'verified');
+ const next=f.w.reviews.children(parentId);assert.equal(next[0].id,children[0].id);assert.notEqual(next[1].id,children[1].id);assert.notEqual(f.store.continuityForSession(next[1].sessionId).logical.id,f.store.continuityForSession(children[1].sessionId).logical.id);await finishChild(f,next[1]);assert.equal(f.w.row(d.id).state,'verified');
 });
 test('recovery settles a parent slot after group persistence but before its acknowledgment',async t=>{
  const f=await reviewing(t),parent=f.w.db.get('attempt',f.d.activeAttemptId);

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -46,4 +46,30 @@ test('a departed group leader is not evidence its background child ended', async
   assert(Number.isSafeInteger(childPid)&&childPid>1);killChild();
   for(let i=0;i<100;i++){try{assertProcessGroupEnded(evidence,'turn');childPid=null;return;}catch{}await delay(20);}
   assert.fail('fixture group did not end');
+});
+
+test('continuation enumerates older native registrations and brackets complete history with current-parent identity',async t=>{
+ const {CodexAgent}=await import('../src/agents/codex.mjs'),{EventEmitter}=await import('node:events');const dir=realpathSync(mkdtempSync(join(tmpdir(),'darwin-segment-')));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ let childEnded=false,parentChanged=false,reads=0,oldItems=[{type:'subAgentActivity',kind:'started',agentThreadId:'older-child'}];const rpc=new EventEmitter();rpc.closed=false;
+ rpc.request=async(method,p)=>{
+  if(method==='thread/read')return {thread:{id:'parent',cwd:dir,source:'appServer',status:{type:parentChanged&&++reads>1?'active':'idle'}}};
+  if(method==='thread/turns/list'){if(p.sortDirection==='desc')return{data:[{id:'latest',status:'completed'}]};return p.cursor?{data:[{id:'latest',status:'completed'}]}:{data:[{id:'earlier',status:'completed'}],nextCursor:'later-page'};}
+  if(method==='thread/items/list')return {data:p.turnId==='earlier'?oldItems.map(item=>({item})):[]};throw Error(method);
+ };
+ const agent=new CodexAgent({rpc,config:{projects:{p:dir}},log:()=>{}});agent.executionReview=async(parent,id)=>({thread:{id,parentThreadId:parent,status:{type:childEnded?'idle':'active'}},latestTurn:{id:'child-turn',status:childEnded?'completed':'inProgress'},items:[]});
+ await assert.rejects(agent.assertSegmentExecutionEnded('parent','latest'),{code:'execution_children_unknown'});childEnded=true;await agent.assertSegmentExecutionEnded('parent','latest');
+ oldItems=[{type:'commandExecution',status:'inProgress'}];await assert.rejects(agent.assertSegmentExecutionEnded('parent','latest'),{code:'execution_children_unknown'});
+ oldItems=[];parentChanged=true;reads=0;await assert.rejects(agent.assertSegmentExecutionEnded('parent','latest'),{code:'execution_children_unknown'});
+});
+
+test('segment closure sees registered MCP and dynamic tools in descendants without changing review receipt projection',async t=>{
+ const {CodexAgent}=await import('../src/agents/codex.mjs'),{EventEmitter}=await import('node:events');const dir=realpathSync(mkdtempSync(join(tmpdir(),'darwin-child-tools-')));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ let type='mcpToolCall',status='inProgress';const rpc=new EventEmitter();rpc.closed=false;rpc.request=async(method,p)=>{
+  if(method==='thread/read')return {thread:p.threadId==='parent'?{id:'parent',cwd:dir,source:'appServer',status:{type:'idle'}}:{id:'child',parentThreadId:'parent',cwd:dir,source:{subAgent:{thread_spawn:{parent_thread_id:'parent'}}},status:{type:'idle'}}};
+  if(method==='thread/turns/list')return {data:[{id:p.threadId==='parent'?'latest':'child-turn',status:'completed'}]};
+  if(method==='thread/items/list')return {data:[{item:p.threadId==='parent'?{type:'subAgentActivity',kind:'started',agentThreadId:'child'}:{type,status}}]};throw Error(method);
+ };
+ const agent=new CodexAgent({rpc,config:{projects:{p:dir}},log:()=>{}});
+ for(type of ['mcpToolCall','dynamicToolCall']){assert.deepEqual((await agent.executionReview('parent','child')).items,[]);await assert.rejects(agent.assertSegmentExecutionEnded('parent','latest'),{code:'execution_children_unknown'});}
+ status='completed';await agent.assertSegmentExecutionEnded('parent','latest');assert.deepEqual((await agent.executionReview('parent','child')).items,[]);
 });

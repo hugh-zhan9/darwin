@@ -1,3 +1,5 @@
+import { keyOf } from './target.mjs';
+import { AgentDiscovery } from './agents/discovery.mjs';
 import { realpathSync } from 'node:fs';
 import { backendOf } from './agents/identity.mjs';
 import { isAllowedCwd } from './config.mjs';
@@ -15,7 +17,8 @@ const fold = text => String(text ?? '').normalize('NFKC').toLocaleLowerCase();
 const milliseconds = value => Number.isFinite(value) && value > 0 ? (value < 1e12 ? value * 1000 : value) : 0;
 
 export class Sessions {
-  constructor({ config, store, agents }) { Object.assign(this, { config, store, agents }); }
+  constructor({ config, store, agents }) { Object.assign(this, { config, store, agents }); this.discovery = new AgentDiscovery({config,agents}); }
+  async discover(scope,input) { if(scope.type!=='private')throw new Error('外部历史仅本人私聊或本机可查询。'); return this.discovery.discover(input,(backend,id)=>this.allowed(scope,backend==='codex'?id:backend+':'+id),keyOf(this.store.target(scope.target??scope.chatId,scope.type))); }
   filters(scope, input = {}) {
     const filters = { project: scope.type === 'group' ? this.store.group(scope.target ?? scope.chatId) : 'all', agent: 'all', query: '', favorite: 'all', archive: 'active', ...input };
     if (scope.type === 'group' && filters.project !== this.store.group(scope.target ?? scope.chatId)) throw new Error('只能管理本群项目。');

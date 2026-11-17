@@ -39,6 +39,7 @@ export class RoomRecovery {
   async stop(a) {
     a=this.db.get('attempt',a.id);if(!a?.active)return;
     this.db.update('attempt',a.id,a.revision,{stopRequested:true});
+    const continuation=this.r.continuity.pending(a);if(continuation)return this.r.continuity.pause(continuation.id);
     if(a.stage==='acceptance'&&a.backend==='local'){this.r.w.acceptance.controllers.get(a.id)?.abort();if(!a.submitted)this.r.g.runs.cancel(a.runId);return;}
     if(a.purpose==='checks'){this.r.w.controllers.get(a.id)?.abort();if(!a.submitted)this.r.g.runs.cancel(a.runId);return;}
     if(a.state==='creating'&&!a.sessionId)return;

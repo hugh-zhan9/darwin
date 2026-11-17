@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { requireValue } from '../god-core/errors.mjs';
 const skills = { analyze: 'clarify', design: 'spec', develop: 'exec', verify: 'code-review' };
 export function stagePrompt(delivery, snapshot, artifacts, stage, repoIndex, skillRoot = join(homedir(), '.agents/skills'), review = null, execution = null, queryCwd = null) {
-  if (stage === 'develop' && execution) return loopxPrompt(delivery, snapshot, artifacts, skillRoot, execution);
+  if (stage === 'develop' && execution) return loopxPrompt(delivery, snapshot, artifacts, skillRoot, execution)+'\n检查继承规则：可显式选择 reuseProfile=node-mjs-syntax/v1，仅用于绝对Node路径 --check 绝对.mjs目标的语法检查。准备审查返回 inherited:true 的检查由宿主核实旧完整证据，不再执行；返回 command/shell/login 的检查必须使用这三个准确值，不能改用原argv、login外壳或改写标记。其它检查保持原精确argv规则。仅为 requiredReviewAxes 返回的轴新建独立审查；其余完整旧轴由宿主核实，不能拼接半份报告。继承检查不等于独立审查通过。';
   let discipline;
   const selected=methodMaterial(delivery,stage);
   const skill = skills[stage];

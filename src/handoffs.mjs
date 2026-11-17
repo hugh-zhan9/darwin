@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { backendOf } from './agents/identity.mjs';
 import { chatOf, sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
 import { boundedText } from './sessions.mjs';
@@ -96,9 +96,10 @@ export class Handoffs {
         previewTarget: scope.target, previewType: scope.type, backend: form.agent, project: source.project, mode: source.mode,
         task, createdAt: this.now(), expiresAt: this.now() + (this.g.config.retentionDays ?? 7) * 86400000 });
       const prompt = `请只根据本会话已有上下文生成交接摘要，不执行后续任务，不运行工具或修改文件。\n输出一个 JSON 对象，只包含 goal、progress、changes、verification、remaining 五个字符串字段（目标、进展、修改、验证、遗留事项），每项不超过 1000 个 Unicode 字符。缺乏证据时写“未知”，没有改动写“无”；区分已实际验证和待验证，不能编造结果。不要输出其他说明。\n目标 Agent：${row.backend}\n后续任务（仅用于组织摘要，此轮不执行）：${JSON.stringify(task)}`;
+      row=this.store.updateHandoff(row.id,row.revision,['preparing'],{summaryPromptDigest:createHash('sha256').update(prompt).digest('hex')});
       try {
         await this.g.submitInput(source.route, prompt, { purpose: 'handoff-summary', handoffId: row.id, expectedSessionId: source.id,
-          onRunCreated: record => { row = this.store.updateHandoff(row.id, row.revision, ['preparing'], { summaryRunId: record.id }); } });
+          onRunCreated: record => { const current=this.store.handoff(row.id);if(current.summaryRunId&&current.summaryRunId!==record.id)throw new Error('原摘要运行已登记，不能替换。');row=current.summaryRunId?current:this.store.updateHandoff(current.id,current.revision,['preparing'],{summaryRunId:record.id}); } });
       } catch (error) {
         const record = row.summaryRunId && this.store.runRecord(row.summaryRunId);
         if (!record || !['queued', 'running', 'waiting'].includes(record.state)) this.failed(record ?? { handoffId: row.id }, error);

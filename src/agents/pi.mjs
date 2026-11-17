@@ -1,3 +1,8 @@
+import {assertPiExecutionEnded} from './pi-execution.mjs';
+import {execFileSync} from 'node:child_process';
+import {ContextObservations} from './context-health.mjs';
+import {validateCreatedSession} from './identity.mjs';
+import {captureAgentInstance,bundledAgentRoot,canonicalInstancePath} from './identity.mjs';
 import { policyFlux } from '../tool-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
@@ -20,6 +25,7 @@ export function piEnvironment(env = process.env) {
 }
 
 export class PiAgent {
+  observations = new ContextObservations();
   id = 'pi'; label = 'pi';
   capabilities = { steer: true, readOnly: true, sharedTerminal: false, images: true };
   context = () => ({ active: false, mode: 'write' });
@@ -32,10 +38,12 @@ export class PiAgent {
     this.mcp = new PiMcp(mcpServers, extraTools);
     this.requireMcpResult = requireMcpResult;
     this.agentDir = resolve(env.PI_CODING_AGENT_DIR ?? join(env.HOME ?? homedir(), '.pi', 'agent'));
+    this.discoveryInstance=captureAgentInstance('sdk',bundledAgentRoot('pi'),this.agentDir);
     this.sessionDir = resolve(store.dir, 'pi-sessions');
     mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
     this.available = store.configurePi({ version: '0.87.1', agentDir: this.agentDir, sessionDir: this.sessionDir });
   }
+  discoveryIdentity(){return canonicalInstancePath(this.agentDir)===this.discoveryInstance.profileRoot?this.discoveryInstance:null;}
   checkCwd(cwd) {
     if (!this.available) throw new Error('pi 不可用：适配器已关闭或配置目录变化，请检查 stateDir。');
     if (!isAllowedCwd(this.config, cwd)) throw new Error('该会话不属于配置允许的项目目录。');
@@ -59,9 +67,11 @@ export class PiAgent {
       ...(turns ? { turns: row.run_id ? [{ id: row.run_id, status: row.state !== 'idle' ? 'inProgress' : row.run_status, items: items && row.last_text ? [{ type: 'agentMessage', text: row.last_text }] : [] }] : [] } : {}),
     };
   }
-  async create(cwd, mode = 'write') {
+  async create(cwd, mode = 'write', {validateCreated,model} = {}) {
     if (!['write', 'read'].includes(mode)) throw new Error('无效 pi 会话模式。');
-    const row = this.store.savePi({ id: randomUUID(), cwd: this.checkCwd(cwd), mode });
+    if(model!==undefined)modelName(model);
+    const id=randomUUID(),directory=this.checkCwd(cwd);validateCreatedSession(validateCreated,{id:'pi:'+id,cwd:directory,status:{type:'idle'},turns:[],model:model??null});
+    const row = this.store.savePi({ id, cwd:directory, mode,...(model?{last_model:model}:{}) });
     if (mode === 'read') this.markRead(`pi:${row.id}`);
     const policy=this.toolPolicy?.(row.cwd,mode);if(policy)this.saveToolPolicy?.(`pi:${row.id}`,policy);
     return this.snapshot(row);
@@ -96,37 +106,43 @@ export class PiAgent {
     // Read sessions never connect to task-configured MCP servers.
     const initial = this.row(id);
     if (initial.mode !== 'read') await this.mcp.open();
-    const prior = this.clients.get(id);
+    let prior = this.clients.get(id);
+    if(prior&&prior.managed!==!!this.context(id).managedExecution){
+      if(prior.run||prior.preparing||initial.state!=='idle')throw new Error('受管执行归属变化，保留原运行。');
+      prior.closing=true;await prior.rpc.close();prior=null;
+    }
     if (prior) { await prior.ready; return prior; }
     const row = this.row(id);
     if (row.state !== 'idle') throw new Error('pi 会话仍在执行或状态未知。');
     if (row.materialized && (!row.session_file || !existsSync(row.session_file))) throw new Error('pi 原会话文件缺失；未创建替代会话。');
     if (row.session_file && existsSync(row.session_file) && dirname(realpathSync(row.session_file)) !== realpathSync(this.sessionDir)) throw new Error('pi 会话文件超出网关目录。');
     const policy=this.toolPolicy?.(row.cwd,row.mode,id);
-    const entry = { policy, run: null, tools: new Map(), closing: false };
+    const entry = { policy, managed:!!this.context(id).managedExecution, run: null, tools: new Map(), closing: false };
     this.clients.set(id, entry);
-    const options = { cwd: row.cwd, agentDir: this.agentDir, sessionDir: this.sessionDir, id: row.id, mode: row.mode, fluxEnabled:policy?.fluxEnabled??true,
+    const options = { managedExecution:entry.managed, cwd: row.cwd, agentDir: this.agentDir, sessionDir: this.sessionDir, id: row.id, mode: row.mode, fluxEnabled:policy?.fluxEnabled??true,
       mcpTools: row.mode === 'read' ? [] : this.mcp.definitions,
       ...(row.session_file && existsSync(row.session_file) ? { file: row.session_file } : {}),
       // Restoring an existing session preserves its saved model.
-      ...(!row.materialized ? { provider: this.config.piProvider, model: this.config.piModel } : {}),
+      ...(!row.materialized ? (row.last_model?.includes('/')?{provider:row.last_model.slice(0,row.last_model.indexOf('/')),model:row.last_model.slice(row.last_model.indexOf('/')+1)}:{ provider: this.config.piProvider, model: this.config.piModel }) : {}),
     };
     let readyResolve, readyReject;
     const toolReady = new Promise((ok, fail) => { readyResolve = ok; readyReject = fail; });
     const timer = setTimeout(() => readyReject(new Error('pi 启动权限校验超时；未提交任务。')), this.timeoutMs);
     entry.rpc = this.rpcFactory([fileURLToPath(new URL('./pi-worker.mjs', import.meta.url)), JSON.stringify(options)], {
       cwd: row.cwd, env: this.env, timeoutMs: this.timeoutMs,
-      event: event => this.event(id, entry, event),
+      event: event => this.event(id,entry,event),
       ipc: message => {
         if (message?.type === 'god_ready') {
           const expected = row.mode === 'read' ? (options.fluxEnabled?['project_query', 'flux_skill', 'flux']:['project_query']) : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', ...options.mcpTools.map(t => t.name)];
           if (!Array.isArray(message.tools) || message.tools.length !== expected.length || expected.some(name => !message.tools.includes(name))) readyReject(new Error('pi 工具权限未生效；未提交任务。'));
           else readyResolve();
-        } else void this.tool(id, entry, message).catch(() => entry.rpc.fail());
+        } else if(message?.type==='god_execution')this.execution(id,entry,message);
+        else void this.tool(id, entry, message).catch(() => entry.rpc.fail());
       },
       exited: () => {
         readyReject(new Error('pi 启动或运行进程已退出。'));
         this.forget(id);
+        if(entry.run?.managed)entry.run.executionFailed=true;
         if (entry.run) this.complete(id, entry, entry.closing ? 'interrupted' : 'failed', 'pi 进程退出；未重发任务。');
         if (this.clients.get(id) === entry) {
           this.clients.delete(id);
@@ -147,9 +163,21 @@ export class PiAgent {
     await entry.ready;
     return entry;
   }
+  observeContext(id,entry,run) {
+    const basis=this.observations.states.get(id),model=this.store.piSession(id.slice(3))?.last_model ?? null;
+    const current=()=>this.clients.get(id)===entry && (entry.run===run||!entry.run&&entry.lastRun===run) && this.observations.states.get(id)===basis && this.store.piSession(id.slice(3))?.last_model===model;
+    void entry.rpc.request('get_session_stats').then(stats=>{if(current())return this.eventHandler(this.observations.event(this,id,run.id,model,{source:'pi_context',quality:'backend_estimate',usedTokens:stats.contextUsage?.tokens,limitTokens:stats.contextUsage?.contextWindow}));}).catch(()=>{if(current())this.emit(this.observations.event(this,id,run.id,model));});
+  }
   event(id, entry, event) {
-    if (this.clients.get(id) !== entry || !entry.run) return;
-    const run = entry.run;
+    if (this.clients.get(id) !== entry) return;
+    const run = entry.run ?? entry.lastRun;
+    if(!run)return;
+    if (['compaction_start','compaction_end'].includes(event.type)) this.emit(this.observations.event(this,id,run.id,this.store.piSession(id.slice(3))?.last_model ?? null,{},true));
+    if(!entry.run)return;
+    if(run.managed&&['tool_execution_start','tool_execution_end'].includes(event.type)){
+      try{if(typeof event.toolCallId!=='string'||!event.toolCallId)throw new Error('工具身份缺失。');const pending=new Set(run.evidence.pendingToolUseIds);if(event.type==='tool_execution_start')pending.add(event.toolCallId);else if(!pending.delete(event.toolCallId))throw new Error('工具结束缺少登记。');this.persistExecution(id,run,{...run.evidence,pendingToolUseIds:[...pending]});}catch{run.executionFailed=true;}
+    }
+    if(event.type==='message_end' && event.message?.role==='assistant'&&!['error','aborted'].includes(event.message.stopReason))this.observeContext(id,entry,run);
     if (event.type === 'message_end' && event.message?.role === 'assistant') {
       const text = (event.message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
       if (['error', 'aborted'].includes(event.message.stopReason)) {
@@ -164,10 +192,45 @@ export class PiAgent {
     const run = entry.run;
     if (!run) return;
     if (status === 'completed' && this.requireMcpResult && !run.mcpSucceeded) { status = 'failed'; error = 'pi 未成功读取 MCP 数据，未将本次输出视为完整报告。'; }
-    entry.run = null; this.forget(id, run.id);
+    if(run.managed){try{this.persistExecution(id,run,{...run.evidence,settledStatus:status,executionUnknown:run.executionFailed===true});}catch{status='unknown';error='Pi 执行事实保存失败；保留原运行等待核实。';}}
+    entry.lastRun=run; entry.run = null; this.forget(id, run.id);
     const row = this.store.piSession(id.slice(3));
     this.store.savePi({ id: row.id, state: 'idle', run_status: status, materialized: row.session_file && existsSync(row.session_file) ? 1 : row.materialized, error: error ?? (status === 'failed' ? 'pi 模型执行失败；请检查本机模型配置。' : null) });
     this.emit({ type: 'completed', sessionId: id, runId: run.id, status, ...(error || status === 'failed' ? { error: { message: error ?? 'pi 模型执行失败；未重发任务。', ...(run.failureCode ? { code: run.failureCode } : {}) } } : {}) });
+  }
+  persistExecution(id,run,evidence) {
+    const managed=this.context(id).managedExecution;
+    if(!managed||typeof managed.persist!=='function')throw new Error('缺少受管执行持久化 owner。');
+    const result=managed.persist(structuredClone(evidence));
+    if(result&&typeof result.then==='function'){Promise.resolve(result).catch(()=>{});throw new Error('执行事实须同步持久化。');}
+    run.evidence=structuredClone(evidence);
+  }
+  execution(id,entry,message) {
+    const run=entry.run;
+    let success=false;
+    try{
+      if(this.clients.get(id)!==entry||!entry.managed||!run?.managed||message.runId!==run.id||!message.event||typeof message.event.id!=='string')throw new Error('执行事实来源未确认。');
+      const event=message.event,groups=run.evidence?.toolGroups;
+      if(!Array.isArray(groups))throw new Error('缺少执行登记。');
+      const old=groups.find(g=>g.id===event.id);
+      if(event.state==='starting'){
+        if(old||event.processGroupId!==null)throw new Error('重复执行登记。');
+      }else if(event.state==='running'){
+        if(old?.state!=='starting'||!Number.isSafeInteger(event.processGroupId)||event.processGroupId<=1)throw new Error('进程组归属未确认。');
+        const fields=execFileSync('/bin/ps',['-p',String(event.processGroupId),'-o','ppid=,pgid='],{encoding:'utf8',timeout:2000}).trim().split(/\s+/).map(Number);
+        if(fields[0]!==entry.rpc.child.pid||fields[1]!==event.processGroupId)throw new Error('进程组不属于原 worker。');
+      }else if(event.state==='exited'){
+        if(old?.state!=='running'||event.processGroupId!==old.processGroupId||!Number.isInteger(event.exitCode))throw new Error('工具结束身份未确认。');
+      }else throw new Error('无效执行状态。');
+      const next={id:event.id,state:event.state,processGroupId:event.processGroupId,...(event.state==='exited'?{exitCode:event.exitCode}:{})};
+      this.persistExecution(id,run,{...run.evidence,toolGroups:[...groups.filter(g=>g.id!==event.id),next]});success=true;
+    }catch{if(run)run.executionFailed=true;}
+    entry.rpc.send({type:'god_execution_receipt',id:message.id,runId:message.runId,success});
+  }
+  async assertExecutionEnded(id,turnId) {
+    const row=this.row(id),entry=this.clients.get(id);
+    if(row.run_id!==turnId||entry?.run||row.state!=='idle'||entry?.lastRun?.id===turnId&&entry.lastRun.executionFailed||entry?.tools.size)throw Object.assign(new Error('Pi 原受管轮次或工具仍未结束。'),{code:'execution_children_unknown'});
+    assertPiExecutionEnded(this.context(id).managedExecution?.evidence,turnId);this.assertHostExecutionEnded?.(id,turnId);
   }
   input(input) {
     if (!Array.isArray(input) || !input.length || input.some(p => p.type !== 'text' && p.type !== 'image')) throw new Error('无效 pi 输入。');
@@ -212,9 +275,10 @@ export class PiAgent {
       throw Object.assign(error, { status: 'failed', submitted: false, failureCode: 'preparation_failed' });
     }
     finally { entry.preparing = false; }
-    const run = { id: randomUUID() }; entry.run = run;
+    const run = { id: randomUUID(), managed:entry.managed }; entry.run = run;
     this.store.savePi({ id: row.id, state: 'active', run_id: run.id, run_status: 'inProgress', last_text: '', error: null });
     accepted(run.id);
+    if(run.managed)this.persistExecution(id,run,{turnId:run.id,processGroupId:null,toolGroups:[],pendingTaskIds:[],pendingToolUseIds:[]});
     try { await entry.rpc.control('god_begin', { runId: run.id }); await entry.rpc.request('prompt', payload); }
     catch (error) {
       if (entry.run === run) {
@@ -290,7 +354,7 @@ export class PiAgent {
       const result = mcp ? await this.mcp.call(message.name, message.args, request.controller.signal)
         : message.name === 'project_query' ? projectQuery(row.cwd, message.args)
         : message.name === 'flux_skill' ? toolFlux.skill(message.args)
-          : await toolFlux.execute(row.cwd, message.args, id, runId, request.key);
+          : await toolFlux.execute(row.cwd, message.args, id, runId, request.key,this.toolExecution?event=>this.toolExecution(id,runId,event):undefined);
       if (!valid() || entry.tools.get(message.id) !== request) return;
       this.context(id).validate?.(this.snapshot(row));
       if (mcp && !result.isError) entry.run.mcpSucceeded = true;

@@ -1,6 +1,8 @@
 import {workbenchDecision} from '../packages/god-feishu/workbench-decisions.mjs';
 import { workbenchCard, openDesktop } from '../packages/god-feishu/workbench.mjs';
 import { randomBytes } from 'node:crypto';
+import { SelectedHistory } from './history.mjs';
+import { ContinuityManagement } from './continuity-management.mjs';
 import { Sessions } from './sessions.mjs';
 import { backendOf } from './agents/identity.mjs';
 import { chatOf, keyOf, sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
@@ -15,7 +17,8 @@ const runStates = { starting: '准备中', queued: '排队', running: '执行中
 export class Management {
   constructor({ gateway, now = Date.now }) {
     this.g = gateway; this.now = now; this.actions = new Map(); this.operations = new Set();
-    this.sessions = new Sessions(gateway);
+    this.sessions = new Sessions(gateway); this.history = new SelectedHistory(gateway,this.sessions);
+    this.continuityManagement = new ContinuityManagement(this);
   }
   scope(target, context) {
     target = this.g.store.target(target, context.chatType === 'group' ? 'group' : undefined);
@@ -113,6 +116,7 @@ export class Management {
       if (page) navigation.push(button('上一页', 'center', { filters: f, page: page - 1, snapshot: result }));
       if (page + 1 < pages) navigation.push(button('下一页', 'center', { filters: f, page: page + 1, snapshot: result }));
       if (navigation.length) elements.push(buttonRow(...navigation));
+      if(scope.type==='private')elements.push(buttonRow(button('Agent 安装与历史','discoveryView'),button('上下文续接管理','continuityList',{filter:{}})));
       elements.push(buttonRow(button('新建会话', 'newForm'), button('任务面板', 'dashboard'), button('交接记录', 'handoffs'), button('协作任务', 'collabList'), button('刷新', 'center', { filters: f, page })));
       return elements;
     }, () => selected.every(row => this.sessions.allowed(scope, row.id)));
@@ -123,11 +127,69 @@ export class Management {
       md(`**${esc(row.title.slice(0, 120))}**\n${esc(row.project)} · ${esc(row.backend)} · ${sessionStatus(row.status)}\n${esc(this.sessions.location(row))}\n会话 ID：${esc(id)}\n最近活动：${time(row.updatedAt)}\n${esc(row.preview?.slice(0, 600) ?? '')}`),
       button('继续此会话', 'resume', { id, bindingRevision: meta.binding_revision }),
       button('查看状态', 'status', { id }),
+      button('上下文与分段', 'continuityList', {filter:{sessionId:id}}),
       cardForm('rename_session', [cardInput('title', '自定义名称（留空恢复原名）', meta.title, { max: 120 }), button('保存名称', 'organize', { id, revision: meta.revision, field: 'title' }, { name: 'rename_submit', submit: true })]),
       button(meta.favorite ? '取消收藏' : '收藏', 'organize', { id, revision: meta.revision, patch: { favorite: !meta.favorite } }),
       button(meta.archived ? '取消归档' : '归档', 'organize', { id, revision: meta.revision, patch: { archived: !meta.archived } }),
       button('交给另一 Agent', 'handoffSetup', { id }), button('交接关联', 'handoffList', { sessionId: id }), button('返回会话中心', 'center'),
     ], () => this.sessions.allowed(scope, id));
+  }
+  async discoveryView(scope,refresh=false) {
+    const view=await this.continuityManagement.discovery(scope,refresh);
+    return this.send(scope,'Agent 安装与历史',button=>[
+      md('安装、连通、认证与历史能力分别核实；刷新不安装、不登录、不调用模型。'),
+      ...view.instances.map(row=>md(`${esc(row.backend)} · ${esc(row.kind)} · ${row.selected?'当前实例':'候选'} · 版本 ${esc(row.version??'未知')}\n安装 ${esc(row.installed)} · 连通 ${esc(row.connection)} · 认证 ${esc(row.authentication)}\n${Object.entries(row.capabilities).map(([k,v])=>`${esc(k)}: ${esc(v.status)} (${esc(v.reason??'未核实')})`).join('\n')}`)),
+      ...(view.instances.length&&Object.keys(this.g.config.projects).length?[cardForm('history_select',[
+        cardSelect('projectId','项目',Object.keys(this.g.config.projects).map(k=>[k,k]),Object.keys(this.g.config.projects)[0]),
+        cardSelect('instanceId','实例',view.instances.map(r=>[r.id,`${r.backend} · ${r.kind} · ${r.id.slice(0,8)}`]),view.instances[0].id),
+        button('只读历史目录','historyDiscover',{}, {name:'history_select_submit',submit:true}),
+      ])]:[md('尚无已发现实例；请显式刷新。')]),button('刷新安装发现','discoveryRefresh'),button('返回会话中心','center'),
+    ]);
+  }
+  async historyDiscover(scope,input) {
+    const view=await this.continuityManagement.discover(scope,input);
+    return this.send(scope,'项目历史目录',button=>[
+      md(`${esc(view.projectId)} · ${view.complete?'目录完整':'目录部分可用'}\n${view.issues.map(esc).join('\n')}\n未选择记录前不读正文。`),
+      ...view.data.flatMap(row=>[md(`${esc(row.title)} · ${esc(row.source)} · ${time(row.updatedAt)}\n活动 ${esc(row.activity)} · 可恢复 ${row.resumable?'已核实':'未核实/不支持'} · ${esc(row.reason??'')}`),button('选中并读取正文','historyRead',{sessionRef:row.sessionRef,resumable:row.resumable})]),
+      ...(!view.data.length?[md('没有可见历史。')]:[]),
+      ...(view.nextCursor?[button('下一页目录','historyDiscover',{input:{...input,cursor:view.nextCursor}})]:[]),button('返回安装发现','discoveryView'),
+    ]);
+  }
+  async historyRead(scope,data) {
+    const page=await this.continuityManagement.read(scope,{sessionRef:data.sessionRef,...(data.expectedVersion?{expectedVersion:data.expectedVersion}:{}),...(data.cursor?{cursor:data.cursor}:{})}),range={start:page.coverage.start,end:page.coverage.end};
+    return this.send(scope,'选中历史正文',button=>[
+      md(`版本 ${esc(page.bodyVersion)} · ${esc(page.coverage.state)} · ${range.start}–${range.end}/${page.coverage.totalBytes} bytes · ${esc(page.coverage.reason??'')}\n卡片仅显示各条前500字；完整选中页请在本机工作台查看。读取不会自动分析。`),
+      ...page.messages.slice(0,8).map(m=>md(`${esc(m.role)} / ${esc(m.type)} · ${esc(m.sourceRef)}\n${esc(m.text.slice(0,500))}`)),
+      ...(page.messages.length>8?[md(`本页共 ${page.messages.length} 条，卡片仅显示前8条。`)]:[]),
+      ...(range.end>range.start?[button('分析此页范围（调用模型）','historyAnalyze',{input:{sessionRef:data.sessionRef,bodyVersion:page.bodyVersion,range,requestKey:randomBytes(16).toString('hex')}})]:[]),
+      ...(data.resumable?[button('恢复到本人当前私聊','historyResume',{input:{sessionRef:data.sessionRef,bodyVersion:page.bodyVersion,...this.history.entry(scope),requestKey:randomBytes(16).toString('hex')}})]:[md('未证明外部空闲与原权限，不提供恢复；不会创建替代会话。')]),
+      ...(page.nextCursor?[button('下一页正文','historyRead',{...data,cursor:page.nextCursor,expectedVersion:page.bodyVersion})]:[]),button('返回安装发现','discoveryView'),
+    ]);
+  }
+  async historyAnalysis(scope,runId) {
+    const view=await this.continuityManagement.analysis(scope,runId);
+    return this.send(scope,'所选历史分析',button=>[md(`运行 ${esc(view.runId)} · ${esc(view.state)}\n版本 ${esc(view.bodyVersion)} · 范围 ${esc(JSON.stringify(view.coverage))}\n${esc(view.error??'')}\n${view.result?esc(JSON.stringify(view.result).slice(0,6000)):'尚无已核实结果。'}\n卡片最多展示6000字，完整结构在本机工作台查询。`),button('查询原分析运行','historyAnalysis',{runId}),button('返回安装发现','discoveryView')]);
+  }
+  async continuityList(scope,filter={}) {
+    const rows=await this.continuityManagement.entries(scope,filter),deliveries=scope.type==='private'&&!filter.deliveryId&&!filter.sessionId?this.g.workflow.list():[];
+    return this.send(scope,'上下文续接管理',button=>[
+      md('原生恢复继续同一段；上下文续接创建同 Agent / 同模型的新段，不代表任务完成。'),
+      ...rows.flatMap(row=>[md(`${esc(row.owner.kind)} · ${esc(row.owner.project)} · ${esc(row.owner.backend)}\n${esc(row.reason??row.operation?.state??'未启用')}`),button('查看策略与分段','continuityDetail',{row})]),
+      ...(!rows.length?[md('当前没有可管理会话。')]:[]),
+      ...(deliveries.length?[cardForm('continuity_delivery',[cardSelect('deliveryId','交付或小黑屋',deliveries.map(d=>[d.id,d.title]),deliveries[0].id),button('查看原任务会话','continuityDelivery',{}, {name:'continuity_delivery_submit',submit:true})])]:[]),button('返回会话中心','center'),
+    ]);
+  }
+  async continuityDetail(scope,row) {
+    if(row.logicalId)row=await this.continuityManagement.describe(scope,row.logicalId);
+    const labels={prepare:'准备续接',continue:'继续原续接',inspect:'核实原操作',cancel:'取消未发送续接'};
+    return this.send(scope,'连续性详情',button=>[
+      md(`${esc(row.owner.kind)} · ${esc(row.owner.project)} · ${esc(row.owner.backend)} · ${esc(row.owner.model??'模型未知')}\n逻辑会话 ${esc(row.logicalId??'历史未启用')}\n策略 ${esc(row.policy?.mode??'notify')} · 阈值 ${row.policy?.thresholdPercent??80}%\n当前窗口 ${row.contextHealth?.ratio==null?'未知':Math.round(row.contextHealth.ratio*100)+'%'} · 可信度 ${esc(row.contextHealth?.quality??'unknown')}\n操作 ${esc(row.operation?.state??'无')} · ${esc(row.operation?.reason??row.reason??'')}\n${(row.segments??[]).map(s=>`段 ${s.epoch}: ${esc(s.nativeSessionId)} · ${esc(s.state)}`).join('\n')}`),
+      ...row.allowedActions.filter(a=>labels[a]).map(action=>button(labels[action],'continuityAction',{logicalId:row.logicalId,input:{action,expectedRevision:row.revision,requestKey:randomBytes(16).toString('hex')}})),
+      ...(['enable','configure'].some(a=>row.allowedActions.includes(a))?[cardForm('continuity_policy',[
+        cardSelect('mode','策略',[['auto','自动'],['notify','仅提示'],['off','关闭后续触发']],row.policy?.mode??'auto'),cardInput('thresholdPercent','阈值 50–95',String(row.policy?.thresholdPercent??80),{max:3}),
+        button(row.logicalId?'保存策略':'显式启用此历史任务','continuityConfigure',{row,requestKey:randomBytes(16).toString('hex')},{name:'continuity_policy_submit',submit:true}),
+      ])]:[]),button('返回续接管理','continuityList',{filter:{}}),
+    ]);
   }
   async newForm(scope) {
     return this.send(scope, '新建会话', button => [md(scope.type === 'group' ? `在本群新建独立可写话题 · 项目 ${esc(this.g.store.group(scope.target ?? scope.chatId))}` : '选择项目和 Agent，新建独立会话。原历史保留。'), cardForm('new_session', [
@@ -232,6 +294,7 @@ export class Management {
           g.store.select(scope.target, backend); g.store.bind(scope.target, thread.id);
           g.store.setSessionModel(thread.id, g.store.modelDefault(scope.target, backend));
         });
+        g.continuity.created(thread,scope.target);
         g.forget(sourceId);
         if (destination) { g.forget(destination); await agent.unsubscribe(destination); }
         await g.notice(scope.target, `已新建只读 ${agent.label} 会话 ${thread.id}，原历史保留。`);
@@ -246,6 +309,7 @@ export class Management {
       g.store.setSessionModel(thread.id, g.store.modelDefault(scope.target, backend));
       const previous = g.store.binding(scope.target);
       g.store.bind(scope.target, thread.id);
+      g.continuity.created(thread,scope.target);
       if (previous && previous !== thread.id) { g.forget(previous); await g.agentFor(previous).unsubscribe(previous); }
       if (announce) await g.notice(scope.target, `已新建 ${agent.label} 会话 ${thread.id}\n项目：${project}\n直接发送任务即可继续。`);
       return { thread, target: scope.target };
@@ -420,6 +484,21 @@ export class Management {
     await this.g.notice(scope.target, '已请求停止所选运行，等待 Agent 确认。');
   }
   async handle({ scope, operation, data, view, messageId }, form) {
+    if(operation==='discoveryView'||operation==='discoveryRefresh')return this.discoveryView(scope,operation==='discoveryRefresh');
+    if(operation==='historyDiscover')return this.historyDiscover(scope,data.input??{projectId:form.projectId,instanceId:form.instanceId,limit:5});
+    if(operation==='historyRead')return this.historyRead(scope,data);
+    if(operation==='historyAnalyze'){const result=await this.continuityManagement.analyze(scope,data.input);return this.historyAnalysis(scope,result.runId);}
+    if(operation==='historyAnalysis')return this.historyAnalysis(scope,data.runId);
+    if(operation==='historyResume'){const result=await this.continuityManagement.resume(scope,data.input);return this.g.say(scope.target,`原生恢复状态：${result.state}`);}
+    if(operation==='continuityList')return this.continuityList(scope,data.filter??{});
+    if(operation==='continuityDelivery')return this.continuityList(scope,{deliveryId:form.deliveryId});
+    if(operation==='continuityDetail')return this.continuityDetail(scope,data.row);
+    if(operation==='continuityAction')return this.continuityDetail(scope,await this.continuityManagement.action(scope,data.logicalId,data.input));
+    if(operation==='continuityConfigure'){
+      const policy={mode:form.mode,thresholdPercent:Number(form.thresholdPercent)},input={policy,expectedRevision:data.row.revision,requestKey:data.requestKey};
+      const result=data.row.logicalId?await this.continuityManagement.action(scope,data.row.logicalId,{...input,action:'configure'}):await this.continuityManagement.enable(scope,{...input,ownerRef:data.row.ownerRef});
+      return this.continuityDetail(scope,result);
+    }
     if (!this.validScope(scope) || !form || typeof form !== 'object' || Array.isArray(form)) throw new Error('管理入口或表单已失效。');
     if(operation.startsWith('workflow_remote_')){try{const result=await workbenchDecision(this,scope,operation,data,form);return result??workbenchCard(this,scope,data.id);}catch(error){await this.g.notice(scope.target,this.g.safeError(error));return workbenchCard(this,scope,data.id);}}
     if(['action_form','action_preview','preview_action','edit_action','confirm_action','cancel_action','reconcile_action','remaining_actions'].includes(operation)) {

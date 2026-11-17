@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID,createHash } from 'node:crypto';
 import { sameTarget, isPrivateTarget, sameChat, rootTarget } from './target.mjs';
 
 // Startup classification does not submit, schedule or infer a native turn.
@@ -70,7 +70,33 @@ export class Inputs {
       sessionId: thread.id, bindingRevision: this.store.sessionMetadata(thread.id)?.binding_revision ?? 0,
       mode, model: this.store.sessionModel(thread.id) ?? null, modelRevision: this.store.sessionMetadata(thread.id)?.model_revision ?? 0 };
   }
-  begin(id, target, thread, { initialBinding = false } = {}) {
+  holdForContinuation(id, sessionId) {
+    const operation=this.store.continuationForSource(sessionId);
+    if(!operation?.inputBoundary)return null;
+    const row=id&&this.store.input(id);
+    if(!row || row.sessionId!==sessionId || row.submissionPhase!=='not_submitted' || !['received','preparing','prepared','queued'].includes(row.phase)) throw Object.assign(new Error('续接期间输入无法确认，保留原记录。'),{submitted:false});
+    this.change(id,{continuationId:operation.id,minReader:Math.max(row.minReader??0,3)});
+    return operation;
+  }
+  holdCancelledContinuation(operationId,{includeUnassigned=false}={}) {
+    const op=this.store.continuation(operationId);if(op?.state!=='cancelled')return;
+    const source=this.store.continuitySegment(op.logicalId,op.sourceEpoch)?.nativeSessionId;
+    for(const row of this.store.inputs()){
+      const recovered=row.resumed&&row.continuityRecovery?.operationId===op.id&&row.continuityRecovery.revision===op.revision;
+      const owned=row.continuationId===op.id||includeUnassigned&&!row.continuationId&&[source,op.targetSessionId].includes(row.sessionId);
+      if(owned&&!recovered&&row.submissionPhase==='not_submitted'&&['received','preparing','prepared','queued'].includes(row.phase))this.change(row.messageId,{phase:'awaiting_resume',continuationId:op.id});
+    }
+  }
+  assertContinuationAdmission(id,{automatic=false}={}) {
+    const row=id&&this.store.input(id),op=row?.continuationId&&this.store.continuation(row.continuationId);
+    if(op?.state!=='cancelled')return;
+    const recovery=row.continuityRecovery;
+    if(!automatic&&row.resumed&&recovery?.operationId===op.id&&recovery.revision===op.revision)return;
+    this.holdCancelledContinuation(op.id);
+    throw Object.assign(new Error('续接已取消；原输入已保留，须本人明确恢复。'),{code:'continuity_cancelled',submitted:false,status:'cancelled',continuationHeld:true});
+  }
+  begin(id, target, thread, { initialBinding = false,continuityReplay=false } = {}) {
+    this.assertContinuationAdmission(id,{automatic:continuityReplay});
     const row = id && this.store.input(id);
     if (!row) return null;
     target = this.store.target(target);
@@ -90,7 +116,8 @@ export class Inputs {
     this.assertTarget(row, target, thread);
     if (thread.status?.type !== 'idle' || thread.turns?.some(turn => turn.status === 'inProgress')) throw new Error('原会话仍在执行，未恢复为补充要求。');
     const history = row.attemptId ? [...(row.attemptHistory ?? []), { attemptId: row.attemptId, runId: row.runId }] : row.attemptHistory ?? [];
-    return this.change(id, { phase: 'received', resumed: true, attemptHistory: history }, ['awaiting_resume']);
+    const op=row.continuationId&&this.store.continuation(row.continuationId);
+    return this.change(id, { phase: 'received', resumed: true, attemptHistory: history,...(op?.state==='cancelled'?{continuityRecovery:{operationId:op.id,revision:op.revision}}:{}) }, ['awaiting_resume']);
   }
   discard(id, revision) {
     this.prune(); const row = this.store.input(id);
@@ -108,22 +135,38 @@ export class Inputs {
     this.change(id, { preparedInput: input, preparedRefs: refs, phase: 'prepared' }, ['preparing']);
   }
   associate(id, record, refs) {
+    this.assertContinuationAdmission(id,{automatic:record.continuityReplay===true});
     if (!id) { this.runs.cache.associate(refs, record.id); return; }
     this.store.atomic(() => {
       this.runs.cache.associate(refs, record.id);
       const row = this.change(id, { phase: 'queued', runId: record.id, attemptId: randomUUID() }, ['prepared']);
       this.store.updateRun(record.id, { inputId: id, inputIds: [...new Set([...(record.inputIds ?? []), id])], attemptId: row.attemptId });
     });
+    const continuationId=this.store.input(id)?.continuationId;
+    if(continuationId)queueMicrotask(()=>this.continuationReady?.(continuationId));
   }
   createRun(id, data, refs) {
-    return this.store.atomic(() => { const record = this.runs.create(data); this.associate(id, record, refs); return this.store.runRecord(record.id); });
+    return this.store.atomic(() => {
+      this.assertContinuationAdmission(id,{automatic:data.continuityReplay===true});
+      const input=id&&this.store.input(id),operationId=input?.continuationId??data.continuationBootstrap?.operationId,op=operationId&&this.store.continuation(operationId);
+      let record;
+      if(op?.state==='bound'&&op.continuationIntent===null){
+        if(!data.continuationBootstrap)throw new Error('首条输入缺少冻结接棒材料。');
+        const run={id:randomUUID(),startedAt:this.now(),endedAt:null,...data,workspacePaths:this.runs.workspacePaths(data)};
+        this.store.beginContinuationSend(op.id,op.revision,run,{promptDigest:data.continuationBootstrap?.promptDigest??createHash('sha256').update(JSON.stringify(input.preparedInput)).digest('hex'),inputIds:input?[input.messageId]:[],hostIntent:input?undefined:data.hostSubmission,verify:()=>this.store.binding(input?.target??data.target)===op.targetSessionId});record=this.store.runRecord(run.id);
+      }else if(op?.state==='cancelled'&&data.continuationBootstrap){
+        record=this.runs.create({...data,continuationId:op.id});this.store.reserveSegmentMaterial(record.sessionId,record.id,data.continuationBootstrap.promptDigest);
+      }else {if(data.continuationBootstrap)throw new Error('原接棒提交意图已变化，未重复发送。');record=this.runs.create(data);}
+      this.associate(id,record,refs);return this.store.runRecord(record.id);
+    });
   }
   submitting(id, target, thread) {
     if (!id) return;
     try {
-      const row = this.store.input(id); this.assertTarget(row, target, thread);
+      if(this.holdForContinuation(id,thread.id))throw Object.assign(new Error('输入已排队等待续接，未发送到原段。'),{submitted:false,status:'cancelled',continuationHeld:true});
+      const row = this.store.input(id);this.assertContinuationAdmission(id,{automatic:this.store.runRecord(row.runId)?.continuityReplay===true});this.assertTarget(row, target, thread);
       this.change(id, { phase: 'submitting', submissionPhase: 'submitting' }, ['queued']);
-    } catch (error) { throw Object.assign(error, { submitted: false, status: 'failed' }); }
+    } catch (error) { if(error.continuationHeld)throw error;throw Object.assign(error, { submitted: false, status: 'failed' }); }
   }
   accepted(id, sessionId, turnId) {
     if (!id) return;
@@ -131,11 +174,18 @@ export class Inputs {
     if (!turnId || sessionId !== row?.sessionId) throw new Error('原生轮次身份无效，输入结果未知。');
     this.change(id, { phase: 'accepted', submissionPhase: 'accepted', turnId }, ['submitting']);
   }
+  releaseUnsubmitted(row) {
+    if(row?.continuationId&&row.submissionPhase==='not_submitted'&&['failed','cancelled','expired'].includes(row.phase))this.continuationReady?.(row.continuationId,{released:true,sessionId:row.sessionId});
+  }
   failed(id, error) {
+    if(error?.continuationHeld)return;
     const row = id && this.store.input(id);
-    if (!row || ['accepted', 'unknown', 'expired', 'cancelled', 'failed', 'awaiting_resume'].includes(row.phase)) return;
+    if (!row) return;
+    if(['expired','cancelled','failed'].includes(row.phase)){this.releaseUnsubmitted(row);return;}
+    if(['accepted','unknown','awaiting_resume'].includes(row.phase))return;
     const knownUnsubmitted = error?.submitted === false && error?.status === 'failed';
     const unknown = row.phase === 'submitting' && !knownUnsubmitted;
-    this.change(id, { phase: unknown ? 'unknown' : 'failed', submissionPhase: unknown ? 'unknown' : knownUnsubmitted ? 'not_submitted' : row.submissionPhase, ...(knownUnsubmitted && error.failureCode === 'preparation_failed' ? { failureCode: error.failureCode } : {}) });
+    const next=this.change(id, { phase: unknown ? 'unknown' : 'failed', submissionPhase: unknown ? 'unknown' : knownUnsubmitted ? 'not_submitted' : row.submissionPhase, ...(knownUnsubmitted && error.failureCode === 'preparation_failed' ? { failureCode: error.failureCode } : {}) });
+    this.releaseUnsubmitted(next);
   }
 }

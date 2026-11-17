@@ -1,5 +1,6 @@
 import {TestDelivery} from './test-delivery.jsx';
 import {RoomPanel} from './room.jsx';
+import {ContinuityPanel} from './continuity.jsx';
 import {DeliveryProgress,progressView} from './delivery-progress.jsx';
 import {stageNames,stageTabs,selectStage} from './stage-navigation.mjs';
 import {DecisionQuestions,decisionNote} from './decision-questions.jsx';
@@ -96,6 +97,7 @@ function DeliveryView({delivery:d,project,perform,refresh,back,error,busy}){
  <p className="subtle">{d.integrationFrozen?`集成选择已冻结 · ${d.integrations?.origin==='legacy'?'旧版默认':'Flux '+(d.integrations?.flux?.enabled?'启用':'禁用')+' / loopx '+(d.integrations?.loopx?.enabled?'启用':'禁用')}`:''}</p><TestDelivery delivery={d} perform={perform} refresh={refresh} busy={busy}/>
  {!(d.autoRelease?.enabled&&d.autoRelease.mode==='test_pipeline')&&<DeliveryProgress delivery={d}/>}
  <details className="execution-details"><summary>执行详情</summary><SessionIdentity deliveryId={d.id} attempt={d.attempt} sessions={d.sessions}/>{d.attempt?.progress&&<><h3>最近执行活动</h3><pre>{d.attempt.progress}</pre></>}</details>
+ <ContinuityPanel deliveryId={d.id} revision={d.revision}/>
  <label className="check"><input type="checkbox" checked={d.notifyFeishu===true} onChange={e=>action('notifications',{enabled:e.target.checked})}/>本任务需要我处理时发飞书提醒</label>
  <ReferenceDocuments documents={d.referenceDocuments??[]} hasLinks={d.requirement.requirementContext?.documents?.some(x=>x.links?.length)} busy={!!d.attempt||d.releases.some(r=>['submitting','unknown','running','approval_required','deployed','verifying','finalizing'].includes(r.state))} onRetry={()=>action('retry_documents')}/>
  {d.autoRelease?.enabled&&d.autoRelease.mode!=='test_pipeline'&&<section className="panel auto-release-status" aria-label="自动发布进度"><h3>自动发布 · {d.autoRelease.environments?.join(' / ')}</h3><p role="status">{{awaiting_approval:'等待方案确认',idle:'等待开发与审查通过',planning:'正在核对真实发布目标',git_prepared:'正在处理代码提交与推送',release_prepared:'正在准备本次发布',release_running:'自动发布进行中',needs_inspection:'需要核实原操作',published:'平台发布完成'}[d.autoRelease.status]??'等待当前步骤完成'}</p></section>}

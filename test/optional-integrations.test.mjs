@@ -22,7 +22,7 @@ test('new ordinary starts freeze, reject drift and replay success before source/
   const f=workbenchFixture(t);f.w.integrationDefaults=integrationConfig(config);const p=await f.w.prepare('p','42','story');
   const input={projectId:'p',objectId:'42',type:'story',snapshotId:p.snapshotId,mappingRevision:p.mappingRevision,integrationDigest:p.integrationDigest,prepareHash:p.prepareHash,requestKey:randomUUID()};
   await assert.rejects(f.startModern({...input,integrationDigest:'changed'}),/集成设置/);
-  const d=await f.startModern(input);await f.w.idle();const row=f.w.readable(d.id);assert.equal(row.minReader,2);assert.equal(row.integrationSnapshot.flux.enabled,false);assert.equal(row.state,'running');assert.ok(f.calls.length>0);
+  const d=await f.startModern(input);await f.w.idle();const row=f.w.readable(d.id);assert.equal(row.minReader,3);assert.equal(row.integrationSnapshot.flux.enabled,false);assert.equal(row.state,'running');assert.ok(f.calls.length>0);
   f.w.integrationDefaults=integrationConfig({...config,integrations:{...config.integrations,flux:{enabled:true}}});f.provider.read=()=>assert.fail('replay must not read source');
   assert.equal((await f.startModern(input)).id,d.id);await assert.rejects(f.startModern({...input,objectId:'other'}),/不同内容/);
   const changed={...row.integrationSnapshot,flux:{...row.integrationSnapshot.flux,enabled:true}};
@@ -30,8 +30,8 @@ test('new ordinary starts freeze, reject drift and replay success before source/
   assert.equal(f.w.executionRow(d.id).id,d.id);
   await assert.rejects(f.w.releases.targets(d.id),/检查和审查/);
   const rel=f.w.db.create('release',{kind:'deploy',deliveryId:d.id,state:'unknown',steps:[]});assert.equal((await f.w.releases.inspect(rel.id)).state,'unknown');
-  assert.throws(()=>assertStateReadable(f.store.dir,{readerVersion:1,executionModes:['room/v1']}),/minReader=2/);
-  assert.throws(()=>assertInstallationCompatible(f.store.dir,undefined),/minReader=2/);
+  assert.throws(()=>assertStateReadable(f.store.dir,{readerVersion:1,executionModes:['room/v1']}),/minReader=3/);
+  assert.throws(()=>assertInstallationCompatible(f.store.dir,undefined),/minReader=3/);
 });
 test('Store fence and snapshot creation roll back together; stale project saves retain original',t=>{
   const f=workbenchFixture(t),old=f.w.project('p');
@@ -51,11 +51,11 @@ test('room snapshot, request replay, ABA and failed start preserve transaction b
   const latest=await prep.prepare(request);const input={...request,integrationDigest:latest.integrationDigest,prepareHash:latest.prepareHash,requestKey:'room-freeze-request'};
   const before=f.w.db.all('delivery').length,save=f.store.saveWork.bind(f.store);f.store.saveWork=(table,...args)=>{if(table==='wb_operations')throw Error('injected operation failure');return save(table,...args);};
   await assert.rejects(start.start(input),/injected/);assert.equal(f.w.db.all('delivery').length,before);assert.equal(f.w.db.all('room').length,0);f.store.saveWork=save;
-  const result=await start.start(input),d=f.w.readable(result.deliveryId);assert.equal(d.minReader,2);assert.equal(d.integrationSnapshot.flux.enabled,false);
+  const result=await start.start(input),d=f.w.readable(result.deliveryId);assert.equal(d.minReader,3);assert.equal(d.integrationSnapshot.flux.enabled,false);
   f.w.integrationDefaults=integrationConfig({...config,integrations:{...config.integrations,flux:{enabled:true}}});assert.equal((await start.start(input)).deliveryId,result.deliveryId);
   await f.w.roomRunner.schedule(d.id);await f.w.idle();assert.ok(f.calls.length>0);
   const attempt=f.w.db.create('attempt',{deliveryId:d.id});assert.equal(attempt.integrationDigest,d.integrationDigest);
-  const run=f.store.createRun({id:'bound-run',workflowId:d.id,state:'completed',executionEnded:true});assert.equal(run.minReader,2);assert.equal(run.integrationDigest,d.integrationDigest);
+  const run=f.store.createRun({id:'bound-run',workflowId:d.id,state:'completed',executionEnded:true});assert.equal(run.minReader,3);assert.equal(run.integrationDigest,d.integrationDigest);
   assert.throws(()=>f.store.updateRun(run.id,{integrationDigest:'wrong'}),/不可修改/);
 });
 test('global explicit configuration fences even an empty database; runner changes stale preparations',async t=>{

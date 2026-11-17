@@ -1,3 +1,6 @@
+import {ContextObservations} from './context-health.mjs';
+import {validateCreatedSession} from './identity.mjs';
+import {captureAgentInstance,bundledAgentRoot,canonicalInstancePath} from './identity.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { QUERY_TOOL, projectQueryRoots } from '../readonly.mjs';
@@ -15,7 +18,7 @@ import { usageSnapshot } from '../usage.ts';
 
 type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; last_model: string | null; error: string | null; updated_at: number };
 type SessionStore = { markInspectThread(id: string): void; threadMode(id: string): string; configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
-type Run = { sessionId: string; runId: string; query?: Query; child?: ChildProcess; exited?: Promise<void>; done?: Promise<void>; interrupting?: Promise<void>; interrupted: boolean; managed?: ManagedExecution; evidence?: AgentExecutionGroup; evidenceFailed?: boolean; taskSnapshot?: string[]; taskEdges?: Set<string> };
+type Run = { inputClosed?:boolean; wakeInput?:()=>void; queuedInput?:SDKUserMessage[]; checkpoint?:{uuid:string;consumed:boolean;resolve:()=>void;reject:(error:Error)=>void}; contextQueries?: Promise<void>[]; sessionId: string; runId: string; query?: Query; child?: ChildProcess; exited?: Promise<void>; done?: Promise<void>; interrupting?: Promise<void>; interrupted: boolean; managed?: ManagedExecution; evidence?: AgentExecutionGroup; evidenceFailed?: boolean; taskSnapshot?: string[]; taskEdges?: Set<string> };
 const joinHome = (home: string | undefined) => resolve(home ?? '.', '.claude');
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
 const deny = (message = '会话已失效或请求不受支持。'): PermissionResult => ({ behavior: 'deny', message });
@@ -37,6 +40,7 @@ export function claudeEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.
 }
 
 export class ClaudeAgent implements Agent {
+  observations = new ContextObservations();
   id = 'claude';
   label = 'Claude';
   capabilities = { steer: false, readOnly: false, sharedTerminal: false, images: true, inspect: true };
@@ -54,14 +58,17 @@ export class ClaudeAgent implements Agent {
   env: NodeJS.ProcessEnv;
   queryFn: typeof query;
   timeoutMs: number;
+  discoveryInstance: ReturnType<typeof captureAgentInstance>;
   constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000, mcpServers = {}, extraTools = [], log = console.error }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number; mcpServers?: Record<string, unknown>; extraTools?: string[]; log?: (line: string) => void }) {
     this.config = config; this.store = store; this.env = env; this.queryFn = queryFn; this.timeoutMs = timeoutMs;
     this.log = log;
     // Scheduled tasks may declare their own MCP servers and tool patterns; interactive sessions pass none.
     this.mcpServers = mcpServers && typeof mcpServers === 'object' && !Array.isArray(mcpServers) ? mcpServers : {};
     this.extraTools = (extraTools ?? []).filter(name => typeof name === 'string' && /^mcp__[\w.*:-]+$/.test(name));
+    this.discoveryInstance=captureAgentInstance(config.claudeBin?'cli':'sdk',config.claudeBin??bundledAgentRoot('claude'),resolve(env.CLAUDE_CONFIG_DIR??joinHome(env.HOME)));
     this.available = store.configureClaude({ executable: config.claudeBin ?? 'sdk-bundled', configDir: resolve(env.CLAUDE_CONFIG_DIR ?? joinHome(env.HOME)) });
   }
+  discoveryIdentity(){const profile=canonicalInstancePath(resolve(this.env.CLAUDE_CONFIG_DIR??joinHome(this.env.HOME))),entry=this.config.claudeBin?canonicalInstancePath(this.config.claudeBin):bundledAgentRoot('claude');return profile===this.discoveryInstance.profileRoot&&entry===this.discoveryInstance.executable?this.discoveryInstance:null;}
   checkCwd(cwd: string) {
     if (!this.available) throw new Error('Claude 不可用：适配器已关闭或执行路径/配置目录变化，请检查配置并使用匹配的 stateDir。');
     const actual = realpathSync(cwd);
@@ -91,9 +98,11 @@ export class ClaudeAgent implements Agent {
     return { id: `claude:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model, updatedAt: row.updated_at,
       ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status: this.runs.has(`claude:${row.id}`) ? 'inProgress' : row.run_status, items: includeItems && row.last_text ? [{ type: 'agentMessage' as const, text: row.last_text }] : [] }] : [] } : {}) };
   }
-  async create(cwd: string, mode = 'write') {
+  async create(cwd: string, mode = 'write', {validateCreated,model}: {validateCreated?: (session: AgentSession) => void;model?:string} = {}) {
     if (!['write', 'inspect'].includes(mode)) throw new Error('Claude 暂不提供只读问答。');
-    const row = this.store.saveClaude({ id: randomUUID(), cwd: this.checkCwd(cwd) });
+    if(model!==undefined)modelName(model);
+    const id=randomUUID(),directory=this.checkCwd(cwd);validateCreatedSession(validateCreated,{id:'claude:'+id,cwd:directory,status:{type:'idle'},turns:[],model:model??null});
+    const row = this.store.saveClaude({ id, cwd:directory,...(model?{last_model:model}:{}) });
     if (mode === 'inspect') this.store.markInspectThread(`claude:${row.id}`);
     return this.snapshot(row);
   }
@@ -149,8 +158,34 @@ export class ClaudeAgent implements Agent {
   }
   async unsubscribe(_id: string) {}
   async steer(_id: string, _runId: string, _input: AgentInput[]) { throw new Error('Claude 不支持执行中追加，请等待完成或 /stop。'); }
+  async cooperativeYield(id:string,turnId:string) {
+    const run=this.runs.get(id);
+    if(!run||run.runId!==turnId||run.inputClosed||!run.queuedInput||!run.query||!this.context(id).active)throw new Error('原 Claude 轮次不可协作让出。');
+    if(run.checkpoint)throw new Error('原轮次已请求检查点，不重复提交。');
+    const uuid=randomUUID();
+    let timer:ReturnType<typeof setTimeout>;
+    const result=new Promise<void>((resolve,reject)=>{
+      run.checkpoint={uuid,consumed:false,resolve,reject};
+      timer=setTimeout(()=>reject(new Error('检查点请求接受结果未确认；仅核实原轮次。')),this.timeoutMs);
+    });
+    run.queuedInput.push({type:'user',uuid,session_id:id.slice(7),parent_tool_use_id:null,message:{role:'user',content:'请在当前受管轮次内协作让出：完成已开始且可结束的工具工作，停止开启新的业务动作，简要说明目标、已完成工作、剩余意图与未知结果，然后结束当前轮次。这不是业务验收通过，不要重放命令或提交外部操作。'}});
+    run.wakeInput?.();
+    try{await result;}finally{clearTimeout(timer!);}
+  }
+
   forget(id: string, runId?: string) {
     for (const [key, request] of this.requests) if (request.sessionId === id && (!runId || request.runId === runId)) { request.resolve(null); this.requests.delete(key); }
+  }
+  async observeContext(id: string, run: Run, nativeId: string) {
+    if (typeof run.query?.getContextUsage !== 'function') return;
+    const basis=this.observations.states.get(id), model=this.store.claudeSession(nativeId)?.last_model ?? null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const u=await Promise.race([run.query.getContextUsage({detail:'summary'}),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('context observation timeout')),this.timeoutMs);})]);
+      if(this.runs.get(id)!==run || this.observations.states.get(id)!==basis || this.store.claudeSession(nativeId)?.last_model!==model)return;
+      await this.emit(this.observations.event(this,id,run.runId,model,{source:'claude_summary',quality:'backend_estimate',usedTokens:u.totalTokens,limitTokens:u.maxTokens}));
+    } catch { if(this.runs.get(id)===run && this.observations.states.get(id)===basis)await this.emit(this.observations.event(this,id,run.runId,model)); }
+    finally { clearTimeout(timer); }
   }
   async emit(event: AgentEvent) { try { await this.eventHandler(event); } catch { /* Delivery failure must not stop consuming the agent or resubmit work. */ } }
   respond(id: string | number, answer: Answer) {
@@ -205,7 +240,13 @@ export class ClaudeAgent implements Agent {
       if (!match) throw new Error('无效图片输入。');
       return { type: 'image' as const, source: { type: 'base64' as const, media_type: `image/${match[1]}` as 'image/png', data: match[2]! } };
     });
-    const prompt = async function* (): AsyncGenerator<SDKUserMessage> { yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: row.id }; };
+    run.queuedInput=[{type:'user',uuid:run.runId as SDKUserMessage['uuid'],message:{role:'user',content},parent_tool_use_id:null,session_id:row.id}];
+    const prompt = async function* (): AsyncGenerator<SDKUserMessage> {
+      while(!run.inputClosed){
+        if(!run.queuedInput!.length)await new Promise<void>(resolve=>run.wakeInput=resolve);
+        while(!run.inputClosed&&run.queuedInput!.length)yield run.queuedInput!.shift()!;
+      }
+    };
     const inspect = this.store.threadMode(id) === 'inspect';
     const inspection = new McpServer({ name: 'inspection', version: '1.0.0' }, { capabilities: { tools: {} } });
     inspection.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [QUERY_TOOL] }));
@@ -263,6 +304,8 @@ export class ClaudeAgent implements Agent {
       try {
         run.query = this.queryFn({ prompt: prompt(), options });
         for await (const message of run.query) {
+          if (message.type === 'system' && message.subtype === 'compact_boundary') await this.emit(this.observations.event(this,id,run.runId,this.store.claudeSession(row.id)?.last_model ?? null,{},true));
+          if (message.type === 'assistant') (run.contextQueries ??= []).push(this.observeContext(id,run,row.id));
           if (message.type === 'system' && message.subtype === 'init') { if (run.managed && message.session_id !== row.id) { run.evidenceFailed = true; throw new Error('原生会话身份未确认。'); } clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress', last_model: message.model ?? null }); accept(); }
           else if (message.type === 'system' && message.subtype === 'background_tasks_changed' && run.managed) {
             if (message.session_id !== row.id || !Array.isArray(message.tasks) || message.tasks.some(task => typeof task.task_id !== 'string' || !task.task_id)) { run.evidenceFailed = true; throw new Error('后台任务身份无法核实。'); }
@@ -303,6 +346,14 @@ export class ClaudeAgent implements Agent {
             if (text) { this.store.saveClaude({ id: row.id, last_text: text }); await this.emit({ type: 'message', sessionId: id, runId: run.runId, text }); }
           } else if (message.type === 'tool_progress') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 正在执行：${message.tool_name}` });
           else if (message.type === 'result') {
+            if(!run.checkpoint){run.inputClosed=true;run.wakeInput?.();}
+            if(run.checkpoint){
+              const consumed=message.session_id===row.id&&(message.user_message_uuids??[message.user_message_uuid]).includes(run.checkpoint.uuid);
+              run.checkpoint.consumed=consumed;
+              if(consumed)run.checkpoint.resolve();
+              else {run.evidenceFailed=true;run.checkpoint.reject(new Error('原生结果未确认检查点进入原轮次；不得采用新段。'));}
+            }
+
             // usage is per-turn main loop; total_cost_usd can include resumed history.
             // Keep the scopes separate and never sum session snapshots across runs.
             const u = message.usage;
@@ -318,16 +369,25 @@ export class ClaudeAgent implements Agent {
             }
             completed = true;
             if (message.subtype !== 'success' || message.is_error) failure ??= 'Claude 执行失败，请检查本机认证、模型或工具错误。';
-            break;
+            if(!run.checkpoint)break;
           }
+          if(completed&&run.checkpoint&&!run.evidence?.pendingTaskIds.length&&!run.evidence?.pendingToolUseIds.length){run.inputClosed=true;run.wakeInput?.();break;}
         }
         if (!completed && !run.interrupted) failure = 'Claude 在返回最终结果前退出；未重发任务。';
       } catch (error) { logEvent(this.log, 'claude.query_failed', { backend: this.id, sessionId: id, turnId: run.runId }, error, [this.config.appSecret, this.env.ANTHROPIC_API_KEY, this.env.ANTHROPIC_AUTH_TOKEN, this.env.CLAUDE_CODE_OAUTH_TOKEN]); failure = 'Claude 执行连接失败；未重发任务，请检查本机环境。'; }
       finally {
+        run.inputClosed=true;run.wakeInput?.();
+        if(run.checkpoint&&!run.checkpoint.consumed)run.checkpoint.reject(new Error('检查点请求结果未确认；保留原轮次。'));
         clearTimeout(timer);
         reject(new Error(failure ?? 'Claude 未确认接收任务。'));
         await run.interrupting?.catch(() => {});
         this.forget(id, run.runId);
+        await Promise.all(run.contextQueries ?? []);
+        if(run.checkpoint&&run.managed&&(run.evidenceFailed||run.evidence?.pendingTaskIds.length||run.evidence?.pendingToolUseIds.length)&&!run.interrupted&&run.child?.exitCode===null){
+          this.store.saveClaude({id:row.id,state:'unknown',run_status:'unknown',error:'受管工作结束未确认；没有为接棒终止原进程。'});
+          await this.emit({type:'completed',sessionId:id,runId:run.runId,status:'unknown'});
+          await run.exited;
+        }
         run.query?.close();
         if (run.exited) await run.exited;
         let status = run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed';

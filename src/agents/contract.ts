@@ -2,14 +2,14 @@
 export type AgentInput = { type: 'text'; text: string } | { type: 'image'; url: string };
 export type AgentTurn = { id: string; status: string; items: { type: 'agentMessage'; text: string }[] };
 export type AgentSession = { id: string; cwd: string; status: { type: string }; turns?: AgentTurn[]; preview?: string; name?: string; model?: string | null; reasoningEffort?: string | null; updatedAt?: number };
-export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected' | 'usage'; usage?: import('../usage.ts').Usage; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string; code?: string }; requestId?: string | number };
+export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected' | 'usage' | 'contextHealth'; contextHealth?: import('../usage.ts').ContextHealth; usage?: import('../usage.ts').Usage; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string; code?: string }; requestId?: string | number };
 export type Interaction = { id: string | number; sessionId: string; runId?: string; kind: 'approval' | 'question'; details: unknown; questions?: { id: string; question: string }[]; canApprove: boolean };
 export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record<string, string[]> };
 /** Host-owned durable evidence, provided on reads/recovery as well as live turns.
  * persist replaces the full record synchronously, including during stop/cleanup;
  * it is called before native spawn/acceptance and must not call back into agent.read.
  */
-export type AgentExecutionGroup = { turnId: string; processGroupId: number | null; pendingTaskIds: string[]; pendingToolUseIds: string[]; settledStatus?: 'completed' | 'failed' | 'interrupted' };
+export type AgentExecutionGroup = { executionUnknown?:boolean; toolGroups?: {id:string;state:string;processGroupId:number|null;exitCode?:number}[]; turnId: string; processGroupId: number | null; pendingTaskIds: string[]; pendingToolUseIds: string[]; settledStatus?: 'completed' | 'failed' | 'interrupted' };
 export type ManagedExecution = { evidence: AgentExecutionGroup | null; persist: (evidence: AgentExecutionGroup) => void };
 export interface Agent {
   id: string;
@@ -19,10 +19,13 @@ export interface Agent {
   context: (id: string) => { mode: string; active: boolean; queryCwd?: string; queryRoots?: string[]; executionCwd?: string; sessionCwd?: string; runId?: string; managedExecution?: ManagedExecution; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void };
   eventHandler: (event: AgentEvent) => Promise<unknown>;
   interactionHandler: (request: Interaction) => Promise<unknown>;
-  create(cwd: string, mode?: string): Promise<AgentSession>;
+  create(cwd: string, mode?: string, options?: {reserveCreated?:(session:AgentSession)=>void;model?:string;taskExecution?: boolean; validateCreated?: (session: AgentSession) => void}): Promise<AgentSession>;
   list(cwd: string, cursor?: string): Promise<{ data: AgentSession[]; nextCursor?: string | null }>;
   read(id: string, includeTurns?: boolean, includeItems?: boolean): Promise<AgentSession>;
   executionItems?(parentId: string, turnId: string): Promise<Record<string, unknown>[]>;
+  cooperativeYield?(sessionId: string, turnId: string): Promise<void>;
+  assertSegmentExecutionEnded?(sessionId: string, turnId: string): Promise<void>;
+  executionClosureReview?: Agent['executionReview'];
   executionReview?(parentId: string, childId: string, ancestorIds?: string[]): Promise<{ thread: Record<string, unknown>; firstTurn: Record<string, unknown> | null; turn: Record<string, unknown> | null; latestTurn: Record<string, unknown> | null; items: Record<string, unknown>[] }>;
   assertExecutionEnded?(id: string, turnId: string): Promise<void>;
   resume(id: string): Promise<AgentSession>;

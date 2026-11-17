@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -84,11 +85,14 @@ export class Flux {
     for (const [controller, task] of this.active) if (task.requestId === requestId) controller.abort();
   }
   close() { this.closed = true; for (const controller of this.active.keys()) controller.abort(); }
-  run(args, cwd, stdin, signal) {
+  run(args, cwd, stdin, signal, record) {
     if (signal.aborted) return Promise.reject(new FluxError('Flux 已取消；执行结果未确认，请查询原操作状态，不要盲目重发。'));
     return new Promise((resolve, reject) => {
+      const persist=event=>{if(!record)return;if(record.constructor?.name==='AsyncFunction')throw new FluxError('执行事实须同步持久化。');const result=record(event);if(result&&typeof result.then==='function'){Promise.resolve(result).catch(()=>{});throw new FluxError('执行事实须同步持久化。');}};
+      const id=randomUUID();persist({id,state:'starting',processGroupId:null});
       const child = spawn(this.bin ?? executable(this.env), args, { cwd, env: environment(this.env), shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
       const chunks = { stdout: [], stderr: [] }; let bytes = 0, failure;
+      try{persist({id,state:'running',processGroupId:child.pid??null});}catch{failure=new FluxError('执行事实保存未确认；仅核实原操作，不要重发。');}
       const stop = message => { failure ??= new FluxError(message + ' 执行结果未确认，请查询原操作状态，不要盲目重发。'); try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already exited */ } };
       const abort = () => stop('Flux 已取消或超时。');
       signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
@@ -103,6 +107,7 @@ export class Flux {
       child.on('error', () => { failure ??= new FluxError('无法启动本机 Flux，请本人检查安装和项目目录。'); });
       child.on('close', (exitCode, exitSignal) => {
         signal.removeEventListener('abort', abort);
+        try{persist({id,state:'exited',processGroupId:child.pid??null,exitCode,exitSignal});}catch{failure??=new FluxError('执行结束事实保存未确认；仅核实原操作，不要重发。');}
         if (failure) return reject(failure);
         const stdout = redact(Buffer.concat(chunks.stdout).toString('utf8'));
         const stderr = redact(Buffer.concat(chunks.stderr).toString('utf8'));
@@ -110,13 +115,13 @@ export class Flux {
       });
     });
   }
-  async execute(cwd, input, sessionId, runId, requestId) {
+  async execute(cwd, input, sessionId, runId, requestId, record) {
     const { args, stdin, timeout_ms = this.timeoutMs } = validate(input);
     if (this.closed) throw new FluxError('Flux 已关闭。');
     if (this.active.size >= 2) throw new FluxError('Flux 正忙，请等待当前操作结束。');
     const controller = new AbortController(); this.active.set(controller, { sessionId, runId, requestId });
     const timer = setTimeout(() => controller.abort(), timeout_ms);
-    try { return await this.run(args, cwd, stdin, controller.signal); }
+    try { return await this.run(args, cwd, stdin, controller.signal, record); }
     finally { clearTimeout(timer); this.active.delete(controller); }
   }
 }

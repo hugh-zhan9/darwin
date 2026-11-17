@@ -1,3 +1,4 @@
+import {continuityPolicy} from '../packages/god-core/continuity.mjs';
 import { integrationConfig, loadedIntegrations } from '../packages/god-core/integrations.mjs';
 import { workbenchCwdAllowed } from '../packages/god-core/workspaces.mjs';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
@@ -12,6 +13,7 @@ export function expandPath(value) {
 export function loadConfig(path, env = process.env, requireSecret = true) {
   const raw = JSON.parse(readFileSync(path, 'utf8'));
   const config = { ...raw, appSecret: env.FEISHU_APP_SECRET };
+  if (Object.hasOwn(raw,'sessionContinuity')) continuityPolicy(raw.sessionContinuity);
   config.configPath = realpathSync(path);
   config.allowedGroupIds ??= []; // Legacy migration scope; new groups are authorized by /bind.
   for (const key of ['appId', 'ownerOpenId', 'botOpenId']) {

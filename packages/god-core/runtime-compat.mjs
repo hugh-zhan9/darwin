@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 // Reader capability is independent of schema versions and public creation gates.
 // Unknown execution modes remain read-only; room creation stays closed until ready.
-export const runtimeCompatibility = Object.freeze({ readerVersion: 2, executionModes: Object.freeze(['room/v1']) });
+export const runtimeCompatibility = Object.freeze({ readerVersion: 3, executionModes: Object.freeze(['room/v1']) });
 const legacy = row => row?.executionMode === undefined;
 const minimum = value => {
   if (value === undefined) return 0;
@@ -51,7 +51,7 @@ export function stateCompatibility(stateDir) {
     const modes = new Set();
     const rows = table => has(table) ? db.prepare(`SELECT data FROM ${table}`).all().map(r => JSON.parse(r.data)) : [];
     const runs = rows('run_records');
-    for (const row of [...rows('wb_deliveries'), ...runs]) {
+    for (const row of [...rows('wb_deliveries'), ...rows('continuity_logicals'), ...runs]) {
       minReader = Math.max(minReader, minimum(row.minReader), row.integrationSnapshot || row.integrationDigest ? 2 : 0);
       if (!legacy(row)) { modes.add(row.executionMode); minReader = Math.max(minReader, 1); }
     }

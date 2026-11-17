@@ -13,18 +13,33 @@ export async function assertNativeExecutionEnded(agent, a) {
   };
   await parentEnded();
   const items = await agent.executionItems(a.sessionId, a.turnId);
+  await assertNativeRegisteredWorkEnded(agent,a,items);
+  await parentEnded();
+}
+
+
+// Historical registration enumeration intentionally does not assert that its
+// source turn is the latest. The caller still brackets the entire operation
+// with the exact current parent/session guard.
+export async function assertNativeRegisteredWorkEnded(agent,a,items,{tools=false}={}) {
+  const toolsEnded=rows=>{
+    if(!tools)return;
+    for(const item of rows)if(['commandExecution','fileChange','mcpToolCall','dynamicToolCall','collabAgentToolCall'].includes(item.type))requireValue(['completed','failed','interrupted','cancelled','declined'].includes(item.status),'execution_children_unknown','仍有登记工具或后台任务未确认结束。');
+  };
   requireValue(Array.isArray(items), 'execution_children_unknown', '无法完整读取原执行的子代理记录。');
+  toolsEnded(items);
   const queue = items.flatMap(activityChildren).map(id => ({parent: a.sessionId, id, ancestors: []})), seen = new Map();
   while (queue.length) {
     const child = queue.shift();
     requireValue(typeof child.id === 'string' && child.id && child.id !== a.sessionId && (!seen.has(child.id) || seen.get(child.id) === child.parent), 'execution_children_unknown', '子代理归属无法确认。');
     if (seen.has(child.id)) continue;
     requireValue(seen.size < 256, 'execution_children_unknown', '子代理记录超过完整核实预算。'); seen.set(child.id, child.parent);
-    const evidence = await agent.executionReview(a.sessionId, child.id, child.ancestors), latest = evidence?.latestTurn ?? evidence?.turn;
+    const review=tools&&typeof agent.executionClosureReview==='function'?agent.executionClosureReview.bind(agent):agent.executionReview.bind(agent);
+    const evidence = await review(a.sessionId, child.id, child.ancestors), latest = evidence?.latestTurn ?? evidence?.turn;
     requireValue(evidence?.thread?.id === child.id && evidence.thread.parentThreadId === child.parent && inactive(evidence.thread, latest) && latest && terminal.has(latest.status) && Array.isArray(evidence.items), 'execution_children_unknown', '仍有活动子代理或无法确认其终态，已有工作保留，请核实原运行。');
+    toolsEnded(evidence.items);
     queue.push(...evidence.items.flatMap(activityChildren).map(id => ({parent: child.id, id, ancestors: [...child.ancestors, child.id]})));
   }
-  await parentEnded();
 }
 
 

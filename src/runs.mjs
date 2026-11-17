@@ -21,6 +21,7 @@ const hash = text => createHash('sha256').update(text).digest('hex');
 export class Runs {
   constructor({ store, config, messenger, now = Date.now, log = console.error }) {
     Object.assign(this, { store, config, messenger, now, log });
+    store.fenceContinuityConfig();
     this.cache = new FileCache({ store, config, now });
     this.sending = new Set();
     this.slots = new Set(store.runRecords().filter(row => !row.external && !row.executionEnded && ['running', 'starting', 'waiting', 'unknown'].includes(row.state)).map(row => row.id));
@@ -59,7 +60,7 @@ export class Runs {
     // confirmed end of an admitted execution separately from that lifecycle.
     const confirmedEnd=Number.isFinite(previous.executionStartedAt)&&previous.executionEndedAt==null&&previous.executionEnded===true&&['completed','failed','interrupted','cancelled'].includes(state);
     const row = this.store.updateRun(id, { state, endedAt, expiresAt, ...(confirmedEnd?{executionEndedAt:endedAt}:{}) });
-    for (const input of this.store.inputs()) if (this.store.canExecuteInput(input) && input.runId === id && input.phase === 'queued' && ['cancelled', 'failed'].includes(state)) this.store.updateInput(input.messageId, input.revision, { phase: state });
+    for (const input of this.store.inputs()) if (this.store.canExecuteInput(input) && input.runId === id && input.phase === 'queued' && !input.continuationId && ['cancelled', 'failed'].includes(state)) this.store.updateInput(input.messageId, input.revision, { phase: state });
     if (!this.store.inputs().some(input => input.runId === id && input.phase === 'awaiting_resume')) this.cache.extend(id, expiresAt);
     this.diagnostic('run.finished', row);
     if (state !== 'unknown') { this.slots.delete(id); this.drain(); }
@@ -104,6 +105,8 @@ export class Runs {
     return !active.some(other=>!(key&&ownerKey(other)===key&&!this.roomRun(row)&&!this.roomRun(other))&&!readonly(other)&&this.overlapsRuns(other,row));
   }
   capacity(row) {
+    const continuation=this.store.continuationForSource(row.sessionId);
+    if(continuation?.inputBoundary&&!(row.purpose==='continuity-summary'&&row.continuationId===continuation.id&&continuation.state==='summarizing'&&continuation.summaryRunId===row.id))return false;
     if (!this.store.canExecuteRun(row) || this.maintenance) return false;
     if (!this.projectAllowed(row)) return false;
     const active = [...this.slots].map(id => this.store.runRecord(id)).filter(Boolean);
@@ -147,11 +150,11 @@ export class Runs {
       this.launch(this.queue.splice(index, 1)[0]);
     }
   }
-  cancel(id) {
+  cancel(id,{continuationHeld=false}={}) {
     const index = this.queue.findIndex(job => job.row.id === id);
     if (index < 0) throw new Error('此运行未在排队；执行中的任务请用 /stop 或 /tasks stop。');
     const [job] = this.queue.splice(index, 1);
-    const error = new Error('排队任务已取消。'); error.status = 'cancelled';
+    const error = new Error('排队任务已取消。'); error.status = 'cancelled';if(continuationHeld)error.continuationHeld=true;
     this.finish(id, 'cancelled'); job.reject(error);
   }
   queued() { return this.queue.map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
@@ -229,6 +232,7 @@ export class Runs {
     this.store.pruneInputs(this.now());
     for (const row of this.store.runRecords()) if (this.store.canExecuteRun(row) && !this.live(row)) {
       for (const item of this.store.deliveries(row.id)) if (!this.sending.has(item.id)) {
+        if(item.continuityArtifact&&this.store.continuityLogical(item.logicalSessionId))continue;
         const { payload, ...metadata } = item; this.store.saveDelivery({ ...metadata, state: 'expired' });
       }
     }

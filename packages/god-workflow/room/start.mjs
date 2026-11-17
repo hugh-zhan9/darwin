@@ -51,7 +51,7 @@ export class RoomStart {
       const delivery = { id, workflowContractVersion: 2, executionProtocol: 'task/v1', autoRelease: autoReleaseIntent(input.autoRelease), ...(input.notifyFeishu === undefined ? {} : { notifyFeishu: input.notifyFeishu }), executionMode: 'room/v1', minReader: p.integrationSnapshot?2:1, ...(p.integrationSnapshot?{integrationSnapshot:p.integrationSnapshot,integrationDigest:p.integrationDigest,releaseBinding:p.releaseBinding}:{}), roomId, project: project.id, sourceId: p.sourceId, sourceKey: p.sourceKey,
         sourceBindingRevision: p.sourceBindingRevision, authGeneration: p.authGeneration, snapshotId: p.snapshotId, mappingRevision: p.mappingRevision,
         title: p.requirement.title, repositories: p.repositories, ...(p.directoryMode ? { directoryMode: true, directory: p.directory, branchName: 'task/' + id.slice(0, 12), scopeSelected: false } : {}),
-        verificationCommands: project.verificationCommands, environments: project.environments, teamSnapshot: { templateId: p.templateId, templateRevision: p.templateRevision, members }, teamHash: p.team.teamHash,
+        sessionContinuity:store.continuityPolicyFor(project.id), verificationCommands: project.verificationCommands, environments: project.environments, teamSnapshot: { templateId: p.templateId, templateRevision: p.templateRevision, members }, teamHash: p.team.teamHash,
         inputVersion: 0, planVersion: 0, coordCursor: 0, roomEpoch: 0, active: true, ownershipGeneration: owner.generation, stage: 'analyze', state: 'ready',
         repoIndex: 0, activeAttemptId: null, workspaces: [], decisions: [], questions: [], createdAt: now };
       requireValue(Buffer.byteLength(JSON.stringify(delivery)) <= 2 * 1024 * 1024, 'record_too_large', '记录超过保存限制。', 413);

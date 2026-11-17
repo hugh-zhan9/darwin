@@ -1,6 +1,8 @@
+import {managedBashOperations} from './pi-execution.mjs';
+import {randomUUID} from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SettingsManager, SessionManager, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, runRpcMode } from '@earendil-works/pi-coding-agent';
+import { createBashTool, SettingsManager, SessionManager, createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, runRpcMode } from '@earendil-works/pi-coding-agent';
 import { FLUX_TOOL, FLUX_SKILL_TOOL } from '../flux.mjs';
 import toolsExtension from './pi-tools.mjs';
 import { readInstructions, QUERY_TOOL } from '../readonly.mjs';
@@ -9,6 +11,23 @@ import { readInstructions, QUERY_TOOL } from '../readonly.mjs';
 // use set_auto_retry against the user's persistent SettingsManager.
 const options = JSON.parse(process.argv[2]);
 let currentRun;
+const executionReceipts=new Map();
+const recordExecution=event=>new Promise((resolve,reject)=>{
+  const id=randomUUID(),runId=currentRun;
+  if(!runId||!process.connected)return reject(new Error('受管执行身份未确认。'));
+  const timer=setTimeout(()=>{executionReceipts.delete(id);reject(new Error('受管执行事实保存未确认。'));},15000);
+  executionReceipts.set(id,{runId,resolve,reject,timer});
+  process.send({type:'god_execution',id,runId,event});
+});
+process.on('message',message=>{
+  if(message?.type!=='god_execution_receipt')return;
+  const pending=executionReceipts.get(message.id);
+  if(!pending||pending.runId!==message.runId)return;
+  clearTimeout(pending.timer);executionReceipts.delete(message.id);
+  if(message.success)pending.resolve();else pending.reject(new Error('受管执行事实被拒绝。'));
+});
+process.on('disconnect',()=>{for(const p of executionReceipts.values()){clearTimeout(p.timer);p.reject(new Error('受管执行连接已关闭。'));}executionReceipts.clear();});
+
 process.env.PI_OFFLINE = '1';
 let settings = {};
 try { settings = JSON.parse(readFileSync(join(options.agentDir, 'settings.json'), 'utf8')); }
@@ -34,7 +53,7 @@ const factory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => 
     model = services.modelRuntime.getModel(options.provider ?? settings.defaultProvider, options.model ?? settings.defaultModel);
     if (!model) throw new Error('pi 模型配置无效。');
   }
-  const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, tools: allowed, model });
+  const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, tools: allowed, model, ...(options.managedExecution&&options.mode!=='read'?{customTools:[createBashTool(cwd,{operations:managedBashOperations(recordExecution,{shellPath:settings.shellPath}),commandPrefix:settings.shellCommandPrefix})]}:{}) });
   return { ...created, services, diagnostics: services.diagnostics };
 };
 const runtime = await createAgentSessionRuntime(factory, { cwd: options.cwd, agentDir: options.agentDir, sessionManager });

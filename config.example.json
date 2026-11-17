@@ -19,6 +19,11 @@
   "maxConcurrentRuns": 2,
   "maxQueuedRuns": 20,
   "taskMissedPolicy": "skip",
+  "sessionContinuity": {
+    "schema": "darwin-continuity/v1",
+    "mode": "auto",
+    "thresholdPercent": 80
+  },
   "integrations": {
     "schema": "darwin-integrations/v1",
     "flux": {

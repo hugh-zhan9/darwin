@@ -1,3 +1,6 @@
+import {matchesContinuityAgent} from '../god-core/continuity-execution.mjs';
+import {reviewSkill} from './reviews.mjs';
+import {nativeSyntaxProfile,captureSyntaxCheck,syntaxCheckUnchanged,syntaxReceiptMatches,syntaxRuntimeIdentity} from '../god-core/native-check-profile.mjs';
 import { methodId, assertMethodCurrent } from './methods.mjs';
 import { isNativeExecution } from '../god-core/agent-execution.mjs';
 import {businessDecisions} from './task-prompt.mjs';
@@ -76,7 +79,8 @@ export class LoopxExecution {
     };
   }
   context(id, attemptId, {accept = false} = {}) {
-    const d = this.w.row(id), a = this.w.db.get('attempt', attemptId);
+    const d = this.w.row(id), a = this.w.db.get('attempt', attemptId),binding=a?.sessionId&&this.w.g.store?.continuityForSession(a.sessionId);
+    if(binding)assert(binding.segment.epoch===binding.logical.currentEpoch&&binding.segment.state==='current'&&matchesContinuityAgent(this.w.g.agents.get(a.backend),binding.logical.backend,binding.segment.instanceId),'原Agent实例已变化，未读取原生证据。','continuity_identity_changed');
     assert(a && a.deliveryId === d.id && a.id === d.activeAttemptId && a.stage === 'develop' && a.mode === 'write' && a.generation === d.ownershipGeneration && a.sessionId && a.turnId, '执行回执不属于当前开发会话。');
     if (!accept) { this.w.guard(d); assert(a.active !== false && !d.stopRequested, '执行已停止，不能建立新检查点。'); }
     this.w.sourceIdentity(d);
@@ -153,7 +157,7 @@ export class LoopxExecution {
     const checkIds = new Set();
     for (const check of plan.god_checks) {
       assert(check && typeof check.id === 'string' && check.id.length && check.id.length <= 100 && !checkIds.has(check.id) && Number.isInteger(check.repoIndex) && check.repoIndex >= 0 && check.repoIndex < d.workspaces.length, '最终检查身份或仓库无效。');
-      this.w.validateCommands([check.argv]); checkIds.add(check.id);
+      this.w.validateCommands([check.argv]); assert(check.reuseProfile===undefined||check.reuseProfile===nativeSyntaxProfile,'未知检查继承profile。');checkIds.add(check.id);
     }
     assert(d.workspaces.every((_, i) => plan.god_checks.some(check => check.repoIndex === i)), '每个仓库都必须有最终检查。');
     let acceptancePlans = null;
@@ -162,7 +166,7 @@ export class LoopxExecution {
       assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === d.workspaces.length && d.workspaces.every((_, i) => Object.hasOwn(input, String(i))), '执行计划必须按仓库列出完整 god_acceptance。');
       acceptancePlans = Object.fromEntries(d.workspaces.map((ws, i) => [i, normalizeAcceptance(input[i], ws.path,d.executionProtocol,acceptanceProtocol(d))]));
     }
-    return {text, plan, planHash: hash(text), acceptancePlans, acceptancePlanDigest: acceptancePlans ? hash(acceptancePlans) : null, checks: plan.god_checks.map(({id, repoIndex, argv}) => ({id, repoIndex, argv}))};
+    return {text, plan, planHash: hash(text), acceptancePlans, acceptancePlanDigest: acceptancePlans ? hash(acceptancePlans) : null, checks: plan.god_checks.map(({id, repoIndex, argv,reuseProfile}) => ({id, repoIndex, argv,...(reuseProfile?{reuseProfile}:{})}))};
   }
   snapshots(d) {
     return d.workspaces.map(ws => {
@@ -175,10 +179,12 @@ export class LoopxExecution {
     const {d, a} = this.context(id, attemptId), {checks, planHash, acceptancePlans, acceptancePlanDigest} = this.plan(d);
     assert(d.executionProtocol !== 'task/v1' || origin === 'tool', '当前任务通过会话工具准备审查。');
     for (const check of checks) checkBuildDisk(check.argv, d.workspaces[check.repoIndex].path);
-    const codeSnapshots = this.snapshots(d);
-    const checkpoint = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-checkpoint', ...(d.integrationSnapshot?{methodId:a.methodId,methodDigest:a.methodDigest}:{}), origin, valid: true, basis: d.execution.basis, attemptId, sessionId: a.sessionId, turnId: a.turnId, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, checks, codeSnapshots, planHash, acceptancePlans, acceptancePlanDigest, createdAt: this.now()});
+    const reviewSkillDigest=reviewSkill(this.w.config.workbench,d).digest,codeSnapshots = this.snapshots(d),syntaxProfiles={},inheritedChecks={},reuseUnavailable={};let runtime;
+    for(const check of checks)if(check.reuseProfile){try{runtime??=syntaxRuntimeIdentity(check.argv[0]);syntaxProfiles[check.id]=captureSyntaxCheck(check,d.workspaces[check.repoIndex].path,{runtime});const inherited=this.inheritableCheck(d,a,check,codeSnapshots,acceptancePlanDigest);if(inherited)inheritedChecks[check.id]=inherited.id;}catch(error){reuseUnavailable[check.id]=error.code??'check_profile_unverified';}}
+    const reviewBasis={checks,codeSnapshots,acceptancePlanDigest,reviewSkillDigest},inheritedReviews=Object.fromEntries(['standards','spec'].map(axis=>[axis,this.inheritableReview(d,a,reviewBasis,axis)?.id]).filter(([,ref])=>ref)),requiredReviewAxes=['standards','spec'].filter(axis=>!inheritedReviews[axis]);
+    const checkpoint = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-checkpoint', ...(d.integrationSnapshot?{methodId:a.methodId,methodDigest:a.methodDigest}:{}), origin, valid: true, basis: d.execution.basis, attemptId, sessionId: a.sessionId, turnId: a.turnId, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, checks, codeSnapshots, planHash, acceptancePlans, acceptancePlanDigest,reviewSkillDigest,inheritedReviews,requiredReviewAxes,...(Object.keys(syntaxProfiles).length?{syntaxProfiles,inheritedChecks}:{}), createdAt: this.now()});
     this.w.update(id, {execution: {...d.execution, phase: 'verify', checkpointId: checkpoint.id, pendingReceiptId:null}});
-    return {checkpointId: checkpoint.id, requiredChecks: checks, codeSnapshots, acceptancePlanDigest};
+    return {checkpointId: checkpoint.id, requiredReviewAxes, requiredChecks:checks.map(check=>inheritedChecks[check.id]?{...check,inherited:true}:syntaxProfiles[check.id]?{...check,command:syntaxProfiles[check.id].command,shell:'/bin/sh',login:false}:reuseUnavailable[check.id]?{...check,reuseUnavailable:reuseUnavailable[check.id]}:check), codeSnapshots, acceptancePlanDigest};
   }
   checkpointRecord(d, a, id) {
     const checkpoint = this.w.db.get('artifact', id);
@@ -201,40 +207,101 @@ export class LoopxExecution {
     else assert(anchor >= 0, '缺少本次检查点 CLI 的真实成功回执。');
     const anchorEnd = task ? checkpoint.createdAt : items[anchor].completedAtMs;
     assert(Number.isFinite(anchorEnd) && anchorEnd >= checkpoint.createdAt, '检查点命令时间无效。');
-    const commands = checkpoint.checks.map(check => {
+    const commands = await Promise.all(checkpoint.checks.map(async check => {
+      if(checkpoint.inheritedChecks?.[check.id])return this.inheritCheck(d,a,check,checkpoint.inheritedChecks[check.id],checkpoint);
+      const proof=checkpoint.syntaxProfiles?.[check.id];
+      if(proof){const receipt=items.slice(anchor+1).filter(item=>item.type==='commandExecution'&&item.command===proof.nativeCommand).at(-1);assert(syntaxReceiptMatches(proof,receipt)&&Number.isFinite(receipt.startedAtMs)&&receipt.startedAtMs>=anchorEnd&&receipt.completedAtMs>=receipt.startedAtMs&&syntaxCheckUnchanged(proof,check,d.workspaces[check.repoIndex].path),'语法检查缺少完整准确原生回执或输入已变化。');return {...check,itemId:receipt.id,cwd:receipt.cwd,startedAtMs:receipt.startedAtMs,completedAtMs:receipt.completedAtMs,exitCode:0,output:bounded(receipt.aggregatedOutput),profile:nativeSyntaxProfile};}
       const matches = items.slice(anchor + 1).filter(item => item.type === 'commandExecution' && same(commandArgv(item.command), check.argv) && item.cwd === d.workspaces[check.repoIndex].path);
       const receipt = matches.at(-1);
       assert(receipt && receipt.status === 'completed' && receipt.exitCode === 0 && Number.isFinite(receipt.startedAtMs) && receipt.startedAtMs >= anchorEnd && receipt.completedAtMs >= receipt.startedAtMs, `检查 ${check.id} 缺少最后一次成功的真实命令回执。`);
       return {...check, itemId: receipt.id, cwd: receipt.cwd, startedAtMs: receipt.startedAtMs, completedAtMs: receipt.completedAtMs, exitCode: receipt.exitCode, output: bounded(receipt.aggregatedOutput)};
-    });
+    }));
     const children = new Map();
     for (let i = 0; i < items.length; i++) for (const childId of childIds(items[i])) { assert(typeof childId === 'string' && childId, '子代理身份无效。'); if (!children.has(childId)) children.set(childId, {item: items[i], index: i}); }
     const reviews = [];
-    for (const [childId, spawn] of children) {
+    for(const [childId,spawn] of children){const review=await this.readReview(d,a,checkpoint,childId,spawn,anchorEnd,anchor);if(review)reviews.push(review);}
+    for(const axis of ['standards','spec'])if(!reviews.some(row=>row.axis===axis)){const inherited=this.inheritableReview(d,a,checkpoint,axis);if(inherited)reviews.push(await this.inheritReview(d,a,checkpoint,inherited.id));}
+    assert(['standards', 'spec'].every(axis => reviews.some(review => review.axis === axis)), '缺少覆盖所有仓库的 standards/spec 双轴真实独立审查。');
+    const current = this.context(id, attemptId); this.checkpointRecord(current.d, current.a, checkpointId);
+    assert(this.plan(current.d, true).planHash === parsed.planHash, '读取回执期间计划已变化。');
+    const receipt = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-receipt', ...(d.integrationSnapshot?{methodId:a.methodId,methodDigest:a.methodDigest}:{}), childThreads:[...children.keys()], valid: true, checkpointId, attemptId, sessionId: a.sessionId, turnId: a.turnId, basis: d.execution.basis, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, planHash: parsed.planHash, acceptancePlans: checkpoint.acceptancePlans, acceptancePlanDigest: checkpoint.acceptancePlanDigest, codeSnapshots: checkpoint.codeSnapshots, commands, reviews, createdAt: this.now()});
+    if (task) this.w.update(id,{execution:{...this.w.row(id).execution,pendingReceiptId:receipt.id}});
+    return {receiptId: receipt.id};
+  }
+  async readReview(d,a,checkpoint,childId,spawn,anchorEnd,anchor){
+    const agent=this.w.g.agents.get(a.backend),task=d.executionProtocol==='task/v1';
+    assert(childId!==a.sessionId,'父执行者不能以自身作为独立审查轴。');
       const evidence = await agent.executionReview(a.sessionId, childId), {thread, turn, items: childItems} = evidence ?? {};
-      assert(thread?.parentThreadId === a.sessionId && thread.id === childId, '子会话并非当前控制器的直接子代理。');
+      assert(thread?.parentThreadId === a.sessionId && thread.id === childId, '子会话并非当前控制器的直接子代理。','execution_children_unknown');
       const latest = evidence.latestTurn ?? turn;
-      assert(['idle', 'notLoaded'].includes(thread.status?.type) && thread.active !== true && latest && ['completed', 'failed', 'interrupted'].includes(latest.status), '仍有子代理运行，不能采用完成回执。');
-      if (task ? itemTime(spawn.item) < anchorEnd : spawn.index <= anchor) continue;
+      assert(['idle', 'notLoaded'].includes(thread.status?.type) && thread.active !== true && latest && ['completed', 'failed', 'interrupted'].includes(latest.status), '仍有子代理运行，不能采用完成回执。','execution_children_unknown');
+      if (task ? itemTime(spawn.item) < anchorEnd : spawn.index <= anchor) return null;
       assert(Array.isArray(childItems), '无法读取独立审查内容。');
       const final = childItems.filter(item => item.type === 'agentMessage').at(-1);
       assert(!final || typeof final.text === 'string' && Buffer.byteLength(final.text) <= 64 * 1024, '独立审查报告超过容量限制。');
-      let report; try { report = JSON.parse(final?.text); } catch { continue; }
-      if (report?.kind !== (task ? 'code-review' : 'god-review')) continue;
+      let report; try { report = JSON.parse(final?.text); } catch { return null; }
+      if (report?.kind !== (task ? 'code-review' : 'god-review')) return null;
       const createdAt = thread.createdAtMs ?? timeUpper(thread.createdAt), first = evidence.firstTurn ?? turn;
-      assert(latest.status === 'completed' && turn?.status === 'completed' && createdAt >= anchorEnd && (first?.startedAtMs ?? timeUpper(first?.startedAt)) >= anchorEnd && itemTime(spawn.item) >= anchorEnd, '独立审查不是本检查点之后的新完成会话。');
+      assert(latest.status === 'completed' && turn?.status === 'completed' && latest.id===turn.id && createdAt >= anchorEnd && (first?.startedAtMs ?? timeUpper(first?.startedAt)) >= anchorEnd && itemTime(spawn.item) >= anchorEnd, '独立审查不是本检查点之后的新完成会话。');
       assert(d.workspaces.some(ws => ws.path === thread.cwd), '独立审查工作区不属于当前交付。');
       assert(!childItems.some(item => item.type === 'fileChange' || isSpawn(item)), '独立审查代理写入文件或继续委派，不能采用。');
       assert(['standards', 'spec'].includes(report.axis) && report.verdict === 'pass' && Array.isArray(report.findings) && report.findings.every(finding => finding && ['Critical', 'Important', 'Minor'].includes(finding.severity) && finding.severity === 'Minor') && same(report.codeSnapshots, checkpoint.codeSnapshots), '独立审查未通过或代码范围不匹配。');
       assert(!checkpoint.acceptancePlanDigest || report.acceptancePlanDigest === checkpoint.acceptancePlanDigest, '独立审查没有绑定当前业务验收计划。');
-      reviews.push({axis: report.axis, threadId: childId, turnId: turn.id, report, textHash: hash(final.text), output: bounded(final.text)});
+      return {axis: report.axis, threadId: childId, turnId: turn.id, report, textHash: hash(final.text), output: bounded(final.text)};
+  }
+  inheritableCheck(d,a,check,codeSnapshots,acceptancePlanDigest){
+    const binding=this.w.g.store.continuityForSession(a.sessionId);if(!binding)return null;
+    return this.w.artifacts(d.id).filter(row=>row.stage==='continuity-check'&&row.valid&&row.logicalSessionId===binding.logical.id&&row.sourceEpoch<binding.segment.epoch&&same(row.check,check)&&same(row.codeSnapshots,codeSnapshots)&&same(row.basis,d.execution.basis)&&row.executionProtocol===(d.executionProtocol??null)&&row.integrationDigest===hash(d.integrationSnapshot??null)&&row.acceptancePlanDigest===acceptancePlanDigest&&syntaxCheckUnchanged(row.proof,check,d.workspaces[check.repoIndex].path)).at(-1)??null;
+  }
+  async sealContinuation(op,a){
+    const d=this.w.row(a.deliveryId),checkpoint=this.w.db.get('artifact',d.execution?.checkpointId);
+    if(!checkpoint||checkpoint.attemptId!==a.id||checkpoint.sessionId!==a.sessionId||checkpoint.turnId!==a.turnId)return;
+    try{this.checkpointRecord(d,a,checkpoint.id);}catch(error){if(error.code==='snapshot_changed')return;throw error;}
+    const items=await this.w.g.agents.get(a.backend).executionItems(a.sessionId,a.turnId);
+    for(const check of checkpoint.checks){const proof=checkpoint.syntaxProfiles?.[check.id];if(!proof)continue;const item=items.filter(row=>row.type==='commandExecution'&&row.command===proof.nativeCommand).at(-1);
+      if(!syntaxReceiptMatches(proof,item)||!Number.isFinite(item.startedAtMs)||item.startedAtMs<checkpoint.createdAt||item.completedAtMs<item.startedAtMs||!syntaxCheckUnchanged(proof,check,d.workspaces[check.repoIndex].path))continue;
+      const origin={logicalId:op.logicalId,epoch:op.sourceEpoch,sessionId:a.sessionId,turnId:a.turnId,itemId:item.id,runId:a.runId,attemptId:a.id};
+      if(this.w.artifacts(d.id).some(row=>row.stage==='continuity-check'&&same(row.origin,origin)))continue;
+      this.w.db.create('artifact',{deliveryId:d.id,stage:'continuity-check',valid:true,logicalSessionId:op.logicalId,sourceEpoch:op.sourceEpoch,origin,checkpointId:checkpoint.id,check,proof,nativeItemDigest:hash(item),basis:d.execution.basis,executionProtocol:d.executionProtocol??null,integrationDigest:hash(d.integrationSnapshot??null),codeSnapshots:checkpoint.codeSnapshots,acceptancePlanDigest:checkpoint.acceptancePlanDigest,command:{...check,itemId:item.id,cwd:item.cwd,startedAtMs:item.startedAtMs,completedAtMs:item.completedAtMs,exitCode:0,output:bounded(item.aggregatedOutput),profile:nativeSyntaxProfile}});
     }
-    assert(['standards', 'spec'].every(axis => reviews.some(review => review.axis === axis)), '缺少覆盖所有仓库的 standards/spec 双轴真实独立审查。');
-    const current = this.context(id, attemptId); this.checkpointRecord(current.d, current.a, checkpointId);
-    assert(this.plan(current.d, true).planHash === parsed.planHash, '读取回执期间计划已变化。');
-    const receipt = this.w.db.create('artifact', {deliveryId: id, stage: 'execution-receipt', ...(d.integrationSnapshot?{methodId:a.methodId,methodDigest:a.methodDigest}:{}), ...(task?{childThreads:[...children.keys()]}:{}), valid: true, checkpointId, attemptId, sessionId: a.sessionId, turnId: a.turnId, basis: d.execution.basis, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, planHash: parsed.planHash, acceptancePlans: checkpoint.acceptancePlans, acceptancePlanDigest: checkpoint.acceptancePlanDigest, codeSnapshots: checkpoint.codeSnapshots, commands, reviews, createdAt: this.now()});
-    if (task) this.w.update(id,{execution:{...this.w.row(id).execution,pendingReceiptId:receipt.id}});
-    return {receiptId: receipt.id};
+    const task=d.executionProtocol==='task/v1',argv=[...this.controlCommand,'execution','checkpoint','--delivery',d.id,'--attempt',a.id];let anchor=-1;
+    if(!task)for(let i=0;i<items.length;i++)if(items[i].type==='commandExecution'&&same(commandArgv(items[i].command),argv)&&items[i].status==='completed'&&items[i].exitCode===0&&String(items[i].aggregatedOutput).includes(checkpoint.id))anchor=i;
+    const anchorEnd=task?checkpoint.createdAt:items[anchor]?.completedAtMs;if(!Number.isFinite(anchorEnd)||anchorEnd<checkpoint.createdAt||!checkpoint.reviewSkillDigest)return;
+    const observed=new Map(),completed=new Map(),disqualified=new Set();
+    for(let index=0;index<items.length;index++)for(const childId of childIds(items[index])){
+      if(task?itemTime(items[index])<anchorEnd:index<=anchor)continue;let observedAxis;
+      try{const raw=await this.w.g.agents.get(a.backend).executionReview(a.sessionId,childId),text=raw?.items?.filter(item=>item.type==='agentMessage').at(-1)?.text,report=JSON.parse(text);if(['standards','spec'].includes(report?.axis)&&report.kind===(task?'code-review':'god-review')){observedAxis=report.axis;observed.set(report.axis,true);if(report.verdict!=='pass'||!Array.isArray(report.findings)||report.findings.some(finding=>finding?.severity!=='Minor'))disqualified.add(report.axis);}}catch{/* Unreadable output never becomes a complete axis. */}
+      let review;try{review=await this.readReview(d,a,checkpoint,childId,{item:items[index],index},anchorEnd,anchor);}catch(error){if(error.code==='execution_children_unknown')throw error;if(observedAxis)disqualified.add(observedAxis);continue;}
+      if(!review)continue;
+      const origin={logicalId:op.logicalId,epoch:op.sourceEpoch,sessionId:a.sessionId,turnId:a.turnId,itemId:items[index].id??null,childId,childTurnId:review.turnId,runId:a.runId,attemptId:a.id};
+      const existing=this.w.artifacts(d.id).find(row=>row.stage==='continuity-review'&&same(row.origin,origin));if(existing){completed.set(review.axis,existing.id);continue;}
+      const sealedReview=this.w.db.create('artifact',{deliveryId:d.id,stage:'continuity-review',valid:true,logicalSessionId:op.logicalId,sourceEpoch:op.sourceEpoch,origin,checkpointId:checkpoint.id,spawnDigest:hash(items[index]),spawnIndex:index,anchor,anchorEnd,review,basis:d.execution.basis,executionProtocol:d.executionProtocol??null,integrationDigest:hash(d.integrationSnapshot??null),codeSnapshots:checkpoint.codeSnapshots,acceptancePlanDigest:checkpoint.acceptancePlanDigest,reviewSkillDigest:checkpoint.reviewSkillDigest,checks:checkpoint.checks});completed.set(review.axis,sealedReview.id);
+    }
+    for(const axis of ['standards','spec']){const reference=disqualified.has(axis)?null:completed.get(axis)??(!observed.has(axis)?checkpoint.inheritedReviews?.[axis]:null)??null;this.w.db.create('artifact',{deliveryId:d.id,stage:'continuity-review-boundary',valid:true,logicalSessionId:op.logicalId,sourceEpoch:op.sourceEpoch,sourceOperationId:op.id,axis,reference,disposition:reference?'complete':'incomplete',basis:d.execution.basis,executionProtocol:d.executionProtocol??null,integrationDigest:hash(d.integrationSnapshot??null),codeSnapshots:checkpoint.codeSnapshots,acceptancePlanDigest:checkpoint.acceptancePlanDigest,reviewSkillDigest:checkpoint.reviewSkillDigest,checks:checkpoint.checks});}
+  }
+  async inheritCheck(d,a,check,ref,checkpoint){
+    const sealed=this.w.db.get('artifact',ref),binding=this.w.g.store.continuityForSession(a.sessionId);
+    assert(sealed?.stage==='continuity-check'&&sealed.valid&&sealed.deliveryId===d.id&&binding&&sealed.logicalSessionId===binding.logical.id&&sealed.sourceEpoch<binding.segment.epoch&&same(sealed.check,check)&&same(sealed.basis,d.execution.basis)&&sealed.executionProtocol===(d.executionProtocol??null)&&sealed.integrationDigest===hash(d.integrationSnapshot??null)&&same(sealed.codeSnapshots,checkpoint.codeSnapshots)&&sealed.acceptancePlanDigest===checkpoint.acceptancePlanDigest,'继承检查不属于当前完整依据。');
+    const source=this.w.g.store.continuitySegment(binding.logical.id,sealed.sourceEpoch),origin=sealed.origin,run=this.w.g.store.runRecord(origin.runId),attempt=this.w.db.get('attempt',origin.attemptId);
+    assert(source?.nativeSessionId===origin.sessionId&&run?.sessionId===origin.sessionId&&run.turnId===origin.turnId&&run.attemptId===origin.attemptId&&run.executionEnded&&attempt?.sessionId===origin.sessionId&&attempt.turnId===origin.turnId&&attempt.runId===origin.runId,'继承检查准确源段/运行归属或结束证明缺失。');
+    const items=await this.w.g.agents.get(a.backend).executionItems(origin.sessionId,origin.turnId),item=items.find(x=>x.id===origin.itemId);
+    assert(item&&hash(item)===sealed.nativeItemDigest&&syntaxReceiptMatches(sealed.proof,item)&&syntaxCheckUnchanged(sealed.proof,check,d.workspaces[check.repoIndex].path),'继承检查原生来源或执行输入已变化。');
+    return {...sealed.command,inheritedEvidenceRef:sealed.id,origin:sealed.origin};
+  }
+  inheritableReview(d,a,checkpoint,axis){
+    const binding=this.w.g.store?.continuityForSession(a.sessionId);if(!binding)return null;
+    const boundary=this.w.artifacts(d.id).filter(row=>row.stage==='continuity-review-boundary'&&row.valid&&row.logicalSessionId===binding.logical.id&&row.sourceEpoch<binding.segment.epoch&&row.axis===axis&&same(row.basis,d.execution.basis)&&row.executionProtocol===(d.executionProtocol??null)&&row.integrationDigest===hash(d.integrationSnapshot??null)&&same(row.checks,checkpoint.checks)&&same(row.codeSnapshots,checkpoint.codeSnapshots)&&row.acceptancePlanDigest===checkpoint.acceptancePlanDigest&&row.reviewSkillDigest===checkpoint.reviewSkillDigest).at(-1);
+    return boundary?.disposition==='complete'?this.w.db.get('artifact',boundary.reference):null;
+  }
+  async inheritReview(d,a,checkpoint,ref){
+    const sealed=this.w.db.get('artifact',ref),binding=this.w.g.store.continuityForSession(a.sessionId),origin=sealed?.origin;
+    assert(sealed?.stage==='continuity-review'&&sealed.valid&&sealed.deliveryId===d.id&&binding&&sealed.logicalSessionId===binding.logical.id&&sealed.sourceEpoch<binding.segment.epoch&&same(sealed.basis,d.execution.basis)&&sealed.executionProtocol===(d.executionProtocol??null)&&sealed.integrationDigest===hash(d.integrationSnapshot??null)&&same(sealed.codeSnapshots,checkpoint.codeSnapshots)&&sealed.acceptancePlanDigest===checkpoint.acceptancePlanDigest&&sealed.reviewSkillDigest===checkpoint.reviewSkillDigest&&same(sealed.checks,checkpoint.checks),'完整审查轴的采用依据已变化。');
+    assert(origin.childId!==a.sessionId,'当前父执行者不能复用自身作为独立审查轴。');
+    const segment=this.w.g.store.continuitySegment(binding.logical.id,origin.epoch),run=this.w.g.store.runRecord(origin.runId),attempt=this.w.db.get('attempt',origin.attemptId),sourceCheckpoint=this.w.db.get('artifact',sealed.checkpointId);
+    assert(segment?.nativeSessionId===origin.sessionId&&run?.sessionId===origin.sessionId&&run.turnId===origin.turnId&&run.attemptId===origin.attemptId&&run.executionEnded&&attempt?.sessionId===origin.sessionId&&attempt.turnId===origin.turnId&&sourceCheckpoint?.sessionId===origin.sessionId&&sourceCheckpoint.turnId===origin.turnId,'完整审查轴的来源或结束证明缺失。');
+    const items=await this.w.g.agents.get(a.backend).executionItems(origin.sessionId,origin.turnId),spawn=items[sealed.spawnIndex];assert(spawn&&hash(spawn)===sealed.spawnDigest&&childIds(spawn).includes(origin.childId),'完整审查轴原生父子关系已变化。');
+    const review=await this.readReview(d,attempt,sourceCheckpoint,origin.childId,{item:spawn,index:sealed.spawnIndex},sealed.anchorEnd,sealed.anchor);
+    assert(review&&same(review,sealed.review)&&review.turnId===origin.childTurnId,'完整审查轴原报告/身份已变化，不能拼接。');return {...review,inheritedEvidenceRef:sealed.id,origin};
   }
   async accept(d, a, receiptId) {
     const current = this.context(d.id, a.id, {accept: true}), receipt = this.w.db.get('artifact', receiptId);
@@ -252,11 +319,14 @@ export class LoopxExecution {
     const items = await agent.executionItems(current.a.sessionId, current.a.turnId);
     assert(Array.isArray(items), '无法重新核实执行会话。');
     for (const command of receipt.commands) {
+      if(command.inheritedEvidenceRef){const check=checkpoint.checks.find(x=>x.id===command.id);assert(check,'原继承检查已不在当前计划。');const inherited=await this.inheritCheck(current.d,current.a,check,command.inheritedEvidenceRef,checkpoint);assert(same(command,inherited),'原继承检查记录已变化。');continue;}
+      const proof=checkpoint.syntaxProfiles?.[command.id];
+      if(proof){const latest=items.filter(item=>item.type==='commandExecution'&&item.command===proof.nativeCommand).at(-1);assert(latest?.id===command.itemId&&syntaxReceiptMatches(proof,latest)&&syntaxCheckUnchanged(proof,command,current.d.workspaces[command.repoIndex].path),'语法检查输入或原生回执已变化。');continue;}
       const latest = items.filter(item => item.type === 'commandExecution' && item.cwd === command.cwd && same(commandArgv(item.command), command.argv)).at(-1);
       assert(latest?.id === command.itemId && latest.status === 'completed' && latest.exitCode === 0, '完成回执之后检查命令已变化。');
     }
     const childIdsNow = new Set(items.flatMap(childIds));
-    if (current.d.executionProtocol === 'task/v1') assert(same([...childIdsNow].sort(),[...(receipt.childThreads??[])].sort()), '最终核验后出现新的子代理，需重新核验全部审查。');
+    if (receipt.childThreads) assert(same([...childIdsNow].sort(),[...(receipt.childThreads??[])].sort()), '最终核验后出现新的子代理，需重新核验全部审查。');
     for (const childId of childIdsNow) {
       const evidence = await agent.executionReview(current.a.sessionId, childId), latest = evidence?.latestTurn ?? evidence?.turn;
       assert(evidence?.thread?.parentThreadId === current.a.sessionId && evidence.thread.id === childId && ['idle', 'notLoaded'].includes(evidence.thread.status?.type) && evidence.thread.active !== true && latest && ['completed', 'failed', 'interrupted'].includes(latest.status), '完成回执之后仍有未结束的子代理。');
@@ -267,7 +337,8 @@ export class LoopxExecution {
         assert(Array.isArray(messages) && !messages.some(item => item.type === 'fileChange' || isSpawn(item)) && typeof finalMessage?.text === 'string' && hash(finalMessage.text) === adopted.textHash, '已采用审查的结论或只读边界已变化。');
       }
     }
-    assert(receipt.reviews.every(review => childIdsNow.has(review.threadId)), '已采用审查不再属于父会话原生记录。');
+    for(const review of receipt.reviews.filter(row=>row.inheritedEvidenceRef)){const inherited=await this.inheritReview(current.d,current.a,checkpoint,review.inheritedEvidenceRef);assert(same(inherited,review),'完整继承审查轴已变化。');}
+    assert(receipt.reviews.filter(review=>!review.inheritedEvidenceRef).every(review => childIdsNow.has(review.threadId)), '已采用审查不再属于父会话原生记录。');
     await terminalParent();
     const final = this.context(d.id, a.id, {accept: true});
     this.checkpointRecord(final.d, final.a, receipt.checkpointId);

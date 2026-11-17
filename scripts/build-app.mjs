@@ -47,7 +47,11 @@ try {
   }, outdir: code, outExtension: { '.js': '.mjs' }, bundle: true, packages: 'external',
   platform: 'node', format: 'esm', target: 'node24', minify: true, keepNames: true,
   sourcemap: false, legalComments: 'eof', define: { GOD_BUNDLED: 'true' } });
-  for (const path of ['src/workitems.mjs', 'src/sources/github.mjs', 'src/sources/meegle.mjs', 'src/sources/index.mjs', 'src/sources/cli.mjs', 'src/sources/contract.ts']) {
+  for (const path of ['src/workitems.mjs', 'src/sources/github.mjs', 'src/sources/meegle.mjs', 'src/sources/index.mjs', 'src/sources/cli.mjs', 'src/sources/contract.ts',
+    'src/agents/discovery.mjs', 'src/agents/history-metadata.mjs', 'src/agents/history-reader.mjs', 'src/agents/context-health.mjs',
+    'src/history.mjs', 'src/chat-continuity.mjs', 'src/continuity-management.mjs', 'src/continuity-owners.mjs',
+    'packages/god-core/continuity.mjs', 'packages/god-core/continuity-execution.mjs', 'packages/god-core/native-check-profile.mjs',
+    'packages/god-workflow/continuity.mjs', 'packages/god-workflow/room/continuity.mjs']) {
     if (!Object.hasOwn(bundle.metafile.inputs, path)) throw new Error(`Missing bundled runtime module: ${path}`);
   }
   mkdirSync(join(code, 'licenses'));

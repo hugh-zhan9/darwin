@@ -76,11 +76,11 @@ export class Reviews {
   requireValue(tasks.length===d.repositories.length*2&&attempts.length===tasks.length,'review_missing','审核范围不完整。');
   for(const repoIndex of d.repositories.keys())for(const axis of ['standards','spec']){
    const matches=attempts.filter(a=>a?.repoIndex===repoIndex&&a.axis===axis);requireValue(matches.length===1,'review_missing','审核轴缺失或重复。');const a=matches[0],task=tasks.find(t=>t.id===a.roomTaskId),artifact=this.db.get('artifact',a.reviewArtifactId),run=this.db.store.runRecord(a.runId),binding=this.w.roomRunner.sessions.get(a);
-   requireValue(task?.state==='accepted'&&a.deliveryId===d.id&&a.reviewRoundId===round.id&&a.memberId===round.reviewerId&&a.basis===roomBasis(d)&&a.mode==='inspect'&&!a.active&&a.state==='completed'&&run?.executionEnded&&run.attemptId===a.id&&run.workflowId===d.id&&binding?.session_id===a.sessionId&&artifact?.valid&&artifact.attemptId===a.id&&artifact.reviewRoundId===round.id&&artifact.verdict==='pass'&&a.reviewResult?.verdict==='pass'&&!a.reviewResult.questions.length&&!sessions.has(a.sessionId),'review_missing','缺少独立、已结束且归属准确的审核证据。');sessions.add(a.sessionId);
+   requireValue(task?.state==='accepted'&&a.deliveryId===d.id&&a.reviewRoundId===round.id&&a.memberId===round.reviewerId&&a.basis===roomBasis(d)&&a.mode==='inspect'&&!a.active&&a.state==='completed'&&run?.executionEnded&&run.attemptId===a.id&&run.workflowId===d.id&&run.sessionId===a.sessionId&&run.turnId===a.turnId&&a.purpose==='review'&&d.teamSnapshot.members.some(member=>member.memberId===a.memberId&&member.profile==='reviewer'&&member.backend===a.backend&&member.model===a.model)&&binding?.session_id===a.sessionId&&artifact?.valid&&artifact.attemptId===a.id&&artifact.reviewRoundId===round.id&&artifact.verdict==='pass'&&a.reviewResult?.verdict==='pass'&&!a.reviewResult.questions.length&&!sessions.has(a.sessionId),'review_missing','缺少独立、已结束且归属准确的审核证据。');sessions.add(a.sessionId);
   }
   return attempts;
  }
- children(id){const latest=new Map();for(const a of this.db.all('attempt').filter(a=>a.parentAttemptId===id))latest.set(a.axis,a);return [...latest.values()];}
+ children(id){const latest=new Map();for(const a of this.db.all('attempt').filter(a=>a.parentAttemptId===id&&a.purpose!=='continuity-checks'))latest.set(a.axis,a);return [...latest.values()];}
  async start(a,cwd){
   const w=this.w,d=w.row(a.deliveryId),skill=reviewSkill(w.config.workbench,d);
   const children=this.db.atomic(()=>{
@@ -155,6 +155,7 @@ export class Reviews {
  }
  async pause(parent){
   for(const a of this.children(parent.id).filter(a=>a.active)){
+   const continuation=this.w.continuity.pending(a);if(continuation){await this.w.continuity.pause(continuation.id);continue;}
    const run=this.w.g.store.runRecord(a.runId);
    if(run?.state==='queued')this.w.g.runs.cancel(a.runId);
    else if(a.sessionId&&a.turnId)await this.w.g.agents.get(a.backend).interrupt(a.sessionId,a.turnId);
@@ -168,6 +169,7 @@ export class Reviews {
  recover(parent){
   this.w.g.store.updateRun(parent.runId,{executionEnded:true});this.w.g.runs.finish(parent.runId,'completed');
   for(const a of this.children(parent.id)){
+   if(this.w.continuity.pending(a))continue;
    if(!a.active){if(!this.w.g.store.runRecord(a.runId)?.executionEnded){this.w.g.store.updateRun(a.runId,{executionEnded:true});this.w.g.runs.finish(a.runId,a.state);}continue;}
    const unknown=a.submitted||a.state==='creating';
    this.db.update('attempt',a.id,a.revision,{active:unknown,state:unknown?'unknown':'cancelled'});

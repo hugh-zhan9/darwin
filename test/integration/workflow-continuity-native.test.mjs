@@ -1,0 +1,39 @@
+import {contextInstanceId} from '../../src/agents/context-health.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdirSync,writeFileSync,existsSync} from 'node:fs';
+import {join} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {spawn} from 'node:child_process';
+import {createServer} from 'node:http';
+import {setTimeout as delay} from 'node:timers/promises';
+import {workbenchFixture} from '../fixtures/workbench.mjs';
+import {CodexRpc} from '../../src/rpc.mjs';
+import {CodexAgent} from '../../src/agents/codex.mjs';
+import {ClaudeAgent,claudeEnvironment} from '../../src/agents/claude.ts';
+import {PiAgent} from '../../src/agents/pi.mjs';
+async function until(fn){for(let i=0;i<600;i++){const value=await fn();if(value)return value;await delay(20);}throw Error('workflow native fixture timed out');}
+async function server(t,responses,backend){let release;const bodies=[];const http=createServer(async(req,res)=>{let raw='';for await(const chunk of req)raw+=chunk;if(!raw)return res.end('{}');const body=JSON.parse(raw);if(req.url.includes('count_tokens'))return res.end(JSON.stringify({input_tokens:100}));bodies.push(body);if(bodies.length===1)await new Promise(r=>release=r);const text='当前阶段尚未完成，请继续原任务。';res.writeHead(200,{'content-type':'text/event-stream'});const emit=e=>res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+ if(responses){const tool=body.tools.find(x=>/exec_command$/.test(x.name)),output=bodies.length===1?[{id:'finite-call',type:'function_call',name:tool.name,call_id:'finite-call',arguments:JSON.stringify({cmd:'sleep 0.1; printf FINITE_DONE',yield_time_ms:1000,max_output_tokens:1000})}]:[{id:'m'+bodies.length,type:'message',role:'assistant',content:[{type:'output_text',text,annotations:[]}]}];emit({type:'response.created',response:{id:'r',status:'in_progress',output:[]}});emit({type:'response.output_item.done',output_index:0,item:output[0]});emit({type:'response.completed',response:{id:'r',status:'completed',output,usage:{input_tokens:bodies.length===1?60000:100,output_tokens:10,total_tokens:bodies.length===1?60010:110}}});}
+ else{const tool=bodies.length===1;emit({type:'message_start',message:{id:'m',type:'message',role:'assistant',model:body.model,content:[],usage:{input_tokens:100,output_tokens:0}}});emit({type:'content_block_start',index:0,content_block:tool?{type:'tool_use',id:'finite-tool',name:backend==='pi'?'bash':'Bash',input:{}}:{type:'text',text:''}});emit({type:'content_block_delta',index:0,delta:tool?{type:'input_json_delta',partial_json:JSON.stringify({command:'sleep 0.05; printf FINITE_DONE'})}:{type:'text_delta',text}});emit({type:'content_block_stop',index:0});emit({type:'message_delta',delta:{stop_reason:tool?'tool_use':'end_turn'},usage:{output_tokens:10}});emit({type:'message_stop'});}res.end();});await new Promise(r=>http.listen(0,'127.0.0.1',r));t.after(async()=>{release?.();http.closeAllConnections();await new Promise(r=>http.close(r));});return {bodies,url:'http://127.0.0.1:'+http.address().port,release:()=>release?.()};}
+for(const backend of ['codex','claude','pi'])test(`real ${backend} workflow active checkpoint, summary, adoption and single continuation`,{timeout:40000},async t=>{
+ const f=workbenchFixture(t);let d=await f.start();d=await f.finish(d.id);d=await f.finish(d.id);
+ const home=join(f.dir,'isolated-home');mkdirSync(home);const m=await server(t,backend==='codex',backend);let agent,rpc,child;
+ if(backend==='codex'){
+  const socket=join(f.dir,'native.sock');writeFileSync(join(home,'config.toml'),`model="fixture-model"\nmodel_context_window=64000\nmodel_provider="fixture"\n[features]\nenable_request_compression=false\n[model_providers.fixture]\nname="fixture"\nbase_url="${m.url}/v1"\nwire_api="responses"\nrequires_openai_auth=false\n`);
+  child=spawn('/opt/homebrew/bin/codex',['app-server','--listen','unix://'+socket],{env:{HOME:home,CODEX_HOME:home,PATH:process.env.PATH,NO_PROXY:'127.0.0.1'},stdio:['ignore','ignore','pipe']});child.stderr.resume();await until(()=>existsSync(socket));rpc=new CodexRpc({socketPath:socket});await rpc.initialize();agent=new CodexAgent({rpc,config:f.config,log(){}});
+  for(const skill of ['code-review','plan2exec','exec']){mkdirSync(join(f.config.workbench.skillRoot,skill));writeFileSync(join(f.config.workbench.skillRoot,skill,'SKILL.md'),'Independently verify both axes.');}
+ }else if(backend==='claude'){
+  const profile=join(home,'.claude');mkdirSync(profile);agent=new ClaudeAgent({config:f.config,store:f.store,env:claudeEnvironment({HOME:home,PATH:process.env.PATH,CLAUDE_CONFIG_DIR:profile,ANTHROPIC_API_KEY:'fixture',ANTHROPIC_BASE_URL:m.url,ANTHROPIC_MODEL:'claude-sonnet-4-6'})});
+ }else{
+  const profile=join(home,'.pi/agent');mkdirSync(profile,{recursive:true});writeFileSync(join(profile,'settings.json'),JSON.stringify({defaultProvider:'fixture',defaultModel:'local',compaction:{enabled:false}}));writeFileSync(join(profile,'models.json'),JSON.stringify({providers:{fixture:{baseUrl:m.url,api:'anthropic-messages',apiKey:'fixture',models:[{id:'local',input:['text'],reasoning:false,contextWindow:64000,maxTokens:1024}]}}}));agent=new PiAgent({config:f.config,store:f.store,env:{HOME:home,PATH:process.env.PATH,PI_CODING_AGENT_DIR:profile}});
+ }
+ // Reuse the original Workflow/Gateway/Store; only the isolated backend replaces
+ // the fixture adapter before development starts. All native calls are real.
+ const old=f.gateway.agents.get(backend)??f.agents[0];for(const key of ['markRead','markFailedReadOrigin','markInspect','saveToolPolicy','sessionToolPolicy','toolPolicy'])if(old[key])agent[key]=old[key];agent.context=id=>f.w.context(id);agent.eventHandler=event=>{if(event.type==='contextHealth')return (async()=>{await f.gateway.submissions.get(event.sessionId);const run=f.store.recordContext(agent.id,event,contextInstanceId(agent.id,agent.discoveryIdentity()));f.w.continuity.observe(run);})();return f.w.track(f.w.event(agent,event));};f.gateway.agents.set(backend,agent);f.w.update(d.id,{executor:backend});
+ const closeGateway=f.gateway.close.bind(f.gateway);f.gateway.close=async()=>{m.release();await agent.close();rpc?.close();if(child?.exitCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill('SIGTERM');await exited;}return closeGateway();};
+ t.after(async()=>{await agent.close();rpc?.close();if(child?.exitCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill('SIGTERM');await exited;}});
+ d=f.w.view(d.id);await f.w.decide(d.id,{expectedRevision:d.revision,approveImplementation:true,note:'approved fixture development',requestKey:randomUUID()});await f.w.idle();d=f.w.row(d.id);const source=f.w.db.get('attempt',d.activeAttemptId);assert.ok(source?.sessionId,JSON.stringify(f.w.view(d.id)));await until(()=>m.bodies.length);
+ const binding=f.store.continuityForSession(source.sessionId);assert.ok(binding,JSON.stringify(source));let op;if(backend==='codex'){m.release();op=await until(()=>{const row=f.store.continuations().find(x=>x.logicalId===binding.logical.id);return row&&['active','unknown','blocked'].includes(row.state)&&row;});}else{const pending=f.w.continuity.prepare(binding.logical.id);await until(()=>f.store.continuationForSource(source.sessionId)?.checkpointIntent);m.release();op=await pending;}
+ assert.equal(op.state,'active',JSON.stringify(op));assert.equal(f.w.db.get('attempt',source.id).state,'checkpoint');assert.equal(f.w.row(d.id).stage,'develop');assert.equal(f.w.row(d.id).stageSessions.develop.sessionId,op.targetSessionId);assert.equal(f.store.runsForSession(op.targetSessionId).filter(r=>r.continuationId===op.id).length,1);assert.ok(op.summaryRunId);assert.equal(f.store.continuityLogical(binding.logical.id).currentEpoch,1);await f.w.continuity.continue(op.id);assert.equal(f.store.runsForSession(op.targetSessionId).length,1);
+});

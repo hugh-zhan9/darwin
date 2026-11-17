@@ -21,14 +21,14 @@ export class RoomSessions {
         requireValue(r.valid(a.id), 'stale_action', '会话准备期间任务已变化。');
         this.db.reuseSession(saved.session_id, a.id, a.mode);
         a = this.db.update('attempt', a.id, this.db.get('attempt', a.id).revision, { state: 'preparing', sessionId: saved.session_id, cwd, previousExecutionAttemptId: old.turnId ? old.id : old.previousExecutionAttemptId ?? null });
-        this.store.updateRun(a.runId, { sessionId: saved.session_id });
+        this.store.updateRun(a.runId, { sessionId: saved.session_id,...r.continuity.runBinding(saved.session_id) });
       });
       return a;
     }
     const earlier = this.db.all('attempt').find(old => old.id !== a.id && this.key(old) === this.key(a) && (old.sessionId || old.state === 'creating' || old.state === 'unknown'));
     requireValue(!earlier, 'session_unavailable', '原会话创建身份尚未核实，不能新建替代会话。');
     a = this.db.update('attempt', a.id, a.revision, { state: 'creating', cwd });
-    const session = await agent.create(cwd, a.mode);
+    const session = await agent.create(cwd, a.mode, {model:a.model});
     // Even if the epoch changed while create was in flight, retain the returned
     // native identity. It is evidence to inspect, not permission to submit.
     this.db.atomic(() => {
@@ -38,7 +38,7 @@ export class RoomSessions {
       this.db.addSession(session.id, a.id, a.mode);
       this.store.db.prepare('INSERT INTO wb_room_sessions VALUES (?,?,?,?,?,?,?,?,?,?)').run(this.key(a), session.id, a.deliveryId, a.memberId, a.stage, a.repoIndex, a.purpose, a.mode, a.model, cwd);
       a = this.db.update('attempt', a.id, current.revision, { state: 'preparing', sessionId: session.id });
-      this.store.updateRun(a.runId, { sessionId: session.id });
+      // Native creation is not a submitted Run; bind its Run after epoch-zero adoption.
       if (a.purpose === 'coordinate') {
         const d = r.row(a.deliveryId);
         requireValue(!d.stageSessions?.[a.stage], 'session_unavailable', '阶段主会话已存在。');
@@ -47,6 +47,7 @@ export class RoomSessions {
     });
     const ready = await agent.resume(session.id);
     requireValue(r.valid(a.id) && ready?.id === session.id && ready.cwd === cwd && ready.status?.type === 'idle' && !r.g.activeTurn(ready), 'session_unavailable', '新会话未确认空闲，未提交任务。');
+    const binding=await r.continuity.enable(a,ready,{fresh:true});this.store.updateRun(a.runId,{sessionId:session.id,...binding,contextModelRevision:this.store.sessionMetadata(session.id)?.model_revision??0});
     return a;
   }
 }

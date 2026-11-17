@@ -1,3 +1,6 @@
+import {captureSyntaxCheck,syntaxCheckUnchanged,hostSyntaxCheck} from '../god-core/native-check-profile.mjs';
+import {WorkflowContinuity} from './continuity.mjs';
+import {continuityPolicy} from '../god-core/continuity.mjs';
 import { integrationSummary } from './integration-view.mjs';
 import { methodFields, assertMethodCurrent, methodReview } from './methods.mjs';
 import { isNativeExecution, supportsNativeExecution } from '../god-core/agent-execution.mjs';
@@ -28,7 +31,7 @@ import { WorkbenchError, requireValue } from '../god-core/errors.mjs';
 import { RequirementSources } from '../god-integrations/sources.mjs';
 import { createWorkspace, grantWorkspace, grantRepository, repository, git, discoverRepositories, projectDirectory, grantDirectory, within } from '../god-core/workspaces.mjs';
 import { workspaceSnapshot, workspaceChanges } from '../../src/workspace.mjs';
-import { runCommand } from '../god-core/commands.mjs';
+import { runCommand,commandInputIdentity } from '../god-core/commands.mjs';
 import { stagePrompt, parseStageResult } from './prompts.mjs';
 
 const stages = ['analyze', 'design', 'develop', 'verify'];
@@ -43,7 +46,7 @@ export class Workflow extends EventEmitter {
     this.db = new WorkflowStore(gateway.store); this.rooms = new RoomPreparation(this); this.roomRunner = new RoomStageRunner(this); this.sources = sources ?? new RequirementSources(gateway); this.command = command; this.documents=new LarkDocuments();
     const bundled=typeof GOD_BUNDLED!=='undefined'&&GOD_BUNDLED;
     this.execution=new LoopxExecution(this,{controlCommand:[process.execPath,fileURLToPath(new URL(bundled?'./darwin.mjs':'../../bin/darwin.mjs',import.meta.url))]});
-    this.acceptance=new Acceptance(this);this.reviews=new Reviews(this); this.operations = new Set(); this.completions = new Map(); this.closed = false; this.controllers = new Map(); this.requests = new Map(); this.releases = new Releases(this); this.gitChanges = new GitChanges(this); this.testMerge = new TestMerge(this); this.autoRelease = new AutoRelease(this); this.catalog = new MeegleCatalog(this); this.personalSchedules = new PersonalSchedules(this);
+    this.continuity=new WorkflowContinuity(this);this.acceptance=new Acceptance(this);this.reviews=new Reviews(this); this.operations = new Set(); this.completions = new Map(); this.closed = false; this.controllers = new Map(); this.requests = new Map(); this.releases = new Releases(this); this.gitChanges = new GitChanges(this); this.testMerge = new TestMerge(this); this.autoRelease = new AutoRelease(this); this.catalog = new MeegleCatalog(this); this.personalSchedules = new PersonalSchedules(this);
     for (const d of this.db.all('delivery').filter(d=>this.supported(d.id))) for (const [i, workspace] of (d.workspaces ?? []).entries()) {
       try { grantWorkspace(this.config, `${d.id}-${i}`, workspace.path); } catch { /* Recovery will expose missing workspace instead of replacing it. */ }
     }
@@ -94,7 +97,8 @@ export class Workflow extends EventEmitter {
     for (const env of environments) requireValue(env && typeof env.id === 'string' && /^[\w.-]+$/.test(env.id) && typeof env.environment === 'string' && /^[\w.-]+$/.test(env.environment) && typeof env.job === 'string' && /^[\w.-]+$/.test(env.job) && Number.isSafeInteger(env.repoIndex) && repositories[env.repoIndex] && typeof env.host === 'string' && typeof env.tenant === 'string', 'invalid_project', '发布目标须明确环境、job、host、tenant 和仓库。', 400);
     for (const env of environments) this.validateCommands(env.healthCommands ?? []);
     const integrationFields = validateProjectIntegrations(input,old,this.config,id);
-    const data = { id, ...integrationFields, ...(directory?{directoryMode:true,directory}:{}), notifyFeishu:input.notifyFeishu===true, repositories, sourceId: input.sourceId || null, executor: input.executor, analyst: input.analyst??'codex', reviewer: input.reviewer, verificationCommands: input.verificationCommands ?? [], environments, updatedAt: Date.now() };
+    let sessionContinuity;try{sessionContinuity=Object.hasOwn(input,'sessionContinuity')?continuityPolicy(input.sessionContinuity,{partial:true}):old.sessionContinuity;}catch{requireValue(false,'invalid_continuity_policy','续接策略无效。',400);}
+    const data = { id, ...(sessionContinuity!==undefined?{sessionContinuity}:{}), ...integrationFields, ...(directory?{directoryMode:true,directory}:{}), notifyFeishu:input.notifyFeishu===true, repositories, sourceId: input.sourceId || null, executor: input.executor, analyst: input.analyst??'codex', reviewer: input.reviewer, verificationCommands: input.verificationCommands ?? [], environments, updatedAt: Date.now() };
     const value = this.db.save('project', data, expected === -1 ? undefined : expected); this.changed(); return value;
   }
   validateCommands(commands) {
@@ -144,7 +148,7 @@ export class Workflow extends EventEmitter {
       const id = randomUUID(), owner = this.db.ownership.claim(prepared.sourceKey, 'workflow', id);
       this.db.save('delivery', { id, ...(prepared.integrationSnapshot?{integrationSnapshot:prepared.integrationSnapshot,integrationDigest:prepared.integrationDigest,releaseBinding:prepared.releaseBinding,minReader:2}:{}), project: p.id, sourceId: prepared.sourceId, sourceBindingRevision: source.bindingRevision, authGeneration: source.authGeneration, sourceKey: prepared.sourceKey, snapshotId: input.snapshotId,
         workflowContractVersion:2,executionProtocol:'task/v1',title: prepared.requirement.title, ...(input.notifyFeishu===undefined?{}:{notifyFeishu:input.notifyFeishu}),autoRelease, mappingRevision: p.revision, ...(prepared.directoryMode?{directoryMode:true,directory:prepared.directory,branchName:'task/'+id.slice(0,12),scopeSelected:false}:{}), repositories: prepared.repositories, executor: choice, analyst, reviewer,
-        verificationCommands: p.verificationCommands, environments: p.environments, active: true, ownershipGeneration: owner.generation, stage: 'analyze', state: 'ready', repoIndex: 0, activeAttemptId: null, workspaces: [], decisions: [], questions: [], createdAt: Date.now() });
+        sessionContinuity:this.g.store.continuityPolicyFor(p.id??input.projectId), verificationCommands: p.verificationCommands, environments: p.environments, active: true, ownershipGeneration: owner.generation, stage: 'analyze', state: 'ready', repoIndex: 0, activeAttemptId: null, workspaces: [], decisions: [], questions: [], createdAt: Date.now() });
       return { id, created: true };
     });
     if (!op.duplicate && op.result.created) this.track(this.schedule(op.result.id).catch(e => this.block(op.result.id, e)));
@@ -216,17 +220,20 @@ export class Workflow extends EventEmitter {
     if(a&&this.roomRunner.owns(a.deliveryId))return this.roomRunner.context(sessionId);
     if (a && !this.supported(a.deliveryId)) return {mode:'inspect',active:false,acceptsRun:()=>false};
     const execution = isNativeExecution(a) && a.stage === 'develop' && member.mode === 'write' && this.valid(a.id);
-    return { ...(execution && this.row(a.deliveryId).executionProtocol === 'task/v1' ? {prepareReview: turnId => {
+    const managedExecution=this.continuity.managed(sessionId);
+    const summary=this.g.store.runsForSession(sessionId).find(r=>r.purpose==='continuity-summary'&&!r.executionEnded);
+    if(summary)return {managedExecution,mode:member?.mode??'inspect',active:!!a?.active&&!this.closed,runId:summary.turnId,queryCwd:a?.cwd,acceptsRun:id=>id===this.g.store.runRecord(summary.id)?.turnId&&!!a?.active};
+    return { ...(managedExecution?{managedExecution}:{}), ...(execution && this.row(a.deliveryId).executionProtocol === 'task/v1' ? {prepareReview: turnId => {
       requireValue(this.valid(a.id) && this.db.get('attempt',a.id)?.turnId===turnId, 'stale_action', '执行轮次已变化。');
-      const {requiredChecks,codeSnapshots,acceptancePlanDigest}=this.execution.checkpoint(a.deliveryId,{attemptId:a.id,origin:'tool'});
-      return {requiredChecks,codeSnapshots,acceptancePlanDigest};
+      const {requiredChecks,requiredReviewAxes,codeSnapshots,acceptancePlanDigest}=this.execution.checkpoint(a.deliveryId,{attemptId:a.id,origin:'tool'});
+      return {requiredChecks,requiredReviewAxes,codeSnapshots,acceptancePlanDigest};
     },verifyReview: async turnId => {
       requireValue(this.valid(a.id) && this.db.get('attempt',a.id)?.turnId===turnId,'stale_action','执行轮次已变化。');
       const d=this.row(a.deliveryId);
       this.update(d.id,{execution:{...d.execution,pendingReceiptId:null}});
       await this.execution.complete(a.deliveryId,{attemptId:a.id,checkpointId:d.execution?.checkpointId});
       return {verified:true};
-    }} : {}), ...(execution ? { executionCwd: a.cwd, sessionCwd: a.sessionCwd ?? a.cwd } : {}), runId: a?.turnId, queryCwd: a?.cwd, mode: member?.mode ?? 'inspect', active: !!a?.active && !this.closed, acceptsRun: runId => a?.turnId === runId && a.active };
+    }} : {}), ...(execution && (a.turnId || a.sessionCwd!==a.cwd || this.g.store.runsForSession(sessionId).some(run=>run.turnId)) ? { executionCwd: a.cwd, sessionCwd: a.sessionCwd ?? a.cwd } : {}), runId: a?.turnId, queryCwd: a?.cwd, mode: member?.mode ?? 'inspect', active: !!a?.active && !this.closed, acceptsRun: runId => a?.turnId === runId && a.active };
   }
   async schedule(id) {
     if(this.roomRunner.owns(id))return this.roomRunner.schedule(id);
@@ -344,12 +351,13 @@ export class Workflow extends EventEmitter {
     }
     if(a.stage==='verify'&&!a.parentAttemptId&&d.workflowContractVersion===2){await this.reviews.start(this.db.get('attempt',a.id),cwd);return;}
     requireValue(this.valid(id), 'stale_action', '阶段已停止或输入已变化。');
-    const agent = this.g.agents.get(a.backend);
+    let agent = this.g.agents.get(a.backend);
     // A stage owns a native conversation; attempts own individual turns.
     const old = !a.parentAttemptId && this.db.all('attempt').filter(row=>row.deliveryId===d.id&&row.stage===a.stage&&!row.parentAttemptId&&row.sessionId).at(-1);
     const saved = !a.parentAttemptId && (this.row(d.id).stageSessions?.[a.stage] ?? (old && {sessionId:old.sessionId,backend:old.backend,mode:old.mode,cwd:old.sessionCwd??old.cwd}));
     let session;
     if(saved){
+      agent=this.continuity.agentForSession(saved.sessionId,a.backend);
       requireValue(saved.backend===a.backend&&saved.mode===a.mode&&saved.cwd,'session_mismatch','原阶段会话的 Agent、权限或目录不匹配，未创建替代会话。');
       this.sessionDirectory(this.row(d.id),a.stage,saved.cwd);
       this.db.atomic(()=>{
@@ -369,7 +377,8 @@ export class Workflow extends EventEmitter {
         if(!a.parentAttemptId){const current=this.row(d.id);this.update(d.id,{stageSessions:{...current.stageSessions,[a.stage]:{sessionId:session.id,backend:a.backend,mode:a.mode,cwd}}});}
       });
     }
-    this.g.store.updateRun(a.runId,{sessionId:session.id});
+    const continuity=await this.continuity.enable(a,session,{fresh:!saved&&!!d.sessionContinuity,policy:!saved?d.sessionContinuity:undefined});
+    this.g.store.updateRun(a.runId,{sessionId:session.id,cwd,sessionCwd:session.cwd,...continuity,contextModelRevision:this.g.store.sessionMetadata(session.id)?.model_revision??0});
     this.changed(d.id);
     this.startupProgress(id,saved?'正在恢复阶段原会话':'正在准备会话');
     const ready = await agent.resume(session.id);
@@ -377,10 +386,10 @@ export class Workflow extends EventEmitter {
     this.startupProgress(id,'正在核对最新需求');
     await this.sourceCurrent(this.row(d.id)); requireValue(this.valid(id), 'stale_action', '提交前需求已变化。');
     assertMethodCurrent(d,a,{native:isNativeExecution(a)});
-    const prompt = stagePrompt(this.row(d.id), this.db.get('snapshot', d.snapshotId), this.artifacts(d.id), a.stage, a.repoIndex, this.config.workbench?.skillRoot,a.parentAttemptId?{axis:a.axis,skill:this.db.get('attempt',a.parentAttemptId).skill}:null,isNativeExecution(a)?{attemptId:a.id,reviewSkill:reviewSkill(this.config.workbench,d)}:null,cwd);
+    const prompt = this.continuity.firstPrompt(a,stagePrompt(this.row(d.id), this.db.get('snapshot', d.snapshotId), this.artifacts(d.id), a.stage, a.repoIndex, this.config.workbench?.skillRoot,a.parentAttemptId?{axis:a.axis,skill:this.db.get('attempt',a.parentAttemptId).skill}:null,isNativeExecution(a)?{attemptId:a.id,reviewSkill:reviewSkill(this.config.workbench,d)}:null,cwd));
     this.db.update('attempt', id, this.db.get('attempt', id).revision, { state: 'submitting', submitted: true, progress:'正在提交执行任务' });
     this.changed(d.id);
-    await this.g.submitTurn(session.id, accepted => agent.start(session.id, [{ type: 'text', text: prompt }], accepted), null, this.g.store.runRecord(a.runId), undefined, (turnId, phase) => {
+    await this.g.submitTurn(session.id, accepted => agent.start(session.id, [{ type: 'text', text: prompt }], accepted, this.g.store.sessionModel(session.id)??undefined), null, this.g.store.runRecord(a.runId), undefined, (turnId, phase) => {
       if (phase === 'cwd-confirmed') this.confirmSessionCwd(id, session.id, turnId, cwd);
     });
   }
@@ -388,43 +397,68 @@ export class Workflow extends EventEmitter {
     this.db.atomic(() => {
       const a = this.db.get('attempt', id), d = a && this.row(a.deliveryId), saved = d?.stageSessions?.[a.stage];
       requireValue(isNativeExecution(a) && a.stage === 'develop' && a.mode === 'write' && a.sessionId === sessionId && a.turnId === turnId && a.cwd === cwd && this.valid(id) && saved?.sessionId === sessionId && d.workspaces.some(ws => ws.path === cwd), 'session_mismatch', '执行目录确认与当前任务绑定不符，保留原运行等待核实。');
+      this.g.store.confirmWorkflowContinuityCwd(sessionId,id,turnId,cwd);
+      if(a.sessionCwd===cwd&&saved.cwd===cwd)return;
       this.db.update('attempt', id, a.revision, { sessionCwd: cwd });
       this.update(d.id, { stageSessions: { ...d.stageSessions, [a.stage]: { ...saved, cwd } } });
     });
   }
   accepted(record, sessionId, turnId) {
     if(this.roomRunner.owns(record.workflowId))return this.roomRunner.accepted(record,sessionId,turnId);
+    if(this.continuity.accepted(record,sessionId,turnId))return;
     const a = this.db.get('attempt', record.attemptId);
     requireValue(a?.active && a.sessionId === sessionId && a.runId === record.id, 'stale_action', '原生运行归属不匹配。');
     this.db.update('attempt', a.id, a.revision, { turnId, state: 'running', progress:null }); this.update(a.deliveryId, { state: 'running' });
   }
-  async checks(d, a, cwd) {
+  async checks(d, a, cwd,{supplement=false}={}) {
     const room=d.executionMode==='room/v1',commands=room||d.directoryMode?(d.verificationPlans?.[a.repoIndex]?.commands??[]):d.verificationCommands;
     requireValue(room||d.directoryMode||commands.length > 0, 'checks_missing', '项目尚未配置可重复检查命令。请配置后明确继续，不能将模型判断当作验证。');
     const before = workspaceSnapshot(cwd), controller = new AbortController(); this.controllers.set(a.id, controller);
-    const evidence = [];
+    const previous=d.checkEvidence?.[a.repoIndex]??[],evidence = [];
     if(room||d.directoryMode)this.executionUpdate(d.id,{checkEvidence:{...(this.executionRow(d.id).checkEvidence??{}),[a.repoIndex]:[]},verificationNotes:{...(d.verificationNotes??{}),[a.repoIndex]:d.verificationPlans?.[a.repoIndex]?.reason??''}});
     try {
       for (const argv of commands) {
         requireValue(this.valid(a.id), 'stale_action', '检查期间状态已变化。');
+        const reusable=supplement&&previous.find(check=>hash(check.argv)===hash(argv)&&this.hostCheckCurrent(d,a.repoIndex,check,{ended:true,inherit:true}));if(reusable){evidence.push(reusable);continue;}
         checkBuildDisk(argv,cwd,this.availableDisk);
+        const syntax=hostSyntaxCheck(argv);let inheritanceProof=null;try{if(syntax)inheritanceProof=captureSyntaxCheck(syntax,cwd);}catch{/* Optional eligibility never prevents the original check. */}
         let result;
         try { result = await this.command(argv, { cwd, values: { workspace: cwd, project: d.project }, signal: controller.signal, maxBytes: 65536, onSpawn: pid=>this.db.update('attempt',a.id,this.db.get('attempt',a.id).revision,{commandPid:pid,commandStartedAt:Date.now(),commandEnded:false,...(room?{submitted:true}:{})}) }); }
         catch(error){if(!error.uncertain)this.db.update('attempt',a.id,this.db.get('attempt',a.id).revision,{commandEnded:true});if(error.evidence){evidence.push({...error.evidence,snapshotId:before.id});this.executionUpdate(d.id,{checkEvidence:{...(this.executionRow(d.id).checkEvidence??{}),[a.repoIndex]:evidence}});}throw error;}
         this.db.update('attempt',a.id,this.db.get('attempt',a.id).revision,{commandEnded:true});
-        evidence.push({ argv, cwd, code: result.code, status:result.code===0&&!result.error?'completed':'failed', stdout: result.stdout, stderr: result.stderr, startedAt: Date.now(), snapshotId: before.id });
+        if(inheritanceProof&&!syntaxCheckUnchanged(inheritanceProof,syntax,cwd))inheritanceProof=null;
+        evidence.push({ itemId:randomUUID(),inheritanceProof,inheritanceReason:inheritanceProof?null:syntax?'syntax_inputs_unverified':'complete_inputs_not_declared', argv, cwd, code: result.code, status:result.code===0&&!result.error?'completed':'failed', stdout: result.stdout, stderr: result.stderr, startedAt: result.startedAt??null, completedAt:result.completedAt??null, executionInputs:result.executionInputs??null,inputProofReason:result.inputProofReason??'execution_inputs_unverified', origin:{attemptId:a.id,runId:a.runId,sessionId:a.sessionId??null,turnId:a.turnId??null},materialDigest:d.materialDigest??null, snapshotId: before.id });
         this.executionUpdate(d.id, { checkEvidence: { ...(this.executionRow(d.id).checkEvidence ?? {}), [a.repoIndex]: evidence } });
         requireValue(result.code === 0 && !result.error, 'checks_failed', '实际检查未通过，结果已保存。');
       }
       const after = workspaceSnapshot(cwd); requireValue(after.id === before.id, 'snapshot_changed', '检查期间代码变化，验证结果未采用。');
+      if(!room){
+        const sealed=evidence.map(check=>{
+          if(check.evidenceRef)return check;
+          if(!check.executionInputs||check.status!=='completed'||check.code!==0)return check;
+          const receipt=this.db.create('artifact',{deliveryId:d.id,stage:'host-check',valid:true,attemptId:a.id,repoIndex:a.repoIndex,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,codeSnapshot:after.id,check,checkDigest:hash(check),commandEnded:true});
+          return {...check,evidenceRef:receipt.id,evidenceDigest:receipt.checkDigest};
+        });
+        this.executionUpdate(d.id,{checkEvidence:{...(this.executionRow(d.id).checkEvidence??{}),[a.repoIndex]:sealed}});
+      }
       const ws = d.workspaces[a.repoIndex], text = room?null:readFileSync(ws.baselineFile, 'utf8'); if(!room)requireValue(hash(text) === ws.baselineHash, 'evidence_changed', '原始代码快照变化。');
       const changes = workspaceChanges(room?this.roomRunner.workspaces.files.load(ws.roomBaseline):JSON.parse(text), after);
       this.db.create('artifact', { deliveryId: d.id, stage: 'changes', repoIndex: a.repoIndex, snapshotId: d.snapshotId, codeSnapshot: after.id, text: changes, valid: true });
       this.db.update('attempt', a.id, this.db.get('attempt', a.id).revision, { codeSnapshot: after.id });
     } finally { this.controllers.delete(a.id); }
   }
+  hostCheckCurrent(d,index,check,{ended=false,inherit=false}={}) {
+    try {
+      const {evidenceRef,evidenceDigest,...raw}=check,receipt=this.db.get('artifact',evidenceRef),origin=check.origin,source=origin&&this.db.get('attempt',origin.attemptId),run=origin&&this.g.store.runRecord(origin.runId);
+      if(!check.executionInputs||!receipt||receipt.stage!=='host-check'||!receipt.valid||receipt.deliveryId!==d.id||receipt.commandEnded!==true||receipt.checkDigest!==evidenceDigest||hash(raw)!==evidenceDigest||hash(receipt.check)!==evidenceDigest||receipt.codeSnapshot!==check.snapshotId||source?.deliveryId!==d.id||source.runId!==origin.runId||run?.workflowId!==d.id||run.attemptId!==origin.attemptId||ended&&!run.executionEnded)return false;
+      const cwd=d.workspaces[index]?.path;if(inherit){const syntax=hostSyntaxCheck(check.argv);if(!syntax||!check.inheritanceProof||!syntaxCheckUnchanged(check.inheritanceProof,syntax,cwd))return false;}
+      const current=commandInputIdentity(check.argv,{cwd,values:{workspace:cwd,project:d.project}});
+      return check.code===0&&check.status==='completed'&&current?.digest===check.executionInputs.digest&&workspaceSnapshot(cwd).id===check.snapshotId&&(check.materialDigest??null)===(d.materialDigest??null);
+    }catch{return false;}
+  }
   assertVerificationSet(d) {
     if(d.executionMode==='room/v1')return this.roomRunner.stages.assertChecks(d);
+    for(const [index,rows] of Object.entries(d.checkEvidence??{}))for(const check of rows)if(check.executionInputs)requireValue(this.hostCheckCurrent(d,Number(index),check),'verification_set_changed','原宿主检查来源、代码、工具、环境、参数或材料已变化，需要补验受影响检查。');
     requireValue(d.verificationSet?.length===d.workspaces.length&&d.workspaces.every((ws,i)=>workspaceSnapshot(ws.path).id===d.verificationSet[i]),'verification_set_changed','验证期间仓库内容变化，继续后重新验证全部仓库。');
   }
   resetVerification(id) {
@@ -441,6 +475,7 @@ export class Workflow extends EventEmitter {
     const member = this.db.session(event.sessionId); if (!member) return;
     const roomAttempt=this.db.get('attempt',member.attempt_id);if(roomAttempt&&this.roomRunner.owns(roomAttempt.deliveryId))return this.roomRunner.event(agent,event);
     await this.g.submissions.get(event.sessionId);
+    if(await this.continuity.event(agent,event))return;
     let a = this.db.get('attempt', member.attempt_id); if (!a?.active || !this.supported(a.deliveryId) || a.backend !== agent.id || a.turnId !== event.runId) return;
     if(event.type==='requestResolved'){
       for(const [token,request]of this.requests)if(request.attemptId===a.id&&request.id===event.requestId)this.requests.delete(token);
@@ -463,6 +498,7 @@ export class Workflow extends EventEmitter {
   }
   async settleAttempt(a,event){
     const agent=this.g.agents.get(a.backend);
+    if(a.continuationSourceId)return this.continuity.event(agent,{...event,type:'completed',sessionId:a.sessionId,runId:a.turnId});
     let scheduleNext=false;
     if(isNativeExecution(a)){try{await assertLoopxExecutionEnded(this,a);}catch(error){holdLoopxExecution(this,a,error);return;}}
     try {
@@ -503,6 +539,7 @@ export class Workflow extends EventEmitter {
       this.db.atomic(()=>{const current=this.db.get('attempt',a.id);if(current.active)this.db.update('attempt',a.id,current.revision,{active:false,state:'failed'});this.db.create('artifact',{deliveryId:a.deliveryId,attemptId:a.id,stage:a.stage,repoIndex:a.repoIndex,snapshotId:a.snapshotId,text:a.output||'未收到完整阶段输出。',summary:'阶段输出未通过核对',valid:false,verdict:'blocked'});this.update(a.deliveryId,{state:'blocked',activeAttemptId:null,projectTicket:null,nativeQuestion:null,error:this.g.safeError(error)});});
     }
     this.g.store.updateRun(a.runId,{executionEnded:true});this.g.runs.finish(a.runId,event.status);if(a.sessionId){this.g.forget(a.sessionId,a.turnId);this.g.store.finishTurn(a.sessionId,a.turnId);}
+    if(a.sessionId)await this.g.continuityOwners.reconcileHistorical(a.sessionId);
     const currentDelivery=this.row(a.deliveryId);if(!this.closed&&!this.g.stopped&&!currentDelivery.sourceChanged&&!currentDelivery.stopRequested&&currentDelivery.state==='verified'&&currentDelivery.autoRelease?.enabled)this.track(this.autoRelease.run(a.deliveryId));
     if(scheduleNext&&!this.closed)try{await this.schedule(a.deliveryId);}catch(error){this.block(a.deliveryId,error);}
   }
@@ -546,7 +583,8 @@ export class Workflow extends EventEmitter {
     if(this.roomRunner.owns(id))return this.roomRunner.recovery.pause(id,expected);
     const d = this.row(id); requireValue(d.revision === expected, 'stale_action', '任务状态已变化。');
     if (!d.activeAttemptId) return this.update(id, { state: 'paused', stopRequested: false, projectTicket: null });
-    const a = this.db.get('attempt', d.activeAttemptId); this.update(id, { stopRequested: true }); this.controllers.get(a.id)?.abort();
+    const a = this.db.get('attempt', d.activeAttemptId); this.update(id, { stopRequested: true }); this.controllers.get(a.id)?.abort();this.continuity.cancelVerification(id);
+    const continuation=this.continuity.pending(a);if(continuation){await this.continuity.pause(continuation.id);return this.view(id);}
     if(a.reviewGroup)return this.reviews.pause(a);
     if(a.stage==='acceptance'){this.acceptance.controllers.get(a.id)?.abort();if(this.g.store.runRecord(a.runId)?.state==='queued')this.g.runs.cancel(a.runId);return this.view(id);}
     if (a.state === 'queued') { this.g.runs.cancel(a.runId); return; }
@@ -588,13 +626,14 @@ export class Workflow extends EventEmitter {
   async inspectAttempt(a){
     if(this.roomRunner.owns(a.deliveryId))return this.roomRunner.inspectAttempt(a);
     const id=a.deliveryId;
+    const continuation=this.continuity.pending(a);if(continuation){await this.continuity.inspect(continuation.id);return this.view(id);}
     if(a.commandPid&&!a.commandEnded){
       let gone=false;try{process.kill(-a.commandPid,0);}catch(error){gone=error.code==='ESRCH';}
       requireValue(gone,'command_unknown','原检查命令的进程组仍存活或无法确认，不能释放或重复检查。');
       this.db.update('attempt',a.id,a.revision,{commandEnded:true,active:false,state:'interrupted'});this.g.store.updateRun(a.runId,{executionEnded:true});this.g.runs.finish(a.runId,'interrupted');this.update(id,{state:'paused',activeAttemptId:null,projectTicket:null,error:'已核实原检查进程组结束，原检查结果仍未确认；可明确重新检查。'});return this.view(id);
     }
     requireValue(a.sessionId, 'creation_unknown', '原生会话创建结果未确认，不能再次创建；请核实后端会话。');
-    const agent = this.g.agents.get(a.backend);let thread = await agent.read(a.sessionId, true, true);
+    const agent = this.continuity.agentForSession(a.sessionId,a.backend);let thread = await agent.read(a.sessionId, true, true);
     if(thread.status?.type==='notLoaded'&&!isNativeExecution(a)){await agent.resume(a.sessionId);thread=await agent.read(a.sessionId,true,true);}
     if(isNativeExecution(a)&&a.state==='unknown'&&a.submitted&&!this.row(id).stopRequested&&thread.status?.type==='active'&&thread.turns?.[0]?.id===a.turnId&&thread.turns[0].status==='inProgress'){
       await agent.resume(a.sessionId,a.turnId);thread=await agent.read(a.sessionId,true,true);
@@ -663,7 +702,9 @@ export class Workflow extends EventEmitter {
     for (const a of this.db.all('attempt')) {
       if(a.stage==='acceptance'&&a.backend==='local'&&this.roomRunner.owns(a.deliveryId)){if(a.active)this.acceptance.recover(a);else if(finished.has(a.state)&&this.g.store.runRecord(a.runId)?.executionEnded)this.g.runs.finish(a.runId,a.state);continue;}
       if (!this.supported(a.deliveryId)) continue;
+      if(a.purpose==='continuity-checks'){this.continuity.recoverVerification(a);continue;}
       if(a.parentAttemptId)continue;
+      if(this.continuity.pending(a))continue;
       if(a.stage==='acceptance'&&a.active){this.acceptance.recover(a);continue;}
       if(a.reviewGroup&&a.active){this.reviews.recover(a);continue;}
       if (!a.active) {
@@ -741,7 +782,7 @@ export class Workflow extends EventEmitter {
     const sessions=this.view(id).sessions;
     return {sessions:await Promise.all(sessions.map(async session=>{
       try {
-        const thread=await this.g.agents.get(session.backend).read(session.sessionId,false);
+        const thread=await this.continuity.agentForSession(session.sessionId,session.backend).read(session.sessionId,false);
         requireValue(thread.id===session.sessionId,'session_mismatch','会话信息不匹配。');
         return {...session,model:typeof thread.model==='string'?thread.model:null,reasoningEffort:typeof thread.reasoningEffort==='string'?thread.reasoningEffort:null,metadataState:'available'};
       } catch { return {...session,model:null,reasoningEffort:null,metadataState:'unavailable'}; }

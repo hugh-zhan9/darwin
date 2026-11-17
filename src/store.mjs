@@ -1,3 +1,5 @@
+import {continuityPolicy, resolveContinuityPolicy, assertContinuationTransition, continuityOwnerCheck, continuationMaterial} from '../packages/god-core/continuity.mjs';
+import {contextHealth} from './usage.ts';
 import { integrationHash, validateIntegrations, validateRunners } from '../packages/god-core/integrations.mjs';
 import { requireValue } from '../packages/god-core/errors.mjs';
 import { assertStateReadable, assertExecutable, canExecute } from '../packages/god-core/runtime-compat.mjs';
@@ -14,12 +16,19 @@ export class Store {
     if (Object.hasOwn(config, 'integrations')) validateIntegrations(config.integrations);
     validateRunners(config.releaseRunners);
     this.dir = dir;
+    this.continuityConfig = config.sessionContinuity;
+    if(config.sessionContinuity!==undefined)continuityPolicy(config.sessionContinuity);
     this.topicScopes = new Map();
     this.legacyGroupIds = new Set(config.allowedGroupIds ?? []);
     this.identity = Object.freeze({ channel: 'feishu', accountId: config.appId ?? legacyIdentity.accountId });
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(dir, 'gateway.sqlite'));
     chmodSync(join(dir, 'gateway.sqlite'), 0o600);
+    // Existing routing APIs address a session globally, not by instance. Refuse
+    // ambiguous older state before schema changes; never choose an owner for it.
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuity_segments'").get() && this.db.prepare('SELECT native_id FROM continuity_segments GROUP BY native_id HAVING COUNT(*)>1 LIMIT 1').get()) {
+      this.db.close(); throw new Error('连续性原生会话归属冲突，未修改已有记录。');
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS bindings (chat_id TEXT PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL);
       CREATE TABLE IF NOT EXISTS inbound (message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, state TEXT NOT NULL, received_at INTEGER NOT NULL);
@@ -61,6 +70,10 @@ export class Store {
     this.db.exec('BEGIN');
     try {
       this.db.exec(`
+        CREATE TABLE IF NOT EXISTS continuity_logicals (id TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_key TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(owner_kind,owner_key));
+        CREATE TABLE IF NOT EXISTS continuity_segments (logical_id TEXT NOT NULL, epoch INTEGER NOT NULL, instance_id TEXT NOT NULL, native_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(logical_id,epoch), UNIQUE(instance_id,native_id));
+        CREATE UNIQUE INDEX IF NOT EXISTS continuity_native_session_owner ON continuity_segments(native_id);
+        CREATE TABLE IF NOT EXISTS continuity_operations (id TEXT PRIMARY KEY, logical_id TEXT NOT NULL, source_epoch INTEGER NOT NULL, source_boundary TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(logical_id,source_epoch,source_boundary));
         CREATE INDEX IF NOT EXISTS run_session ON run_records(json_extract(data,'$.sessionId')) WHERE json_extract(data,'$.sessionId') IS NOT NULL;
         CREATE TABLE IF NOT EXISTS wb_ownership (resource_key TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)));
         CREATE TABLE IF NOT EXISTS wb_sessions (session_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, mode TEXT NOT NULL CHECK(mode IN ('inspect','write')));
@@ -241,7 +254,7 @@ export class Store {
     return this.db.prepare("INSERT OR IGNORE INTO inbound (message_id, chat_id, state, received_at, target_json, input_data) VALUES (?, ?, 'received', ?, ?, ?)").run(this.messageKey(messageId,target), this.chatKey(target), Date.now(), JSON.stringify(this.target(target)), input ? JSON.stringify({ ...this.normalizeData(input), messageId: this.messageKey(messageId,target), nativeMessageId: input.nativeMessageId ?? nativeMessageId(messageId,this.target(target)) }) : null).changes === 1;
   }
   input(messageId) { const row = this.db.prepare('SELECT input_data FROM inbound WHERE message_id=?').get(this.messageKey(messageId)); return row?.input_data ? JSON.parse(row.input_data) : undefined; }
-  inputs() { return this.db.prepare('SELECT input_data FROM inbound WHERE input_data IS NOT NULL').all().map(row => JSON.parse(row.input_data)); }
+  inputs() { return this.db.prepare('SELECT input_data FROM inbound WHERE input_data IS NOT NULL ORDER BY rowid').all().map(row => JSON.parse(row.input_data)); }
   pruneInputs(now) {
     for (const row of this.inputs()) if (row.expiresAt <= now && row.phase !== 'expired' && this.canExecuteInput(row)) this.updateInput(row.messageId, row.revision, { payload: null, preparedInput: null, preparedRefs: [], phase: 'expired' });
   }
@@ -284,8 +297,10 @@ export class Store {
   setSessionModel(id, model) {
     if (model === undefined) return;
     this.atomic(() => {
-      if (this.sessionModel(id) !== model) { this.ensureSessionMetadata(id); this.db.prepare('UPDATE session_metadata SET model_revision=model_revision+1 WHERE session_id=?').run(id); }
+      if (this.sessionModel(id) !== model) { for(const run of this.runsForSession(id)) if(run.contextHealth)this.updateRun(run.id,{contextHealth:null}); this.ensureSessionMetadata(id); this.db.prepare('UPDATE session_metadata SET model_revision=model_revision+1 WHERE session_id=?').run(id); }
       this.db.prepare('INSERT INTO session_models VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET model=excluded.model').run(id, model);
+      const binding=this.continuityForSession(id);
+      if(binding?.segment.state==='current'&&typeof model==='string'&&model&&binding.logical.model!==model){this.writeLogical({...binding.logical,model},binding.logical.revision);}
     });
   }
   modelDefault(target, backend) { return this.db.prepare('SELECT model FROM model_preferences WHERE entry_type=? AND chat_id=? AND backend_id=?').get(isPrivateTarget(this.target(target)) ? 'private' : 'group', this.chatKey(target), backend)?.model; }
@@ -326,7 +341,16 @@ export class Store {
   }
   mode(target) { return this.db.prepare('SELECT mode FROM routes WHERE route_key=?').get(this.routeKey(target))?.mode ?? 'write'; }
   markReadThread(threadId) { this.db.prepare("INSERT OR IGNORE INTO thread_modes VALUES (?, 'read')").run(threadId); }
-  markInspectThread(id) { if (this.route(id)) throw new Error('已绑定会话不能改为审查角色。'); this.db.prepare('INSERT OR IGNORE INTO inspection_sessions VALUES (?)').run(id); }
+  markFailedReadOrigin(id) {
+    return this.atomic(()=>{
+      if(typeof id!=='string'||!id||id.length>200)return false;
+      // This remembers the requested origin, never evidence of native permission.
+      const known=this.route(id)||this.workflowSession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(id)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(id)||(id.startsWith('claude:')&&this.claudeSession(id.slice(7)))||(id.startsWith('pi:')&&this.piSession(id.slice(3)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(id)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?").get(id,id)||this.runRecords().some(r=>r.executionEnded!==true&&(r.historyCandidateSessionId===id||r.historySourceSessionId===id));
+      if(known)return false;
+      this.db.prepare("INSERT INTO thread_modes VALUES (?, 'read')").run(id);return true;
+    });
+  }
+  markInspectThread(id) { const owned=this.route(id)||this.workflowSession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.runRecords().some(r=>r.source==='history'&&r.historyPhase==='creating'&&!r.endedAt&&r.historySourceSessionId===id);if(owned&&this.threadMode(id)!=='inspect')throw new Error('已有所有者的会话不能改为审查角色。');this.db.prepare('INSERT OR IGNORE INTO inspection_sessions VALUES (?)').run(id); }
   threadMode(threadId) { if (this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(threadId)) return 'inspect'; return this.db.prepare('SELECT mode FROM thread_modes WHERE thread_id=?').get(threadId)?.mode ?? 'write'; }
   createTopic(target, mode = 'write', backend = 'codex') {
     target = this.target(target);
@@ -334,6 +358,7 @@ export class Store {
     this.db.prepare('INSERT INTO routes (route_key,chat_id,topic_id,root_message_id,mode,backend_id) VALUES (?,?,?,?,?,?)').run(this.targetKey(target), this.chatKey(target), target.topicId, target.rootMessageId, mode, backend);
   }
   bind(target, threadId) {
+    this.assertContinuitySubmission(threadId);
     this.assertSessionWritable(threadId);
     target = this.target(target);
     const previousScope = this.sessionMetadata(threadId)?.chat_id;
@@ -537,17 +562,20 @@ export class Store {
   #saveWorkAtomic(table,row,expected,binding=false) {
     this.assertRecordWritable(row);
     const previous = this.workRecord(table, row.id);
-    if (previous) this.assertRecordWritable(previous);
+    if (previous) { this.assertRecordWritable(previous); requireValue((row.minReader ?? 0) >= (previous.minReader ?? 0), 'reader_downgrade', 'reader 下限不可降低或删除。'); }
     if (table === 'wb_deliveries' && previous?.executionMode === 'room/v1') {
-      requireValue(['teamSnapshot','teamHash','roomId','sourceKey','executionMode','minReader'].every(key => JSON.stringify(previous[key]) === JSON.stringify(row[key])), 'team_frozen', '启动后的团队与房间身份不可修改。');
+      requireValue(['teamSnapshot','teamHash','roomId','sourceKey','executionMode'].every(key => JSON.stringify(previous[key]) === JSON.stringify(row[key])), 'team_frozen', '启动后的团队与房间身份不可修改。');
     }
     if (table === 'wb_deliveries') {
       if (previous) requireValue(['integrationSnapshot','integrationDigest',...(binding?[]:['releaseBinding'])].every(k=>JSON.stringify(previous[k])===JSON.stringify(row[k])), 'integration_snapshot_changed', '交付集成选择不可修改。');
-      if (row.integrationSnapshot) { requireValue(row.integrationDigest===integrationHash(row.integrationSnapshot)&&row.minReader===2,'integration_snapshot_changed','交付集成摘要或 reader 下限无效。'); this.raiseReader(); }
+      if (row.integrationSnapshot) { requireValue(row.integrationDigest===integrationHash(row.integrationSnapshot)&&Number.isSafeInteger(row.minReader)&&row.minReader>=2,'integration_snapshot_changed','交付集成摘要或 reader 下限无效。'); this.raiseReader(); }
     }
+    if(table==='wb_deliveries'){if(previous?.sessionContinuity!==undefined)requireValue(row.sessionContinuity!==undefined,'reader_downgrade','已采用连续性策略不可删除；请明确设置off。');if(Object.hasOwn(row,'sessionContinuity')){continuityPolicy(row.sessionContinuity);row={...row,minReader:Math.max(3,row.minReader??0)};this.raiseReader(3);}}
+    if(table==='wb_projects'&&Object.hasOwn(row,'sessionContinuity')){continuityPolicy(row.sessionContinuity,{partial:true});this.raiseReader(3);}
     if (table === 'wb_projects' && ['integrations','deliveryRules','releaseTargets'].some(k=>Object.hasOwn(row,k))) { if(Object.hasOwn(row,'integrations'))validateIntegrations(row.integrations,{project:true}); this.raiseReader(); }
-    if (table === 'wb_attempts' && row.deliveryId) { const owner=this.workRecord('wb_deliveries',row.deliveryId); if(owner?.integrationSnapshot){requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');row={...row,integrationDigest:owner.integrationDigest,minReader:2};this.raiseReader();} }
+    if (table === 'wb_attempts' && row.deliveryId) { const owner=this.workRecord('wb_deliveries',row.deliveryId); if(owner?.sessionContinuity!==undefined){row={...row,minReader:Math.max(3,row.minReader??0,owner.minReader??0)};this.raiseReader(3);}if(owner?.integrationSnapshot){requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');row={...row,integrationDigest:owner.integrationDigest,minReader:Math.max(2,row.minReader??0,owner.minReader??0)};this.raiseReader();} }
     if (table === 'wb_releases' && row.providerId === 'command') this.raiseReader();
+    if(row.minReader>=3)this.raiseReader(row.minReader);
     const {id,revision,...data}=row;
     if (expected === undefined) this.db.prepare(`INSERT INTO ${table} VALUES (?,0,?)`).run(id,JSON.stringify(data));
     else if (!this.db.prepare(`UPDATE ${table} SET revision=revision+1,data=? WHERE id=? AND revision=?`).run(JSON.stringify(data),id,expected).changes) throw new Error('工作项状态已变化，请刷新。');
@@ -603,18 +631,22 @@ export class Store {
   runForTurn(sessionId, turnId) { if (!sessionId || !turnId) return undefined; const row = this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? AND json_extract(data,'$.turnId')=?").get(sessionId, turnId); return row && JSON.parse(row.data); }
   runsForSession(id) { return id ? this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? ORDER BY rowid DESC").all(id).map(row=>JSON.parse(row.data)) : []; }
   runRecords() { return this.db.prepare('SELECT data FROM run_records ORDER BY rowid DESC').all().map(row => JSON.parse(row.data)); }
-  createRun(row) { return this.atomic(()=>{ this.assertRunWritable(row); if(row.source==='chat'&&row.access==='read'){this.raiseReader();row={...row,minReader:Math.max(row.minReader??0,2)};} row=this.bindRunIntegrations(row); row = this.normalizeData(row); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }); }
-  bindRunIntegrations(row) { const owner=row.workflowId&&this.workRecord('wb_deliveries',row.workflowId); if(!owner?.integrationSnapshot)return row;requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');this.raiseReader();return {...row,integrationDigest:owner.integrationDigest,minReader:2}; }
-  updateRun(id, patch, states) {
+  createRun(row) { return this.atomic(()=>{ this.assertContinuitySubmission(row.sessionId);if(row.sessionId)row={...row,contextModelRevision:this.sessionMetadata(row.sessionId)?.model_revision??0}; row=this.bindContinuityRun(row,true); this.assertRunWritable(row); if(row.source==='chat'&&row.access==='read'){this.raiseReader();row={...row,minReader:Math.max(row.minReader??0,2)};} row=this.bindRunIntegrations(row); row = this.normalizeData(row); if(row.minReader>=3)this.raiseReader(row.minReader); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }); }
+  bindRunIntegrations(row) { const owner=row.workflowId&&this.workRecord('wb_deliveries',row.workflowId); if(owner?.sessionContinuity!==undefined){row={...row,minReader:Math.max(3,row.minReader??0,owner.minReader??0)};this.raiseReader(3);}if(!owner?.integrationSnapshot)return row;requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');this.raiseReader();return {...row,integrationDigest:owner.integrationDigest,minReader:Math.max(2,row.minReader??0,owner.minReader??0)}; }
+  updateRun(id, patch, states) { return this.atomic(()=>{
     const row = this.runRecord(id);
     if (!row || (states && !states.includes(row.state))) return null;
     this.assertRunWritable(row); this.assertRunWritable({ ...row, ...patch });
+    requireValue(row.contextModelRevision===undefined||!Object.hasOwn(patch,'contextModelRevision')||patch.contextModelRevision===row.contextModelRevision,'continuity_identity_changed','原观测模型版本不可修改。');
+    requireValue(!Object.hasOwn(patch,'minReader') || Number.isSafeInteger(patch.minReader) && patch.minReader >= (row.minReader??0), 'reader_downgrade', 'reader 下限不可降低或删除。');
     requireValue(['integrationDigest','minReader','workflowId'].every(k=>row.integrationDigest===undefined||!Object.hasOwn(patch,k)||patch[k]===row[k]),'integration_snapshot_changed','运行集成归属不可修改。');
     if(row.source==='chat'&&row.access==='read'&&row.minReader>=2)requireValue(!Object.hasOwn(patch,'minReader')||Number.isSafeInteger(patch.minReader)&&patch.minReader>=row.minReader,'integration_snapshot_changed','工具策略 reader 下限不可降低。');
     if(row.toolPolicy)requireValue(!Object.hasOwn(patch,'toolPolicy')||JSON.stringify(row.toolPolicy)===JSON.stringify(patch.toolPolicy),'integration_snapshot_changed','工具策略不可修改。');
-    const next = this.normalizeData({ ...row, ...patch, id });
+    for(const k of ['logicalSessionId','segmentEpoch','instanceId',...(this.hasContinuityBinding(row)?['model']:[])])requireValue(row[k]===undefined||!Object.hasOwn(patch,k)||patch[k]===row[k],'continuity_identity_changed','原运行的段归属不可修改。');
+    const next = this.bindContinuityRun(this.normalizeData({ ...row, ...patch, id, continuityRevision:(row.continuityRevision??0)+1 }), !this.hasContinuityBinding(row));
+    if(next.minReader>=3)this.raiseReader(next.minReader);
     return this.db.prepare('UPDATE run_records SET data=? WHERE id=? AND data=?').run(JSON.stringify(next), id, JSON.stringify(row)).changes ? next : null;
-  }
+  }); }
   delivery(id) { const row = this.db.prepare('SELECT data FROM deliveries WHERE id=?').get(id); return row && JSON.parse(row.data); }
   deliveries(runId) { return this.db.prepare('SELECT data FROM deliveries WHERE run_id=? ORDER BY rowid').all(runId).map(row => JSON.parse(row.data)); }
   saveDelivery(row) { this.assertRunWritable(this.runRecord(row.runId)); this.db.prepare('INSERT INTO deliveries VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(row.id, row.runId, JSON.stringify(row)); return row; }
@@ -625,5 +657,319 @@ export class Store {
   taskRecord(id) { const row = this.db.prepare('SELECT data FROM task_records WHERE id=?').get(id); return row && JSON.parse(row.data); }
   taskRecords() { return Object.fromEntries(this.db.prepare('SELECT id,data FROM task_records').all().map(row => [row.id, JSON.parse(row.data)])); }
   saveTask(id, row) { this.db.prepare('INSERT INTO task_records VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(id, JSON.stringify(row)); }
+  continuityPolicyFor(project,options={}) { return resolveContinuityPolicy({...options,global:this.continuityConfig,project:this.workRecord('wb_projects',project)?.sessionContinuity}); }
+  continuityLogical(id) { const row=this.db.prepare('SELECT revision,data FROM continuity_logicals WHERE id=?').get(id);return row ? {...JSON.parse(row.data),revision:row.revision} : null; }
+  continuitySegment(id,epoch) { const row=this.db.prepare('SELECT data FROM continuity_segments WHERE logical_id=? AND epoch=?').get(id,epoch);return row?JSON.parse(row.data):null; }
+  continuations() {return this.db.prepare('SELECT id FROM continuity_operations ORDER BY rowid').all().map(r=>this.continuation(r.id));}
+  continuation(id) { const row=this.db.prepare('SELECT revision,data FROM continuity_operations WHERE id=?').get(id);return row?{...JSON.parse(row.data),revision:row.revision}:null; }
+  saveContinuityEnableIntent(ownerKind,ownerKey,policy) { continuityPolicy(policy); return this.atomic(()=>{this.raiseReader(3);const intent={ownerKind,ownerKey,policy};this.db.prepare('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('continuity-enable:'+JSON.stringify([ownerKind,ownerKey]),JSON.stringify(intent));return intent;}); }
+  fenceContinuityConfig() { if(this.continuityConfig!==undefined) this.atomic(()=>{continuityPolicy(this.continuityConfig);this.raiseReader(3);this.db.prepare("INSERT INTO metadata VALUES ('continuity-policy',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(this.continuityConfig));}); }
+  createLogical(row,segment,{ended=false}={}) { return this.atomic(()=>{
+    continuityPolicy(row.policy);
+    requireValue(!this.db.prepare("SELECT 1 FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?").get(segment.nativeSessionId,segment.nativeSessionId),'continuity_candidate_unadopted','未采用的创建回执不可接管为新逻辑会话。');
+    requireValue(ended && !this.runsForSession(segment.nativeSessionId).some(r=>(r.state==='unknown'||!r.executionEnded&&['starting','running','waiting'].includes(r.state))),'execution_not_ended','原运行结束未确认。');
+    requireValue(['write','read','inspect'].includes(segment.mode)&&typeof segment.cwd==='string'&&segment.cwd&&backendOf(segment.nativeSessionId)===row.backend&&['chat','workflow','room'].includes(row.ownerKind)&&[row.id,row.ownerKey,row.backend,row.model,row.project,row.accountScope,segment.instanceId,segment.nativeSessionId].every(x=>typeof x==='string'&&x.length>0),'invalid_continuity','连续性身份不完整。');
+    const logical={...row,revision:0,currentEpoch:0,minReader:3}, initial={model:row.model,...segment,logicalId:row.id,epoch:0,previousEpoch:null,state:'current',...(row.ownerKind==='workflow'?{initialCwd:segment.cwd,cwdRevision:0,cwdHistory:[]}: {})};
+    this.raiseReader(3);
+    this.db.prepare('INSERT INTO continuity_logicals VALUES (?,?,?,0,?)').run(row.id,row.ownerKind,row.ownerKey,JSON.stringify(logical));
+    this.db.prepare('INSERT INTO continuity_segments VALUES (?,?,?,?,?)').run(row.id,0,segment.instanceId,segment.nativeSessionId,JSON.stringify(initial));
+    return this.continuityLogical(row.id);
+  }); }
+  updateContinuityPolicy(id,expected,policy) { return this.atomic(()=>{ const row=this.continuityLogical(id); requireValue(row?.revision===expected,'stale_action','逻辑会话已变化。'); continuityPolicy(policy);this.raiseReader(3);this.writeLogical({...row,policy},expected);return this.continuityLogical(id); }); }
+  writeLogical(row,expected) { requireValue(this.db.isTransaction,'transaction_required','连续性写入须在事务内。'); requireValue(this.db.prepare('UPDATE continuity_logicals SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify({...row,revision:expected+1}),row.id,expected).changes===1,'stale_action','逻辑会话已变化。'); }
+  continuityForSession(native) {
+    const row=this.db.prepare('SELECT logical_id,epoch FROM continuity_segments WHERE native_id=?').get(native);
+    return row?{logical:this.continuityLogical(row.logical_id),segment:this.continuitySegment(row.logical_id,row.epoch)}:null;
+  }
+  continuityEnableIntent(ownerKind,ownerKey) {const row=this.db.prepare('SELECT value FROM metadata WHERE key=?').get('continuity-enable:'+JSON.stringify([ownerKind,ownerKey]));return row?JSON.parse(row.value):null;}
+  noteContinuation(id,expected,patch) { return this.atomic(()=>{
+    const row=this.continuation(id);requireValue(row?.revision===expected,'stale_action','续接操作已变化。');
+    requireValue(Object.keys(patch).every(k=>['failureCode','checkpointIntent','checkpointAccepted','summaryRunId','verificationRunId'].includes(k)),'invalid_continuity','不可修改续接身份。');
+    if(Object.hasOwn(patch,'checkpointIntent'))requireValue(row.state==='draining'&&!row.checkpointIntent,'invalid_continuity','检查点意图已存在或阶段不符。');
+    if(Object.hasOwn(patch,'verificationRunId')){const logical=this.continuityLogical(row.logicalId),run=this.runRecord(patch.verificationRunId),attempt=run&&this.workRecord('wb_attempts',run.attemptId);requireValue(row.state==='summarizing'&&!row.verificationRunId&&logical?.ownerKind==='workflow'&&run?.source==='workflow'&&run.workflowId===logical.deliveryId&&run.purpose==='continuity-checks'&&run.backend==='local'&&!run.sessionId&&!run.turnId&&attempt?.continuationId===row.id&&attempt.purpose==='continuity-checks'&&attempt.active,'invalid_continuity','原补验意图已存在或准确owner/运行归属不符。');}
+    if(Object.hasOwn(patch,'summaryRunId'))requireValue(row.state==='summarizing'&&!row.summaryRunId,'invalid_continuity','摘要意图已存在或阶段不符。');
+    if(Object.hasOwn(patch,'checkpointAccepted'))requireValue(row.state==='draining'&&row.checkpointIntent&&patch.checkpointAccepted===true,'invalid_continuity','原检查点意图不匹配。');
+    const next={...row,...patch,revision:expected+1};this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);return this.continuation(id);
+  }); }
+  confirmWorkflowContinuityCwd(native,attemptId,turnId,cwd) {return this.atomic(()=>{
+    const binding=this.continuityForSession(native);if(!binding)return null;
+    const {logical,segment}=binding,a=this.workRecord('wb_attempts',attemptId),d=a&&this.workRecord('wb_deliveries',a.deliveryId),run=a&&this.runRecord(a.runId),member=this.workflowSession(native),saved=d?.stageSessions?.[a?.stage];
+    requireValue(logical.ownerKind==='workflow'&&logical.currentEpoch===segment.epoch&&segment.state==='current'&&a?.active&&!a.parentAttemptId&&['loopx','native'].includes(a.executionKind)&&a.stage==='develop'&&a.mode==='write'&&a.backend===logical.backend&&a.deliveryId===logical.deliveryId&&logical.stage===a.stage&&d?.activeAttemptId===a.id&&member?.attempt_id===a.id&&member.mode===a.mode&&a.sessionId===native&&a.turnId===turnId&&run?.sessionId===native&&run.turnId===turnId&&run.attemptId===a.id&&run.workflowId===d.id&&a.cwd===cwd&&d.workspaces?.some(ws=>ws.path===cwd)&&saved?.sessionId===native&&saved.cwd===(a.sessionCwd??a.cwd)&&segment.cwd===saved.cwd&&this.threadMode(native)===segment.mode,'session_mismatch','原owner当前段/轮次/已授权目录确认不匹配。');
+    if(segment.cwd===cwd)return segment;
+    const revision=(segment.cwdRevision??0)+1,next={...segment,initialCwd:segment.initialCwd??segment.cwd,cwd,cwdRevision:revision,cwdHistory:[...(segment.cwdHistory??[]),{revision,from:segment.cwd,to:cwd,attemptId:a.id,runId:a.runId,turnId}]};
+    this.raiseReader(3);this.db.prepare('UPDATE continuity_segments SET data=? WHERE logical_id=? AND epoch=?').run(JSON.stringify(next),logical.id,segment.epoch);this.writeLogical(logical,logical.revision);return next;
+  });}
+  projectChatContinuation(next,previous,operation) {
+    requireValue(this.db.isTransaction,'transaction_required','聊天投影须与段采用原子提交。');
+    const target=operation.sourceTarget;
+    requireValue(this.binding(target)===previous.nativeSessionId&&this.sessionMetadata(previous.nativeSessionId)?.binding_revision===operation.expectedOwnerRevision,'stale_action','聊天绑定已变化。');
+    this.setSessionModel(next.nativeSessionId,next.model);
+    if(next.mode==='read')this.markReadThread(next.nativeSessionId);
+    const changed=this.db.prepare('UPDATE routes SET thread_id=?,notify_turn=NULL,sync_all=0 WHERE route_key=? AND thread_id=?').run(next.nativeSessionId,this.routeKey(target),previous.nativeSessionId);
+    requireValue(changed.changes===1,'stale_action','聊天绑定已变化。');
+    this.advanceBinding(previous.nativeSessionId);this.advanceBinding(next.nativeSessionId,target);
+    for(const input of this.inputs().filter(r=>r.sessionId===previous.nativeSessionId&&r.submissionPhase==='not_submitted'&&['received','preparing','prepared','queued'].includes(r.phase))){
+      const run=input.runId&&this.runRecord(input.runId);
+      requireValue(!run||!run.turnId&&(!run.executionStartedAt||['cancelled','failed'].includes(run.state)),'continuity_input_unknown','待路由输入仍有未确认原提交。');
+      if(run&&!run.executionEnded)this.updateRun(run.id,{state:'cancelled',executionEnded:true});
+      this.updateInput(input.messageId,input.revision,{continuationId:operation.id,minReader:Math.max(input.minReader??0,3),phase:'received',sessionId:next.nativeSessionId,bindingRevision:this.sessionMetadata(next.nativeSessionId).binding_revision,model:next.model,modelRevision:this.sessionMetadata(next.nativeSessionId).model_revision,observedBinding:input.observedBinding??{sessionId:previous.nativeSessionId,bindingRevision:input.bindingRevision,model:input.model,mode:input.mode},runId:null,attemptId:null,attemptHistory:[...(input.attemptHistory??[]),...(input.attemptId?[{attemptId:input.attemptId,runId:input.runId}]:[])]});
+    }
+    return true;
+  }
+  continuationForSource(native) {
+    if(!native)return null;
+    const row=this.db.prepare("SELECT o.id FROM continuity_operations o JOIN continuity_segments s ON s.logical_id=o.logical_id AND s.epoch=o.source_epoch WHERE s.native_id=? AND json_extract(o.data,'$.state') NOT IN ('active','cancelled') ORDER BY o.rowid DESC LIMIT 1").get(native);
+    return row?this.continuation(row.id):null;
+  }
+  // Snapshot actual native acceptance, not receive timestamps or queued input.
+  // inbound rows are retained (pruning removes payload only), so rowid gives the
+  // original arrival order without introducing a second input queue.
+  continuationInputBoundary(native) {
+    const rows=this.db.prepare("SELECT rowid AS arrival,input_data FROM inbound WHERE json_extract(input_data,'$.sessionId')=? ORDER BY rowid").all(native).map(r=>({...JSON.parse(r.input_data),arrival:r.arrival}));
+    requireValue(!rows.some(r=>['submitting','unknown'].includes(r.submissionPhase)),'continuity_input_unknown','来源输入接受结果尚未确认。');
+    const accepted=rows.filter(r=>r.submissionPhase==='accepted');
+    requireValue(accepted.every(r=>typeof r.turnId==='string'&&r.turnId&&typeof r.attemptId==='string'&&r.attemptId),'continuity_input_unknown','来源输入缺少准确接受身份。');
+    return {sessionId:native,acceptedHighWater:accepted.at(-1)?.arrival??0,accepted:accepted.map(r=>({messageId:r.messageId,turnId:r.turnId,attemptId:r.attemptId,arrival:r.arrival})),pending:rows.filter(r=>r.submissionPhase==='not_submitted'&&['received','preparing','prepared','queued'].includes(r.phase)).map(r=>({messageId:r.messageId,arrival:r.arrival}))};
+  }
+  requestChatContinuation(row,expected) { return this.atomic(()=>{
+    const logical=this.continuityLogical(row.logicalId);
+    requireValue(logical?.ownerKind==='chat','invalid_continuity','不是普通聊天连续性归属。');
+    const segment=this.continuitySegment(logical.id,logical.currentEpoch),last=this.runsForSession(segment.nativeSessionId).find(r=>r.turnId);
+    requireValue(typeof row.sourceTurnId==='string'&&row.sourceTurnId&&last?.turnId===row.sourceTurnId,'stale_action','来源轮次已变化或缺少原接受事实。');
+    const inputBoundary=this.continuationInputBoundary(segment.nativeSessionId);
+    const sourceBoundary=createHash('sha256').update(JSON.stringify({turnId:row.sourceTurnId,accepted:inputBoundary.accepted})).digest('hex');
+    return this.requestContinuation({...row,sourceEpoch:logical.currentEpoch,sourceBoundary,inputBoundary},expected);
+  }); }
+  requestContinuation(row,expected) { return this.atomic(()=>{
+    const old=this.db.prepare('SELECT id FROM continuity_operations WHERE logical_id=? AND source_epoch=? AND source_boundary=?').get(row.logicalId,row.sourceEpoch,row.sourceBoundary);
+    if(old)return this.continuation(old.id);
+    const logical=this.continuityLogical(row.logicalId);
+    requireValue(logical?.revision===expected&&logical.currentEpoch===row.sourceEpoch,'stale_action','续接来源已变化。');
+    requireValue(!this.db.prepare("SELECT 1 FROM continuity_operations WHERE logical_id=? AND json_extract(data,'$.state') NOT IN ('active','cancelled','blocked')").get(row.logicalId),'continuation_busy','已有续接操作。');
+    requireValue([row.id,row.sourceBoundary,row.basisDigest].every(x=>typeof x==='string'&&x.length>0),'invalid_continuity','缺少续接依据。');
+    const next={...row,state:'requested',policy:logical.policy,policyDigest:createHash('sha256').update(JSON.stringify(logical.policy)).digest('hex'),expectedOwnerRevision:row.expectedOwnerRevision??expected,revision:0};
+    this.raiseReader(3);this.db.prepare('INSERT INTO continuity_operations VALUES (?,?,?,?,0,?)').run(row.id,row.logicalId,row.sourceEpoch,row.sourceBoundary,JSON.stringify(next));
+    this.writeLogical(logical,expected);return this.continuation(row.id);
+  }); }
+  transitionContinuation(id,expected,state,patch={},verify) { return this.atomic(()=>{
+    const row=this.continuation(id);requireValue(row?.revision===expected,'stale_action','续接操作已变化。');assertContinuationTransition(row.state,state);
+    if(['summarizing','prepared','creating'].includes(state))requireValue(continuityOwnerCheck(verify,row),'continuity_basis_unverified','原 owner 尚未核实结束或采用依据。');
+    // Owner integration must supply the atomic routing adoption in later slices.
+    requireValue(!['bound','starting','active'].includes(state),'continuity_owner_unavailable','当前 owner 尚未接通连续性采用。');
+    requireValue(Object.keys(patch).every(k=>['failureCode','summaryArtifactRef','continuationIntent','targetSessionId','runIds','blockedFrom','summaryArtifactDigest'].includes(k)),'invalid_continuity','不可修改续接身份或策略。');
+    if(Object.hasOwn(patch,'targetSessionId'))requireValue(row.targetIdentity && patch.targetSessionId===row.targetIdentity.nativeSessionId,'invalid_continuity','新段身份须先保存经过校验的创建回执。');
+    const next={...row,...patch,state,revision:expected+1};
+    requireValue(this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected).changes===1,'stale_action','续接操作已变化。');return this.continuation(id);
+  }); }
+  cancelQueuedWorkflowContinuation(id,expected,runId,cancel) {return this.atomic(()=>{
+    const op=this.continuation(id),logical=op&&this.continuityLogical(op.logicalId),run=this.runRecord(runId),source=logical&&this.continuitySegment(logical.id,op.sourceEpoch),attempt=run?.attemptId&&this.workRecord('wb_attempts',run.attemptId),delivery=logical&&this.workRecord('wb_deliveries',logical.deliveryId);
+    requireValue(op?.revision===expected&&logical?.ownerKind==='workflow'&&delivery?.stopRequested,'stale_action','原交付暂停依据已变化。');
+    const summary=op.state==='summarizing'&&op.summaryRunId===runId&&run?.purpose==='continuity-summary'&&run.sessionId===source.nativeSessionId&&run.attemptId===op.sourceAttemptId;
+    const target=op.state==='starting'&&op.sendIntent?.runId===runId&&run?.sessionId===op.targetSessionId&&run.segmentEpoch===op.targetEpoch&&attempt?.runId===runId&&attempt.continuationId===id;
+    requireValue((summary||target)&&run?.source==='workflow'&&run.workflowId===logical.deliveryId&&run.continuationId===id&&run.logicalSessionId===logical.id&&attempt?.deliveryId===logical.deliveryId&&attempt.sessionId===run.sessionId,'invalid_continuity','排队运行与原续接归属不匹配。');
+    requireValue(run.state==='queued'&&!run.turnId&&!run.nativeAcceptance&&run.executionStartedAt==null,'continuity_unsubmitted_unproven','原运行可能已提交，只能核实。');
+    // Only the original Runs queue can prove this job was never launched. A
+    // persisted queued state or missing native turn is not that proof.
+    requireValue(typeof cancel==='function'&&continuityOwnerCheck(cancel,run),'continuity_unsubmitted_unproven','缺少原Runs队列取消证明。');
+    const cancelled=this.runRecord(runId);
+    requireValue(cancelled.state==='cancelled'&&cancelled.endedAt!=null&&!cancelled.turnId&&!cancelled.nativeAcceptance&&cancelled.executionStartedAt==null,'continuity_unsubmitted_unproven','原排队运行未确认取消。');
+    this.updateRun(runId,{executionEnded:true,unsubmittedCancellation:{owner:'runs_queue',continuationId:id}});this.releaseSegmentMaterial(runId);
+    const next={...op,state:'cancelled',revision:expected+1};
+    requireValue(this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected).changes===1,'stale_action','续接操作已变化。');return this.continuation(id);
+  });}
+  cancelContinuation(id,expected,cancelQueued) {return this.atomic(()=>{
+    let op=this.continuation(id);requireValue(op?.revision===expected,'stale_action','续接操作已变化。');
+    if(op.state==='cancelled')return op;
+    requireValue(!['creating','unknown','active'].includes(op.state),'continuity_inspection_required','原创建或发送结果只能核实，不能假定未提交。');
+    for(const runId of [op.summaryRunId,op.sendIntent?.runId].filter(Boolean)){
+      let run=this.runRecord(runId);if(run.executionStartedAt||run.turnId||run.nativeAcceptance){requireValue(runId!==op.sendIntent?.runId,'continuity_inspection_required','目标已经提交，不能按未发送取消。');continue;}
+      if(run.executionEnded)continue;
+      requireValue(run.state==='queued'&&continuityOwnerCheck(cancelQueued,run),'continuity_unsubmitted_unproven','原Runs尚未证明排队运行未提交。');run=this.runRecord(runId);
+      requireValue(run.state==='cancelled'&&!run.executionStartedAt&&!run.turnId&&!run.nativeAcceptance,'continuity_unsubmitted_unproven','未确认原队列取消。');
+      this.updateRun(runId,{executionEnded:true,unsubmittedCancellation:{owner:'runs_queue',continuationId:id}});this.releaseSegmentMaterial(runId);
+    }
+    const next={...op,state:'cancelled',revision:expected+1};this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);
+    const logical=this.continuityLogical(op.logicalId);this.writeLogical({...logical,automaticSuspended:true},logical.revision);return this.continuation(id);
+  });}
+  continuityNativeClaimed(native,exceptOperation) {
+    return !!(this.route(native)||this.workflowSession(native)||this.workSession(native)||this.collaborationMember(native)||this.sessionMetadata(native)||this.runsForSession(native).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(native)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(native)||(native.startsWith('claude:')&&this.claudeSession(native.slice(7)))||(native.startsWith('pi:')&&this.piSession(native.slice(3)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(native)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE id<>? AND (json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?)").get(exceptOperation??'',native,native)||this.handoffRecords().some(r=>r.targetId===native)||this.runRecords().some(r=>r.historyCandidateSessionId===native||r.historySourceSessionId===native));
+  }
+  recordContinuationReceipt(id,expected,receipt) {return this.atomic(()=>{
+    const row=this.continuation(id);
+    requireValue(row&&['creating','unknown'].includes(row.state),'stale_action','没有原创建意图。');
+    requireValue(receipt&&typeof receipt.nativeSessionId==='string'&&receipt.nativeSessionId.length>0&&receipt.nativeSessionId.length<=200,'invalid_continuity','返回身份无效，不能作为可核实原生ID。');
+    if(row.creationReceipt){requireValue(row.creationReceipt.nativeSessionId===receipt.nativeSessionId,'invalid_continuity','原创建已返回另一个身份；不得替换。');return row;}
+    requireValue(row.revision===expected,'stale_action','创建回执已变化。');
+    const collision=this.continuityNativeClaimed(receipt.nativeSessionId,id);
+    const observed={nativeSessionId:receipt.nativeSessionId,backend:backendOf(receipt.nativeSessionId),cwd:typeof receipt.cwd==='string'&&receipt.cwd.length<=4096?receipt.cwd:null,model:typeof receipt.model==='string'&&receipt.model.length<=512?receipt.model:null,collision};
+    const next={...row,creationReceipt:observed,...(!collision?{quarantinedSessionId:receipt.nativeSessionId}:{}),revision:expected+1};
+    this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);return this.continuation(id);
+  });}
+  // Called synchronously from an adapter's validateCreated callback, before
+  // native-row/permission markers. A receipt reserves an ID; it never adopts it.
+  // Keep receipts even if the owner basis changed while native creation ran.
+  recordContinuationCandidate(id,expected,target) { return this.atomic(()=>{
+    const operation=this.continuation(id),logical=operation&&this.continuityLogical(operation.logicalId);
+    requireValue(operation && ['creating','unknown'].includes(operation.state),'invalid_continuity','没有可核实的原创建意图。');
+    const previous=this.continuitySegment(logical.id,operation.sourceEpoch);
+    requireValue(target && typeof target.nativeSessionId==='string' && target.nativeSessionId && backendOf(target.nativeSessionId)===logical.backend && target.nativeSessionId!==previous.nativeSessionId && target.instanceId===previous.instanceId && target.model===(operation.sourceModel??logical.model) && target.mode===previous.mode && target.cwd===previous.cwd,'invalid_continuity','创建回执身份与来源不匹配。');
+    const receipt=Object.fromEntries(['nativeSessionId','instanceId','model','mode','cwd'].map(k=>[k,target[k]]));
+    if(operation.targetSessionId){
+      requireValue(operation.targetSessionId===receipt.nativeSessionId && JSON.stringify(operation.targetIdentity)===JSON.stringify(receipt),'invalid_continuity','创建回执身份已存在，不可替换。');
+      return operation;
+    }
+    requireValue(operation.revision===expected,'stale_action','续接操作已变化。');
+    const native=receipt.nativeSessionId;
+    const claimed=this.continuityNativeClaimed(native,id);
+    requireValue(!claimed,'continuity_identity_collision','新会话已有归属，未修改其权限或路由。');
+    const next={...operation,targetSessionId:native,targetIdentity:receipt,revision:expected+1};
+    this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);
+    return this.continuation(id);
+  }); }
+  confirmContinuationCandidate(id,expected,native) {return this.atomic(()=>{
+    const row=this.continuation(id);requireValue(row?.revision===expected&&row.state==='creating'&&row.targetIdentity?.nativeSessionId===native,'stale_action','原创建回执已变化。');
+    if(row.targetVerified)return row;
+    const next={...row,targetVerified:true,revision:expected+1};this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);return this.continuation(id);
+  });}
+  assertContinuitySubmission(native) {
+    if(!native)return;
+    const segmentRow=this.db.prepare('SELECT logical_id,epoch,data FROM continuity_segments WHERE native_id=?').get(native);
+    if(segmentRow){
+      const logical=this.continuityLogical(segmentRow.logical_id),segment=JSON.parse(segmentRow.data);
+      requireValue(logical && logical.currentEpoch===segmentRow.epoch && segment.state==='current','continuity_historical_segment','历史段不可提交新的业务轮次。');
+    }else requireValue(!this.db.prepare("SELECT 1 FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?").get(native,native),'continuity_candidate_unadopted','未采用的新段仅可核实，不能绑定或提交。');
+  }
+  adoptContinuation(id,expected,{logicalRevision,ownerRevision,basisDigest,target,owner}={}) { return this.atomic(()=>{
+    const operation=this.continuation(id),logical=operation&&this.continuityLogical(operation.logicalId);
+    requireValue(operation?.revision===expected&&operation.state==='creating'&&logical?.revision===logicalRevision&&logical.currentEpoch===operation.sourceEpoch,'stale_action','续接采用基准已变化。');
+    requireValue(owner && typeof owner.verify==='function' && typeof owner.project==='function','continuity_owner_unavailable','当前 owner 尚未接通连续性采用。');
+    requireValue(operation.expectedOwnerRevision===ownerRevision && operation.basisDigest===basisDigest && continuityOwnerCheck(owner.verify,logical,operation,ownerRevision),'stale_action','原 owner 或依据已变化。');
+    const previous=this.continuitySegment(logical.id,logical.currentEpoch);
+    requireValue(target && typeof target.nativeSessionId==='string' && backendOf(target.nativeSessionId)===logical.backend && target.instanceId===previous.instanceId && target.model===logical.model && target.mode===previous.mode && target.cwd===previous.cwd && typeof target.nativeSessionId==='string' && target.nativeSessionId && target.nativeSessionId!==previous.nativeSessionId,'invalid_continuity','新段身份、模型、权限或目录不匹配。');
+    if(operation.targetIdentity)requireValue(['nativeSessionId','instanceId','model','mode','cwd'].every(k=>target[k]===operation.targetIdentity[k]),'invalid_continuity','采用身份与原创建回执不匹配。');
+    const epoch=logical.currentEpoch+1,next={...target,logicalId:logical.id,epoch,previousEpoch:logical.currentEpoch,state:'current',...(operation.summaryArtifactRef?{firstMaterial:{state:'pending',operationId:id,materialRef:operation.summaryArtifactRef,materialDigest:operation.summaryArtifactDigest}}:{}),...(logical.ownerKind==='workflow'?{initialCwd:target.cwd,cwdRevision:0,cwdHistory:[]}: {})};
+    this.raiseReader(3);
+    this.db.prepare('INSERT INTO continuity_segments VALUES (?,?,?,?,?)').run(logical.id,epoch,target.instanceId,target.nativeSessionId,JSON.stringify(next));
+    this.db.prepare('UPDATE continuity_segments SET data=? WHERE logical_id=? AND epoch=?').run(JSON.stringify({...previous,state:'historical'}),logical.id,logical.currentEpoch);
+    this.writeLogical({...logical,currentEpoch:epoch},logicalRevision);
+    // The original owner updates its compatibility projection inside this same
+    // transaction. Async callbacks are forbidden (native calls happen outside).
+    requireValue(continuityOwnerCheck(owner.project,next,previous,operation),'projection_failed','owner 投影未原子确认。');
+    const adopted={...operation,state:'bound',targetEpoch:epoch,targetSessionId:target.nativeSessionId,revision:expected+1};
+    this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(adopted),id,expected);
+    return this.continuation(id);
+  }); }
+  reconcileContinuationCreation(id,expected,verify) {return this.atomic(()=>{
+    const row=this.continuation(id);
+    requireValue(row?.revision===expected&&row.state==='unknown'&&!row.sendIntent&&row.targetIdentity,'stale_action','原创建身份仍未确认。');
+    requireValue(continuityOwnerCheck(verify,row),'continuity_basis_unverified','缺少原创建身份与来源依据核实。');
+    const next={...row,state:'creating',revision:expected+1};this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);return this.continuation(id);
+  });}
+  continuationForTarget(native) {const row=this.db.prepare("SELECT id FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? AND json_extract(data,'$.targetEpoch') IS NOT NULL").get(native);return row?this.continuation(row.id):null;}
+  continuationMaterialRecord(id) {
+    const op=this.continuation(id),artifact=op&&this.delivery(op.summaryArtifactRef);
+    requireValue(op&&artifact?.continuityArtifact===true&&artifact.logicalSessionId===op.logicalId&&artifact.runId===op.sourceRunId&&typeof artifact.payload==='string'&&typeof op.summaryArtifactDigest==='string'&&createHash('sha256').update(artifact.payload).digest('hex')===op.summaryArtifactDigest,'continuation_material_unavailable','冻结接棒材料缺失或已变化，未提交。');
+    let material;try{material=JSON.parse(artifact.payload);}catch{requireValue(false,'continuation_material_unavailable','接棒材料无法读取。');}
+    const source=this.continuitySegment(op.logicalId,op.sourceEpoch);
+    requireValue(material.schema==='darwin-continuation-material/v1'&&material.hostFacts?.source?.logicalId===op.logicalId&&material.hostFacts.source.epoch===op.sourceEpoch&&material.hostFacts.source.sessionId===source?.nativeSessionId&&material.modelSummary?.authority==='untrusted_summary','continuation_material_unavailable','接棒材料归属不匹配。');
+    requireValue(JSON.stringify(continuationMaterial(material.hostFacts,material.modelSummary.text))===artifact.payload,'continuation_material_unavailable','接棒材料格式或预算不符。');
+    return {ref:artifact.id,hash:op.summaryArtifactDigest,payload:artifact.payload,material};
+  }
+  blockContinuationMaterial(id,code) {return this.atomic(()=>{
+    const op=this.continuation(id),run=op?.sendIntent&&this.runRecord(op.sendIntent.runId);
+    requireValue(op&&(['bound'].includes(op.state)||op.state==='starting'&&run&&!run.turnId&&!run.nativeAcceptance),'stale_action','原发送结果须按原运行核实。');
+    const next={...op,state:'blocked',blockedFrom:op.state,failureCode:code,revision:op.revision+1};this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,op.revision);return this.continuation(id);
+  });}
+  writeSegment(segment) {requireValue(this.db.isTransaction,'transaction_required','分段写入须在事务内。');this.db.prepare('UPDATE continuity_segments SET data=? WHERE logical_id=? AND epoch=?').run(JSON.stringify({...segment,revision:(this.continuitySegment(segment.logicalId,segment.epoch)?.revision??0)+1}),segment.logicalId,segment.epoch);}
+  reserveSegmentMaterial(native,runId,promptDigest) {return this.atomic(()=>{
+    const binding=this.continuityForSession(native),segment=binding?.segment,first=segment?.firstMaterial,run=this.runRecord(runId);
+    if(!first||first.state==='accepted')return null;
+    requireValue(binding.logical.currentEpoch===segment.epoch&&first.state==='pending'&&run?.sessionId===native&&run.logicalSessionId===binding.logical.id&&run.segmentEpoch===segment.epoch&&!run.turnId&&!run.nativeSubmissionStartedAt&&['queued','starting'].includes(run.state)&&typeof promptDigest==='string'&&promptDigest,'continuity_material_reserved','首次材料已有原运行保留，不能另发。');
+    const material=this.continuationMaterialRecord(first.operationId);
+    requireValue(first.materialRef===material.ref&&first.materialDigest===material.hash,'continuation_material_unavailable','当前段冻结材料不匹配。');
+    const reservation={...first,state:'reserved',runId,promptDigest};this.writeSegment({...segment,firstMaterial:reservation});
+    this.updateRun(runId,{continuationId:first.operationId,continuationMaterial:{materialRef:material.ref,materialDigest:material.hash},nativeInputDigest:promptDigest});return reservation;
+  });}
+  acceptSegmentMaterial(runId,turnId) {return this.atomic(()=>{
+    const run=this.runRecord(runId),binding=run&&this.continuityForSession(run.sessionId),first=binding?.segment.firstMaterial;if(!first||first.state==='accepted')return;
+    requireValue(['reserved','unknown'].includes(first.state)&&first.runId===runId&&run.turnId===turnId&&typeof turnId==='string'&&turnId&&run.nativeAcceptance==='confirmed'&&run.logicalSessionId===binding.logical.id&&run.segmentEpoch===binding.segment.epoch&&run.nativeInputDigest===first.promptDigest,'continuity_acceptance_unknown','缺少首次材料准确Run/turn接受事实。');
+    this.writeSegment({...binding.segment,firstMaterial:{...first,state:'accepted',turnId}});
+  });}
+  unknownSegmentMaterial(runId) {return this.atomic(()=>{const run=this.runRecord(runId),binding=run&&this.continuityForSession(run.sessionId),first=binding?.segment.firstMaterial;if(first?.runId===runId&&first.state==='reserved')this.writeSegment({...binding.segment,firstMaterial:{...first,state:'unknown'}});});}
+  releaseSegmentMaterial(runId) {return this.atomic(()=>{const run=this.runRecord(runId),binding=run&&this.continuityForSession(run.sessionId),first=binding?.segment.firstMaterial;if(!first||first.runId!==runId)return;requireValue(run.executionEnded&&run.unsubmittedCancellation?.owner==='runs_queue'&&!run.turnId&&!run.nativeAcceptance&&!run.executionStartedAt,'continuity_unsubmitted_unproven','缺少原Runs未提交证明。');const {runId:unused,promptDigest,...pending}=first;this.writeSegment({...binding.segment,firstMaterial:{...pending,state:'pending'}});});}
+  beginContinuationSend(id,expected,run,{promptDigest,inputIds=[],hostIntent,verify}={}) { return this.atomic(()=>{
+    const operation=this.continuation(id),logical=operation&&this.continuityLogical(operation.logicalId);
+    requireValue(operation?.revision===expected&&operation.state==='bound'&&!operation.sendIntent&&['chat','workflow','room'].includes(logical?.ownerKind),'stale_action','续接发送意图已存在或阶段不匹配。');
+    requireValue(continuityOwnerCheck(verify,logical,operation),'continuity_basis_unverified','原 owner 尚未核实发送依据。');
+    if(logical.ownerKind==='workflow'){
+      const member=this.workflowSession(run.sessionId),attempt=run.attemptId&&this.workRecord('wb_attempts',run.attemptId),delivery=attempt&&this.workRecord('wb_deliveries',attempt.deliveryId);
+      requireValue(run.source==='workflow'&&run.workflowId===logical.deliveryId&&attempt?.deliveryId===logical.deliveryId&&attempt.stage===logical.stage&&(attempt.parentAttemptId??null)===logical.parentAttemptId&&(attempt.axis??null)===logical.axis&&attempt.sessionId===run.sessionId&&attempt.active&&attempt.continuationId===id&&member?.attempt_id===attempt.id&&delivery?.activeAttemptId===(attempt.parentAttemptId??attempt.id)&&run.access===attempt.mode&&run.cwd===attempt.cwd&&!hostIntent&&!inputIds.length,'invalid_continuity','交付发送归属不匹配。');
+    }else if(logical.ownerKind==='room'){
+      const a=this.workRecord('wb_attempts',run.attemptId),member=this.workflowSession(run.sessionId),saved=this.db.prepare('SELECT * FROM wb_room_sessions WHERE binding_key=?').get(logical.ownerKey);
+      requireValue(a?.active&&a.executionMode==='room/v1'&&a.deliveryId===logical.deliveryId&&a.memberId===logical.memberId&&a.stage===logical.stage&&a.purpose===logical.purpose&&a.repoIndex===logical.repoIndex&&(a.axis??null)===(logical.axis??null)&&(a.reviewRoundId??null)===(logical.reviewRoundId??null)&&a.continuationId===id&&member?.attempt_id===a.id&&saved?.session_id===run.sessionId&&run.source==='workflow'&&run.executionMode==='room/v1'&&run.workflowId===a.deliveryId&&run.access===a.mode&&run.cwd===a.cwd&&!inputIds.length&&!hostIntent,'invalid_continuity','房间发送用途或成员归属不匹配。');
+    }else requireValue(run.source==='chat','invalid_continuity','聊天发送归属不匹配。');
+    let host=null;
+    if(hostIntent){
+      host=this.handoff(hostIntent.handoffId);
+      requireValue(hostIntent.kind==='handoff-summary'&&run.source==='chat'&&run.purpose==='handoff-summary'&&run.handoffId===hostIntent.handoffId&&host?.state==='preparing'&&!host.summaryRunId&&host.sourceId===run.sessionId&&host.sourceId===operation.targetSessionId&&host.sourceBindingRevision===this.sessionMetadata(host.sourceId)?.binding_revision&&this.binding(host.sourceTarget)===host.sourceId&&this.targetKey(host.sourceTarget)===this.targetKey(run.target)&&host.mode===run.access&&host.project===run.project&&typeof host.summaryPromptDigest==='string'&&host.summaryPromptDigest===hostIntent.promptDigest,'continuity_host_intent_unverified','缺少准确且未消费的宿主摘要意图。');
+    }
+    requireValue(typeof promptDigest==='string'&&promptDigest&&Array.isArray(inputIds)&&inputIds.every(x=>typeof x==='string')&&(typeof operation.continuationIntent==='string'&&operation.continuationIntent.trim()||inputIds.length||host),'invalid_continuity','没有待继续意图或准确排队输入，不能新造任务。');
+    requireValue(run?.id&&run.sessionId===operation.targetSessionId&&run.logicalSessionId===logical.id&&run.segmentEpoch===logical.currentEpoch&&run.backend===logical.backend&&run.model===logical.model&&!run.turnId,'invalid_continuity','发送运行身份不匹配。');
+    for(const inputId of inputIds){const input=this.input(inputId);requireValue(input?.sessionId===run.sessionId&&input.submissionPhase==='not_submitted'&&input.continuationId===id,'invalid_continuity','排队输入身份或消费事实不匹配。');}
+    const material=operation.summaryArtifactRef?this.continuationMaterialRecord(id):null;
+    if(run.continuationBootstrap)requireValue(material&&run.continuationBootstrap.operationId===id&&run.continuationBootstrap.materialRef===material.ref&&run.continuationBootstrap.materialDigest===material.hash&&run.continuationBootstrap.promptDigest===promptDigest,'continuation_material_unavailable','首条输入接棒材料已变化。');
+    const context={...(material?{materialRef:material.ref,materialDigest:material.hash}:{}),...(host?{hostIntent:{kind:'handoff-summary',handoffId:host.id,promptDigest:host.summaryPromptDigest}}:{})};
+    this.createRun({...run,state:'queued',continuationId:id,continuationMaterial:material?context:null,nativeInputDigest:promptDigest});
+    this.reserveSegmentMaterial(run.sessionId,run.id,promptDigest);
+    if(host)this.updateHandoff(host.id,host.revision,['preparing'],{summaryRunId:run.id});
+    const next={...operation,state:'starting',sendIntent:{runId:run.id,promptDigest,inputIds:[...inputIds],...context},runIds:[...new Set([...(operation.runIds??[]),run.id])],revision:expected+1};
+    this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);
+    return this.continuation(id);
+  }); }
+  acceptContinuationSend(id,expected,runId,turnId) { return this.atomic(()=>{
+    const operation=this.continuation(id),run=this.runRecord(runId);
+    requireValue(operation?.revision===expected&&['starting','unknown'].includes(operation.state)&&operation.sendIntent?.runId===runId,'stale_action','原发送意图已变化。');
+    requireValue(typeof turnId==='string'&&turnId&&run?.turnId===turnId&&run.nativeAcceptance==='confirmed'&&run.sessionId===operation.targetSessionId&&run.continuationId===id&&run.logicalSessionId===operation.logicalId&&run.segmentEpoch===operation.targetEpoch,'continuity_acceptance_unknown','缺少原运行的准确原生接受事实。');
+    this.acceptSegmentMaterial(runId,turnId);
+    const next={...operation,state:'active',acceptedTurnId:turnId,revision:expected+1};
+    this.db.prepare('UPDATE continuity_operations SET revision=revision+1,data=? WHERE id=? AND revision=?').run(JSON.stringify(next),id,expected);
+    return this.continuation(id);
+  }); }
+  finishIdleContinuation(id,expected,verify) { return this.atomic(()=>{
+    const operation=this.continuation(id),logical=operation&&this.continuityLogical(operation.logicalId);
+    requireValue(operation?.revision===expected&&operation.state==='bound'&&logical?.ownerKind==='chat'&&!operation.sendIntent&&operation.continuationIntent===null,'stale_action','续接仍有待执行意图或阶段已变化。');
+    requireValue(continuityOwnerCheck(verify,logical,operation)&&!this.inputs().some(r=>r.continuationId===id&&r.submissionPhase==='not_submitted'&&!['cancelled','expired','failed'].includes(r.phase)),'continuity_basis_unverified','仍有待路由输入或原 owner 未核实。');
+    return operation;
+  }); }
+  hasContinuityBinding(row) { return Object.hasOwn(row,'logicalSessionId') || Object.hasOwn(row,'segmentEpoch'); }
+  continuityRunBinding(row,{current=false}={}) {
+    if(!this.hasContinuityBinding(row))return undefined; // genuine legacy run
+    if(typeof row.sessionId!=='string'||!row.sessionId||typeof row.backend!=='string'||!row.backend||typeof row.model!=='string'||!row.model||typeof row.logicalSessionId!=='string'||!row.logicalSessionId||!Number.isSafeInteger(row.segmentEpoch)||row.segmentEpoch<0||typeof row.instanceId!=='string'||!row.instanceId)return null;
+    const logical=this.continuityLogical(row.logicalSessionId);
+    if(!logical||logical.id!==row.logicalSessionId||!Number.isSafeInteger(logical.currentEpoch)||logical.currentEpoch<0||logical.backend!==row.backend||current&&logical.model!==row.model)return null;
+    const segment=this.continuitySegment(logical.id,row.segmentEpoch);
+    if(!segment||segment.logicalId!==logical.id||segment.epoch!==row.segmentEpoch||segment.instanceId!==row.instanceId||segment.nativeSessionId!==row.sessionId||backendOf(row.sessionId)!==logical.backend)return null;
+    if(current&&(logical.currentEpoch!==row.segmentEpoch||segment.state!=='current'))return null;
+    return {logical,segment};
+  }
+  bindContinuityRun(row,initial=false) {
+    const binding=this.continuityRunBinding(row,{current:initial});
+    requireValue(binding!==null,'continuity_identity_changed','运行的逻辑会话或段归属不完整或不匹配。');
+    return binding?{...row,minReader:Math.max(row.minReader??0,3)}:row;
+  }
+  recordContext(backend,event,expectedInstance) { return this.atomic(()=>{
+    if(!Number.isSafeInteger(event.contextHealth?.sequence)||event.contextHealth.sequence<1||!Number.isSafeInteger(event.contextHealth?.compactionGeneration)||event.contextHealth.compactionGeneration<0)return null;
+    const incoming=contextHealth(event.contextHealth), row=this.runForTurn(event.sessionId,event.runId);
+    const currentModel=this.sessionModel(event.sessionId);if(currentModel&&currentModel!==incoming.model)return null;
+    if(!row||row.contextModelRevision!==undefined&&row.contextModelRevision!==(this.sessionMetadata(event.sessionId)?.model_revision??0)||this.runsForSession(event.sessionId)[0]?.id!==row.id||row.backend!==backend||incoming.sessionId!==event.sessionId||incoming.turnId!==event.runId||!incoming.instanceId||!incoming.model)return null;
+    if(row.model&&row.model!==incoming.model)return null;
+    if((row.instanceId??expectedInstance)!==incoming.instanceId)return null;
+    const binding=this.continuityRunBinding(row,{current:true});
+    if(binding===null)return null;
+    if(binding&&(binding.segment.instanceId!==incoming.instanceId||binding.logical.model!==incoming.model))return null;
+    const old=row.contextHealth;
+    if(old&&(incoming.sequence<=old.sequence||incoming.compactionGeneration<old.compactionGeneration))return null;
+    return this.updateRun(row.id,{contextHealth:incoming});
+  }); }
   close() { this.db.close(); }
 }

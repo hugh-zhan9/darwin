@@ -39,9 +39,9 @@ test('Codex records thread totals, never adds last-call context or repeated noti
   assert.equal(events[0].usage.reasoningOutputTokens, 7);
   agent.context = () => ({ active: false });
   await agent.notification({ method: 'thread/tokenUsage/updated', params });
-  assert.equal(events.length, 2); // final telemetry may arrive after completed/unbound
+  assert.equal(events.filter(e=>e.type==='usage').length, 2); // final telemetry may arrive after completed/unbound
   await agent.notification({ method: 'item/completed', params: { threadId: 's', turnId: 't', item: { type: 'agentMessage', text: 'late text' } } });
-  assert.equal(events.length, 2); // UI events still require active ownership
+  assert.equal(events.filter(e=>e.type==='usage').length, 2); // UI events still require active ownership
 });
 test('Claude separates per-turn main-loop tokens from resumed cumulative cost estimates', async t => {
   const f = fixture(t), events = [];

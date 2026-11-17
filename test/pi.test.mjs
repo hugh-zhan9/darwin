@@ -26,6 +26,7 @@ function fixture(t, overrides = {}) {
       },
       control: async (type, fields) => { calls.push({ type, fields }); if (overrides.control) return overrides.control(type, fields); },
       send: message => calls.push({ type: 'ipc', message }),
+      fail: () => {}, // Every replacement worker implements the same RPC interface.
       close: async () => { if (!client.closed) { client.closed = true; handlers.exited(); } },
     };
     clients.push(client);

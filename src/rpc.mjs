@@ -1,3 +1,4 @@
+import {canonicalInstancePath} from './agents/identity.mjs';
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { logEvent } from './diagnostics.mjs';
@@ -5,6 +6,7 @@ import { logEvent } from './diagnostics.mjs';
 export class CodexRpc extends EventEmitter {
   constructor({ socketPath, timeoutMs = 15000, log = console.error, appSecret }) {
     super();
+    this.connectionIdentity=typeof socketPath==='string'?Object.freeze({kind:'connection',socketPath:canonicalInstancePath(socketPath)}):null;
     this.timeoutMs = timeoutMs;
     this.log = log; this.secrets = [appSecret];
     this.pending = new Map();
