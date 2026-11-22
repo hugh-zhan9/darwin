@@ -12,7 +12,21 @@ export const isChannelMessage = value => !!value && inbound.has(value);
 export class Channels {
   constructor(adapters, identity = legacyIdentity) {
     this.identity = Object.freeze({ ...identity }); this.adapters = new Map();
-    for (const adapter of adapters) { const key = JSON.stringify([adapter.channel,adapter.accountId]); if (this.adapters.has(key)) throw new Error('重复渠道账号。'); this.adapters.set(key,adapter); }
+    for (const adapter of adapters) this.register(adapter);
+  }
+  register(adapter) {
+    if (![adapter?.channel, adapter?.accountId].every(value => typeof value === 'string' && value)) throw new Error('渠道账号身份无效。');
+    const key = JSON.stringify([adapter.channel, adapter.accountId]);
+    if (this.adapters.has(key)) throw new Error('重复渠道账号。');
+    this.adapters.set(key, adapter);
+    return adapter;
+  }
+  unregister(channel, accountId) { return this.adapters.delete(JSON.stringify([channel, accountId])); }
+  isOwner(target, senderId) {
+    if (typeof senderId !== 'string' || !senderId) return false;
+    const t = normalizeTarget(target, this.identity);
+    const adapter = this.adapters.get(JSON.stringify([t.channel, t.accountId]));
+    return adapter?.isOwner?.(t, senderId) === true;
   }
   hasIdentity(identity) { return this.adapters.has(JSON.stringify([identity.channel,identity.accountId])); }
   accepts(target) { const t = normalizeTarget(target); return this.adapters.has(JSON.stringify([t.channel,t.accountId])); }

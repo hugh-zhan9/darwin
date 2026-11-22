@@ -3,7 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { FileCache } from './cache.mjs';
 import { relative, isAbsolute, resolve, dirname, basename, join } from 'node:path';
 import {realpathSync} from 'node:fs';
-import { sameTarget, isPrivateTarget } from './target.mjs';
+import { sameTarget, sameAccount, isPrivateTarget } from './target.mjs';
 import { recoverInputs, holdUnsubmittedInputs } from './inputs.mjs';
 import { holdUnsubmittedWorkItems } from './workitems.mjs';
 import { logEvent } from './diagnostics.mjs';
@@ -150,14 +150,23 @@ export class Runs {
       this.launch(this.queue.splice(index, 1)[0]);
     }
   }
-  cancel(id,{continuationHeld=false}={}) {
-    const index = this.queue.findIndex(job => job.row.id === id);
+  accountAllows(row, scope) {
+    if (!row) return false;
+    if (!scope) return true; // local callers retain their established permission checks
+    try {
+      const target = this.store.target(scope);
+      const original = row.target ? this.store.target(row.target) : { ...this.store.identity, scope: 'private', chatId: 'legacy-run' };
+      return sameAccount(target, original);
+    } catch { return false; }
+  }
+  cancel(id,{continuationHeld=false,scope}={}) {
+    const index = this.queue.findIndex(job => job.row.id === id && this.accountAllows(job.row,scope));
     if (index < 0) throw new Error('此运行未在排队；执行中的任务请用 /stop 或 /tasks stop。');
     const [job] = this.queue.splice(index, 1);
     const error = new Error('排队任务已取消。'); error.status = 'cancelled';if(continuationHeld)error.continuationHeld=true;
     this.finish(id, 'cancelled'); job.reject(error);
   }
-  queued() { return this.queue.map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
+  queued(scope) { return this.queue.filter(job => this.accountAllows(job.row,scope)).map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
   close() { this.closed = true;for(const id of holdUnsubmittedWorkItems(this.store))this.finish(id,'cancelled'); holdUnsubmittedInputs(this.store, this.now()); for (const job of [...this.queue]) this.cancel(job.row.id); }
   validTarget(row) {
     if (!this.store.canExecuteRun(row)) return false;
@@ -207,18 +216,18 @@ export class Runs {
     } catch (error) { this.store.saveDelivery({ ...item, state: this.store.delivery(item.id)?.state === 'sending' ? 'unknown' : 'failed' }); throw error; }
     finally { this.sending.delete(item.id); }
   }
-  async resend(id) {
+  async resend(id, scope) {
     const row = this.store.runRecord(id);
-    if (!this.live(row) || !row.endedAt || !this.validTarget(row)) throw new Error('运行未结束、已过期或原会话绑定已变化，不能补发。');
+    if (!this.accountAllows(row,scope) || !this.live(row) || !row.endedAt || !this.validTarget(row)) throw new Error('运行未结束、已过期或原会话绑定已变化，不能补发。');
     const items = this.store.deliveries(id);
     if (!items.length || items.some(item => !Object.hasOwn(item, 'payload'))) throw new Error('没有可补发的结果。');
     let failed = 0;
     for (const item of items) try { await this.send(item, undefined, undefined, true); } catch { failed++; }
     return `已向原会话补发 ${items.length - failed} 项，失败或未确认 ${failed} 项；未重新执行 Agent。此前未确认的消息可能重复。`;
   }
-  describe(id) {
+  describe(id, scope) {
     this.prune();
-    const rows = id ? [this.store.runRecord(id)].filter(Boolean) : this.store.runRecords().slice(0, 20);
+    const rows = (id ? [this.store.runRecord(id)] : this.store.runRecords()).filter(row => this.accountAllows(row,scope)).slice(0,20);
     if (!rows.length) return '暂无运行记录。';
     return rows.map(row => {
       const items = this.store.deliveries(row.id);

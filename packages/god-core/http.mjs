@@ -44,6 +44,7 @@ export class WorkbenchServer {
       const historyRun=/^\/api\/runs\/([\w-]+)$/.exec(path);if(historyRun)return json(res,200,await this.management().analysis(this.management().localScope(),historyRun[1]));
       const runInput=/^\/api\/runs\/([a-f0-9-]{36})\/input$/.exec(path);if(runInput)return json(res,200,this.runInputView(this.runInput(runInput[1])));
       if(path==='/api/session')return json(res,200,{csrf:session.csrf,eventCursor:this.cursor()});
+      if(path==='/api/channels')return json(res,200,this.channelConnections().report());
       if(path==='/api/events')return this.subscribe(req,res,url.searchParams.get('after')??req.headers['last-event-id']);
     if(path==='/api/catalog/preferences')return json(res,200,this.w.catalog.preferences());
       if(path==='/api/projects')return json(res,200,{projects:this.w.projects(),sources:this.g.store.sourceBindings().map(s=>select(s.config,['id','provider','project','host','container','types','account','profile','manualOnly','enabled','operatorPaused']))});
@@ -69,7 +70,22 @@ export class WorkbenchServer {
   }
   runInputView(input){return select(input,['messageId','revision','phase','runId','sessionId']);}
   management(){requireValue(this.g.management?.continuityManagement,'management_unavailable','会话管理尚未接通。',503);return this.g.management.continuityManagement;}
+  channelConnections(){requireValue(this.g.channelConnections,'channel_unavailable','消息渠道尚未接通。',503);return this.g.channelConnections;}
   async command(path,b){
+    const channel=/^\/api\/channels\/(telegram|wechat)\/(start|disconnect)$/.exec(path);
+    if(channel) {
+      const service=this.channelConnections();
+      try {
+        if(channel[2]==='start')return await service.enroll(channel[1],b);
+        requireValue(Object.keys(b).length===0,'invalid_request','断开连接不接受额外参数。',400);
+        return service.disconnect(channel[1]);
+      } catch(error) {
+        if(error instanceof WorkbenchError)throw error;
+        if(['invalid_request','channel_unavailable','channel_conflict'].includes(error?.code))
+          throw new WorkbenchError(error.code,error.message,error.status);
+        throw new WorkbenchError('channel_unavailable','本机渠道操作未完成，请检查状态再试。',503);
+      }
+    }
     if(path==='/api/agents/discovery/refresh'){requireValue(Object.keys(b).length===0,'invalid_request','刷新不接受配置修改。',400);return this.management().discovery(this.management().localScope(),true);}
     const historyAction={'/api/sessions/discover':'discover','/api/sessions/read':'read','/api/sessions/analyze':'analyze','/api/sessions/resume':'resume'}[path];
     if(historyAction)return this.management()[historyAction](this.management().localScope(),b);

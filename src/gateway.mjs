@@ -95,6 +95,19 @@ ${APPROVAL_HELP}
 ${INPUT_HELP}
 
 /help — 再次查看本帮助。协作话题有单独的 /help，暂停和继续请按那里的说明操作。`;
+const PRIVATE_TEXT_HELP = `私聊仅供配置的本人使用。先用 /projects 查看项目，再用 /new 项目名明确绑定项目。绑定后直接发送任务。
+/projects — 查看项目名
+/new 项目名 — 在指定项目新建会话
+/status — 查看当前会话和最近回复
+/stop — 停止当前任务
+/cc [codex|claude|pi] — 查看或切换 agent
+/help — 查看本帮助
+
+此渠道不支持附件、卡片、审批或问答授权；需要时请回到本机对应 agent 处理。`;
+const TEXT_CHANNELS = new Set(['telegram', 'wechat']);
+const TEXT_COMMANDS = new Set(['/new', '/projects', '/status', '/stop', '/help', '/cc']);
+const UNBOUND_TEXT = '尚未绑定会话。请用 /projects 查看项目，再发送 /new 项目名。';
+
 const GROUP_HELP = `项目群中，请先 @机器人，再发送问题或命令。
 “本人”指机器人配置中指定的使用者，不一定是群主；方括号中的参数可以省略。
 
@@ -420,6 +433,16 @@ export class Gateway {
     if (message && (this.channels ? !this.channels.accepts(message.target) : message.channel !== this.store.identity.channel || message.accountId !== this.store.identity.accountId)) return;
     if (!message || (!message.text && !message.imageKeys?.length && !message.files?.length && !(message.chatType === 'group' && !message.topicId && message.mentioned))) return;
     let target = message.target;
+    if (TEXT_CHANNELS.has(message.channel)) {
+      if (target.scope !== 'private' || target.topicId || target.rootMessageId ||
+          message.topicId || message.rootMessageId || !message.text.trim() || message.imageKeys?.length || message.files?.length ||
+          this.channels?.isOwner?.(target, message.senderId) !== true) return;
+      if (!this.inputs.claim(message, target)) return;
+      const text = message.text.trim();
+      return this.enqueue(target, async () => {
+        if (!this.stopped) await this.dispatch(target, text, message);
+      }, message.messageId, /^\/(status|stop|help|projects)(?:\s|$)/.test(text));
+    }
     if (message.topicId) {
       const collaboration = this.store.collaborationTopic({ ...message.target, topicId: message.topicId, ...(message.rootMessageId ? { rootMessageId: message.rootMessageId } : {}) });
       if (collaboration) {
@@ -472,6 +495,7 @@ export class Gateway {
       } catch (error) {
         if (messageId) { this.inputs.failed(messageId, error); this.store.finish(messageId, error.submitted === false ? 'failed' : 'unknown'); }
         this.diagnostic('gateway.operation_failed', { messageId, sessionId: this.store.binding(target), backend: this.store.selected(target) }, error);
+        if (error.recoverySession && TEXT_CHANNELS.has(target?.channel)) return this.notice(target, '当前会话需要恢复，原任务未提交。请用 /status 查看，或在本机检查会话。');
         if (error.recoverySession && isPrivateTarget(target)) return this.management.recovery({ type: 'private', target: this.store.target(target) }, error.recoverySession);
         // RPC payload errors are local user-facing failures; scrub the bot secret.
         await this.notice((messageId && this.store.messageTarget(messageId)) || target, `未完成：${this.safeError(error)}${error.submitted === false ? '\n本条输入未提交给模型。' : '\n不要盲目重发执行指令；请查询原会话状态。'}`, '操作未完成', 'red');
@@ -479,12 +503,12 @@ export class Gateway {
     };
     const promise = control ? Promise.resolve().then(run) : this.serialize(target, run);
     if (control && trackOutput) { this.outputs.set(promise, keyOf(target)); void promise.finally(() => this.outputs.delete(promise)).catch(() => {}); }
-    return promise.catch(async error => { if (messageId) this.store.finish(messageId, 'unknown'); this.log('飞书回复失败或队列已满；输入未重试。'); if (/队列已满/.test(error.message)) await this.notice(target, error.message).catch(() => {}); });
+    return promise.catch(async error => { if (messageId) this.store.finish(messageId, 'unknown'); this.log('渠道回复失败或队列已满；输入未重试。'); if (/队列已满/.test(error.message)) await this.notice(target, error.message).catch(() => {}); });
   }
 
   receiveCard(event) {
     event = isChannelCallback(event) ? event : normalizeCallback(event,this.config);
-    if (!event) return;
+    if (!event || TEXT_CHANNELS.has(event.origin.channel)) return;
     if (this.channels ? !this.channels.hasIdentity(event.origin) : event.origin.channel !== this.store.identity.channel || event.origin.accountId !== this.store.identity.accountId) return;
     if (this.stopped || event?.origin?.actorId !== this.config.ownerOpenId) return;
     const chatId = event.origin?.chatId;
@@ -520,6 +544,7 @@ export class Gateway {
   async idle() { await Promise.allSettled(this.queues.values()); await Promise.allSettled(this.outputs.keys()); await Promise.allSettled(this.management.operations); await this.collaborations.idle();await this.workitems.idle(); await this.evolution.idle(); await this.workflow.idle(); await Promise.allSettled(this.management.history.pending); }
   async say(chatId, text) { const receipt=await this.messenger.send(chatId, text); this.touchReadTopic(chatId);return receipt; }
   async notice(target, text, title = '系统通知', template = 'blue') {
+    if (TEXT_CHANNELS.has(target?.channel)) return this.say(target, text);
     await this.messenger.card(target, markdownCard({ title, body: text, template }));
     this.touchReadTopic(target);
   }
@@ -768,7 +793,22 @@ export class Gateway {
 
   async dispatch(chatId, text, context = {}) {
     chatId = this.store.target(chatId, context.chatType === 'group' ? 'group' : undefined);
-    if (this.store.collaborationTopic(chatId) || /^\/collab(?:\s|$)/.test(text)) return this.collaborations.command(chatId, text, context);
+    const plain = TEXT_CHANNELS.has(chatId.channel);
+    if (plain) {
+      if (!isPrivateTarget(chatId) || chatId.topicId || chatId.rootMessageId ||
+          context.topicId || context.rootMessageId || context.imageKeys?.length || context.files?.length ||
+          this.channels?.isOwner?.(chatId, context.senderId) !== true) return;
+      text = text.trim();
+      if (!text) return;
+      const [name, ...args] = text.split(/\s+/);
+      if (name.startsWith('/') && !TEXT_COMMANDS.has(name)) return this.notice(chatId, '此渠道不支持此命令。使用 /help 查看可用命令。');
+      if (['/projects', '/status', '/stop', '/help'].includes(name) && args.length) return this.notice(chatId, `用法：${name}`);
+      if (name === '/help') return this.say(chatId, PRIVATE_TEXT_HELP);
+      if (name === '/projects') return this.say(chatId, Object.keys(this.config.projects).join('\n') || '暂无配置项目。');
+      if (name === '/new' && (args.length !== 1 || !Object.hasOwn(this.config.projects, args[0]))) return this.notice(chatId, '用法：/new 已配置的项目名。使用 /projects 查看项目。');
+      if ((name === '/stop' || !name.startsWith('/')) && !this.store.binding(chatId)) return this.notice(chatId, UNBOUND_TEXT);
+    }
+    if (!plain && (this.store.collaborationTopic(chatId) || /^\/collab(?:\s|$)/.test(text))) return this.collaborations.command(chatId, text, context);
     if (/^\/cc(?:\s|$)/.test(text) && chatId.topicId) throw new Error('群话题固定使用创建时的 agent；请在群主消息流 /cc 设置新话题默认。');
     if ((context.imageKeys?.length || context.files?.length) && text.startsWith('/')) throw new Error('图片或附件消息不能执行管理命令，请将命令单独以文字发送。');
     if (/^\/evolve(?:\s|$)/.test(text)) return this.evolution.command(chatId, text.split(/\s+/).slice(1), context);
@@ -811,14 +851,14 @@ ${TOPIC_MENTION_HELP}
     const [command, ...args] = text.split(/\s+/);
     if (command === '/queue') {
       if (!isPrivateTarget(chatId) || context.senderId !== this.config.ownerOpenId) throw new Error('队列仅本人私聊可管理。');
-      if (!args.length) return this.say(chatId, this.runs.queued());
-      if (args.length === 2 && args[0] === 'cancel') { this.runs.cancel(args[1]); return this.notice(chatId, '排队任务已取消。'); }
+      if (!args.length) return this.say(chatId, this.runs.queued(chatId));
+      if (args.length === 2 && args[0] === 'cancel') { this.runs.cancel(args[1], { scope: chatId }); return this.notice(chatId, '排队任务已取消。'); }
       throw new Error('用法：/queue 或 /queue cancel 运行编号');
     }
     if (['/runs', '/resend'].includes(command)) {
       if (!isPrivateTarget(chatId) || context.senderId !== this.config.ownerOpenId) throw new Error('运行记录仅本人私聊可查看或补发。');
       if (args.length > 1 || (command === '/resend' && args.length !== 1)) throw new Error('用法：/runs [运行编号] 或 /resend 运行编号');
-      return this.say(chatId, command === '/runs' ? this.runs.describe(args[0]) : await this.runs.resend(args[0]));
+      return this.say(chatId, command === '/runs' ? this.runs.describe(args[0], chatId) : await this.runs.resend(args[0], chatId));
     }
     if (command === '/tasks') {
       if (!isPrivateTarget(chatId)) throw new Error('定时任务请在机器人私聊中管理。');
@@ -855,11 +895,11 @@ ${TOPIC_MENTION_HELP}
       return this.say(chatId, `推送范围：${this.store.syncAll(id) ? '全部会话输出（包括本地发起的任务）' : '仅飞书发起或补充的任务（默认）'}。\n/sync on 开启全部同步；/sync off 恢复默认。不补发历史消息；/status 可主动查询。`);
     }
     if (command === '/cc') {
-      if (context.senderId !== this.config.ownerOpenId || context.chatType !== 'p2p') throw new Error('/cc 仅配置的本人可在机器人私聊中使用。');
+      if (!plain && (context.senderId !== this.config.ownerOpenId || context.chatType !== 'p2p')) throw new Error('/cc 仅配置的本人可在机器人私聊中使用。');
       return this.switchAgent(chatId, args);
     }
     if (command === '/new') {
-      if (isPrivateTarget(chatId) && context.senderId === this.config.ownerOpenId && (args.length !== 1 || !Object.hasOwn(this.config.projects, args[0]))) return this.management.startForm(this.management.scope(chatId, context));
+      if (!plain && isPrivateTarget(chatId) && context.senderId === this.config.ownerOpenId && (args.length !== 1 || !Object.hasOwn(this.config.projects, args[0]))) return this.management.startForm(this.management.scope(chatId, context));
       if (args.length !== 1) throw Object.assign(new Error('用法：/new 项目名'), { submitted: false });
       const cwd = this.project(args[0]);
       await this.requireIdle(chatId);
@@ -902,7 +942,7 @@ ${TOPIC_MENTION_HELP}
     }
     if (command === '/status') {
       if (isPrivateTarget(chatId) && !this.store.binding(chatId)) {
-        return this.say(chatId, `当前 agent：${this.selected(chatId).id}\n会话状态：尚未绑定会话\n\n/new 项目名 — 新建会话\n/resume 会话ID — 接入当前 agent 的历史会话`);
+        return this.say(chatId, `当前 agent：${this.selected(chatId).id}\n会话状态：尚未绑定会话\n\n${plain ? UNBOUND_TEXT : '/new 项目名 — 新建会话\n/resume 会话ID — 接入当前 agent 的历史会话'}`);
       }
       const thread = await this.current(chatId, true);
       const turn = thread.turns?.at(-1);
@@ -910,6 +950,7 @@ ${TOPIC_MENTION_HELP}
         const { text, files } = extractFiles(item.text);
         return text || (files.length ? '该回复声明了导出文件；/status 不重发附件。' : '');
       });
+      if (plain) return this.say(chatId, `当前 agent：${this.agentFor(thread.id).id}\n会话状态：${sessionStatus(thread.status)}\n最近一轮：${turn ? turnStatus(turn.status) : '尚未开始任务'}\n\n最近回复：\n${messages.at(-1) || '暂无回复。'}`);
       const pending = [...this.pending.entries()].filter(([, request]) => request.sessionId === thread.id).map(([token]) => token);
       return this.say(chatId, `当前 agent：${this.agentFor(thread.id).id}\n会话 ID：${displayId(thread.id)}\n会话状态：${sessionStatus(thread.status)}\n推送范围：${this.store.syncAll(thread.id) ? '全部会话输出' : '仅飞书发起或补充的任务'}\n最近一轮：${turn ? turnStatus(turn.status) : '尚未开始任务'}${pending.length ? `\n待处理请求码：${pending.join(', ')}` : ''}\n\n最近回复：\n${messages.at(-1) || '暂无回复。'}\n\n${nextAction(thread, this.agentFor(thread.id).capabilities.steer)}`);
     }
@@ -919,8 +960,8 @@ ${TOPIC_MENTION_HELP}
       const thread = bound ? await this.controlSession(bound) : await this.current(chatId);
       this.cancelArtifacts(thread.id);
       const turn = this.activeTurn(thread);
-      if (!turn && isPrivateTarget(chatId) && context.senderId === this.config.ownerOpenId) return this.management.recovery(this.management.scope(chatId, context), thread);
-      if (!turn) return this.notice(chatId, thread.status.type === 'systemError' ? this.failedSessionHelp(thread, chatId) : '当前没有执行中的任务。');
+      if (!turn && !plain && isPrivateTarget(chatId) && context.senderId === this.config.ownerOpenId) return this.management.recovery(this.management.scope(chatId, context), thread);
+      if (!turn) return this.notice(chatId, thread.status.type === 'systemError' ? (plain ? '当前没有执行中的任务；会话异常，请在本机处理。' : this.failedSessionHelp(thread, chatId)) : '当前没有执行中的任务。');
       await this.agentFor(thread.id).interrupt(thread.id, turn.id);
       return this.notice(chatId, `已请求中断 ${turn.id}，等待 agent 确认。`);
     }
@@ -968,6 +1009,7 @@ ${TOPIC_MENTION_HELP}
   }
 
   async switchAgent(target, args) {
+    const plain = TEXT_CHANNELS.has(target?.channel);
     if (args.length > 1) throw new Error('用法：/cc [codex|claude|pi]');
     const current = this.store.selected(target);
     if (!args.length) return this.say(target, `当前 agent：${current}\n${[...this.agents.values()].map(agent => `${agent.id} — ${agent.available ? '可用' : '不可用'}`).join('\n')}\n/cc agent名 切换；每个 agent 保留独立会话。`);
@@ -1001,7 +1043,7 @@ ${TOPIC_MENTION_HELP}
       this.store.select(target, next.id);
       if (previous) this.forget(previous);
     } finally { this.switching.delete(key); }
-    await this.notice(target, `已切换到 ${next.label}。${destination ? `\n已恢复独立会话 ${displayId(destination)}。` : '\n尚无绑定会话，请 /new 项目名 或 /resume 会话ID。'}\n上下文不会从其他 agent 复制。`);
+    await this.notice(target, `已切换到 ${next.label}。${destination ? `\n已恢复独立会话 ${displayId(destination)}。` : (plain ? '\n' + UNBOUND_TEXT : '\n尚无绑定会话，请 /new 项目名 或 /resume 会话ID。')}\n上下文不会从其他 agent 复制。`);
   }
 
   async resumeInput(id, revision, actor) {
@@ -1019,8 +1061,15 @@ ${TOPIC_MENTION_HELP}
     });
   }
   async submitInput(chatId, text, context = {}) {
+    const external = TEXT_CHANNELS.has(chatId?.channel);
+    const stillAuthorized = () => !external || this.channels?.isOwner?.(chatId, context.senderId) === true;
+    const assertAuthorized = () => {
+      if (!stillAuthorized()) throw Object.assign(new Error('渠道已断开或身份已变化，本条输入未提交。'), { status:'cancelled', submitted:false });
+    };
+    assertAuthorized();
     let thread = await this.current(chatId);
     if (backendOf(thread.id) === 'codex' && thread.status?.type === 'notLoaded') thread = await this.controlSession(thread.id);
+    assertAuthorized();
     const checkContinuation = current => {
       const expected = context.continuation;
       if (expected && (current.id !== expected.sessionId || this.store.binding(chatId) !== expected.sessionId || this.store.sessionMetadata(current.id)?.binding_revision !== expected.bindingRevision || current.turns?.at(-1)?.id !== expected.turnId || current.turns?.at(-1)?.status !== 'failed')) throw Object.assign(new Error('原失败任务已变化，未提交继续请求。'), { status: 'cancelled', submitted: false });
@@ -1086,7 +1135,7 @@ ${TOPIC_MENTION_HELP}
     const inputProject = inputId && this.store.input(inputId)?.project;
     const project = inputProject || Object.entries(this.config.projects).find(([, cwd]) => sameProjectDirectory(cwd,thread.cwd))?.[0];
     if (inputProject && !sameProjectDirectory(this.config.projects[inputProject],thread.cwd)) throw Object.assign(new Error('原输入项目目录已变化，未提交。'), { status: 'failed', submitted: false });
-    const publication = this.store.threadMode(thread.id) === 'write' && context.purpose !== 'handoff-summary'
+    const publication = (!TEXT_CHANNELS.has(chatId?.channel)) && this.store.threadMode(thread.id) === 'write' && context.purpose !== 'handoff-summary'
       ? { token: randomBytes(16).toString('hex'), cwd: thread.cwd, target: isPrivateTarget(chatId) ? chatId : { ...chatId } } : null;
     if (publication) input.push({ type: 'text', text: fileInstructions(publication.token) });
     const bootstrap=this.continuity.bootstrap(thread.id,input,inputId);if(bootstrap?.held)return this.notice(chatId,'输入已保留，等待原接棒提交核实。');if(bootstrap)input=bootstrap.input;
@@ -1096,6 +1145,7 @@ ${TOPIC_MENTION_HELP}
     if (context.purpose?.startsWith('handoff-') && (thread.id !== context.expectedSessionId || turn || thread.status.type !== 'idle')) throw new Error('交接会话或轮次已变化，未提交。');
     this.inputs.assertContinuationAdmission(inputId,{automatic:context.continuityReplay===true});
     if (turn) {
+      assertAuthorized();
       const prior=this.store.runForTurn(thread.id,turn.id);
       if(prior&&!this.runs.matchesWorkspace(prior,thread.cwd))throw new Error('原生会话目录与预留工作区不一致，未追加任务。');
       if (!this.runs.projectAllowed({ ...this.store.runForTurn(thread.id,turn.id), project, source:'chat', sessionId:thread.id, cwd:thread.cwd, access:this.store.threadMode(thread.id) })) throw new Error('当前工作区有冲突执行，不能向其他轮次追加写入。');
@@ -1111,13 +1161,16 @@ ${TOPIC_MENTION_HELP}
       ...(context.purpose ? { purpose: context.purpose, handoffId: context.handoffId } : {}) }, cachedInputs);
     context.onRunCreated?.(record);
     const scheduled = this.runs.schedule(record, async () => {
+      assertAuthorized();
       const current = await this.current(chatId);
+      assertAuthorized();
       checkContinuation(current);
       if (current.cwd!==thread.cwd||!this.runs.matchesWorkspace(record,current.cwd))throw Object.assign(new Error('排队期间原生会话目录已变化，未提交。'),{status:'cancelled',submitted:false});
       if (current.id !== thread.id || current.status.type !== 'idle' || this.activeTurn(current)||bootstrap&&current.turns?.length) { const error = new Error('会话已变化或正在执行，排队任务未提交。'); error.status = 'cancelled'; throw error; }
       this.inputs.submitting(inputId, chatId, current);
       let persistedRunId, receipt;
       const acknowledge = () => {
+        if (TEXT_CHANNELS.has(chatId?.channel)) return;
         if (!context.messageId || receipt) return receipt;
         // Start delivery outside the acceptance transaction and track its original
         // route even if start later fails while attaching the native subscription.
@@ -1129,7 +1182,7 @@ ${TOPIC_MENTION_HELP}
         void receipt.finally(() => this.outputs.delete(receipt)).catch(() => {});
         return receipt;
       };
-      this.store.updateRun(record.id, { installedToolVersions: this.evolution.versions() });
+      if (!external) this.store.updateRun(record.id, { installedToolVersions: this.evolution.versions() });
       const started = await this.submitTurn(thread.id, accepted => this.agentFor(thread.id).start(thread.id, input, accepted, this.store.sessionModel(thread.id)), publication, record, inputId, (runId, phase) => {
         persistedRunId = runId;
         if (phase === 'input-accepted') acknowledge();
@@ -1137,7 +1190,7 @@ ${TOPIC_MENTION_HELP}
       // Reserved IDs alone are insufficient; other adapters retain their successful
       // start path, with the returned identity matching the persisted association.
       if (persistedRunId && started?.id === persistedRunId) {this.continuity.accepted(record.id,persistedRunId);await acknowledge();}
-    }, () => this.isActive(thread.id) && this.store.binding(chatId) === thread.id);
+    }, () => stillAuthorized() && this.isActive(thread.id) && this.store.binding(chatId) === thread.id);
     if (scheduled.queued) {
       void scheduled.done.catch(error => {
         this.continuity.submissionFailed(record);
@@ -1145,7 +1198,7 @@ ${TOPIC_MENTION_HELP}
         if (record.purpose === 'handoff-summary') this.handoffs.failed(this.store.runRecord(record.id), error);
         return this.notice(chatId, `运行 ${record.id}：${this.safeError(error)}`).catch(() => {});
       });
-      return this.notice(chatId, `任务已排队：${record.id}。本人可在私聊 /queue 查看或取消。`);
+      return this.notice(chatId, `任务已排队：${record.id}。${(!TEXT_CHANNELS.has(chatId?.channel)) ? '本人可在私聊 /queue 查看或取消。' : ''}`);
     }
     try{await scheduled.done;}catch(error){this.continuity.submissionFailed(record);throw error;}
   }
@@ -1174,7 +1227,8 @@ ${TOPIC_MENTION_HELP}
     if (record?.purpose === 'handoff-summary') { this.handoffs.message(record, event); return; }
     const state = this.artifacts.get(JSON.stringify([event.sessionId, event.runId]));
     const work = [];
-    for (const file of parsed.files) {
+    if (TEXT_CHANNELS.has(target?.channel) && parsed.files.length) parsed.text += '\n此渠道不支持附件交付。';
+    for (const file of TEXT_CHANNELS.has(target?.channel) ? [] : parsed.files) {
       if (!state || !state.tokens.has(file.token) || !this.artifactLive(state)) {
         if (!parsed.text.includes('附件声明已失效')) parsed.text += '\n附件声明已失效或不属于当前可写任务，未发送文件。请在原可写会话重新要求交付文件。';
         continue;
@@ -1220,7 +1274,7 @@ ${TOPIC_MENTION_HELP}
     if (event.type === 'requestResolved') {
       for (const [token, request] of this.pending) if (request.id === event.requestId && request.sessionId === id) this.pending.delete(token);
     } else if (event.type === 'message') await this.publishMessage(event, target);
-    else if (event.type === 'progress') { await this.messenger.progress(target, `${id}:${runId}`, event.text); this.touchReadTopic(target); }
+    else if (event.type === 'progress' && (!TEXT_CHANNELS.has(target?.channel))) { await this.messenger.progress(target, `${id}:${runId}`, event.text); this.touchReadTopic(target); }
     else if (event.type === 'completed') {
       const state = this.artifacts.get(JSON.stringify([id, runId]));
       if (state) await Promise.allSettled(state.pending);
@@ -1231,9 +1285,13 @@ ${TOPIC_MENTION_HELP}
       }
       if (record) this.runs.finish(record.id, event.status ?? 'completed');
       if(record&&event.status==='completed')this.continuity.completed(record);
-      if (record) this.evolution.track(this.evolution.observe(this.store.runRecord(record.id))).catch(error => this.diagnostic('evolution.observe_failed', {}, error));
+      if (record && (!TEXT_CHANNELS.has(target?.channel))) this.evolution.track(this.evolution.observe(this.store.runRecord(record.id))).catch(error => this.diagnostic('evolution.observe_failed', {}, error));
       if (record?.purpose === 'handoff-summary') await this.handoffs.completed(this.store.runRecord(record.id), event);
       this.forget(id, runId);
+      if (TEXT_CHANNELS.has(target?.channel)) {
+        await this.say(target, `本轮任务：${turnStatus(event.status)}${event.error ? '\n请在本机检查任务错误。' : ''}`);
+        return;
+      }
       await this.messenger.finish(target, `${id}:${runId}`, `本轮任务：${turnStatus(event.status)}\n任务 ID：${runId}${event.error ? `\n错误说明：${this.agentError(event.error, agent.id)}${isPrivateTarget(target) ? '\n本轮已结束，任务和历史保留。可在下方直接检查恢复。' : ''}` : ''}`);
       if (event.error && isPrivateTarget(target)) await this.management.recovery({ type: 'private', target }, await this.read(id), event.error);
       this.touchReadTopic(target);
@@ -1245,6 +1303,18 @@ ${TOPIC_MENTION_HELP}
     const bindingRevision = this.store.sessionMetadata(request.sessionId)?.binding_revision;
     const stillOwned = () => sameTarget(this.sessionTarget(request.sessionId),target) && this.sessionTarget(request.sessionId)?.rootMessageId === target.rootMessageId && this.store.sessionMetadata(request.sessionId)?.binding_revision === bindingRevision;
     const record = this.store.runForTurn(request.sessionId, request.runId);
+    if (TEXT_CHANNELS.has(target.channel)) {
+      if (request.kind === 'approval' || (request.kind === 'question' && agent.id === 'claude')) {
+        let declined = false;
+        try { await agent.respond(request.id, { decision: 'deny' }); declined = true; }
+        catch (error) {
+          this.diagnostic('gateway.channel_interaction_decline_failed', { backend: agent.id }, error);
+        }
+        if (declined) return this.say(target, '此渠道不支持审批或问答授权，已拒绝本次请求。如需授权，请在本机处理。');
+      }
+      if (record) this.store.updateRun(record.id, { state: 'waiting' });
+      return this.say(target, '当前任务等待交互。此渠道不支持审批或问答授权，请在本机对应 agent 处理。');
+    }
     if (record) this.store.updateRun(record.id, { state: 'waiting' });
     const token = randomBytes(8).toString('hex');
     this.pending.set(token, request);

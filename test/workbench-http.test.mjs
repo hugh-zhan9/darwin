@@ -136,3 +136,22 @@ test('paired local recovery resumes the exact held chat input once with original
  const calls=f.calls.filter(c=>c.method==='start');assert.equal(calls.length,1);assert.equal(calls[0].id,session.id);assert.equal(calls[0].input[0].text,'保留原输入');
  assert.equal((await raw(f.s.origin+path+'/resume-input',{method:'POST',headers,body})).status,409);assert.equal(f.calls.filter(c=>c.method==='start').length,1);
 });
+
+test('channel enrollment uses Workbench session and CSRF, with no credential echo',async t=>{
+ const f=await server(t),auth=await pair(f),headers={Origin:f.s.origin,Cookie:auth.cookie,'X-God-Csrf':auth.csrf,'Content-Type':'application/json'};
+ let writes=0;
+ const report={feishu:{status:'connected'},telegram:{status:'disconnected'},wechat:{status:'disconnected'}};
+ f.gateway.channelConnections={report:()=>report,enroll:async(kind,body)=>{assert.equal(kind,'telegram');assert.equal(body.token,'mock-private');writes++;return {...report,telegram:{status:'waiting_for_owner',pairCode:'example'}};},disconnect:kind=>{assert.equal(kind,'telegram');writes++;return report;}};
+ const get=(suffix='',opts={})=>raw(f.s.origin+'/api/channels'+suffix,opts);
+ const start=(h=headers)=>get('/telegram/start',{method:'POST',headers:h,body:'{"token":"mock-private"}'});
+ assert.equal((await get()).status,401);
+ assert.equal((await get('',{headers:{Cookie:auth.cookie}})).status,200);
+ assert.equal((await start({...headers,'X-God-Csrf':'wrong'})).status,403);
+ assert.equal(writes,0);
+ const enrolled=await start();
+ assert.equal(enrolled.status,200);assert.equal(JSON.parse(enrolled.text).telegram.status,'waiting_for_owner');
+ assert.doesNotMatch(enrolled.text,/mock-private/);assert.equal(enrolled.headers['cache-control'],'no-store');
+ assert.equal((await get('/telegram/disconnect',{method:'POST',headers,body:'{"token":"unexpected"}'})).status,400);
+ assert.equal((await get('/telegram/disconnect',{method:'POST',headers,body:'{}'})).status,200);
+ assert.equal(writes,2);
+});
