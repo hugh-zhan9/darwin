@@ -70,7 +70,7 @@ export class RoomStages {
   propose(d,a,c) {
     this.w.guard(d);this.w.sourceIdentity(d);this.idle(d,a.id);
     if(d.stage==='develop'){
-      this.r.workspaces.assertApproved(d);this.snapshots(d);const plans=this.development(d);d=this.r.update(d.id,plans);
+      this.r.workspaces.assertApproved(d);this.snapshots(d);const plans=this.development(d);if(d.businessRepair)this.w.business.roomPlan(d,plans.acceptancePlans);d=this.r.update(d.id,plans);
       this.issue(d,'develop');this.r.update(d.id,{stage:'verify',state:'ready',roomNeedsCoordinate:true,planVersion:d.planVersion+1,roomCheckAttemptId:null,roomReviewRoundId:null,verificationSet:null});return;
     }
     this.issue(d,d.stage,c.artifactIds);
@@ -107,11 +107,14 @@ export class RoomStages {
     this.r.g.runs.finish(a.runId,'completed');this.w.track(this.r.schedule(d.id).catch(e=>this.r.block(d.id,e)));
   }
   fail(id,error) {
-    const a=this.db.get('attempt',id);if(!a?.active)return;const unknown=error.uncertain===true||!!a.commandPid&&!a.commandEnded;
+    const a=this.db.get('attempt',id);if(!a?.active)return;
+    if(!a.pendingCheck && (error.findingWriteFailed || error.code==='delivery_write_busy'))throw error;
+    const unknown=!!a.pendingCheck||error.uncertain===true||!!a.commandPid&&!a.commandEnded;
     const gated=!unknown&&(error.status==='cancelled'||['stale_action','message_pending','basis_changed','source_changed','identity_changed'].includes(error.code));
-    this.db.atomic(()=>{this.db.update('attempt',id,a.revision,{active:unknown,state:unknown?'unknown':gated?'cancelled':'failed',error:this.r.g.safeError(error)});if(!unknown)this.db.store.updateRun(a.runId,{executionEnded:true});const d=this.r.row(a.deliveryId);if(!unknown&&!gated&&!d.stopRequested)for(const t of this.r.tasks(d.id).filter(t=>t.stage==='develop'&&t.basis===roomBasis(d)&&t.state==='accepted'))this.db.update('roomTask',t.id,t.revision,{state:'blocked',checkFailureId:a.id});this.r.update(a.deliveryId,{state:unknown?'unknown':d.stopRequested?'paused':'ready',...(gated?{roomCheckAttemptId:null}:{}),roomNeedsCoordinate:!unknown&&!d.stopRequested,error:this.r.g.safeError(error)});this.r.append(this.r.row(a.deliveryId),(gated?'宿主检查等待当前输入分流：':'宿主检查未通过：')+this.r.g.safeError(error),'checks-failed:'+id);});this.r.g.runs.finish(a.runId,unknown?'unknown':gated?'cancelled':'failed');if(!unknown&&!this.r.row(a.deliveryId).stopRequested)this.w.track(this.r.schedule(a.deliveryId).catch(e=>this.r.block(a.deliveryId,e)));
+    this.db.atomic(()=>{this.db.update('attempt',id,a.revision,{active:unknown,state:unknown?'unknown':gated?'cancelled':'failed',error:this.r.g.safeError(error)});if(!unknown)this.db.store.updateRun(a.runId,{executionEnded:true});const d=this.r.row(a.deliveryId);if(!unknown&&!gated&&!d.stopRequested)for(const t of this.r.tasks(d.id).filter(t=>t.stage==='develop'&&t.basis===roomBasis(d)&&t.state==='accepted'))this.db.update('roomTask',t.id,t.revision,{state:'blocked',checkFailureId:a.id});this.r.update(a.deliveryId,{state:unknown?'unknown':d.stopRequested?'paused':'ready',...(gated?{roomCheckAttemptId:null}:{}),roomNeedsCoordinate:!unknown&&!d.stopRequested,error:this.r.g.safeError(error)});if(!a.pendingCheck)this.r.append(this.r.row(a.deliveryId),(gated?'宿主检查等待当前输入分流：':'宿主检查未通过：')+this.r.g.safeError(error),'checks-failed:'+id);});this.r.g.runs.finish(a.runId,unknown?'unknown':gated?'cancelled':'failed');if(!unknown&&!this.r.row(a.deliveryId).stopRequested)this.w.track(this.r.schedule(a.deliveryId).catch(e=>this.r.block(a.deliveryId,e)));
   }
   async inspect(a) {
+    requireValue(!a.pendingCheck,'command_unknown','原宿主检查结果未持久化，不能释放或重新执行。');
     requireValue(!this.w.controllers.has(a.id),'command_unknown','原检查仍在执行。');
     if(a.commandPid&&!a.commandEnded)requireValue(!this.w.releases.groupAlive(a.commandPid),'command_unknown','原检查进程组仍在运行。');
     requireValue(a.commandEnded||a.commandPid||!a.submitted,'command_unknown','原检查结束证据缺失。');

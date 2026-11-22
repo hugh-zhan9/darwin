@@ -7,7 +7,7 @@ const sdk = new URL('./', import.meta.resolve('@earendil-works/pi-coding-agent')
 const {getShellConfig,getShellEnv,killProcessTree}=await import(new URL('./utils/shell.js',sdk));
 const {waitForChildProcess}=await import(new URL('./utils/child-process.js',sdk));
 
-export function managedBashOperations(record,{shellPath}={}) {
+export function managedBashOperations(record,{shellPath,observeCommands}={}) {
   return {async exec(command,cwd,{onData,signal,timeout,env}) {
     if(process.platform==='win32')throw new Error('当前平台未提供受管进程组结束证明。');
     if(signal?.aborted)throw new Error('aborted');
@@ -30,7 +30,7 @@ export function managedBashOperations(record,{shellPath}={}) {
       child.stdin.end(command+'\n');
       const code=await ended;
       const exitCode=code??(child.signalCode?128+(osConstants.signals[child.signalCode]??0):null);
-      await record({id,state:'exited',processGroupId:child.pid,exitCode});
+      await record({id,state:'exited',processGroupId:child.pid,exitCode},exitCode>0 && !signal?.aborted && !timedOut && observeCommands?.() ? {command,cwd}:undefined);
       if(signal?.aborted)throw new Error('aborted');
       if(timedOut)throw new Error(`timeout:${timeout}`);
       return {exitCode};

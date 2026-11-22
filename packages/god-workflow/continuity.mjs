@@ -159,7 +159,7 @@ export class WorkflowContinuity {
       run=this.g.runs.create({id:randomUUID(),source:'workflow',workflowId:d.id,attemptId:attempt.id,purpose:'continuity-checks',backend:'local',project:d.project,access:'inspect',protected:true,target:this.store.target(this.g.config.ownerOpenId)});
       attempt=this.w.db.update('attempt',attempt.id,attempt.revision,{runId:run.id});op=this.store.noteContinuation(op.id,op.revision,{verificationRunId:run.id});
     });
-      const job=this.g.runs.schedule(run,async()=>{try{for(const [index] of missing)await this.w.checks(this.w.row(d.id),{...attempt,repoIndex:Number(index)},d.workspaces[index].path,{supplement:true});this.w.db.update('attempt',attempt.id,this.w.db.get('attempt',attempt.id).revision,{active:false,state:'completed'});this.store.updateRun(run.id,{executionEnded:true});this.g.runs.finish(run.id,'completed');}catch(error){const current=this.w.db.get('attempt',attempt.id),unknown=current.commandPid&&!current.commandEnded;this.w.db.update('attempt',attempt.id,current.revision,{active:!!unknown,state:unknown?'unknown':'failed'});this.store.updateRun(run.id,{executionEnded:!unknown});this.g.runs.finish(run.id,unknown?'unknown':'failed');throw error;}},()=>this.same(op));await job.done;run=this.store.runRecord(run.id);
+      const job=this.g.runs.schedule(run,async()=>{try{for(const [index] of missing)await this.w.checks(this.w.row(d.id),{...attempt,repoIndex:Number(index)},d.workspaces[index].path,{supplement:true});this.w.db.update('attempt',attempt.id,this.w.db.get('attempt',attempt.id).revision,{active:false,state:'completed'});this.store.updateRun(run.id,{executionEnded:true});this.g.runs.finish(run.id,'completed');}catch(error){const current=this.w.db.get('attempt',attempt.id),unknown=!!current.pendingCheck||current.commandPid&&!current.commandEnded;this.w.db.update('attempt',attempt.id,current.revision,{active:!!unknown,state:unknown?'unknown':'failed'});this.store.updateRun(run.id,{executionEnded:!unknown});this.g.runs.finish(run.id,unknown?'unknown':'failed');throw error;}},()=>this.same(op));await job.done;run=this.store.runRecord(run.id);
     }
     requireValue(run?.executionEnded&&run.state==='completed','continuation_checks_unknown','原补验未完整成功，只核实原记录，不重放。');
   }
@@ -202,7 +202,7 @@ export class WorkflowContinuity {
   }
   inspectVerification(op){
     const run=op.verificationRunId&&this.store.runRecord(op.verificationRunId),a=run&&this.w.db.get('attempt',run.attemptId);
-    if(run?.state!=='unknown'||!a?.commandPid||a.commandEnded)return;
+    if(run?.state!=='unknown'||!a?.commandPid||a.commandEnded||a.pendingCheck)return;
     let absent=false;try{process.kill(-a.commandPid,0);}catch(error){absent=error.code==='ESRCH';}
     if(!absent)return;
     // Group absence releases the original local run, never manufactures its

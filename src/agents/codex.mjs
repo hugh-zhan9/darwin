@@ -21,6 +21,7 @@ export class CodexAgent extends EventEmitter {
   fileChanges = new Map();
   pendingSubscriptions = new Set();
   catchups = new Map();
+  pendingCommandResults = new Map();
   context = () => ({ mode: 'write', active: false });
   markRead = () => {};
   markFailedReadOrigin = () => {};
@@ -118,6 +119,7 @@ export class CodexAgent extends EventEmitter {
     (this.policyClients??this.flux).cancel(id, runId);
     for (const [key, entry] of this.fileChanges) if (entry.threadId === id && (runId === undefined || entry.turnId === runId)) this.fileChanges.delete(key);
     for (const [key, entry] of this.requests) if (entry.params.threadId === id && (runId === undefined || entry.params.turnId === runId)) this.requests.delete(key);
+    for(const key of this.pendingCommandResults.keys()){const [session,turn]=JSON.parse(key);if(session===id && (runId===undefined || turn===runId))this.pendingCommandResults.delete(key);}
     if (runId === undefined) { this.pendingSubscriptions.delete(id); this.catchups.delete(id); }
   }
   validateThread(thread) {
@@ -125,7 +127,7 @@ export class CodexAgent extends EventEmitter {
     if (!['cli', 'appServer', 'exec', 'vscode'].includes(thread.source)) throw new Error('只接受 Codex 主会话，不接入子代理或未知来源会话。');
     return thread;
   }
-  async recentTurn(thread, includeItems = false, turnId) {
+  async recentTurn(thread, includeItems = false, turnId, liveStart=false) {
     let page;
     try {
       let cursor;
@@ -143,17 +145,22 @@ export class CodexAgent extends EventEmitter {
       throw error;
     }
     const turns = page.data;
-    if (includeItems && turns.length) turns[0] = { ...turns[0], items: await this.turnDetails(thread.id, turns[0].id) };
+    if (includeItems && turns.length) turns[0] = { ...turns[0], items: await this.turnDetails(thread.id, turns[0].id, liveStart && turns[0].id===turnId) };
     return { ...thread, turns };
   }
-  async turnDetails(threadId, turnId) {
+  async turnDetails(threadId, turnId, liveStart=false) {
     const items = [];
     let cursor;
     do {
       // Summary views also retain image data URLs. Page by one item so neither
       // multiple turns nor repeated steers accumulate image bytes in one frame.
       const page = await this.rpc.request('thread/items/list', { threadId, turnId, limit: 1, sortDirection: 'asc', ...(cursor ? { cursor } : {}) });
-      for (const { item } of page.data) if (['agentMessage', 'fileChange'].includes(item.type)) items.push(item);
+      for (const {item} of page.data){
+        if(['agentMessage','fileChange'].includes(item.type))items.push(item);
+        else if(liveStart && item.type==='commandExecution' && item.exitCode>0){
+          const {type,id,command,cwd,startedAtMs,status,exitCode}=item;items.push({type,id,command,cwd,startedAtMs,status,exitCode});
+        }
+      }
       cursor = page.nextCursor;
     } while (cursor);
     return items;
@@ -211,7 +218,7 @@ export class CodexAgent extends EventEmitter {
     const thread = this.validateThread((await this.rpc.request('thread/read', { threadId, includeTurns: false })).thread);
     return includeTurns ? this.recentTurn(thread, includeItems) : thread;
   }
-  async resume(threadId, turnId) {
+  async resume(threadId, turnId, liveStart=false) {
     const summary = await this.read(threadId, false); // Validate before loading or subscribing.
     try {
       const options = ['read', 'inspect'].includes(this.context(threadId).mode) ? await readOnlyOptions(this.rpc, summary.cwd, this.context(threadId).mode === 'inspect',this.toolPolicy?.(summary.cwd,this.context(threadId).mode,threadId)?.fluxEnabled??true) : {};
@@ -220,7 +227,7 @@ export class CodexAgent extends EventEmitter {
       const thread = this.validateThread(response.thread);
 
       this.pendingSubscriptions.delete(threadId);
-      return await this.recentTurn(thread, true, turnId);
+      return await this.recentTurn(thread, true, turnId, liveStart);
     }
     catch (error) {
       // An empty loaded thread is addressable but cannot be subscribed until its
@@ -240,7 +247,7 @@ export class CodexAgent extends EventEmitter {
     const deadline = performance.now() + (this.rpc.timeoutMs ?? 15000);
     let thread;
     while (true) {
-      try { thread = await this.resume(threadId, turnId); break; }
+      try { thread = await this.resume(threadId, turnId, !!turnId && this.context(threadId).observeCommands===true); break; }
       catch (error) {
         const paths = /^failed to read thread: thread-store internal error: failed to read session metadata (.+): rollout at (.+) is empty$/.exec(error.cause?.message ?? '');
         const waiting = turnId && this.pendingSubscriptions.has(threadId) && this.catchups.get(threadId) === tracking &&
@@ -257,7 +264,7 @@ export class CodexAgent extends EventEmitter {
     const turn = turnId ? thread.turns?.find(turn => turn.id === turnId) : thread.turns?.at(-1);
     if (turn) {
       tracking.turnId = turn.id;
-      for (const item of turn.items ?? []) if (item.type === 'agentMessage') await this.notification({ method: 'item/completed', params: { threadId, turnId: turn.id, item } });
+      for (const item of turn.items ?? []) if (item.type === 'agentMessage' || item.type==='commandExecution' && this.context(threadId).observeCommands) await this.notification({ method: 'item/completed', params: { threadId, turnId: turn.id, item } });
       if (turn.status !== 'inProgress') await this.notification({ method: 'turn/completed', params: { threadId, turn } });
     }
   }
@@ -307,7 +314,17 @@ export class CodexAgent extends EventEmitter {
       if(p.turnId)await this.eventHandler(this.observations.event(this,p.threadId,p.turnId,this.contextModels.get(p.threadId)??p.model??null,{source:'codex_last',quality:'backend_estimate',usedTokens:p.tokenUsage?.last?.totalTokens,limitTokens:p.tokenUsage?.modelContextWindow}));
       return;
     }
-    if (!this.context(p.threadId).active) return;
+    const context=this.context(p.threadId);
+    if (!context.active) return;
+    if(method==='item/completed' && p.item?.type==='commandExecution' && context.commandResult && p.item.exitCode>0){
+      const key=JSON.stringify([p.threadId,p.turnId]),pending=this.pendingCommandResults.get(key)??{reads:new Set(),failed:new Map()};
+      const {id,command,cwd,startedAtMs,status,exitCode}=p.item;
+      const result=context.commandResult(this,p.turnId,{id,command,cwd,startedAtMs,status,exitCode});pending.reads.add(result);this.pendingCommandResults.set(key,pending);
+      try {if(await result)pending.failed.delete(id);} // Only an accepted replay of this item clears its write failure.
+      catch(error){if(error.findingWriteFailed || error.code==='delivery_write_busy')pending.failed.set(id,error);throw error;}
+      finally {pending.reads.delete(result);if(!pending.reads.size && !pending.failed.size && this.pendingCommandResults.get(key)===pending)this.pendingCommandResults.delete(key);}
+      return;
+    }
     if (method === 'item/started' && p.item?.type === 'fileChange') {
       this.fileChanges.set(JSON.stringify([p.threadId, p.turnId, p.item.id]), { threadId: p.threadId, turnId: p.turnId, changes: p.item.changes });
     }
@@ -321,6 +338,11 @@ export class CodexAgent extends EventEmitter {
     } else if (method === 'item/started' && ['commandExecution', 'fileChange', 'mcpToolCall'].includes(p.item?.type)) {
       await this.eventHandler({ type: 'progress', sessionId: p.threadId, runId: p.turnId, text: `正在处理：${p.item.type}\n${String(p.item.command ?? p.item.tool ?? '').slice(0, 1000)}` });
     } else if (method === 'turn/completed') {
+      // Native notifications are concurrent. Don't retire the owning attempt
+      // while this turn's already delivered check is being read back.
+      const pending=this.pendingCommandResults.get(JSON.stringify([p.threadId,p.turn.id]));
+      if(pending?.reads.size)await Promise.all(pending.reads);
+      if(pending?.failed.size)throw pending.failed.values().next().value;
       const candidate = this.catchups.get(p.threadId);
       const tracking = candidate && (candidate.turnId === null || candidate.turnId === p.turn.id) ? candidate : undefined;
       if (tracking?.completed.has(p.turn.id)) return;
@@ -379,7 +401,7 @@ export class CodexAgent extends EventEmitter {
           catch { throw new FluxError('本轮工具未获授权；请核对当前会话和集成设置。'); }
         }
         const result = request.params.tool === FLUX_TOOL.name
-          ? await toolFlux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id,this.toolExecution?event=>this.toolExecution(thread.id,request.params.turnId,event):undefined)
+          ? await toolFlux.execute(thread.cwd, request.params.arguments, thread.id, request.params.turnId, request.id,this.toolExecution?event=>this.toolExecution(thread.id,request.params.turnId,event,context.observeCommands && request.params.arguments?.stdin===undefined ? {argv:[toolFlux.bin??'flux',...request.params.arguments.args],cwd:thread.cwd}:undefined):undefined)
           : request.params.tool === FLUX_SKILL_TOOL.name ? toolFlux.skill(request.params.arguments) : projectQueryRoots(queryContext.queryCwd ?? thread.cwd, request.params.arguments, queryContext.queryRoots);
         if (!live()) return;
         const current = this.context(thread.id);

@@ -10,14 +10,14 @@ import { readInstructions, QUERY_TOOL } from '../readonly.mjs';
 // Official SDK bootstraps the official RPC server in an isolated child. Never
 // use set_auto_retry against the user's persistent SettingsManager.
 const options = JSON.parse(process.argv[2]);
-let currentRun;
+let currentRun, observeCommands=false;
 const executionReceipts=new Map();
-const recordExecution=event=>new Promise((resolve,reject)=>{
+const recordExecution=(event,command)=>new Promise((resolve,reject)=>{
   const id=randomUUID(),runId=currentRun;
   if(!runId||!process.connected)return reject(new Error('受管执行身份未确认。'));
   const timer=setTimeout(()=>{executionReceipts.delete(id);reject(new Error('受管执行事实保存未确认。'));},15000);
   executionReceipts.set(id,{runId,resolve,reject,timer});
-  process.send({type:'god_execution',id,runId,event});
+  process.send({type:'god_execution',id,runId,event,...(command && {command})});
 });
 process.on('message',message=>{
   if(message?.type!=='god_execution_receipt')return;
@@ -53,7 +53,7 @@ const factory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => 
     model = services.modelRuntime.getModel(options.provider ?? settings.defaultProvider, options.model ?? settings.defaultModel);
     if (!model) throw new Error('pi 模型配置无效。');
   }
-  const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, tools: allowed, model, ...(options.managedExecution&&options.mode!=='read'?{customTools:[createBashTool(cwd,{operations:managedBashOperations(recordExecution,{shellPath:settings.shellPath}),commandPrefix:settings.shellCommandPrefix})]}:{}) });
+  const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, tools: allowed, model, ...(options.managedExecution&&options.mode!=='read'?{customTools:[createBashTool(cwd,{operations:managedBashOperations(recordExecution,{shellPath:settings.shellPath,observeCommands:()=>observeCommands}),commandPrefix:settings.shellCommandPrefix})]}:{}) });
   return { ...created, services, diagnostics: services.diagnostics };
 };
 const runtime = await createAgentSessionRuntime(factory, { cwd: options.cwd, agentDir: options.agentDir, sessionManager });
@@ -62,7 +62,7 @@ process.on('message', message => {
   if (!['god_begin', 'god_steer', 'god_release'].includes(message?.type)) return;
   let success = false;
   if (message.type === 'god_begin') {
-    if (!currentRun && !runtime.session.isStreaming && !runtime.session.isCompacting && typeof message.runId === 'string') { currentRun = message.runId; success = true; }
+    if (!currentRun && !runtime.session.isStreaming && !runtime.session.isCompacting && typeof message.runId === 'string') { currentRun = message.runId; observeCommands=message.observeCommands===true; success = true; }
   } else if (message.type === 'god_release') {
     if ((!currentRun || currentRun === message.runId) && !runtime.session.isStreaming) { currentRun = undefined; success = true; }
   } else if (currentRun === message.runId && runtime.session.agent.state.isStreaming) {

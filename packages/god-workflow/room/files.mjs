@@ -8,13 +8,13 @@ export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const identity = file => file?.kind === 'file' ? { kind: 'file', hash: file.hash, mode: file.mode } : file && file.kind !== 'missing' ? { kind: file.kind, hash: file.hash, mode: file.mode } : null;
 export const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export const snapshotIdentity = snapshot => snapshot.files.filter(f => f.kind !== 'missing').map(f => ({ path: f.path, ...identity(f) })).sort((a,b) => a.path.localeCompare(b.path));
-export function safePath(root, path, createParents = false) {
+export function safePath(root, path, createParents = false, beforeWrite) {
   requireValue(realpathSync(root) === root && typeof path === 'string' && !isAbsolute(path) && !path.includes('\\') && !path.includes('\0') && path.split('/').every(p => p && p !== '.' && p !== '..' && p.toLowerCase() !== '.git'), 'invalid_workspace', '文件路径无效。');
   let parent = root;
   for (const part of path.split('/').slice(0,-1)) {
     parent = join(parent,part);
     try { const stat=lstatSync(parent); requireValue(stat.isDirectory()&&!stat.isSymbolicLink()&&realpathSync(parent)===parent, 'workspace_changed', '文件祖先路径已改变。'); }
-    catch(error) { if(error.code!=='ENOENT')throw error; if(createParents)mkdirSync(parent,{mode:0o700}); }
+    catch(error) { if(error.code!=='ENOENT')throw error; if(createParents){beforeWrite?.();mkdirSync(parent,{mode:0o700});} }
   }
   return join(root,path);
 }
@@ -54,19 +54,19 @@ export class RoomFiles {
     requireValue(stat.isFile()&&!stat.isSymbolicLink()&&stat.size<=1024*1024&&realpathSync(file)===file,'workspace_changed','目标文件类型或大小已改变。');
     const {bytes,mode}=checkedRead(file,1024*1024);return {kind:'file',hash:digest(bytes),mode};
   }
-  apply(root,change) {
+  apply(root,change,beforeWrite) {
     const current=this.current(root,change.path);
     if(same(current,change.after))return;
     requireValue(same(current,change.before),'workspace_changed','目标含第三种内容，保留现场。');
-    const path=safePath(root,change.path,!!change.after);
-    if(!change.after){unlinkSync(path);return;}
+    const path=safePath(root,change.path,!!change.after,beforeWrite);
+    if(!change.after){beforeWrite?.();unlinkSync(path);return;}
     const bytes=this.read(change.afterBlob);validateWorkspaceText(bytes,change.after.hash);
     // Both managed worktrees and content storage live below stateDir. Keep the
     // replacement outside Git's file listing so a crash before rename does not
     // invent an unrelated workspace change. A different mount fails closed.
     const temp=join(this.root,'.apply-'+randomUUID());
     try{writeFileSync(temp,bytes,{flag:'wx',mode:0o600});chmodSync(temp,change.after.mode);const fd=openSync(temp,constants.O_RDONLY);try{fsyncSync(fd);}finally{closeSync(fd);}
-      requireValue(same(this.current(root,change.path),change.before),'workspace_changed','替换前文件已变化。');renameSync(temp,path);
+      requireValue(same(this.current(root,change.path),change.before),'workspace_changed','替换前文件已变化。');beforeWrite?.();renameSync(temp,path);
     }finally{try{unlinkSync(temp);}catch(e){if(e.code!=='ENOENT')throw e;}}
   }
 }

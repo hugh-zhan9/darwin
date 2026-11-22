@@ -1,22 +1,22 @@
-import React,{useState,useEffect,useCallback,useRef} from 'react';
+import React,{useState,useEffect,useRef} from 'react';
 import {createRoot} from 'react-dom/client';
-import {api,connect} from './api.mjs';
+import {api,connect,useRefreshRead} from './api.mjs';
 import {Requirements} from './requirements.jsx';
 import {ProjectSettings} from './projects.jsx';
 import {Delivery} from './delivery.jsx';
 import {SessionsPage} from './sessions.jsx';
 import './styles.css';
 import {State,BusyNotice} from './components.jsx';
-function App(){const [session,setSession]=useState(null),[error,setError]=useState(null),[busy,setBusy]=useState(false),[page,setPage]=useState('home'),[settingsProject,setSettingsProject]=useState(null),[selected,setSelected]=useState(new URLSearchParams(location.search).get('delivery')),[projects,setProjects]=useState([]),[sources,setSources]=useState([]),[deliveries,setDeliveries]=useState([]),[detail,setDetail]=useState(null),[epoch,setEpoch]=useState(0),[notifications,setNotifications]=useState(false),[loaded,setLoaded]=useState(false);const seq=useRef(0),notices=useRef(null),pending=useRef(false);const desktopBridge=globalThis.webkit?.messageHandlers?.godNotifications;
+function App(){const [session,setSession]=useState(null),[error,setError]=useState(null),[busy,setBusy]=useState(false),[page,setPage]=useState('home'),[settingsProject,setSettingsProject]=useState(null),[selected,setSelected]=useState(new URLSearchParams(location.search).get('delivery')),[projects,setProjects]=useState([]),[sources,setSources]=useState([]),[deliveries,setDeliveries]=useState([]),[snapshot,setSnapshot]=useState(null),[epoch,setEpoch]=useState(0),[notifications,setNotifications]=useState(false),[loaded,setLoaded]=useState(false);const notices=useRef(null),pending=useRef(false);const detail=snapshot?.session===session&&snapshot?.value?.id===selected?snapshot.value:null;const desktopBridge=globalThis.webkit?.messageHandlers?.godNotifications;
  const refresh=()=>setEpoch(v=>v+1);
  const perform=async (fn,label='正在处理，结果会保留在原任务中…')=>{if(pending.current)return;pending.current=true;setBusy(label);setError(null);try{return await fn();}catch(e){setError(e);}finally{pending.current=false;setBusy(false);refresh();}};
  useEffect(()=>{let live=true;connect().then(v=>{if(live)setSession(v);}).catch(e=>{if(live)setError(e);});return()=>{live=false;};},[]);
- useEffect(()=>{if(!session)return;let live=true;Promise.all([api('/projects'),api('/deliveries')]).then(([p,d])=>{if(live){setProjects(p.projects);setSources(p.sources);setDeliveries(d.deliveries);setLoaded(true);}}).catch(e=>{if(live)setError(e);});return()=>{live=false;};},[session,epoch]);
- useEffect(()=>{if(!session||!selected)return;const token=++seq.current;api('/deliveries/'+selected).then(d=>{if(token===seq.current)setDetail(d);}).catch(e=>{if(token===seq.current)setError(e);});return()=>{seq.current++;};},[session,selected,epoch]);
- useEffect(()=>{if(!session)return;const events=new EventSource('/api/events?after='+session.eventCursor);let timer;const changed=()=>{clearTimeout(timer);timer=setTimeout(refresh,100);};events.addEventListener('change',changed);events.addEventListener('reset',changed);events.onerror=()=>setError({code:'connection_lost',message:'实时连接中断；已保存的工作保留。可以只刷新查询，或通过本机入口重新连接。'});return()=>{clearTimeout(timer);events.close();};},[session]);
+ useRefreshRead(session,'workspace',epoch,()=>Promise.all([api('/projects'),api('/deliveries')]),([p,d])=>{setProjects(p.projects);setSources(p.sources);setDeliveries(d.deliveries);setLoaded(true);},setError);
+ useRefreshRead(session,selected,epoch,()=>api('/deliveries/'+selected),value=>setSnapshot({session,value}),setError);
+ useEffect(()=>{if(!session)return;const events=new EventSource('/api/events?after='+session.eventCursor);let timer=null;const changed=()=>{if(timer===null)timer=setTimeout(()=>{timer=null;refresh();},100);};events.addEventListener('change',changed);events.addEventListener('reset',changed);events.onerror=()=>setError({code:'connection_lost',message:'实时连接中断；已保存的工作保留。可以只刷新查询，或通过本机入口重新连接。'});return()=>{clearTimeout(timer);events.close();};},[session]);
  useEffect(()=>{if(!desktopBridge)return;const listener=e=>setNotifications(e.detail===true);window.addEventListener('god-notifications',listener);desktopBridge.postMessage({kind:'status'});return()=>window.removeEventListener('god-notifications',listener);},[]);
  useEffect(()=>{if(!desktopBridge||!notifications||!loaded)return;const current=new Map(deliveries.map(d=>[d.id,JSON.stringify([d.stage,d.state,d.error,d.summary])]));if(notices.current)for(const d of deliveries)if(['needs_decision','waiting','blocked','unknown','completed'].includes(d.state)&&notices.current.get(d.id)!==current.get(d.id))desktopBridge.postMessage({kind:'notify',deliveryId:d.id,title:d.title,message:d.error??d.summary??'有一项交付需要你处理。'});notices.current=current;},[deliveries,notifications,loaded]);
- const open=id=>{setSelected(id);setPage('delivery');setDetail(null);history.replaceState(null,'','/?delivery='+encodeURIComponent(id));};
+ const open=id=>{setSelected(id);setPage('delivery');setSnapshot(null);history.replaceState(null,'','/?delivery='+encodeURIComponent(id));};
  useEffect(()=>{if(selected)setPage('delivery');},[]);
  const navigate=next=>{setPage(next);if(next!=='delivery'){setSelected(null);history.replaceState(null,'','/');}};
  const attention=deliveries.filter(d=>['waiting','needs_decision','blocked','unknown'].includes(d.state));
@@ -29,7 +29,7 @@ function App(){const [session,setSession]=useState(null),[error,setError]=useSta
  {<div hidden={page!=='requirements'}><Requirements active={page==='requirements'} error={error} projects={projects} open={open} perform={perform} goSettings={project=>{setSettingsProject(project||null);navigate('projects');}}/></div>}
  {page==='sessions'&&<SessionsPage projects={projects}/>}
  {page==='projects'&&<ProjectSettings initialProject={settingsProject} projects={projects} sources={sources} perform={perform} reload={refresh}/>}
- {page==='delivery'&&(detail?<Delivery busy={busy} error={error} delivery={detail} project={projects.find(p=>p.id===detail.project)} perform={perform} refresh={refresh} back={()=>navigate('home')}/>:<p>正在读取交付记录…</p>)}
+ {page==='delivery'&&(detail?<Delivery refreshEpoch={epoch} busy={busy} error={error} delivery={detail} project={projects.find(p=>p.id===detail.project)} perform={perform} refresh={refresh} back={()=>navigate('home')}/>:<p>正在读取交付记录…</p>)}
  </fieldset>}
  {busy&&<BusyNotice label={busy} refresh={refresh}/>}
  </main></div></div>;

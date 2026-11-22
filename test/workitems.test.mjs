@@ -2,12 +2,13 @@ import test from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
-import { symlinkSync, mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, watch } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { Runs } from '../src/runs.mjs';
 import { WorkItems } from '../src/workitems.mjs';
+import { sourceCli } from '../src/sources/cli.mjs';
 import { MeegleSource } from '../src/sources/meegle.mjs';
 const source = { id:'github-demo', provider:'github', enabled:true, operatorPaused:false, host:'github.test', account:'actor', profile:'test', container:'org/repo', types:['issue'], cliPath:'/fake/gh', project:'demo', agent:'codex', mode:'write', initialSync:'enqueue', trustedActors:['trusted'], filters:{states:['open']}, pollIntervalSeconds:60, maxPages:2, maxItems:5 };
 function fixture(t, changes={}) {
@@ -446,14 +447,37 @@ test('close during dispatch project wait leaves admitted revision awaiting resum
  const pending=f.work.dispatch(item.id);await ready;f.work.close();release();await pending;assert.equal(f.store.workAttempts().length,0);assert.equal(f.work.item(item.id).state,'awaiting_resume');assert.equal(f.work.item(item.id).processedRevisionId,undefined);
 });
 test('service stop cancels an entered CLI writer as unknown and retains object gate',async t=>{
- const {GitHubSource}=await import('../src/sources/github.mjs');const f=await actionFixture(t),dir=join(f.store.dir,'writer'),cliPath=join(dir,'gh'),pidFile=join(dir,'pid');mkdirSync(dir);
- symlinkSync(process.execPath,join(dir,'node'));
- writeFileSync(cliPath,`#!${dir}/node\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);`,{mode:0o755});
- const provider=new GitHubSource(),expected={id:'I_1',state:'OPEN',updatedAt:'version1',body:'body'};
+ const {GitHubSource}=await import('../src/sources/github.mjs');
+ const f=await actionFixture(t,{cliPath:process.execPath}),dir=join(f.store.dir,'writer'),readyPath=join(dir,'ready');
+ mkdirSync(dir);
+ const script='require("node:fs").mkdirSync(process.argv[1]); setInterval(() => {}, 1000);';
+ let writing;
+ const provider=new GitHubSource({env:{},cli(path,args,options){
+  writing=sourceCli(path,['-e',script,'--',readyPath,...args],options);
+  return writing;
+ }});
+ const expected={id:'I_1',state:'OPEN',updatedAt:'version1',body:'body'};
  f.adapter.availableActions=async()=>[{kind:'comment',remoteNodeId:expected.id,expectedRemoteState:'open',remoteVersion:expected.updatedAt,detailDigest:provider.detailEvidence(expected).digest}];
  const d=await f.work.previewAction(f.item.id,'finished-run',[{kind:'comment',body:'approved'}]);provider.authenticate=async s=>({host:s.host,account:s.account});provider.detail=async()=>expected;
- f.adapter.performAction=(s,...args)=>provider.performAction({...s,cliPath},...args);f.adapter.close=()=>provider.close();const pending=f.work.confirmAction(d.id,d.revision);
- for(let i=0;i<100&&!existsSync(pidFile);i++)await new Promise(r=>setTimeout(r,10));assert.ok(existsSync(pidFile));f.g.stopped=true;f.runs.close();f.work.close();await pending;
+ f.adapter.performAction=(...args)=>provider.performAction(...args);
+ f.adapter.close=()=>provider.close();
+
+ const {promise:ready,resolve:markReady,reject:failReady}=Promise.withResolvers();
+ const watcher=watch(dir,()=>{if(existsSync(readyPath))markReady();});
+ watcher.once('error',failReady);
+ const pending=f.work.confirmAction(d.id,d.revision);
+ try {
+  await Promise.race([ready,pending.then(()=>assert.fail('CLI writer finished before signalling readiness'))]);
+  f.g.stopped=true;
+  f.runs.close();
+  f.work.close();
+  await assert.rejects(writing,{code:'cancelled'});
+  await pending;
+ } finally {
+  watcher.close();
+  provider.close();
+  await pending.catch(()=>{});
+ }
  const action=f.store.externalAction(d.actionIds[0]);assert.equal(action.state,'unknown');assert.ok(f.store.unresolvedExternalAction(action.remoteObjectKey));assert.equal(f.store.externalDraft(d.id).state,'unknown');
 });
 

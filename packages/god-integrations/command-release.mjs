@@ -1,4 +1,4 @@
-import {fileIdentity as runnerFileIdentity} from '../god-core/file-identity.mjs';
+import {fileIdentity as runnerFileIdentity,stableFileIdentity} from '../god-core/file-identity.mjs';
 import { safeError } from '../../src/diagnostics.mjs';
 import { mkdtempSync,writeFileSync,lstatSync,openSync,readSync,fstatSync,closeSync,rmSync,constants,realpathSync,accessSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,23 +8,36 @@ import { runCommand } from '../god-core/commands.mjs';
 import { integrationHash as hash } from '../god-core/integrations.mjs';
 import { WorkbenchError,requireValue } from '../god-core/errors.mjs';
 import { targetDigest,releaseTarget } from './release-target.mjs';
-export function runnerIdentity(runner){
+const runnerPaths=runner=>[runner.command[0],...(/^(?:node|nodejs|python(?:[0-9.]+)?|ruby|bash|sh|zsh|perl)$/.test(runner.command[0].split('/').at(-1))?[runner.command[1]]:[])];
+// A host-local witness for one submission. Re-checking it cannot read contents,
+// add paths, or accept a digest/callback supplied in a persisted release row.
+class RunnerInputs {
+ #files=new Map();
+ constructor(runners){for(const runner of runners)for(const path of runnerPaths(runner))if(!this.#files.has(path))this.#files.set(path,stableFileIdentity(path));}
+ static identity(inputs,path){
+  const file=inputs.#files.get(path);requireValue(file&&realpathSync(path)===file.resolved,'integration_dependency_changed','原入口或脚本路径已变化。');
+  const stat=lstatSync(file.resolved,{bigint:true});requireValue(Object.entries(file.stat).every(([key,value])=>String(stat[key])===value),'integration_dependency_changed','已核实的入口或脚本文件已变化。');
+  return [file.path,file.resolved,file.sha256];
+ }
+}
+export const prepareRunnerInputs=runners=>new RunnerInputs(runners);
+export function runnerIdentity(runner,inputs){
  try{
   accessSync(runner.command[0],constants.X_OK);
-  const paths=[runner.command[0],...(/^(?:node|nodejs|python(?:[0-9.]+)?|ruby|bash|sh|zsh|perl)$/.test(runner.command[0].split('/').at(-1))?[runner.command[1]]:[])];
-  return hash({runner,files:paths.map(runnerFileIdentity)});
+  return hash({runner,files:runnerPaths(runner).map(inputs===undefined?runnerFileIdentity:path=>RunnerInputs.identity(inputs,path))});
  }catch(e){if(e instanceof WorkbenchError)throw e;throw new WorkbenchError('integration_dependency_missing','原发布入口或脚本不可访问。',503);}
 }
 
 export class CommandReleases {
  constructor({command=runCommand}={}){this.command=command;this.controller=new AbortController();}
  close(){this.controller.abort();}
- async call(action,step,{onSpawn}={}){
+ async call(action,step,{onSpawn,beforeSubmit}={}){
   try{requireValue(runnerIdentity(step.runner)===step.runnerDigest,'integration_dependency_changed','原发布入口或脚本已变化，未执行。');}catch(error){throw Object.assign(error,{submitted:false});}
   const dir=mkdtempSync(join(tmpdir(),'darwin-release-')),reportPath=join(dir,'report.json'),requestPath=join(dir,'request.json');let spawned=false;
   const request={schema:'darwin-release-request/v1',action,operationId:step.operationId??randomUUID(),requestId:step.requestId??null,target:releaseTarget(step.target),commit:action==='inspect-target'?null:step.commit,branch:step.branch??null,changeContent:step.changeContent??'',reportPath};
   try{
    writeFileSync(requestPath,JSON.stringify(request),{mode:0o600,flag:'wx'});
+   if(['deploy','execute-approved'].includes(action) && (step.businessAuthority || beforeSubmit))requireValue(beforeSubmit?.()===true,'permission_denied','本次发布授权已失效，未发送。');
    await this.command([...step.runner.command,'--request',requestPath],{cwd:step.cwd,interpolate:false,timeoutMs:step.runner.timeoutMs,signal:this.controller.signal,onSpawn:pid=>{spawned=true;onSpawn?.(pid);}});
    let report;try{const st=lstatSync(reportPath);requireValue(st.isFile()&&!st.isSymbolicLink()&&st.size<=1048576,'release_report_invalid','发布报告文件无效。',502);const fd=openSync(reportPath,constants.O_RDONLY|constants.O_NOFOLLOW);try{const actual=fstatSync(fd);requireValue(actual.isFile()&&actual.size<=1048576&&actual.ino===st.ino,'release_report_invalid','发布报告文件已变化。',502);const bytes=Buffer.alloc(1048577);const count=readSync(fd,bytes,0,bytes.length,0);requireValue(count<=1048576,'release_report_invalid','发布报告超过限制。',502);report=JSON.parse(bytes.subarray(0,count).toString('utf8'));}finally{closeSync(fd);}}catch{throw new WorkbenchError('release_report_invalid','发布报告缺失、损坏或超过限制。',502);}
    requireValue(report?.schema==='darwin-release-report/v1'&&report.action===action&&report.operationId===request.operationId&&targetDigest(report.target)===targetDigest(request.target)&&Number.isFinite(report.observedAt)&&report.observedAt>0&&typeof report.source==='string'&&report.source&&typeof report.effectsKnown==='boolean','release_identity','发布报告与原操作身份不一致。',502);

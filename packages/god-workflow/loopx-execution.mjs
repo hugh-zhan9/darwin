@@ -186,6 +186,8 @@ export class LoopxExecution {
     this.w.update(id, {execution: {...d.execution, phase: 'verify', checkpointId: checkpoint.id, pendingReceiptId:null}});
     return {checkpointId: checkpoint.id, requiredReviewAxes, requiredChecks:checks.map(check=>inheritedChecks[check.id]?{...check,inherited:true}:syntaxProfiles[check.id]?{...check,command:syntaxProfiles[check.id].command,shell:'/bin/sh',login:false}:reuseUnavailable[check.id]?{...check,reuseUnavailable:reuseUnavailable[check.id]}:check), codeSnapshots, acceptancePlanDigest};
   }
+  // Only the exact shell argv can represent a host-declared native check.
+  checkArgv(command) { return typeof command==='string' && !/[\r\n]/.test(command) ? commandArgv(command) : null; }
   checkpointRecord(d, a, id) {
     const checkpoint = this.w.db.get('artifact', id);
     assert(checkpoint && checkpoint.stage === 'execution-checkpoint' && checkpoint.valid && checkpoint.deliveryId === d.id && checkpoint.attemptId === a.id && checkpoint.sessionId === a.sessionId && checkpoint.turnId === a.turnId && same(checkpoint.basis, d.execution.basis), '检查点不属于本次执行。');
@@ -219,7 +221,7 @@ export class LoopxExecution {
     const children = new Map();
     for (let i = 0; i < items.length; i++) for (const childId of childIds(items[i])) { assert(typeof childId === 'string' && childId, '子代理身份无效。'); if (!children.has(childId)) children.set(childId, {item: items[i], index: i}); }
     const reviews = [];
-    for(const [childId,spawn] of children){const review=await this.readReview(d,a,checkpoint,childId,spawn,anchorEnd,anchor);if(review)reviews.push(review);}
+    for(const [childId,spawn] of children){const review=await this.readReview(d,a,checkpoint,childId,spawn,anchorEnd,anchor,{observeReturn:true});if(review)reviews.push(review);}
     for(const axis of ['standards','spec'])if(!reviews.some(row=>row.axis===axis)){const inherited=this.inheritableReview(d,a,checkpoint,axis);if(inherited)reviews.push(await this.inheritReview(d,a,checkpoint,inherited.id));}
     assert(['standards', 'spec'].every(axis => reviews.some(review => review.axis === axis)), '缺少覆盖所有仓库的 standards/spec 双轴真实独立审查。');
     const current = this.context(id, attemptId); this.checkpointRecord(current.d, current.a, checkpointId);
@@ -228,7 +230,7 @@ export class LoopxExecution {
     if (task) this.w.update(id,{execution:{...this.w.row(id).execution,pendingReceiptId:receipt.id}});
     return {receiptId: receipt.id};
   }
-  async readReview(d,a,checkpoint,childId,spawn,anchorEnd,anchor){
+  async readReview(d,a,checkpoint,childId,spawn,anchorEnd,anchor,{observeReturn=false}={}){
     const agent=this.w.g.agents.get(a.backend),task=d.executionProtocol==='task/v1';
     assert(childId!==a.sessionId,'父执行者不能以自身作为独立审查轴。');
       const evidence = await agent.executionReview(a.sessionId, childId), {thread, turn, items: childItems} = evidence ?? {};
@@ -245,6 +247,15 @@ export class LoopxExecution {
       assert(latest.status === 'completed' && turn?.status === 'completed' && latest.id===turn.id && createdAt >= anchorEnd && (first?.startedAtMs ?? timeUpper(first?.startedAt)) >= anchorEnd && itemTime(spawn.item) >= anchorEnd, '独立审查不是本检查点之后的新完成会话。');
       assert(d.workspaces.some(ws => ws.path === thread.cwd), '独立审查工作区不属于当前交付。');
       assert(!childItems.some(item => item.type === 'fileChange' || isSpawn(item)), '独立审查代理写入文件或继续委派，不能采用。');
+      // The final verifier can reject one already substantiated child report.
+      // Re-check its adopted snapshot before saving, without reading new sessions
+      // or turning a historical continuity/receipt recheck into a fresh fact.
+      if(observeReturn && this.w.findings?.options(d) && ['standards','spec'].includes(report.axis) && ['changes','pass','blocked'].includes(report.verdict) && same(report.codeSnapshots,checkpoint.codeSnapshots) && (!checkpoint.acceptancePlanDigest || report.acceptancePlanDigest===checkpoint.acceptancePlanDigest) && Array.isArray(report.findings) && report.findings.some(f=>['Critical','Important'].includes(f?.severity) && typeof f.text==='string' && f.text.trim()) && typeof turn.id==='string' && turn.id){
+        const current=this.context(d.id,a.id);this.checkpointRecord(current.d,current.a,checkpoint.id);
+        this.w.findings.write(current.d,()=>{const live=this.w.row(d.id);if(!this.w.valid(a.id) || live.revision!==current.d.revision || live.execution.checkpointId!==checkpoint.id)return;
+          this.w.findings.record(live,current.a,{kind:'review',factId:hash([checkpoint.id,childId,turn.id,report.axis,final.id??null])},'review_passed','review_returned',[checkpoint.codeSnapshots,hash(final.text)],{stage:'verify',artifactId:checkpoint.id,notify:true});
+        });
+      }
       assert(['standards', 'spec'].includes(report.axis) && report.verdict === 'pass' && Array.isArray(report.findings) && report.findings.every(finding => finding && ['Critical', 'Important', 'Minor'].includes(finding.severity) && finding.severity === 'Minor') && same(report.codeSnapshots, checkpoint.codeSnapshots), '独立审查未通过或代码范围不匹配。');
       assert(!checkpoint.acceptancePlanDigest || report.acceptancePlanDigest === checkpoint.acceptancePlanDigest, '独立审查没有绑定当前业务验收计划。');
       return {axis: report.axis, threadId: childId, turnId: turn.id, report, textHash: hash(final.text), output: bounded(final.text)};

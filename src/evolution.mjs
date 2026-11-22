@@ -4,11 +4,17 @@ import { evolutionWorkspaces, evolutionBuilds, evolutionReleases, installerAlive
 import { runEvolutionCommand } from './evolution-command.mjs';
 import { discoveryPrompt, parseEvolutionDiscovery, evolutionPlan } from './evolution-prompts.mjs';
 import { workspaceSnapshot } from './workspace.mjs';
+import { DeliveryEvolutionTools } from './delivery-evolution-tools.mjs';
+import { DeliveryEvolutionPublication } from './delivery-evolution-publication.mjs';
 import { isPrivateTarget } from './target.mjs';
 import { loadConfig } from './config.mjs';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { usageText } from './usage.ts';
+import { ExecutionOwnership, installationKeys, installationOverlap } from '../packages/god-core/ownership.mjs';
+
+const activeInstallation = row => ['installing','unknown'].includes(row.state) && !!row.requestPath;
+const installationWrite = {deliveryFindings:true};
 
 const terminal = new Set(['installed', 'skipped', 'blocked', 'failed']);
 const active = new Set(['discovering', 'executing', 'verifying', 'reviewing', 'preparing', 'held', 'install_pending', 'installing', 'unknown']);
@@ -16,7 +22,10 @@ export class Evolution {
   constructor({ gateway, launchInstaller = launchEvolutionInstaller }) {
     this.g = gateway; this.store = gateway.store; this.settings = evolutionSettings(gateway.config); this.digest = policyDigest(gateway.config);
     this.launchInstaller = launchInstaller; this.operations = new Set(); this.closed = false;
-    this.controller = new AbortController();
+    this.controller = new AbortController(); this.tools = new DeliveryEvolutionTools(gateway);
+    this.ownership = new ExecutionOwnership(this.store);
+    this.publication = new DeliveryEvolutionPublication(this);
+    this.g.runs.setInstallationMaintenance?.(() => this.installationMaintenance());
     for (const row of this.records()) if (row.workspace) {
       try { this.register(row); } catch (error) { if (!terminal.has(row.state)) this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); }
     }
@@ -57,9 +66,32 @@ export class Evolution {
     }
     this.syncMaintenance();
   }
+  installationMaintenance() {
+    return this.records().some(row => row.kind==='god' && activeInstallation(row) && !row.maintenanceReleased) ||
+      this.ownership.installations().some(row => row.owner_kind==='tool-installation');
+  }
   syncMaintenance() {
-    const pending = this.records().some(row => row.kind === 'god' && ['installing', 'unknown'].includes(row.state) && row.requestPath && !row.maintenanceReleased);
-    this.g.runs.maintenance = pending;
+    if(!this.g.runs.setInstallationMaintenance)this.g.runs.maintenance = this.installationMaintenance();
+  }
+  // Older rows did not carry a lease. Reserve their configured destinations (or
+  // conservatively any destination if the old operation cannot be identified).
+  legacyInstallationBasis() {
+    return this.records().filter(activeInstallation).map(row=>{
+      let keys;
+      try {
+        const files=this.settings.targets[row.kind]?.files;
+        keys=row.installationLeases?.map(lease=>lease.key)??(row.digest===this.digest&&files?installationKeys(files.map(unit=>unit.to)):null);
+      }catch{keys=null;}
+      return {id:row.id,revision:row.revision,keys};
+    });
+  }
+  legacyInstallationClear(keys,basis) {
+    const live=this.records().filter(activeInstallation);
+    return live.length===basis.length && live.every((row,i)=>row.id===basis[i].id && row.revision===basis[i].revision &&
+      basis[i].keys && !basis[i].keys.some(a=>keys.some(b=>installationOverlap(a,b))));
+  }
+  installationIdle() {
+    return !this.g.runs.queue.length && !this.store.runRecords().some(run=>!run.executionEnded&&['starting','running','waiting','unknown'].includes(run.state));
   }
   async observe(record) {
     if (!this.settings.enabled || this.paused() || !record || record.source !== 'chat' || record.purpose || !record.inputIds?.length || record.state !== 'completed') return;
@@ -114,6 +146,7 @@ export class Evolution {
     this.ticking = true;
     try {
       await this.pollInstallations();
+      await this.publication.tick();
       if (!this.settings.enabled || this.paused()) return;
       const held = this.records().find(row => row.state === 'held');
       if (held) {
@@ -243,14 +276,34 @@ export class Evolution {
     row = this.row(row.id);
     if (row.state !== 'install_pending' || this.paused()) return;
     this.assertPolicy(row);
-    if (row.kind === 'god') {
-      if (this.g.runs.queue.length || this.store.runRecords().some(run => !run.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(run.state))) return;
-      this.g.runs.maintenance = true;
-    }
-    row = this.change(row.id, { state: 'installing', requestPath: releasePaths(this.g.config, row.id).request });
-    try { await this.launchInstaller(this.g.config, { id: row.id, kind: row.kind, root: this.settings.targets[row.kind].root, sourceHead: row.sourceHead, digest: row.digest, workspace: row.workspace, buildId: row.buildId, buildWorkspace: row.buildWorkspace, commit: row.commit, snapshotId: row.snapshotId, manifest: row.manifest, expectedInstalled: row.expectedInstalled }); }
-    catch (error) { this.change(row.id, { state: error.submitted === false ? 'failed' : 'unknown', error: this.g.safeError(error) }); if (error.submitted === false) this.releaseProject(row); }
+    const keys=installationKeys(this.settings.targets[row.kind].files.map(unit=>unit.to)),basis=this.legacyInstallationBasis();
+    try {
+      row=this.store.atomic(()=>{
+        const live=this.row(row.id);
+        if(live.revision!==row.revision || !this.legacyInstallationClear(keys,basis) || row.kind==='god' && !this.installationIdle())return;
+        const installationLeases=keys.map(key=>({key,generation:this.ownership.claim(key,'legacy-installation',live.id).generation}));
+        return this.change(live.id,{state:'installing',requestPath:releasePaths(this.g.config,live.id).request,installationLeases});
+      },installationWrite);
+    }catch(error){if(error.code!=='resource_busy')throw error;return;}
+    if(!row)return;
     this.syncMaintenance();
+    try { await this.launchInstaller(this.g.config, { id: row.id, kind: row.kind, root: this.settings.targets[row.kind].root, sourceHead: row.sourceHead, digest: row.digest, workspace: row.workspace, buildId: row.buildId, buildWorkspace: row.buildWorkspace, commit: row.commit, snapshotId: row.snapshotId, manifest: row.manifest, expectedInstalled: row.expectedInstalled, installationLeases:row.installationLeases }); }
+    catch (error) {
+      const failed=error.submitted===false;
+      const settled=this.finishInstallation(row,{state:failed?'failed':'unknown',error:this.g.safeError(error)});
+      if(settled && failed)this.releaseProject(settled);
+    }
+    this.syncMaintenance();
+  }
+  finishInstallation(row,patch) {
+    return this.store.atomic(()=>{
+      const live=this.row(row.id);
+      if(live.revision!==row.revision || !activeInstallation(live))return;
+      const completed=this.store.saveEvolution({...live,...patch,updatedAt:Date.now()},live.revision);
+      if(['installed','failed'].includes(patch.state))for(const {key,generation} of live.installationLeases??[])
+        this.ownership.release(key,'legacy-installation',row.id,generation);
+      return completed;
+    },installationWrite);
   }
   async pollInstallations() {
     for (const row of this.records().filter(row => ['installing', 'unknown'].includes(row.state) && row.requestPath)) {
@@ -258,16 +311,17 @@ export class Evolution {
       if (observed.alive !== false) continue;
       if (!observed.receipt) {
         const admitted = existsSync(observed.paths.admission);
-        this.change(row.id, { state: admitted ? 'unknown' : 'failed', error: admitted ? '安装执行方已结束但没有终态回执，未重放。' : '安装执行方在接收前结束，未执行安装。' });
-        if (!admitted) this.releaseProject(row);
+        const settled = this.finishInstallation(row, { state: admitted ? 'unknown' : 'failed', error: admitted ? '安装执行方已结束但没有终态回执，未重放。' : '安装执行方在接收前结束，未执行安装。' });
+        if (settled && !admitted) this.releaseProject(settled);
         continue;
       }
-      if (observed.receipt.state === 'installed' && observed.receipt.commit === row.commit) {
-        try { await this.completeInstallation(row); } catch (error) { this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); }
-      } else if (['failed', 'unknown'].includes(observed.receipt.state)) {
-        this.change(row.id, { state: observed.receipt.state, error: observed.receipt.error });
-        if (observed.receipt.state === 'failed') this.releaseProject(row);
-      } else this.change(row.id, { state: 'unknown', error: '原安装进程组已结束，但缺少终态回执；未重放安装。' });
+      const matches = observed.receipt.id === row.id && observed.receipt.commit === row.commit;
+      if (matches && observed.receipt.state === 'installed') {
+        try { await this.completeInstallation(row); } catch (error) { this.finishInstallation(row, { state: 'unknown', error: this.g.safeError(error) }); }
+      } else if (matches && ['failed', 'unknown'].includes(observed.receipt.state)) {
+        const settled = this.finishInstallation(row, { state: observed.receipt.state, error: observed.receipt.error });
+        if (settled && observed.receipt.state === 'failed') this.releaseProject(settled);
+      } else this.finishInstallation(row, { state: 'unknown', error: '原安装进程组已结束，但缺少终态回执；未重放安装。' });
     }
     this.syncMaintenance();
   }
@@ -278,7 +332,8 @@ export class Evolution {
     this.assertPolicy(row); await inspectEvolutionInstallation(this.g.config, row.id);
     if (this.row(row.id).state === 'installed') return;
     if (this.row(row.id).revision !== row.revision) throw new Error('安装记录已变化，请重新核对。');
-    const completed = this.store.saveEvolution({ ...row, state: 'installed', installedAt: Date.now(), error: null }, row.revision);
+    const completed = this.finishInstallation(row, { state: 'installed', installedAt: Date.now(), error: null });
+    if (!completed) throw new Error('安装记录已变化，请重新核对。');
     this.releaseProject(completed); this.syncMaintenance(); await this.notify(completed);
   }
   async recoverNative(row) {

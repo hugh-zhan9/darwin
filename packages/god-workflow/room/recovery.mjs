@@ -48,14 +48,14 @@ export class RoomRecovery {
     const current=this.sameActiveOperation(a);if(!current)return;
     try{await this.r.inspectAttempt(current);}catch(error){this.unknown(current,error);}
   }
-  unsettled(id) {
-    return this.db.all('attempt').some(a=>a.deliveryId===id&&(a.active||a.state==='unknown'||!this.db.store.runRecord(a.runId)?.executionEnded))||this.db.all('roomIntegration').some(i=>i.deliveryId===id&&['applying','unknown'].includes(i.state));
+  unsettled(id,exceptIntent=null) {
+    return this.db.all('attempt').some(a=>a.deliveryId===id&&(a.active||a.state==='unknown'||!this.db.store.runRecord(a.runId)?.executionEnded))||this.db.all('roomIntegration').some(i=>i.deliveryId===id&&i.id!==exceptIntent&&['applying','unknown'].includes(i.state));
   }
-  settle(id,{restart=false}={}) {
+  settle(id,{restart=false,inspected=null}={}) {
     const d=this.r.row(id);
     if(!d.active||d.state==='completed'||restart&&!['ready','running','queued','pausing','paused','unknown'].includes(d.state))return;
     if(!restart&&!d.stopRequested&&!['pausing','unknown'].includes(d.state))return;
-    if(this.unsettled(id)){
+    if(this.unsettled(id,inspected)){
       if(restart&&d.state!=='unknown')this.r.update(id,{state:'unknown',error:d.error??'服务重启，原运行或工作区意图仍待核实。'});
       return;
     }
@@ -63,18 +63,20 @@ export class RoomRecovery {
   }
   async pause(id,expected) {
     const d=this.r.row(id);requireValue(d.revision===expected,'stale_action','房间已变化。');
+    if(d.stopRequested&&this.r.integrations.interruptedRepair(d))return this.r.w.view(id);
     this.db.atomic(()=>{this.r.update(id,{roomEpoch:d.roomEpoch+1,stopRequested:true,state:'pausing'});this.r.inputs.fenceChange(id);});
     for(const a of this.r.active(id))await this.stop(a);
     this.settle(id);return this.r.w.view(id);
   }
   async inspect(id) {
     for(const a of this.r.active(id))await this.r.inspectAttempt(a);
+    const d=this.r.row(id),pending=this.r.integrations.interruptedRepair(d);if(pending){const observation=this.r.integrations.inspectPaused(pending,d);this.settle(id,{inspected:pending.id});return {...this.r.w.view(id),roomIntegrationObservation:observation};}
     for(const i of this.db.all('roomIntegration').filter(i=>i.deliveryId===id&&['applying','unknown'].includes(i.state))){if(i.kind==='candidates')this.r.integrations.apply(i.id,()=>{},true);else this.r.workspaces.recoverIntent(i.id,true);}
     this.settle(id);if(this.r.row(id).roomChange)await this.r.inputs.advance(id);
     return this.r.w.view(id);
   }
   async resume(id,expected) {
-    let d=this.r.row(id);requireValue(d.revision===expected&&!this.unsettled(id)&&(['paused','blocked'].includes(d.state)||['ready','running'].includes(d.state)&&(d.roomAttention?.kind==='agent_unavailable'||this.r.coordinatorBlocked(d))),'stale_action','先核实全部原运行及工作区意图结束。');
+    let d=this.r.row(id);const pending=d.state==='paused'&&this.r.integrations.interruptedRepair(d);requireValue(d.revision===expected&&!this.unsettled(id,pending?.id)&&(['paused','blocked'].includes(d.state)||['ready','running'].includes(d.state)&&(d.roomAttention?.kind==='agent_unavailable'||this.r.coordinatorBlocked(d))),'stale_action','先核实全部原运行及工作区意图结束。');
     await this.r.w.sourceCurrent(d);d=this.r.row(id);requireValue(d.revision===expected,'stale_action','来源核实期间房间变化。');
     // Validate every established identity before scheduling; session creation is
     // allowed only for a purpose that never had a native identity.
@@ -82,6 +84,7 @@ export class RoomRecovery {
     const saved=this.db.store.db.prepare('SELECT * FROM wb_room_sessions WHERE delivery_id=?').all(id);
     for(const s of saved){const route=this.db.session(s.session_id),a=route&&this.db.get('attempt',route.attempt_id);requireValue(a&&!a.active&&this.db.store.runRecord(a.runId)?.executionEnded,'session_unavailable','原运行结束证据缺失。');const thread=await this.r.agent(a).resume(s.session_id);requireValue(thread?.id===s.session_id&&thread.cwd===s.cwd&&thread.status?.type==='idle'&&(!thread.model||thread.model===s.model)&&!this.r.g.activeTurn(thread),'session_unavailable','原会话或冻结模型不可恢复，未创建替代会话。');}
     requireValue(this.r.row(id).revision===expected,'stale_action','核实期间房间变化。');
+    if(pending)this.r.integrations.inspectPaused(pending,this.r.row(id));
     this.db.atomic(()=>{
       const current=this.r.row(id);requireValue(current.revision===expected,'stale_action','核实期间房间变化。');this.r.w.guard(current);this.r.w.sourceIdentity(current);
       const attemptIds=this.db.all('attempt').filter(a=>a.deliveryId===id&&!a.active&&!a.submitted&&!a.turnId&&a.state==='failed'&&a.errorCode==='agent_unavailable'&&this.db.store.runRecord(a.runId)?.executionEnded&&current.teamSnapshot.members.some(m=>m.memberId===a.memberId&&m.backend===a.backend&&m.model===a.model)).map(a=>a.id);
@@ -90,6 +93,7 @@ export class RoomRecovery {
       for(const m of this.r.messages(id).filter(m=>m.state==='paused')){const a=this.db.get('attempt',m.pausedAttemptId);requireValue(a?.stage===current.stage&&!a.active&&this.db.store.runRecord(a.runId)?.executionEnded,'retry_unavailable','原暂停问答尚未核实结束。');this.db.update('roomMessage',m.id,m.revision,{state:'queued',activeAttemptId:null});}
       const next=this.r.update(id,{...(current.stage==='verify'&&this.db.get('attempt',current.roomCheckAttemptId)?.state!=='completed'?{roomCheckAttemptId:null}:{}),state:['release','acceptance'].includes(current.stage)?current.state:'ready',stopRequested:false,error:null,errorCode:null,roomNeedsCoordinate:true});this.r.repairs.refreshAttention(next);
     });
+    if(pending)try{this.r.integrations.apply(pending.id,undefined,true,pending.roomEpoch);}catch(error){const current=this.r.row(id);if(!current.stopRequested&&current.roomEpoch===d.roomEpoch)this.r.update(id,{state:'paused',stopRequested:true,error:this.r.g.safeError(error)});throw error;}
     this.r.w.track(this.r.schedule(id).catch(e=>this.r.block(id,e)));return this.r.w.view(id);
   }
 }

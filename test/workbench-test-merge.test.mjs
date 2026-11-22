@@ -42,3 +42,38 @@ test('missing frozen branch reports its exact name and does not silently use ano
  await assert.rejects(f.w.testMerge.prepare(f.w.row(f.id),source),error=>error.code==='test_missing'&&error.message.includes('refs/heads/release/test')&&error.message.includes('重新确认'));
  assert.equal(f.w.db.all('release').filter(r=>r.kind==='test-integration').length,0);assert.equal(f.w.testMerge.row(source.id).state,'completed');assert.equal(await f.w.testMerge.head(f.ws.path,f.remote,'refs/heads/test'),source.steps[0].commit);
 });
+
+
+test('review: old and new GitHub URL ownership fence the same exact branch in both directions', t=>{
+  const f=setup(t), locks=f.w.db.ownership, ref='refs/heads/test';
+  const key=(remote,branch=ref)=>JSON.stringify(['git-ref',remote,branch]);
+  const old=key('remote:git@github.com:/Fixture/Approved.git'), https=key('remote:https://github.com/fixture/approved.git');
+  const different=key('remote:https://github.com/fixture/approved.git','refs/heads/other');
+  const another=key('remote:https://github.com/fixture/other.git');
+  let original=locks.claim(old,'release','existing-business');
+  assert.throws(()=>locks.claim(https,'tool-publication','tool'),{code:'resource_busy'});
+  const independent=locks.claim(different,'tool-publication','other-branch');assert.ok(independent);
+  assert.ok(locks.claim(another,'release','another-repo'));
+  locks.release(old,'release','existing-business',original.generation);
+  original=locks.claim(https,'tool-publication','tool');
+  assert.throws(()=>locks.claim(old,'release','business'),{code:'resource_busy'});
+});
+
+
+test('review: normal test Git confirmation takes the shared alias without changing authorized URL',async t=>{
+  const f=setup(t), merge=f.w.testMerge, locks=f.w.db.ownership, delivery=f.w.row(f.id);
+  const local=await merge.prepareSource(f.id,{expectedRevision:delivery.revision,message:'source'});
+  const url='ssh://git@github.com/Fixture/Approved.git', steps=local.steps.map(step=>({...step,remote:url}));
+  const r=merge.createGit(delivery,'test_source',steps,local.message);
+  const branch=steps[0].pushRef, toolKey=JSON.stringify(['git-ref','remote:https://github.com/fixture/approved.git',branch]);
+  let schedules=0;
+  merge.schedule=id=>{schedules++;return merge.row(id);}; // No public GitHub request.
+  const confirm=()=>merge.confirmGit(r.id,{expectedRevision:r.revision,payloadHash:r.payloadHash});
+  const previous=locks.claim(toolKey,'tool-publication','existing-tool');
+  await assert.rejects(confirm(),{code:'resource_busy'});assert.equal(schedules,0);
+  locks.release(toolKey,'tool-publication','existing-tool',previous.generation);
+  const scheduled=await confirm();assert.equal(schedules,1);
+  assert.equal(scheduled.steps[0].remote,url);
+  assert.ok(scheduled.owners.some(item=>item.resource_key===JSON.stringify(['git-ref','github:fixture/approved',branch])));
+  assert.throws(()=>locks.claim(toolKey,'tool-publication','next-tool'),{code:'resource_busy'});
+});

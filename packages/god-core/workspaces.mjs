@@ -26,11 +26,12 @@ export function grantWorkspace(config, id, path) {
   const map = grants.get(config) ?? new Map(); map.set(id, root); grants.set(config, map); return root;
 }
 export const workbenchCwdAllowed = (config, cwd) => [...(grants.get(config)?.values() ?? [])].includes(cwd);
-export function createWorkspace(config, deliveryId, repoIndex, root, branch) {
+export function createWorkspace(config, deliveryId, repoIndex, root, branch, pinnedBase) {
   requireValue(/^[a-f0-9-]{36}$/.test(deliveryId) && Number.isSafeInteger(repoIndex), 'invalid_workspace', '交付工作区身份无效。');
   const parent = join(config.stateDir, 'workbench-worktrees'); mkdirSync(parent, { recursive: true, mode: 0o700 });
   requireValue(realpathSync(parent)===parent,'invalid_workspace','交付工作区父目录不能包含链接。');
-  const path = join(parent, `${deliveryId}-${repoIndex}`), base = git(root, ['rev-parse', 'HEAD']);
+  const path = join(parent, `${deliveryId}-${repoIndex}`), base = pinnedBase===undefined?git(root,['rev-parse','HEAD']):pinnedBase;
+  if(pinnedBase!==undefined)requireValue(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)&&git(root,['rev-parse','--verify',base+'^{commit}'])===base,'invalid_workspace','独立工作区缺少原始提交。');
   requireValue(branch===undefined||[`god-delivery/${deliveryId.slice(0,12)}`,`task/${deliveryId.slice(0,12)}`].includes(branch),'invalid_workspace','工作区分支身份无效。');
   git(root, branch?['worktree','add','-b',branch,path,base]:['worktree', 'add', '--detach', path, base]);
   return { path: grantWorkspace(config, `${deliveryId}-${repoIndex}`, path), root, base, ...(branch?{branch}:{}) };

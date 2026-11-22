@@ -54,6 +54,22 @@ for(const lost of [false,true])test('normal delivery stage updates preserve '+(l
  if(lost){assert.match(document.body.textContent,/原消息提交结果尚未确认/);showSaved=true;await click(button('刷新协作记录'));assert.match(document.body.textContent,/消息已保存/);assert.doesNotMatch(document.body.textContent,/原消息提交结果尚未确认/);}
 });
 
+test('a late room inspection cannot display files or continue on a different revision or delivery',async t=>{
+ const actions=[{id:'inspect',label:'核对原整合文件'},{id:'continue',label:'继续原整合'}];
+ const base={id:'first',revision:8,executionMode:'room/v1',stage:'develop',state:'paused',title:'First',project:'p',requirement:{},artifacts:[],releases:[],sessions:[],questions:[],availableActions:actions};
+ const writes=[];let read;
+ globalThis.fetch=async(url,options)=>{if(url.endsWith('/actions')){const {action}=JSON.parse(options.body);assert.equal(action,'inspect');writes.push(url);read=Promise.withResolvers();return response(await read.promise);}return response(url.endsWith('/room')?{members:members(),frozen:true}:url.includes('/tasks')?{tasks:[]}:url.endsWith('/continuity')?{entries:[]}:url.endsWith('/sessions')?{sessions:[]}:url.includes('/findings')?{items:[]}:{messages:[]});};
+ const props={delivery:base,refresh(){},perform:fn=>fn(),back(){}},root=await render(t,Delivery,props);
+ const change=d=>act(async()=>root.render(React.createElement(Delivery,{...props,delivery:d})));
+ const inspect=()=>act(async()=>{button('核对原整合文件').click();});
+ const complete=revision=>act(async()=>read.resolve({...base,revision,roomIntegrationObservation:{files:[{repoIndex:1,path:'first-only.mjs',image:'before'}]}}));
+ const visible=()=>document.querySelector('[aria-label="原整合文件核对结果"]');
+ await inspect();await complete(8);assert.match(visible()?.textContent??'',/first-only\.mjs/);
+ await change({...base,revision:9});assert.ok(!visible(),'a new revision invalidates the old file observation');
+ await inspect();await change({...base,id:'second',title:'Second',revision:9});await complete(9);
+ assert.equal(visible(),null);assert.doesNotMatch(document.body.textContent,/first-only\.mjs|继续原整合/);assert.deepEqual(writes,['/api/deliveries/first/actions','/api/deliveries/first/actions']);
+});
+
 test('lost message response is reconciled by exact persisted request identity without replay',async t=>{
  let sent,writes=0;globalThis.fetch=async(url,options)=>{const body=options?.body&&JSON.parse(options.body);if(body){sent=body;writes++;throw Error('lost response');}if(url.endsWith('/room'))return response({revision:sent?9:8,members:members(),frozen:true});if(url.includes('/tasks'))return response({tasks:[],nextCursor:null});return response({messages:sent?[{id:'persisted',seq:1,senderId:'user',recipientId:sent.recipientId,kind:'input',text:sent.text,state:'saved',requestKey:sent.requestKey}]:[],nextCursor:null});};
  const props={delivery:{id:'d',revision:8,artifacts:[]},refresh(){}},root=await render(t,RoomPanel,props);const textarea=document.querySelector('textarea');await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype,'value').set.call(textarea,'original message');textarea.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});await act(async()=>document.querySelector('form').dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));assert.match(document.body.textContent,/原消息提交结果尚未确认/);assert.equal(writes,1);

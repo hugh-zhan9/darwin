@@ -2,17 +2,31 @@ import {continuityPolicy, resolveContinuityPolicy, assertContinuationTransition,
 import {contextHealth} from './usage.ts';
 import { integrationHash, validateIntegrations, validateRunners } from '../packages/god-core/integrations.mjs';
 import { requireValue } from '../packages/god-core/errors.mjs';
-import { assertStateReadable, assertExecutable, canExecute } from '../packages/god-core/runtime-compat.mjs';
+import { assertStateReadable, assertExecutable, canExecute, formalPublicationReader, nativePublicationReader, githubPublicationReader, runtimeCompatibility, nativePublicationCompatibility } from '../packages/god-core/runtime-compat.mjs';
+import { DeliveryFindings, deliveryFindingsSchema } from './delivery-findings-store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { backendOf } from './agents/identity.mjs';
 import { chatOf, keyOf, normalizeTarget, rootTarget, isPrivateTarget, messageKey, nativeMessageId, legacyIdentity } from './target.mjs';
 
+const formalReaders = Object.freeze([formalPublicationReader,githubPublicationReader]);
+const nativeFormalReaders = Object.freeze([formalPublicationReader,nativePublicationReader]);
+const publicationChanged = ok => requireValue(ok,'formal_publication_changed','正式构建的修复、原合并操作或状态已变化。');
+const nativeBuildIntent = job => job?.publicationBuild?.intentDigest;
+const publicationDigest = value => typeof value==='string' && /^[a-f0-9]{64}$/.test(value);
+const publicationObject = value => !!value && typeof value==='object' && !Array.isArray(value);
+const buildIntentFields = ['merge','intentDigest','intent'];
+const localFindingWrite = { deliveryFindings:true };
+
 export class Store {
-  constructor(dir, config = {}) {
-    assertStateReadable(dir);
+  #compatibility;
+  constructor(dir, config = {}, { nativePublication = false } = {}) {
+    // Internal opt-in, not owner configuration or an advertised package capability.
+    this.#compatibility = nativePublication === true ? nativePublicationCompatibility : runtimeCompatibility;
+    assertStateReadable(dir,this.#compatibility);
     if (Object.hasOwn(config, 'integrations')) validateIntegrations(config.integrations);
     validateRunners(config.releaseRunners);
     this.dir = dir;
@@ -78,6 +92,8 @@ export class Store {
         CREATE TABLE IF NOT EXISTS wb_ownership (resource_key TEXT PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, generation INTEGER NOT NULL, active INTEGER NOT NULL CHECK(active IN (0,1)));
         CREATE TABLE IF NOT EXISTS wb_sessions (session_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, mode TEXT NOT NULL CHECK(mode IN ('inspect','write')));
         CREATE TABLE IF NOT EXISTS wb_deliveries (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS wb_business_child ON wb_deliveries(json_extract(data,'$.repairRef')) WHERE json_type(data,'$.businessRepair')='object' AND json_type(data,'$.repairRef')='text';
+        CREATE UNIQUE INDEX IF NOT EXISTS wb_business_dispatch ON run_records(json_extract(data,'$.repairRef')) WHERE json_extract(data,'$.businessCandidate')=1;
         CREATE UNIQUE INDEX IF NOT EXISTS wb_active_source ON wb_deliveries(json_extract(data,'$.sourceKey')) WHERE json_extract(data,'$.active')=1;
         CREATE TABLE IF NOT EXISTS wb_attempts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_artifacts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -114,6 +130,15 @@ export class Store {
         CREATE UNIQUE INDEX IF NOT EXISTS work_active ON work_attempts(json_extract(data,'$.itemId')) WHERE json_extract(data,'$.active')=1;
         CREATE TABLE IF NOT EXISTS work_sessions (session_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, mode TEXT NOT NULL);
       `);
+      this.db.exec(deliveryFindingsSchema);
+      const operationColumns = this.db.prepare('PRAGMA table_info(delivery_evo_operations)').all();
+      if (!operationColumns.some(column => column.name === 'min_reader')) {
+        this.db.exec('ALTER TABLE delivery_evo_operations ADD COLUMN min_reader INTEGER NOT NULL DEFAULT 0');
+      }
+      if (!operationColumns.some(column => column.name === 'formal_evidence')) {
+        this.db.exec('ALTER TABLE delivery_evo_operations ADD COLUMN formal_evidence TEXT');
+      }
+      this.deliveryFindings = new DeliveryFindings(this, config);
       // P004 draft rows without occurrence are the first occurrence; preserve them while
       // replacing the internal index inside the same schema migration transaction.
       const contentIndex=this.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='work_content'").get();
@@ -415,7 +440,13 @@ export class Store {
       if (previous) this.advanceBinding(previous);
     });
   }
-  atomic(work) {
+  atomic(work, { deliveryFindings = false, prepareFindingWrite } = {}) {
+    // Claiming workflows opt in at their OUTERMOST transaction, before reading
+    // the candidate or staging child records. For a tool write, also pass its
+    // exact claim/intent descriptor so Git validation finishes before BEGIN.
+    // Legacy callers stay deferred; never silently drop an explicit preparation.
+    requireValue(prepareFindingWrite === undefined || deliveryFindings === true, 'delivery_write_boundary_required', '工具授权须从最外层交付事务核对。');
+    if (deliveryFindings === true) return this.deliveryFindings.atomic(work, prepareFindingWrite);
     if (this.db.isTransaction) return work();
     this.db.exec('BEGIN');
     try { const result = work(); this.db.exec('COMMIT'); return result; }
@@ -522,6 +553,8 @@ export class Store {
     return this.saveWork('external_actions',row,expected);
   }
   unresolvedExternalAction(key) { return this.externalActions().find(a=>a.remoteObjectKey===key&&['sending','unknown'].includes(a.state)); }
+  businessOwner(ref){return this.db.prepare("SELECT d.id FROM wb_deliveries d,json_each(d.data,'$.businessRepair') b WHERE b.key=? UNION ALL SELECT json_extract(a.data,'$.deliveryId') AS id FROM wb_attempts a,json_each(a.data,'$.businessEvidence') e WHERE e.key=? LIMIT 1").get(ref,ref)?.id;}
+  unassignedBusinessFindings(){return this.db.prepare("SELECT id FROM delivery_evo_findings WHERE target_type='business' AND progress='claimed' AND repair_ref IS NOT NULL AND NOT EXISTS(SELECT 1 FROM wb_deliveries d,json_each(d.data,'$.businessRepair') b WHERE b.key=delivery_evo_findings.repair_ref) AND NOT EXISTS(SELECT 1 FROM wb_attempts a,json_each(a.data,'$.businessEvidence') e WHERE e.key=delivery_evo_findings.repair_ref)").all().map(row=>this.deliveryFindings.finding(row.id));}
   sourceBinding(id) { return this.workRecord('source_bindings',id); }
   sourceBindings() { return this.workRows('source_bindings'); }
   workItem(id) { return this.workRecord('work_items',id); }
@@ -532,9 +565,111 @@ export class Store {
   evolution(id) { return this.workRecord('evolution_records', id); }
   evolutionRecords() { return this.workRows('evolution_records'); }
   saveEvolution(row, expected) { return this.saveWork('evolution_records', row, expected); }
+  get formalReaders() { return this.#compatibility.readerVersion === nativePublicationReader ? nativeFormalReaders : formalReaders; }
+  assertFormalReader(reader) {
+    requireValue(this.formalReaders.includes(reader),'unsupported_formal_reader','当前存储不支持此正式操作格式。');
+  }
+  #publicationReaderFloor() {
+    return Number(this.db.prepare("SELECT value FROM metadata WHERE key='minReader'").get()?.value??0);
+  }
+  #nativeBuildState(repairRef) {
+    publicationChanged(this.#publicationReaderFloor()<githubPublicationReader);
+    const run = this.runRecord('tool-'+repairRef), job = run?.toolRepair, f = job && this.deliveryFindings.finding(job.findingId);
+    const merge = this.deliveryFindings.latestOperation(repairRef,'merge');
+    publicationChanged(run?.repairRef===repairRef && job?.repairRef===repairRef && job.stage==='ready' &&
+      job.targetType==='darwin' && f?.targetType==='darwin' && f.owner==='independent_repair' && f.repairRef===repairRef &&
+      job.targetId===f.targetId && job.repositoryDigest===f.repositoryDigest && merge?.state==='verified' &&
+      merge.minReader===formalPublicationReader && merge.binding.targetId===f.targetId && merge.binding.repositoryDigest===f.repositoryDigest &&
+      merge.receipt?.externalRef===job.commit && merge.binding.approvedTree===job.tree && f.version===merge.expectedVersion);
+    return { run, job, f, merge };
+  }
+  #unpublishedBuild(repairRef, revision) {
+    const original = this.#nativeBuildState(repairRef), {job,f,merge} = original;
+    publicationChanged(job.rev===revision && f.progress==='merged' && f.proofDigest===merge.receipt.receiptDigest &&
+      !this.deliveryFindings.latestOperation(repairRef,'publish'));
+    return original;
+  }
+  // First native write: the existing repair run owns the intent, and its own
+  // minReader is visible to reader 5 even before any publish operation exists.
+  // The caller must have completed runtime/OS admission before using this seam.
+  saveNativePublicationBuild(repairRef, revision, input) {
+    this.assertFormalReader(nativePublicationReader);
+    publicationChanged(typeof repairRef==='string' && Number.isSafeInteger(revision) && revision>0 && publicationObject(input));
+    const intent = JSON.parse(JSON.stringify(input));
+    publicationChanged(publicationObject(intent) && Object.keys(intent).every(key=>buildIntentFields.includes(key)) &&
+      publicationDigest(intent.intentDigest) && (!Object.hasOwn(intent,'intent') || publicationObject(intent.intent)));
+    return this.atomic(() => {
+      const { run, job, merge } = this.#unpublishedBuild(repairRef,revision);
+      publicationChanged(!job.publicationBuild && intent.merge===merge.operationId);
+      return this.#writeNativeBuild(run,job,intent,'intent');
+    },localFindingWrite);
+  }
+  // Seal one host-verified result on the same claim. The host still verifies
+  // source and archive bytes outside the SQLite writer; this stores their identity.
+  saveNativePublicationBuildResult(repairRef, revision, intentDigest, input) {
+    this.assertFormalReader(nativePublicationReader);
+    publicationChanged(typeof repairRef==='string' && Number.isSafeInteger(revision) && revision>0 &&
+      publicationDigest(intentDigest) && publicationObject(input));
+    const result = JSON.parse(JSON.stringify(input));
+    publicationChanged(publicationObject(result) && !buildIntentFields.some(key=>Object.hasOwn(result,key)) &&
+      [result.digest,result.manifestDigest,result.proof,result.archiveBinding].every(publicationDigest) &&
+      result.manifest?.artifactDigest===result.digest && result.manifest.manifestDigest===result.manifestDigest);
+    return this.atomic(() => {
+      const { run, job, merge } = this.#unpublishedBuild(repairRef,revision), intent = job.publicationBuild;
+      publicationChanged(run.minReader===nativePublicationReader && intent?.intentDigest===intentDigest &&
+        intent.merge===merge.operationId && !Object.hasOwn(intent,'digest'));
+      return this.#writeNativeBuild(run,job,{...intent,...result},'result');
+    },localFindingWrite);
+  }
+  #writeNativeBuild(run, job, publicationBuild, phase) {
+    const saved = this.#updateRun(run.id,{ minReader:nativePublicationReader, toolRepair:{...job,rev:job.rev+1,publicationBuild} },undefined,phase);
+    publicationChanged(saved);
+    return saved.toolRepair;
+  }
+  intendToolPublication(intent, revision, reserve, { reader = formalPublicationReader } = {}) {
+    this.assertFormalReader(reader);
+    const prepared = { kind:'intent', intent, revision };
+    return this.atomic(() => {
+      const result = this.deliveryFindings.intend(intent, revision, reader);
+      if (!result.created) return result; // A readback never reformats the original operation.
+      if(reader===githubPublicationReader)publicationChanged(this.#publicationReaderFloor()!==nativePublicationReader);
+      if (reader===nativePublicationReader) {
+        const { run, job, merge } = this.#nativeBuildState(intent.repairRef), build = job.publicationBuild;
+        publicationChanged(intent.step!=='merge' && run.minReader===nativePublicationReader && nativeBuildIntent(job)!==undefined &&
+          build?.merge===merge.operationId && build.digest===intent.binding.artifactDigest && merge.receipt.externalRef===intent.binding.mergeCommit);
+        if (intent.step!=='publish') {
+          const parent = this.deliveryFindings.latestOperation(intent.repairRef,intent.step==='install'?'publish':'install');
+          publicationChanged(parent?.minReader===nativePublicationReader);
+        }
+      } else if (reader!==githubPublicationReader && intent.step!=='merge') {
+        publicationChanged(this.runRecord('tool-'+intent.repairRef)?.minReader!==nativePublicationReader);
+      }
+      this.raiseReader(reader);
+      const id = result.operation.operationId;
+      this.db.prepare('UPDATE delivery_evo_operations SET min_reader=? WHERE id=?').run(reader,id);
+      const operation = this.deliveryFindings.operation(id);
+      reserve(operation);
+      return { created:true, operation };
+    }, { deliveryFindings:true, prepareFindingWrite:prepared });
+  }
+  toolPublicationIntents() {
+    return this.db.prepare('SELECT id FROM delivery_evo_operations WHERE min_reader<>0 ORDER BY rowid').all()
+      .map(({id}) => this.deliveryFindings.operation(id));
+  }
+  formalEvidence(id) {
+    const row = this.db.prepare('SELECT min_reader,formal_evidence FROM delivery_evo_operations WHERE id=?').get(id);
+    if (row && row.min_reader!==0) this.assertFormalReader(row.min_reader);
+    return JSON.parse(row?.formal_evidence??'null');
+  }
+  saveFormalEvidence(id,evidence,{ reader = formalPublicationReader } = {}) {
+    requireValue(this.db.isTransaction,'delivery_write_boundary_required','正式操作收据须在同一事务结算。');
+    this.assertFormalReader(reader);
+    const saved = this.db.prepare('UPDATE delivery_evo_operations SET formal_evidence=? WHERE id=? AND min_reader=?').run(JSON.stringify(evidence),id,reader);
+    requireValue(saved.changes===1,'unsupported_formal_reader','收据与原正式操作格式不符。');
+  }
   workRows(table) { return this.db.prepare(`SELECT id FROM ${table} ORDER BY rowid`).all().map(row=>this.workRecord(table,row.id)); }
   canExecuteRecord(row) {
-    if (!canExecute(row)) return false;
+    if (!canExecute(row,nativeBuildIntent(row?.toolRepair) === undefined ? runtimeCompatibility : this.#compatibility)) return false;
     const deliveryId = row.workflowId ?? row.deliveryId;
     return !deliveryId || canExecute(this.workRecord('wb_deliveries', deliveryId));
   }
@@ -567,6 +702,8 @@ export class Store {
       requireValue(['teamSnapshot','teamHash','roomId','sourceKey','executionMode'].every(key => JSON.stringify(previous[key]) === JSON.stringify(row[key])), 'team_frozen', '启动后的团队与房间身份不可修改。');
     }
     if (table === 'wb_deliveries') {
+      if(previous?.businessRepair)requireValue(Object.entries(previous.businessRepair).every(([ref,basis])=>JSON.stringify(row.businessRepair?.[ref])===JSON.stringify(basis))&&row.repairRef===previous.repairRef&&row.sourceKey===previous.sourceKey&&row.sourceId===previous.sourceId&&row.project===previous.project,'business_source_changed','修复来源、项目及授权依据不可替换。');
+      if(row.businessRepair)row={...row,minReader:Math.max(4,row.minReader??0)};
       if (previous) requireValue(['integrationSnapshot','integrationDigest',...(binding?[]:['releaseBinding'])].every(k=>JSON.stringify(previous[k])===JSON.stringify(row[k])), 'integration_snapshot_changed', '交付集成选择不可修改。');
       if (row.integrationSnapshot) { requireValue(row.integrationDigest===integrationHash(row.integrationSnapshot)&&Number.isSafeInteger(row.minReader)&&row.minReader>=2,'integration_snapshot_changed','交付集成摘要或 reader 下限无效。'); this.raiseReader(); }
     }
@@ -574,6 +711,7 @@ export class Store {
     if(table==='wb_projects'&&Object.hasOwn(row,'sessionContinuity')){continuityPolicy(row.sessionContinuity,{partial:true});this.raiseReader(3);}
     if (table === 'wb_projects' && ['integrations','deliveryRules','releaseTargets'].some(k=>Object.hasOwn(row,k))) { if(Object.hasOwn(row,'integrations'))validateIntegrations(row.integrations,{project:true}); this.raiseReader(); }
     if (table === 'wb_attempts' && row.deliveryId) { const owner=this.workRecord('wb_deliveries',row.deliveryId); if(owner?.sessionContinuity!==undefined){row={...row,minReader:Math.max(3,row.minReader??0,owner.minReader??0)};this.raiseReader(3);}if(owner?.integrationSnapshot){requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');row={...row,integrationDigest:owner.integrationDigest,minReader:Math.max(2,row.minReader??0,owner.minReader??0)};this.raiseReader();} }
+    if (['wb_attempts','wb_releases'].includes(table) && row.deliveryId && this.workRecord('wb_deliveries',row.deliveryId)?.businessRepair)row={...row,minReader:Math.max(4,row.minReader??0)};
     if (table === 'wb_releases' && row.providerId === 'command') this.raiseReader();
     if(row.minReader>=3)this.raiseReader(row.minReader);
     const {id,revision,...data}=row;
@@ -631,11 +769,15 @@ export class Store {
   runForTurn(sessionId, turnId) { if (!sessionId || !turnId) return undefined; const row = this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? AND json_extract(data,'$.turnId')=?").get(sessionId, turnId); return row && JSON.parse(row.data); }
   runsForSession(id) { return id ? this.db.prepare("SELECT data FROM run_records WHERE json_extract(data,'$.sessionId')=? ORDER BY rowid DESC").all(id).map(row=>JSON.parse(row.data)) : []; }
   runRecords() { return this.db.prepare('SELECT data FROM run_records ORDER BY rowid DESC').all().map(row => JSON.parse(row.data)); }
-  createRun(row) { return this.atomic(()=>{ this.assertContinuitySubmission(row.sessionId);if(row.sessionId)row={...row,contextModelRevision:this.sessionMetadata(row.sessionId)?.model_revision??0}; row=this.bindContinuityRun(row,true); this.assertRunWritable(row); if(row.source==='chat'&&row.access==='read'){this.raiseReader();row={...row,minReader:Math.max(row.minReader??0,2)};} row=this.bindRunIntegrations(row); row = this.normalizeData(row); if(row.minReader>=3)this.raiseReader(row.minReader); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }); }
-  bindRunIntegrations(row) { const owner=row.workflowId&&this.workRecord('wb_deliveries',row.workflowId); if(owner?.sessionContinuity!==undefined){row={...row,minReader:Math.max(3,row.minReader??0,owner.minReader??0)};this.raiseReader(3);}if(!owner?.integrationSnapshot)return row;requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');this.raiseReader();return {...row,integrationDigest:owner.integrationDigest,minReader:Math.max(2,row.minReader??0,owner.minReader??0)}; }
-  updateRun(id, patch, states) { return this.atomic(()=>{
+  createRun(row) { return this.atomic(()=>{ publicationChanged(row.minReader!==nativePublicationReader && nativeBuildIntent(row.toolRepair)===undefined); this.assertContinuitySubmission(row.sessionId);if(row.sessionId)row={...row,contextModelRevision:this.sessionMetadata(row.sessionId)?.model_revision??0}; row=this.bindContinuityRun(row,true); this.assertRunWritable(row); if(row.source==='chat'&&row.access==='read'){this.raiseReader();row={...row,minReader:Math.max(row.minReader??0,2)};} row=this.bindRunIntegrations(row); row = this.normalizeData(row); if(row.minReader>=3)this.raiseReader(row.minReader); this.db.prepare('INSERT INTO run_records VALUES (?,?)').run(row.id, JSON.stringify(row)); return row; }); }
+  bindRunIntegrations(row) { const owner=row.workflowId&&this.workRecord('wb_deliveries',row.workflowId); if(owner?.businessRepair)row={...row,minReader:Math.max(4,row.minReader??0)}; if(owner?.sessionContinuity!==undefined){row={...row,minReader:Math.max(3,row.minReader??0,owner.minReader??0)};this.raiseReader(3);}if(!owner?.integrationSnapshot)return row;requireValue(row.integrationDigest===undefined||row.integrationDigest===owner.integrationDigest,'integration_snapshot_changed','运行集成归属不匹配。');this.raiseReader();return {...row,integrationDigest:owner.integrationDigest,minReader:Math.max(2,row.minReader??0,owner.minReader??0)}; }
+  updateRun(id, patch, states) { return this.#updateRun(id,patch,states); }
+  #updateRun(id, patch, states, nativeWrite) { return this.atomic(()=>{
     const row = this.runRecord(id);
     if (!row || (states && !states.includes(row.state))) return null;
+    if (row.minReader!==nativePublicationReader && (patch.minReader===nativePublicationReader || nativeBuildIntent(patch.toolRepair)!==undefined)) {
+      publicationChanged(nativeWrite==='intent');
+    }
     this.assertRunWritable(row); this.assertRunWritable({ ...row, ...patch });
     requireValue(row.contextModelRevision===undefined||!Object.hasOwn(patch,'contextModelRevision')||patch.contextModelRevision===row.contextModelRevision,'continuity_identity_changed','原观测模型版本不可修改。');
     requireValue(!Object.hasOwn(patch,'minReader') || Number.isSafeInteger(patch.minReader) && patch.minReader >= (row.minReader??0), 'reader_downgrade', 'reader 下限不可降低或删除。');
@@ -644,8 +786,18 @@ export class Store {
     if(row.toolPolicy)requireValue(!Object.hasOwn(patch,'toolPolicy')||JSON.stringify(row.toolPolicy)===JSON.stringify(patch.toolPolicy),'integration_snapshot_changed','工具策略不可修改。');
     for(const k of ['logicalSessionId','segmentEpoch','instanceId',...(this.hasContinuityBinding(row)?['model']:[])])requireValue(row[k]===undefined||!Object.hasOwn(patch,k)||patch[k]===row[k],'continuity_identity_changed','原运行的段归属不可修改。');
     const next = this.bindContinuityRun(this.normalizeData({ ...row, ...patch, id, continuityRevision:(row.continuityRevision??0)+1 }), !this.hasContinuityBinding(row));
+    const data = JSON.stringify(next);
+    if (row.minReader===nativePublicationReader) {
+      // Check the value that will actually be written, not a projection of the
+      // patch. Ordinary run updates may advance the job, but cannot edit its proof.
+      const persisted = JSON.parse(data), original = row.toolRepair, job = persisted.toolRepair;
+      publicationChanged(original && job && persisted.repairRef===row.repairRef &&
+        ['repairRef','findingId','targetType','targetId','repositoryDigest','commit','tree'].every(key=>original[key]===job[key]) &&
+        (job.rev===original.rev+1 || isDeepStrictEqual(job,original)) &&
+        (nativeWrite==='result' || isDeepStrictEqual(job.publicationBuild,original.publicationBuild)));
+    }
     if(next.minReader>=3)this.raiseReader(next.minReader);
-    return this.db.prepare('UPDATE run_records SET data=? WHERE id=? AND data=?').run(JSON.stringify(next), id, JSON.stringify(row)).changes ? next : null;
+    return this.db.prepare('UPDATE run_records SET data=? WHERE id=? AND data=?').run(data, id, JSON.stringify(row)).changes ? next : null;
   }); }
   delivery(id) { const row = this.db.prepare('SELECT data FROM deliveries WHERE id=?').get(id); return row && JSON.parse(row.data); }
   deliveries(runId) { return this.db.prepare('SELECT data FROM deliveries WHERE run_id=? ORDER BY rowid').all(runId).map(row => JSON.parse(row.data)); }

@@ -27,6 +27,7 @@ export class FluxReleases {
     requireValue(result&&result.job_name===step.target.job&&result.environment===step.target.environment&&typeof result.commit==='string'&&git(step.cwd,['rev-parse',result.commit+'^{commit}'])===step.commit,'release_identity','平台回执与授权目标或提交不一致。');
   }
   async deploy(step,options={}){
+    if(step.businessAuthority||options.beforeSubmit)requireValue(options.beforeSubmit?.()===true,'permission_denied','本次发布授权已失效，未发送。');
     const result=await this.call(['deploy','--repo',step.cwd,'--environment',step.target.environment,'--job',step.target.job,'--branch',step.branch,'--commit',step.commit,'--change-content',step.changeContent,'--yes','--auto-continue','--no-input','--json'],step.cwd,1800000,options);
     this.identity(result,step);
     if(result.status==='approval_required') {requireValue(result.approval?.request?.requestId,'release_identity','审批回执缺少原申请 ID。');return {state:'approval_required',requestId:result.approval.request.requestId,approval:result.approval,receipt:result};}
@@ -41,6 +42,7 @@ export class FluxReleases {
   }
   async executeApproved(step,options={}){
     const before=await this.inspect(step);requireValue(before.approval?.canExecute===true&&!before.approval.request.consumedTaskId,'approval_pending','平台尚未允许执行，或申请已经消耗。');
+    if(step.businessAuthority||options.beforeSubmit)requireValue(options.beforeSubmit?.()===true,'permission_denied','本次执行授权已失效，保留原审批。');
     const result=await this.call(['deploy','execute','--repo',step.cwd,'--environment',step.target.environment,'--job',step.target.job,'--request',step.requestId,'--yes','--auto-continue','--json','--no-input'],step.cwd,1800000,options);
     this.identity(result,step);return result.status==='done'?{state:'deployed',requestId:step.requestId,receipt:result}:{state:'unknown',requestId:step.requestId,receipt:result};
   }

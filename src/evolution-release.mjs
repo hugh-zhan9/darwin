@@ -30,9 +30,9 @@ export function readReleaseJson(path) {
   if (!lstatSync(path).isFile() || lstatSync(path).isSymbolicLink() || lstatSync(path).size > 4 * 1024 * 1024) throw new Error('安装回执文件无效。');
   return JSON.parse(readFileSync(path, 'utf8'));
 }
-export function installerAlive(pid) {
+export function installerAlive(pid,{group=true}={}) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return null;
-  try { process.kill(process.platform === 'win32' ? pid : -pid, 0); return true; }
+  try { process.kill(group && process.platform !== 'win32' ? -pid : pid, 0); return true; }
   catch (error) { return error.code === 'ESRCH' ? false : null; }
 }
 export function releaseObservation(config, id) {

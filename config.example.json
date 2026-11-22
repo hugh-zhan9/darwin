@@ -11,6 +11,13 @@
     "enabled": false,
     "targets": {}
   },
+  "deliveryEvolution": {
+    "enabled": false,
+    "observeProjects": [],
+    "egress": [],
+    "targets": [],
+    "formalPublications": []
+  },
   "socketPath": "~/.codex/app-server-control/app-server-control.sock",
   "stateDir": "~/.local/state/feishu-codex-gateway",
   "tasksDir": "tasks",

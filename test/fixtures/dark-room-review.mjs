@@ -3,8 +3,8 @@ import {writeFileSync,mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {writeFixture} from './dark-room-write.mjs';
 
-export async function reviewing(t,{checks=[[process.execPath,'-e','process.stdout.write("actual host check")']],acceptance={commands:[],reason:'No real environment configured in this isolated fixture'},members,setup,write,checked=true,integrations}={}) {
- const f=await writeFixture(t,{integrations,...(members?{members}:{}),async setup(f){if(setup)await setup(f);const path=join(f.config.workbench.skillRoot,'code-review');mkdirSync(path);writeFileSync(join(path,'SKILL.md'),'Complete review material '+ 'x'.repeat(21000)+' END FULL SKILL');}});
+export async function reviewing(t,{checks=[[process.execPath,'-e','process.stdout.write("actual host check")']],acceptance={commands:[],reason:'No real environment configured in this isolated fixture'},members,setup,write,checked=true,integrations,beforeStart}={}) {
+ const f=await writeFixture(t,{integrations,beforeStart,...(members?{members}:{}),async setup(f){if(setup)await setup(f);const path=join(f.config.workbench.skillRoot,'code-review');mkdirSync(path);writeFileSync(join(path,'SKILL.md'),'Complete review material '+ 'x'.repeat(21000)+' END FULL SKILL');}});
  let a=f.active().find(a=>a.purpose==='coordinate');await f.finish(a,f.plan([f.writeTask()]));
  a=f.active().find(a=>a.mode==='write');writeFileSync(join(a.cwd,'feature.txt'),'approved implementation\n');if(write)await write(f,a);
  await f.finish(a,{...f.writeResult(a),checks:checks.map(argv=>({argv})),acceptance});

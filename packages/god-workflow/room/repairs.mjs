@@ -9,6 +9,21 @@ const repairLimit=3,noProgressLimit=2;
 const write=t=>['implementation','repair','test'].includes(t.kind);
 export class RoomRepairs {
   constructor(r){this.r=r;this.db=r.db;}
+  linkFinding(d,f,b){
+    this.r.append(d,'原验收失败已认领。请按原失败证据协调修复：'+b.evidenceKey,'finding:'+f.repairRef,'host',{repairRef:f.repairRef,failureAttemptId:b.sourceAttempt});
+    // Do not reopen a settled task or replace a member already repairing it.
+    for(const t of this.r.tasks(d.id).filter(t=>t.checkFailureId===b.sourceAttempt&&t.repoIndex===b.originalRepoIndex&&!t.activeAttemptId&&['failed','blocked'].includes(t.state)))this.db.update('roomTask',t.id,t.revision,{repairRef:f.repairRef});
+  }
+  findingFor(d,t){if(!t||!d.businessRepair)return;return t.repairRef??Object.entries(d.businessRepair).find(([,b])=>b.originalRepoIndex===t.repoIndex&&b.sourceAttempt===t.checkFailureId)?.[0];}
+  candidate(d,a){
+    const task=this.db.get('roomTask',a.roomTaskId);requireValue(task.activeAttemptId===a.id&&task.basis===a.basis,'stale_action','原协调任务不再有效。');
+    const previous=this.db.get('artifact',task.activeCandidateId);requireValue(previous?.valid&&previous.acceptance,'stage_incomplete','原任务验收依据缺失。');
+    return this.r.workspaces.candidate(d,a,{checks:previous.checks,checkReason:previous.checkReason,acceptance:previous.acceptance});
+  }
+  report(d,a,candidate,adoption){
+    const task=this.db.get('roomTask',a.roomTaskId);requireValue(task.activeAttemptId===a.id&&task.basis===a.basis&&candidate.attemptId===a.id,'stale_action','原协调任务不再有效。');
+    this.db.update('roomTask',task.id,task.revision,{activeAttemptId:null,state:'reported',activeCandidateId:candidate.id,repairRef:a.repairRef});this.r.append(d,'已收取隔离候选，尚待原协调员整合：'+candidate.id,'repair:'+adoption.id);this.r.update(d.id,{roomNeedsCoordinate:true});
+  }
   requiresGlobalDecision(code){return immediate.has(code)&&code!=='agent_unavailable';}
   identityRetryAllowed(d,a) {
     if(!immediate.has(a.errorCode))return true;

@@ -7,7 +7,12 @@ import { DatabaseSync } from 'node:sqlite';
 
 // Reader capability is independent of schema versions and public creation gates.
 // Unknown execution modes remain read-only; room creation stays closed until ready.
-export const runtimeCompatibility = Object.freeze({ readerVersion: 3, executionModes: Object.freeze(['room/v1']) });
+export const formalPublicationReader = 5;
+export const nativePublicationReader = 6;
+export const githubPublicationReader = 7;
+export const runtimeCompatibility = Object.freeze({ readerVersion: githubPublicationReader, executionModes: Object.freeze(['room/v1']) });
+// The native package journal keeps its separately admitted storage capability.
+export const nativePublicationCompatibility = Object.freeze({ ...runtimeCompatibility, readerVersion: nativePublicationReader });
 const legacy = row => row?.executionMode === undefined;
 const minimum = value => {
   if (value === undefined) return 0;
@@ -17,8 +22,8 @@ const minimum = value => {
 export function compatibilityError() {
   return Object.assign(new WorkbenchError('unsupported_execution_mode', '当前运行时不支持此执行模式，仅可查看；请使用支持该模式的版本。'), { submitted: false });
 }
-export function canExecute(row) {
-  return !!row && (legacy(row) || runtimeCompatibility.executionModes.includes(row.executionMode)) && minimum(row.minReader) <= runtimeCompatibility.readerVersion;
+export function canExecute(row, capability = runtimeCompatibility) {
+  return !!row && (legacy(row) || capability.executionModes.includes(row.executionMode)) && minimum(row.minReader) <= capability.readerVersion;
 }
 export function assertExecutable(row) { if (!canExecute(row)) throw compatibilityError(); }
 export function packageCompatibility(codeRoot) {
@@ -43,24 +48,33 @@ export function stateCompatibility(stateDir) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     const has = table => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
-    let minReader = 0;
+    let minReader = 0, requiresNativePublication = false;
     if (has('metadata')) {
       const raw = db.prepare("SELECT value FROM metadata WHERE key='minReader'").get()?.value;
       if (raw !== undefined) minReader = minimum(JSON.parse(raw));
+      requiresNativePublication = minReader===nativePublicationReader;
+    }
+    if (has('delivery_evo_operations') && db.prepare('PRAGMA table_info(delivery_evo_operations)').all().some(column => column.name === 'min_reader')) {
+      const {version:adopted,native} = db.prepare('SELECT MAX(min_reader) AS version, MAX(min_reader=?) AS native FROM delivery_evo_operations').get(nativePublicationReader);
+      requiresNativePublication ||= native===1;
+      minReader = Math.max(minReader, minimum(adopted ?? undefined));
     }
     const modes = new Set();
     const rows = table => has(table) ? db.prepare(`SELECT data FROM ${table}`).all().map(r => JSON.parse(r.data)) : [];
     const runs = rows('run_records');
+    requiresNativePublication ||= runs.some(row=>row.minReader===nativePublicationReader);
     for (const row of [...rows('wb_deliveries'), ...rows('continuity_logicals'), ...runs]) {
       minReader = Math.max(minReader, minimum(row.minReader), row.integrationSnapshot || row.integrationDigest ? 2 : 0);
       if (!legacy(row)) { modes.add(row.executionMode); minReader = Math.max(minReader, 1); }
     }
-    return { minReader, modes: [...modes], runs };
+    return { minReader, modes: [...modes], runs, ...(requiresNativePublication && {requiresNativePublication:true}) };
   } finally { db.close(); }
 }
 export function assertStateReadable(stateDir, capability = runtimeCompatibility) {
   const state = stateCompatibility(stateDir);
-  if (state.minReader > readerVersion(capability)) throw new Error(`状态要求 minReader=${state.minReader}，目标 reader=${readerVersion(capability)}；未启动或覆盖。`);
+  const reader=readerVersion(capability);
+  if (state.minReader > reader) throw new Error(`状态要求 minReader=${state.minReader}，目标 reader=${reader}；未启动或覆盖。`);
+  if (reader===githubPublicationReader && state.requiresNativePublication) throw new WorkbenchError('unsupported_formal_reader','原生发布状态要求显式启用 reader 6。');
   return state;
 }
 export function assertInstallationCompatible(stateDir, candidate, previous, { rollback = false } = {}) {

@@ -1,3 +1,29 @@
+import { useEffect, useEffectEvent, useLayoutEffect, useRef } from 'react';
+
+// A refresh invalidates a snapshot, not the identity of its read. Publish the
+// in-flight result, then read once more if changes arrived while it was pending.
+export function useRefreshRead(owner, target, epoch, read, receive, fail) {
+  const trigger = useRef(null);
+  const run = useEffectEvent(async isCurrent => {
+    try { const value = await read(); if (isCurrent()) receive(value); }
+    catch (error) { if (isCurrent()) fail(error); }
+  });
+  useLayoutEffect(() => {
+    if (owner == null || target == null) return;
+    let current = true, running = false, queued = false;
+    const isCurrent = () => current;
+    trigger.current = async () => {
+      if (running) { queued = true; return; }
+      running = true;
+      do { queued = false; await run(isCurrent); } while (current && queued);
+      running = false;
+    };
+    // Retire the old target at commit, before any late completion can paint it.
+    return () => { current = false; trigger.current = null; };
+  }, [owner, target]);
+  useEffect(() => { void trigger.current?.(); }, [owner, target, epoch]);
+}
+
 let csrf=null;
 export class ApiError extends Error { constructor(code,message){super(message);this.code=code;} }
 export async function connect(){

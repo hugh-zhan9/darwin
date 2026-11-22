@@ -1,3 +1,4 @@
+import { protocolFailure } from './finding-evidence.mjs';
 import { methodReview, methodFields, assertMethodCurrent } from './methods.mjs';
 import {readFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
@@ -51,9 +52,11 @@ export class Reviews {
  completeRoom(d,a) {
   const r=this.w.roomRunner,round=this.db.get('artifact',a.reviewRoundId);this.assertRoomRound(d,round);
   requireValue(Buffer.byteLength(a.output)<=256*1024,'review_output_limit','单轴审查报告超过完整保存预算。');
-  const result=parseStageResult(a.output),task=this.db.get('roomTask',a.roomTaskId);
+  let result;try{result=parseStageResult(a.output);}catch(error){error.invalidReviewResult=true;throw error;}
+  const task=this.db.get('roomTask',a.roomTaskId);
   requireValue(task?.activeAttemptId===a.id&&task.kind==='review'&&task.axis===a.axis&&task.reviewRoundId===round.id&&task.memberId===round.reviewerId&&a.mode==='inspect','role_forbidden','审核身份与本轴任务不符。');
   const artifact=this.db.create('artifact',{deliveryId:d.id,attemptId:a.id,memberId:a.memberId,roomTaskId:task.id,kind:'room_review',stage:'review-axis',repoIndex:a.repoIndex,axis:a.axis,reviewRoundId:round.id,basis:a.basis,snapshotId:d.snapshotId,codeSnapshot:round.snapshots[a.repoIndex].snapshotId,verdict:result.verdict,summary:result.summary,text:result.document,questions:result.questions,valid:true});
+  if(this.w.findings.options(d) && r.acceptedEvidence(d,a))this.w.findings.review(d,a,artifact,result);
   this.db.update('attempt',a.id,this.db.get('attempt',a.id).revision,{reviewResult:result,reviewArtifactId:artifact.id});
   this.db.update('roomTask',task.id,task.revision,{state:'accepted',activeAttemptId:null,resultArtifactIds:[artifact.id]});
   r.append(d,`${a.axis} 审查 ${result.verdict}：${result.summary}`,hash([a.id,'review']),a.memberId);
@@ -121,19 +124,21 @@ export class Reviews {
   for(const child of children){assertMethodCurrent(d,child);requireValue(child.methodId===parent.methodId&&child.methodDigest===parent.methodDigest,'integration_dependency_changed','审查材料归属已变化。');}
  }
  async complete(a,event){
-  let result,error;
+  const d=this.w.row(a.deliveryId);let result,error,invalid=false,parsing=false;
   try{
    requireValue(event.status==='completed','review_interrupted',event.error?.message??'审查未完成。');
    requireValue(Buffer.byteLength(a.output)<=256*1024,'review_output_limit','单轴审查报告超过完整保存预算，请缩小报告；未截断或采用结论。');
-   const d=this.w.row(a.deliveryId);this.w.assertVerificationSet(d);this.assertMaterials(d,this.db.get('attempt',a.parentAttemptId),[a]);
+   this.w.assertVerificationSet(d);this.assertMaterials(d,this.db.get('attempt',a.parentAttemptId),[a]);
    requireValue(workspaceSnapshot(a.cwd).id===a.codeSnapshot,'snapshot_changed','审查期间代码变化。');
-   result=parseStageResult(a.output);
-  }catch(e){error=this.w.g.safeError(e);}
+   parsing=true;result=parseStageResult(a.output);parsing=false;
+  }catch(e){invalid=parsing || protocolFailure(e.code);error=this.w.g.safeError(e);}
   this.db.atomic(()=>{
    const current=this.db.get('attempt',a.id);if(!current.active)return;
+   const capture=this.w.findings.options(d) && this.w.valid(a.id);
    this.db.update('attempt',a.id,current.revision,{active:false,state:error?(event.status==='interrupted'?'interrupted':'failed'):'completed',result,error});
-   this.db.create('artifact',{deliveryId:a.deliveryId,attemptId:a.id,stage:'review-axis',axis:a.axis,repoIndex:a.repoIndex,snapshotId:a.snapshotId,codeSnapshot:a.codeSnapshot,summary:result?.summary??error,text:result?.document??a.output,verdict:result?.verdict??'blocked',valid:!error});
-  });
+   const artifact=this.db.create('artifact',{deliveryId:a.deliveryId,attemptId:a.id,stage:'review-axis',axis:a.axis,repoIndex:a.repoIndex,snapshotId:a.snapshotId,codeSnapshot:a.codeSnapshot,summary:result?.summary??error,text:result?.document??a.output,verdict:result?.verdict??'blocked',valid:!error});
+   if(capture){if(invalid)this.w.findings.record(d,a,{kind:'review',factId:artifact.id},'valid_result','invalid_result',[a.axis,a.codeSnapshot,hash(a.output)],{artifactId:artifact.id,notify:true});else this.w.findings.review(d,a,artifact,result);}
+  },this.w.findings.options(d));
   this.w.g.store.updateRun(a.runId,{executionEnded:true});this.w.g.runs.finish(a.runId,error?'failed':'completed');
   this.w.g.forget(a.sessionId,a.turnId);this.w.g.store.finishTurn(a.sessionId,a.turnId);
   await this.aggregate(a.parentAttemptId);

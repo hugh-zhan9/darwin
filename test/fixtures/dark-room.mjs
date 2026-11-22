@@ -5,7 +5,7 @@ import { RoomStart } from '../../packages/god-workflow/room/start.mjs';
 import { defaultMembers } from '../../packages/god-workflow/room/team.mjs';
 import { roomBasis } from '../../packages/god-workflow/room/protocol.mjs';
 
-export async function roomFixture(t, { directory = false, directoryRoot = false, members = defaultMembers(), concurrency = 1, integrations } = {}) {
+export async function roomFixture(t, { directory = false, directoryRoot = false, members = defaultMembers(), concurrency = 1, integrations, beforeStart } = {}) {
   const f = workbenchFixture(t); if(directoryRoot)f.config.projects.p=f.dir; f.config.maxConcurrentRuns = concurrency; f.config.maxConcurrentPerAgent = concurrency;
   for (const agent of f.agents) {
     agent.configuredModel = async (_cwd, requested) => requested ?? 'frozen-fixture-model'; agent.resolveModel = async (_id, model) => model;
@@ -15,6 +15,7 @@ export async function roomFixture(t, { directory = false, directoryRoot = false,
   }
   const request = { projectId: 'p', objectId: '42', type: 'story', templateId: 'default', templateRevision: 0, members, ...(directory ? { directoryMode: true, directory: directoryRoot ? f.dir : f.repo } : {}) };
   if(integrations)f.w.integrationDefaults=integrationConfig({...f.config,integrations});
+  if(beforeStart)await beforeStart(f);
   const prepared = await f.w.rooms.prepare(request), result = await new RoomStart(f.w.rooms).start({ ...request, requestKey: 'room-fixture-start', integrationDigest: prepared.integrationDigest, prepareHash: prepared.prepareHash });
   const id = result.deliveryId, r = f.w.roomRunner;
   const row = () => r.row(id), attempts = () => f.w.db.all('attempt').filter(a => a.deliveryId === id), active = () => attempts().filter(a => a.active);

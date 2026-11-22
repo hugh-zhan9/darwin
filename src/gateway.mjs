@@ -16,6 +16,7 @@ import { isAllowedCwd, sameProjectDirectory } from './config.mjs';
 import { chatOf, keyOf, sameTarget, isPrivateTarget, isGroupTarget, nativeMessageId, sameChat, sameAccount } from './target.mjs';
 import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } from './artifacts.mjs';
 import { Runs } from './runs.mjs';
+import { DeliveryAttribution } from './delivery-evolution-attribution.mjs';
 import { Inputs, recoverInputs } from './inputs.mjs';
 import { extractAttachment } from './attachments.mjs';
 import { markdownCard } from './feishu/cards.mjs';
@@ -162,6 +163,7 @@ export class Gateway {
     this.workitems = new WorkItems({ gateway:this, providers:sourceProviders });
     this.evolution = new Evolution({ gateway: this });
     this.workflow = new Workflow({ gateway: this });
+    this.deliveryAttribution = new DeliveryAttribution(this);
     this.workbenchNotices = new WorkbenchNotices(this);
     this.continuity = new ChatContinuity(this);
     this.continuityOwners = new ContinuityOwners(this);
@@ -197,15 +199,17 @@ export class Gateway {
         if(legacyToolPolicy(run)&&(!this.isActive(sessionId)||!run.project||!Object.hasOwn(config.projects,run.project)||!sameProjectDirectory(config.projects[run.project],cwd)))throw new Error('旧轮次项目或活动归属无法确认。');
         return assertPolicyRun(run,sessionId,turnId,cwd,store.threadMode(sessionId));
       };
-      agent.toolExecution = (sessionId,turnId,event) => {
-        const row=store.runForTurn(sessionId,turnId);
+      agent.recordCommandGroup = (sessionId,turnId,event,command,save) => this.workflow.findings.group(agent,sessionId,turnId,event,command,save);
+      agent.toolExecution = (sessionId,turnId,event,command) => {
+        const save=()=>{const row=store.runForTurn(sessionId,turnId);
         if(!row||row.backend!==agent.id||row.sessionId!==sessionId||typeof event.id!=='string')throw new Error('宿主工具执行归属未确认。');
         const groups=row.hostToolGroups??[],old=groups.find(g=>g.id===event.id);
         if(event.state==='starting'){if(old||event.processGroupId!==null)throw new Error('重复工具登记。');}
         else if(event.state==='running'){if(old?.state!=='starting'||!Number.isSafeInteger(event.processGroupId)||event.processGroupId<=1)throw new Error('工具进程组身份未确认。');}
         else if(event.state==='exited'){if(old?.state!=='running'||old.processGroupId!==event.processGroupId||!(Number.isInteger(event.exitCode)||typeof event.exitSignal==='string'))throw new Error('工具结束事实未确认。');}
         else throw new Error('无效工具执行事实。');
-        store.updateRun(row.id,{hostToolGroups:[...groups.filter(g=>g.id!==event.id),{...event}]});
+        store.updateRun(row.id,{hostToolGroups:[...groups.filter(g=>g.id!==event.id),{...event}]});};
+        return command ? agent.recordCommandGroup(sessionId,turnId,event,command,save) : save();
       };
       agent.assertHostExecutionEnded = (sessionId,turnId) => {
         const row=store.runForTurn(sessionId,turnId);
@@ -374,14 +378,14 @@ export class Gateway {
     }
   }
   interruptAndWait(id, runId) { this.store.assertSessionWritable(id); this.cancelArtifacts(id, runId); return this.agentFor(id).interruptAndWait(id, runId); }
-  async close() { clearInterval(this.readIdleTimer); this.workbenchNotices.close(); this.workflow.close(); this.evolution.close(); this.workitems.close();this.collaborations.close(); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
+  async close() { clearInterval(this.readIdleTimer); this.deliveryAttribution.close(); this.workbenchNotices.close(); this.workflow.close(); this.evolution.close(); this.workitems.close();this.collaborations.close(); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
 
   async restore() {
     assertStateReadable(this.store.dir);
     recoverInputs(this.store);
     this.handoffs.recover();
     this.collaborations.recover();
-    this.workflow.recover(); this.evolution.recover(); this.evolution.start();
+    this.workflow.recover(); this.deliveryAttribution.recover(); this.evolution.recover(); this.evolution.tools.recover(this.deliveryAttribution.routing); this.evolution.start();
     this.workitems.recover();this.workitems.start();
     const notify = async (target, text) => {
       try { await this.notice(target, text); }

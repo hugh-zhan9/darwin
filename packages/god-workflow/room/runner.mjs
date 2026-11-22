@@ -20,13 +20,18 @@ import { RoomIntegrations } from './integrations.mjs';
 import { roomWorkspacePath, grantRoomWorkspace, grantWorkspace } from '../../god-core/workspaces.mjs';
 
 const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+import { protocolFailure } from '../finding-evidence.mjs';
+
 export class RoomStageRunner {
   constructor(workflow) { this.w = workflow; this.db = workflow.db; this.g = workflow.g; this.sessions = new RoomSessions(this); this.completions = new Map(); this.workspaces = new RoomWorkspaces(this); this.integrations = new RoomIntegrations(this); this.inputs=new RoomMessages(this); this.recovery=new RoomRecovery(this); this.repairs=new RoomRepairs(this); this.stages=new RoomStages(this); this.continuity=new RoomContinuity(this); }
   view(id) {
     const d=this.row(id),source=this.db.get('snapshot',d.snapshotId),incoming=d.newSnapshotId&&this.db.get('snapshot',d.newSnapshotId),active=this.active(id),actions=[];
-    if(d.state==='unknown'||active.some(a=>a.state==='unknown')||d.roomChange||!active.length&&this.recovery.unsettled(id))actions.push({id:'inspect',label:'核实原运行'},{id:'pause',label:'暂停小黑屋'});
+    const pending=d.state==='paused'&&this.integrations.interruptedRepair(d);
+    if(pending&&!this.recovery.unsettled(id,pending.id))actions.push({id:'inspect',label:'核对原整合文件'},{id:'continue',label:'继续原整合'});
+    else if(d.state==='unknown'||active.some(a=>a.state==='unknown')||d.roomChange||!active.length&&this.recovery.unsettled(id))actions.push({id:'inspect',label:'核实原运行'},{id:'pause',label:'暂停小黑屋'});
     else if(active.length)actions.push({id:'pause',label:'暂停小黑屋'});
     else if(d.state==='needs_decision')actions.push({id:'decide',label:d.approvalReady?'确认完整设计':'补充决定'});
+    else if(this.w.acceptance.partialQA(d))actions.push({id:'continue',label:'继续剩余 QA 断言'});
     else if(d.roomAttention?.kind==='agent_unavailable'||this.coordinatorBlocked(d))actions.push({id:'continue',label:'核实原成员恢复并继续'});
     else if(d.roomAttention)actions.push({id:'decide',label:'补充决定'});
     else if(['paused','blocked'].includes(d.state))actions.push({id:'continue',label:'继续原团队'});
@@ -56,13 +61,20 @@ export class RoomStageRunner {
       const designDigest=hash(docs.map(x=>[x.id,x.text])),approved=input.approveImplementation===true;
       d=this.update(id,{stage:approved?'develop':'design',approvalReady:false,state:'ready',questions:[],roomNeedsCoordinate:true,planVersion:d.planVersion+1,
         decisions:[...d.decisions,{stage:'design',snapshotId:d.snapshotId,text:input.note,implementationAuthorized:approved,designDigest,at:Date.now()}]});
+      if(!approved)this.w.findings.decision(d,input.requestKey,input.note,designDigest);
       if(approved){d=this.update(id,{implementationApproval:{basis:roomBasis(d),designDigest,artifactIds:docs.map(x=>x.id)}});this.update(id,{autoRelease:this.w.autoRelease.authorize(d,releaseIntent)});}
       return{id};
-    });
+    },this.w.findings.options(d));
     if(!result.duplicate)this.w.track(this.schedule(id).catch(e=>this.block(id,e)));return this.w.view(id);
   }
   auxiliary(a) { return ['release','acceptance'].includes(a.stage)&&a.backend!=='local'; }
   coordinating(d,a) { return a.purpose==='coordinate'&&(this.auxiliary(a)?this.active(d.id).filter(x=>x.purpose==='coordinate').length===1:d.activeAttemptId===a.id); }
+  holdsMainCoordinator(d,a) {
+    const main=d.stageSessions?.[a.stage];
+    return !this.auxiliary(a) && this.coordinating(d,a) && !a.roomTaskId && !a.roomMessageId && a.mode==='inspect' &&
+      d.teamSnapshot?.members.find(m=>m.profile==='coordinator')?.memberId===a.memberId &&
+      !!main && ['memberId','sessionId','backend','mode','model','cwd'].every(k=>main[k]===a[k]);
+  }
   owns(id) { return this.db.get('delivery', id)?.executionMode === 'room/v1'; }
   row(id) { const d = this.w.readable(id); assertExecutable(d); requireValue(d.executionMode === 'room/v1' && teamHash(d.teamSnapshot?.members) === d.teamHash, 'invalid_team', '房间冻结团队无效。'); return d; }
   update(id, patch) { const d = this.row(id), row = this.db.update('delivery', id, d.revision, patch); this.w.changed(id); return row; }
@@ -77,6 +89,7 @@ export class RoomStageRunner {
     const d = a && this.db.get('delivery', a.deliveryId), member = d?.teamSnapshot?.members.find(m => m.memberId === a.memberId);
     return !!a?.active && d?.executionMode === 'room/v1' && d.active && member?.backend === a.backend && member.model === a.model && (a.basis === roomBasis(d) || this.inputs.equivalent(d,a) || a.purpose==='question'&&this.db.get('roomMessage',a.roomMessageId)?.recipientId===a.memberId) && a.stage === d.stage && a.roomEpoch === d.roomEpoch && a.generation === d.ownershipGeneration && this.db.ownership.valid(d.sourceKey, 'workflow', d.id, a.generation);
   }
+  acceptedEvidence(d,a) {return this.bound(a) && !d.stopRequested && !a.stopRequested && !d.sourceChanged && !d.roomChange;}
   valid(id) { const a = this.db.get('attempt', id), d = a && this.db.get('delivery', a.deliveryId); if(a?.purpose==='checks')return this.stages.valid(a); return this.bound(a) && a.state !== 'unknown' && !d.stopRequested && !d.sourceChanged && !a.stopRequested && !(a.mode==='write'&&!a.submitted&&this.inputs.writeBarrier(d)) && !this.w.closed && !this.g.stopped; }
   roots(d, a) {
     if(a.purpose==='review')return [grantWorkspace(this.w.config,`${d.id}-${a.repoIndex}`,d.workspaces[a.repoIndex].path)];
@@ -110,7 +123,7 @@ export class RoomStageRunner {
     const summary=this.db.store.runsForSession(sessionId).find(run=>run.purpose==='continuity-summary'&&run.executionMode==='room/v1'&&!run.executionEnded);
     if(summary){const op=this.db.store.continuation(summary.continuationId);return {mode:a.mode,queryCwd:a.cwd,queryRoots:a.queryRoots,runId:summary.turnId,active:this.valid(a.id)&&op?.state==='summarizing',acceptsRun:turnId=>this.db.store.runRecord(summary.id)?.turnId===turnId,managedExecution:{evidence:summary.turnId||summary.executionGroup?summary.executionGroup??null:this.executionEvidence(a),persist:evidence=>{const run=this.db.store.runRecord(summary.id);requireValue(!run.turnId||run.turnId===evidence.turnId,'stale_action','摘要结束证据身份不匹配。');this.db.store.updateRun(run.id,{executionGroup:evidence});}}};}
     const d=this.row(a.deliveryId),queryRoots=a.mode==='inspect'&&d.directoryMode&&d.scopeSelected&&a.stage==='analyze'&&a.repoIndex===null?d.repositories.map(path=>grantRepository(this.w.config,d.project,path)):a.queryRoots;
-    return { mode: a.mode, queryCwd: a.cwd, queryRoots, runId: a.turnId, active: this.valid(a.id), acceptsRun: turnId => this.valid(a.id) && this.db.get('attempt', a.id).turnId === turnId,
+    return { ...this.w.findings.context(a), mode: a.mode, queryCwd: a.cwd, queryRoots, runId: a.turnId, active: this.valid(a.id), acceptsRun: turnId => this.valid(a.id) && this.db.get('attempt', a.id).turnId === turnId,
       managedExecution: { evidence: this.executionEvidence(a), persist: evidence => {
         const current = this.db.get('attempt', a.id);
         requireValue(current?.sessionId === sessionId && (!current.turnId || current.turnId === evidence.turnId), 'stale_action', '结束证据不属于当前成员轮次。');
@@ -140,11 +153,12 @@ export class RoomStageRunner {
       if(write){requireValue(!this.inputs.writeBarrier(d),'message_pending','待分流消息暂停新写任务。');this.workspaces.assertApproved(d);requireValue(member.profile==='developer','role_forbidden','只有开发成员可写入。');}
       if (task) { task = this.db.get('roomTask', task.id); requireValue(task?.basis === roomBasis(d) && task.stage === d.stage && !task.activeAttemptId && ['planned', 'waiting_dependency'].includes(task.state) && task.dependencies.every(id => this.db.get('roomTask', id)?.state === 'accepted'), 'stale_action', '任务依赖或版本尚未就绪。'); }
       if(task){this.repairs.reserve(d,task);task=this.db.get('roomTask',task.id);}
-      const a = this.db.create('attempt', { deliveryId: d.id, ...methodFields(d,d.stage), executionMode: 'room/v1', memberId: member.memberId, model: member.model, backend: member.backend, purpose, mode: write ? 'write' : 'inspect', stage: d.stage, repoIndex,
+      const ref=write&&this.repairs.findingFor(d,task);if(write&&d.businessRepair&&Object.values(d.businessRepair).some(b=>b.originalRepoIndex===repoIndex))requireValue(ref,'business_repair_blocked','修复必须属于协调员引用的原失败任务。');
+      const a = this.db.create('attempt', { ...(ref?{repairRef:ref}:{}),deliveryId: d.id, ...methodFields(d,d.stage), executionMode: 'room/v1', memberId: member.memberId, model: member.model, backend: member.backend, purpose, mode: write ? 'write' : 'inspect', stage: d.stage, repoIndex,
         ...(purpose==='review'?{reviewRoundId:task.reviewRoundId,axis:task.axis}:{}), roomTaskId: task?.id ?? null, roomMessageId: question?.id ?? null, state: 'queued', active: true, submitted: false, snapshotId: d.snapshotId, materialDigest: d.materialDigest ?? null, basis: roomBasis(d), roomEpoch: d.roomEpoch, generation: d.ownershipGeneration,
         expectedPlanVersion: d.planVersion, maxSeq: this.messages(d.id).at(-1)?.seq ?? 0, output: '' });
       const roots = this.roots(d, a), saved = this.sessions.get(a);
-      const run = this.g.runs.create({ source: 'workflow', executionMode: 'room/v1', workflowId: d.id, attemptId: a.id, project: d.project, backend: member.backend, model: member.model, access: a.mode, memberId: member.memberId, protected: false, state: 'queued', workspacePaths: roots, ...(saved ? { sessionId: saved.session_id } : {}), target: this.db.store.target(this.g.config.ownerOpenId) });
+      const finding=ref&&this.db.store.deliveryFindings.finding(ref.slice(7));const run = ref?this.w.business.createRun(d,a,finding,d.businessRepair[ref],roots[0]):this.g.runs.create({ source: 'workflow', executionMode: 'room/v1', workflowId: d.id, attemptId: a.id, project: d.project, backend: member.backend, model: member.model, access: a.mode, memberId: member.memberId, protected: false, state: 'queued', workspacePaths: roots, ...(saved ? { sessionId: saved.session_id } : {}), target: this.db.store.target(this.g.config.ownerOpenId) });
       this.db.update('attempt', a.id, a.revision, { runId: run.id, cwd: roots[0], queryRoots: roots });
       if (task) this.db.update('roomTask', task.id, task.revision, { activeAttemptId: a.id, state: 'queued' });
       if(question)this.db.update('roomMessage',question.id,question.revision,{activeAttemptId:a.id,state:'running'});
@@ -153,6 +167,7 @@ export class RoomStageRunner {
     });
   }
   enqueue(reservation) {
+    if(reservation.run.businessCandidate){const work=async()=>{const a=reservation.attempt,d=this.row(a.deliveryId);await this.w.sourceCurrent(d);requireValue(this.valid(a.id),'stale_action','原协调任务已变化。');const current=this.row(d.id);this.w.business.roomWriter(current,this.db.get('attempt',a.id));const prepared=this.workspaces.prepare(current,a);this.db.update('attempt',a.id,this.db.get('attempt',a.id).revision,prepared);await this.w.business.execute(reservation.run);};this.w.track(work().catch(e=>{this.g.runs.finish(reservation.run.id,'cancelled');this.w.business.closeAttempt(reservation.run,e);}));return;}
     try { const job = this.g.runs.schedule(reservation.run, () => this.launch(reservation.attempt.id), () => this.valid(reservation.attempt.id)); this.w.track(job.done.catch(error => this.fail(reservation.attempt.id, error))); }
     catch (error) { this.w.track(this.fail(reservation.attempt.id, Object.assign(error, { submitted: false }))); }
   }
@@ -218,7 +233,7 @@ export class RoomStageRunner {
     if(this.continuity.accepted(record,sessionId,turnId))return;
     const a = this.db.get('attempt', record.attemptId);
     requireValue(a?.active && a.runId === record.id && a.sessionId === sessionId && (!a.turnId || a.turnId === turnId), 'stale_action', '原生轮次不属于当前成员意图。');
-    this.db.update('attempt', a.id, a.revision, { turnId, state: this.valid(a.id)?'running':'unknown' });
+    this.db.update('attempt', a.id, a.revision, { turnId, state: this.valid(a.id)?'running':'unknown',...this.w.findings.acceptedTurn(a,record,turnId) });
     if(this.row(a.deliveryId).stopRequested||a.stopRequested)this.w.track(this.recovery.stop(this.db.get('attempt',a.id)).then(()=>this.recovery.settle(a.deliveryId)).catch(error=>this.fail(a.id,error)));
   }
   async event(agent, event) {
@@ -244,7 +259,7 @@ export class RoomStageRunner {
   acceptPlan(d, a) {
     return this.db.operation('room-plan:' + d.id, hash([a.sessionId, a.turnId]), { output: a.output }, () => {
       requireValue(this.bound(a) && this.coordinating(d,a), 'stale_action', '协调身份或轮次已变化。');
-      const plan = validatePlan(a.output, { delivery: d, attempt: a, tasks: this.db.all('roomTask'), artifacts: this.w.artifacts(d.id), messages: this.messages(d.id), attempts: this.db.all('attempt') });
+      let plan;try { plan = validatePlan(a.output, { delivery: d, attempt: a, tasks: this.db.all('roomTask'), artifacts: this.w.artifacts(d.id), messages: this.messages(d.id), attempts: this.db.all('attempt') }); } catch(error) {error.planProtocolRejected=error instanceof SyntaxError || protocolFailure(error.code);throw error;}
       // Validate filesystem scope and stage predicates before the first write.
       for (const c of plan.commands) {
         if (c.repositories !== undefined) { requireValue(d.directoryMode && !d.scopeSelected && d.stage === 'analyze', 'invalid_repository', '当前阶段不能采用范围。'); this.w.scopeRepositories(d, c.repositories); }
@@ -258,7 +273,7 @@ export class RoomStageRunner {
           this.db.save('roomTask', { ...old, ...task, ...budget, id: taskId, deliveryId: d.id, state: 'planned', basis: a.basis, createdAt: old?.createdAt ?? Date.now() }, old?.revision);
           ownSeqs.push(this.append(d, `已保存任务 ${taskId}`, key).seq);
         } else if(c.type==='request_review'){const round=this.w.reviews.requestRoom(this.row(d.id),c);ownSeqs.push(this.append(d,'正式独立审核 '+round.id,key).seq);}
-        else if(c.type==='request_integration') { const intent=this.integrations.request(this.row(d.id),c.candidateIds,c.expectedIntegrationBasis);ownSeqs.push(this.append(d,'整合意图 '+intent.id, key).seq); }
+        else if(c.type==='request_integration') { const intent=this.integrations.reserve(this.row(d.id),c.candidateIds,c.expectedIntegrationBasis);ownSeqs.push(this.append(d,'整合意图 '+intent.id, key).seq); }
         else if(c.type==='request_retry') {this.repairs.retry(this.row(d.id),c);ownSeqs.push(this.append(d,'原任务修复 '+c.taskId,key).seq);}
         else if(c.type==='resolve_message'){const question=plan.commands.find(x=>x.type==='ask_owner');this.inputs.resolve(this.row(d.id),c.classification==='change'&&question?{...c,classification:'needs_clarification',reason:question.question}:c);ownSeqs.push(this.append(d,'消息已分流：'+c.messageId,key).seq);}
         else if (c.type === 'publish_document') { const doc = this.artifact(d, a, c); ownSeqs.push(this.append(d, `已保存完整文档 ${doc.id}`, key).seq); d = this.adoptScope(this.row(d.id), c.repositories); }
@@ -282,19 +297,27 @@ export class RoomStageRunner {
     requireValue(!success || task.expectedArtifacts.every(kind => documents.some(doc => doc.kind === kind) || result.artifactRefs.some(id => { const doc = this.db.get('artifact', id); return doc.kind === kind && doc.basis === a.basis && doc.valid; })), 'artifact_missing', '任务缺少要求的完整产物。');
     const candidate=success&&a.mode==='write'?this.workspaces.candidate(this.row(d.id),a,result):null;
     this.db.update('roomTask', task.id, task.revision, { ...(candidate?{activeCandidateId:candidate.id}:{}),state: success ? candidate?'reported':'accepted' : result.status === 'failed' ? 'failed' : 'blocked', activeAttemptId: null, resultArtifactIds: documents.map(doc => doc.id), proposedRepositories: result.repositories ?? null, summary: result.summary });
+    // Blockers and member-authored documents are not host receipts. Concrete
+    // command, protocol and review failures are captured by their own owners.
     this.append(d, result.summary, hash([a.turnId, 'result']), a.memberId);
     if(success)this.adoptScope(this.row(d.id), result.repositories);
     if (result.questions.length) this.update(d.id, { state: 'needs_decision', questions: result.questions });
   }
+  closureOwner(original,d) {
+    const a=this.recovery.sameActiveOperation(original);
+    if(a?.purpose==='coordinate'&&!this.auxiliary(a)&&a.roomEpoch!==d.roomEpoch&&(d.stopRequested||a.stopRequested))
+      requireValue(this.holdsMainCoordinator(d,a),'stale_action','原协调员不再持有阶段会话，未收拢。');
+    return a;
+  }
   async complete(id, event) {
     let a = this.db.get('attempt', id);
-    try { await assertAgentExecutionEnded(this.g.agents.get(a.backend), a); }
-    catch (error) { await this.fail(id, Object.assign(error, { uncertain: true })); return; }
-    let invalid = false, shouldSchedule = false;
-    this.db.atomic(() => {
-      a = this.db.get('attempt', id); if (!a?.active) return;
+    try { requireValue(!a.pendingCodexReceipts?.length,'execution_children_unknown','缺少原检查的持久化回执。');await assertAgentExecutionEnded(this.g.agents.get(a.backend), a); }
+    catch (error) { await this.fail(id, Object.assign(error, { uncertain: true }),a); return; }
+    const opts=this.w.findings.options(this.row(a.deliveryId));let invalid = false;
+    const settled=this.db.atomic(() => {
       let d = this.row(a.deliveryId), error;
-      if(['interrupted','cancelled'].includes(event.status)&&(d.stopRequested||a.stopRequested)&&this.bound({...a,roomEpoch:d.roomEpoch})){this.recovery.completeStopped(d,a,event.status);shouldSchedule=true;return;}
+      a=this.closureOwner(a,d);if(!a)return false;
+      if(['interrupted','cancelled'].includes(event.status)&&(d.stopRequested||a.stopRequested)&&this.bound({...a,roomEpoch:d.roomEpoch})){this.recovery.completeStopped(d,a,event.status);return true;}
       const retainedMember=a.purpose!=='coordinate'&&(a.roomTaskId||a.roomMessageId)&&this.bound({...a,roomEpoch:d.roomEpoch});
       if ((!this.bound(a)&&!retainedMember) || d.sourceChanged || a.purpose==='coordinate'&&(d.stopRequested||d.roomChange)) error = new WorkbenchError('stale_action', '原结果依据已过期，保留但不采用。');
       else if (event.status !== 'completed') error = new Error(event.error?.message ?? '成员原运行未成功。');
@@ -305,9 +328,13 @@ export class RoomStageRunner {
         try { this.w.sourceIdentity(d); if (a.purpose === 'coordinate') this.acceptPlan(d, a); else if(a.purpose==='question')this.inputs.answer(d,a);else if(a.purpose==='review')this.w.reviews.completeRoom(d,a);else this.acceptResult(d, a);
           if(d.roomChange&&a.roomTaskId){const task=this.db.get('roomTask',a.roomTaskId);this.db.update('roomTask',task.id,task.revision,{retainedState:task.state,state:'retained'});}
           this.db.store.db.exec('RELEASE room_output'); }
-        catch (e) { this.db.store.db.exec('ROLLBACK TO room_output'); this.db.store.db.exec('RELEASE room_output'); error = e; }
+        catch (e) { this.db.store.db.exec('ROLLBACK TO room_output'); this.db.store.db.exec('RELEASE room_output'); if(e.findingWriteFailed)throw e;error = e; }
       }
       d = this.row(d.id);
+      if(opts && error && this.acceptedEvidence(d,a)) {
+        if(a.purpose==='coordinate' && error.planProtocolRejected)this.w.findings.record(d,a,{kind:'room-plan',factId:a.id},'plan_accepted','plan_rejected',[a.expectedPlanVersion,error.code,hash(a.output)]);
+        else if(a.purpose!=='coordinate' && (error instanceof SyntaxError || error.invalidReviewResult || protocolFailure(error.code)))this.w.findings.record(d,a,{kind:a.roomTaskId?'room-task':'stage',factId:a.id},'valid_result','invalid_result',[a.purpose,error.code,hash(a.output)]);
+      }
       this.db.update('attempt', a.id, this.db.get('attempt', a.id).revision, { active: false, state: error ? 'failed' : 'completed', errorCode:error?.code??(error?'native_failed':null), error: error ? this.g.safeError(error) : null });
       this.db.store.updateRun(a.runId, { executionEnded: true });
       if (a.roomTaskId && error) { const t = this.db.get('roomTask', a.roomTaskId); this.db.update('roomTask', t.id, t.revision, { state: 'failed', activeAttemptId: null, error: this.g.safeError(error) }); this.append(d, '成员结果未采用：' + this.g.safeError(error), hash([a.turnId, 'failure']), a.memberId); }
@@ -328,18 +355,20 @@ export class RoomStageRunner {
       if(a.roomTaskId&&a.purpose!=='review'){this.repairs.record(this.row(d.id),this.db.get('attempt',a.id));for(const id of this.db.get('roomTask',a.roomTaskId).inheritedRepairGroupIds??[])this.repairs.recordInherited(this.row(d.id),this.db.get('attempt',a.id),id);}
       if(a.roomMessageId)this.repairs.recordQuestion(this.row(d.id),this.db.get('attempt',a.id));
       this.recovery.settle(d.id);
-      shouldSchedule = true;
-    });
+      return true;
+    },opts);
+    if(!settled)return;
     // Only release the actual Runs slot after durable terminal evidence. The
     // next coordinator/member never waits for a slot held by its predecessor.
     this.g.runs.finish(a.runId, this.db.get('attempt', id).state);
     if(a.sessionId){this.g.forget(a.sessionId,a.turnId);this.db.store.finishTurn(a.sessionId,a.turnId);await this.g.continuityOwners.reconcileHistorical(a.sessionId);}
     if(this.row(a.deliveryId).state==='verified'&&this.row(a.deliveryId).autoRelease?.enabled&&!this.w.closed)this.w.track(this.w.autoRelease.run(a.deliveryId));
-    if (shouldSchedule && !this.w.closed) this.w.track(this.schedule(a.deliveryId).catch(error => this.block(a.deliveryId, error)));
+    if (!this.w.closed) this.w.track(this.schedule(a.deliveryId).catch(error => this.block(a.deliveryId, error)));
   }
   block(id, error) { const d = this.row(id); if (!this.active(id).length) this.update(id, { state: 'blocked', error: this.g.safeError(error), errorCode: error.code ?? null }); }
-  async fail(id, error) {
+  async fail(id, error, originalClosure) {
     let a = this.db.get('attempt', id); if (!a?.active) return;
+    if(error.findingWriteFailed || error.code==='delivery_write_busy')throw error;
     if(a.purpose==='checks')return this.stages.fail(id,error);
     if (error.nativeAccepted && error.nativeSessionId === a.sessionId && typeof error.nativeTurnId === 'string') {
       this.db.store.updateRun(a.runId, { sessionId: a.sessionId, turnId: error.nativeTurnId });
@@ -348,13 +377,17 @@ export class RoomStageRunner {
     if(error.submitted===false&&!a.turnId&&!error.nativeAccepted&&!error.uncertain)a=this.db.update('attempt',a.id,a.revision,{submitted:false});
     if(!a.submitted&&!a.turnId&&!error.uncertain&&a.state==='queued'&&(error.code==='stale_action'||error.status==='cancelled')){this.recovery.cancelUnsent(a);this.recovery.settle(a.deliveryId);return;}
     const unknown = a.submitted || a.state === 'creating' || error.uncertain,globalDecision=this.repairs.requiresGlobalDecision(error.code);
-    this.db.atomic(() => {
+    const saved=this.db.atomic(() => {
+      if(originalClosure&&!this.closureOwner(originalClosure,this.row(originalClosure.deliveryId)))return false;
+      if(!unknown && this.w.findings.options(this.row(a.deliveryId)) && error.status!=='cancelled' && this.valid(a.id) && (protocolFailure(error.code)||error.code==='unexpected_commit'))this.w.findings.record(this.row(a.deliveryId),a,{kind:a.roomTaskId?'room-task':'stage',factId:a.id},'valid_result','invalid_result',[a.purpose,error.code]);
       this.db.update('attempt', a.id, a.revision, { active: !!unknown, state: unknown ? 'unknown' : 'failed', errorCode:error.code??'native_failed', error: this.g.safeError(error) });
       if (a.roomTaskId) { const task = this.db.get('roomTask', a.roomTaskId); this.db.update('roomTask', task.id, task.revision, { state: unknown ? 'unknown' : 'failed', activeAttemptId: unknown ? a.id : null }); }
       if(a.roomMessageId&&!unknown){const m=this.db.get('roomMessage',a.roomMessageId);this.db.update('roomMessage',m.id,m.revision,{state:'failed',activeAttemptId:null,failureAttemptId:a.id});this.append(this.row(a.deliveryId),'问答未能执行：'+this.g.safeError(error),hash([a.id,'question-failure']),a.memberId);}
       if (!unknown) this.db.store.updateRun(a.runId, { executionEnded: true });
       this.update(a.deliveryId, { state: this.auxiliary(a)?this.row(a.deliveryId).state:unknown ? 'unknown' : globalDecision?(a.purpose==='coordinate'?'blocked':'needs_decision'):this.row(a.deliveryId).state==='needs_decision'?'needs_decision':(a.roomTaskId||a.roomMessageId)?'ready':'blocked', roomNeedsCoordinate:!globalDecision&&!!(a.roomTaskId||a.roomMessageId),...(globalDecision?{roomAttention:null,questions:['原身份、授权或会话尚未恢复，请先处理原权限缺项。']} : {}), errorCode:error.code??null, error: this.g.safeError(error), ...(a.purpose === 'coordinate'&&!this.auxiliary(a) ? { activeAttemptId: unknown ? a.id : null } : {}) });
-    });
+      return true;
+    },this.w.findings.options(this.row(a.deliveryId)));
+    if(!saved)return;
     if(a.purpose==='review'&&!unknown)this.w.reviews.settleRoom(this.row(a.deliveryId));
     if(!unknown&&error.code==='agent_unavailable')this.repairs.unavailable(this.row(a.deliveryId),this.db.get('attempt',a.id));
     this.g.runs.finish(a.runId, unknown ? 'unknown' : 'failed');
@@ -379,13 +412,13 @@ export class RoomStageRunner {
     if(a.purpose==='coordinate'&&['develop','verify','release','acceptance'].includes(a.stage)){const saved=this.sessions.get(a);requireValue(saved?.session_id===a.sessionId&&saved.cwd===a.cwd,'session_unavailable','原协调会话绑定缺失。');return this.w.sessionDirectory(d,a.stage,a.cwd);}
     const roots=this.roots(d,a);requireValue(roots.includes(a.cwd),'session_unavailable','原只读会话目录不属于本轮范围。');return a.cwd;
   }
-  async inspectAttempt(a) {
+  async inspectAttempt(a) {requireValue(!a.repairRef,'business_repair_blocked','隔离候选不能作为原生成员会话接管。');
     const continuation=this.continuity.pending(a);if(continuation)return this.continuity.inspect(continuation.id);
     if(a.purpose==='checks')return this.stages.inspect(a);
     if(a.stage==='acceptance'&&a.backend==='local')return this.w.acceptance.inspect(a);
     this.authorizeAttempt(a);
     requireValue(a.sessionId, 'creation_unknown', '原创建结果未确认，不能新建会话。');
-    const agent = this.g.agents.get(a.backend), thread = await agent.read(a.sessionId, true, true), turn = thread?.turns?.find(t => t.id === a.turnId);
+    const agent = this.g.agents.get(a.backend), thread = await this.w.findings.readTurn(agent,a), turn = thread?.turns?.find(t => t.id === a.turnId);
     requireValue(thread?.id === a.sessionId && thread.cwd === a.cwd, 'session_unavailable', '原会话身份未确认。');
     if(!a.submitted&&thread.status?.type==='idle'&&!this.g.activeTurn(thread)){this.recovery.cancelUnsent(a);this.recovery.settle(a.deliveryId);return;}
     if (turn && terminal.has(turn.status)) {
@@ -396,11 +429,11 @@ export class RoomStageRunner {
   }
   recover() {
     this.integrations.recover(); this.workspaces.recover();
-    for (let a of this.db.all('attempt').filter(a => this.owns(a.deliveryId)&&!(a.stage==='acceptance'&&a.backend==='local'))) {
+    for (let a of this.db.all('attempt').filter(a => this.owns(a.deliveryId)&&!a.repairRef&&!(a.stage==='acceptance'&&a.backend==='local'))) {
       const run = this.db.store.runRecord(a.runId); if (!run) continue;
       if(this.continuity.pending(a))continue;
       if(a.sessionId){try{this.authorizeAttempt(a);}catch(error){a=this.db.update('attempt',a.id,a.revision,{error:this.g.safeError(error)});}}
-      if(a.purpose==='checks'&&a.active){this.stages.fail(a.id,Object.assign(Error('服务重启，核实原宿主检查，不自动重发。'),{uncertain:a.submitted||!!a.commandPid&&!a.commandEnded}));continue;}
+      if(a.purpose==='checks'&&a.active){this.stages.fail(a.id,Object.assign(Error('服务重启，核实原宿主检查，不自动重发。'),{uncertain:!!a.pendingCheck||a.submitted||!!a.commandPid&&!a.commandEnded}));continue;}
       if (!a.active) { if(a.state==='cancelled'&&!a.submitted&&!a.turnId)this.recovery.cancelUnsent(a);else if (run.executionEnded && terminal.has(a.state)) this.g.runs.finish(run.id, a.state); continue; }
       const unknown = a.submitted || a.state === 'creating' || a.state === 'unknown'||!!a.commandPid&&!a.commandEnded;
       if(!unknown)this.recovery.cancelUnsent(a);

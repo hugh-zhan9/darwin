@@ -2,6 +2,7 @@ import {TestDelivery} from './test-delivery.jsx';
 import {RoomPanel} from './room.jsx';
 import {ContinuityPanel} from './continuity.jsx';
 import {DeliveryProgress,progressView} from './delivery-progress.jsx';
+import {DeliveryFindings} from './delivery-findings.jsx';
 import {stageNames,stageTabs,selectStage} from './stage-navigation.mjs';
 import {DecisionQuestions,decisionNote} from './decision-questions.jsx';
 import {ReleaseTargets,AutoReleaseChoice} from './release-targets.jsx';
@@ -50,11 +51,12 @@ export function SourceStatus({delivery:d,refreshSource,adopt,keep}){
  if(d.sourcePinned)return <section className="source-version-note" aria-label="需求版本选择"><span>正在沿用已确认的需求版本</span><details><summary>版本设置</summary><p>当前需求依据已固定，继续研发及原已授权的提交、发布。飞书回写时仍会核对最新内容。</p><div className="row"><button onClick={refreshSource}>重新核对来源</button>{d.newSnapshotId&&!d.attempt&&<button onClick={adopt}>核对并采用新版</button>}</div>{d.attempt&&<p>当前运行结束后可核对其他版本。</p>}</details></section>;
  return <section className="alert" aria-label="需求版本选择"><strong>{d.sourcePinned?'正在沿用已确认的需求版本':unstable?'需求读取前后不一致':'需求内容有新版本'}</strong><p>{d.sourcePinned?'本任务使用已确认的需求快照和文档正文，继续研发及原已授权的提交、发布；飞书回写仍核对最新内容。':unstable?'尚未取得可靠的新版本。当前需求快照、代码和已完成产物保留。':'需求正文或材料有变化，当前采用版本及已完成产物保留。请核对后选择采用新版或沿用当前版本。'}</p>{d.attempt&&<p>当前运行会正常收拢结果；结束后再选择后续使用的版本。</p>}<div className="row"><button onClick={refreshSource}>重新核对来源</button>{d.newSnapshotId&&!d.attempt&&<button onClick={adopt}>核对并采用新版</button>}{!d.sourcePinned&&d.sourceIssue&&<button disabled={!d.canKeepSource} onClick={keep}>沿用当前版本（强制继续）</button>}</div>{!d.sourcePinned&&d.sourceIssue&&!d.canKeepSource&&!d.attempt&&<p className="subtle">请先核实来源身份或原提交、发布结果，再确认沿用版本。</p>}</section>;
 }
-export function RecoveryAction({delivery:d,onAction,returnToCurrent,viewedStage,showStatus=true}){
+export function RecoveryAction({delivery:d,onAction,onContinue,observation,returnToCurrent,viewedStage,showStatus=true}){
  if(!['blocked','paused','unknown'].includes(d.state))return null;
  const action=d.availableActions?.[0];
+ const resume=d.executionMode==='room/v1'&&d.state==='paused'&&action?.id==='inspect'&&observation?.id===d.id&&observation.revision===d.revision&&d.availableActions.find(a=>a.id==='continue');
  const report=d.artifacts?.filter(a=>a.stage===(d.executionStage??d.stage)&&a.valid&&a.verdict==='blocked').at(-1);
- return <section className="panel recovery-action" aria-label="任务恢复">{showStatus&&<><h2>{names[d.stage]}阶段需要处理</h2><p>{d.error||'已有工作保留，请从原任务继续。'}</p></>}{report&&<div aria-label="具体阻塞原因"><h3>最近一次阶段阻塞报告</h3><p className="subtle">供核对历史原因；当前状态以上方提示为准。</p><Markdown text={report.text}/></div>}{viewedStage!==d.stage?<button type="button" onClick={returnToCurrent}>返回当前阶段处理</button>:action?<button type="button" className="primary" onClick={onAction}>{action.label}</button>:<p>当前没有可执行操作，请刷新状态核对原运行。</p>}</section>;
+ return <section className="panel recovery-action" aria-label="任务恢复">{showStatus&&<><h2>{names[d.stage]}阶段需要处理</h2><p>{d.error||'已有工作保留，请从原任务继续。'}</p></>}{report&&<div aria-label="具体阻塞原因"><h3>最近一次阶段阻塞报告</h3><p className="subtle">供核对历史原因；当前状态以上方提示为准。</p><Markdown text={report.text}/></div>}{viewedStage!==d.stage?<button type="button" onClick={returnToCurrent}>返回当前阶段处理</button>:action?<><button type="button" className="primary" onClick={onAction}>{action.label}</button>{resume&&<section aria-label="原整合文件核对结果"><h3>本次核对的原整合文件</h3><ul>{observation.files.map(f=><li key={f.repoIndex+':'+f.path}>仓库 {f.repoIndex+1} · <code>{f.path}</code> · {f.image==='before'?'前像':'后像'}</li>)}</ul><button type="button" onClick={()=>onContinue(resume.id)}>{resume.label}</button></section>}</>:<p>当前没有可执行操作，请刷新状态核对原运行。</p>}</section>;
 }
 export function DesignDecisionPanel({delivery:d,onApprove,onRevise,onAnswer}){
  const[feedback,setFeedback]=useState('');
@@ -75,17 +77,29 @@ function ReleaseDetails({row,perform,changed}){
  return <section className="panel"><div className="row between"><h3>{row.kind==='git'?'代码提交与推送':'发布与验收'}</h3><State value={row.state}/></div>{row.error&&<p className="alert">{row.error}</p>}{row.steps.map((s,i)=><div className="nested-section" key={i}><h3>{s.target?s.target.environment+' · '+(s.target.providerRef?.targetName??s.target.providerRef?.job??s.target.job??s.target.targetId):s.repository??'仓库 '+(i+1)}</h3><p>版本：<code>{s.commit??s.head??'尚未提交'}</code></p><p>分支：{s.branch??'待确定'}</p>{s.remote&&<p>远端：{s.remote}</p>}<State value={s.state}/>{s.approval&&<p>平台审批：{s.approval.status??'等待结果'}{s.approval.canExecute?' · 平台允许执行':''}</p>}{s.reason&&<p className="subtle">{s.reason}</p>}{s.error&&<p className="alert">{s.error}</p>}{s.verification&&<details><summary>验收证据</summary><pre>{JSON.stringify(s.verification,null,2)}</pre></details>}{s.state==='approval_required'&&s.approval?.canExecute&&<button onClick={()=>act('execute_approval',{index:i})}>确认执行此已审批申请</button>}{s.state==='deployed'&&<button onClick={()=>act('verify',{index:i})}>只重新执行验收</button>}</div>)}{['unknown','running','approval_required','finalizing'].includes(row.state)&&<button onClick={()=>act('inspect')}>核实原操作</button>}</section>;
 }
 export function Delivery(props){
- const original=props.delivery,d={...original,executionStage:original.stage,stage:original.displayStage??original.stage};
- return <DeliveryView key={d.executionMode==='room/v1'?d.id:JSON.stringify([d.id,d.snapshotId,d.materialDigest,d.stage,d.questions])} {...props} delivery={d}/>;
+ return <DeliveryPage key={props.delivery.id} {...props}/>;
 }
-function DeliveryView({delivery:d,project,perform,refresh,back,error,busy}){
+function DeliveryPage(props){
+ const original=props.delivery,d={...original,executionStage:original.stage,stage:original.displayStage??original.stage};
+ // Paging belongs to the delivery, not to the current stage or decision form.
+ const [cursors,setCursors]=useState([0]);
+ const findings=<DeliveryFindings deliveryId={d.id} refreshEpoch={props.refreshEpoch} cursors={cursors} setCursors={setCursors}/>;
+ return <DeliveryView key={d.executionMode==='room/v1'?d.id:JSON.stringify([d.id,d.snapshotId,d.materialDigest,d.stage,d.questions])} {...props} delivery={d} findings={findings}/>;
+}
+function DeliveryView({delivery:d,project,perform,refresh,back,error,busy,findings}){
  const[questionAnswers,setQuestionAnswers]=useState({});
  const chooseAnswer=(id,value)=>setQuestionAnswers(previous=>({...previous,[id]:value}));
  const[navigation,setNavigation]=useState(()=>selectStage(d.stage));const {stage,tab}=navigation;const setTab=tab=>setNavigation(value=>({...value,tab}));const setStage=stage=>setNavigation(selectStage(stage));
  const[focus,setFocus]=useState(false),[dialog,setDialog]=useState(null),[note,setNote]=useState(''),[decisionMode,setDecisionMode]=useState('approve'),[approved,setApproved]=useState(false),[answers,setAnswers]=useState({}),[gitMessage,setGitMessage]=useState(''),[push,setPush]=useState(false),[environmentIds,setEnvironments]=useState([]),[changeContent,setChangeContent]=useState(''),[writebackBody,setWritebackBody]=useState(''),[stateOption,setStateOption]=useState('none'),[releaseTargets,setReleaseTargets]=useState([]),[autoRelease,setAutoRelease]=useState(d.autoRelease??{enabled:false,mode:'test_pipeline',environments:['test']});
  useEffect(()=>{if(d.executionMode==='room/v1'){setNavigation(selectStage(d.stage));setDialog(null);setQuestionAnswers({});setApproved(false);}},[d.id,d.snapshotId,d.materialDigest,d.stage,JSON.stringify(d.questions)]);
  const begin=(kind,data={})=>{setAutoRelease(d.autoRelease??{enabled:false,mode:'test_pipeline',environments:['test']});setApproved(false);setDecisionMode('approve');setNote(kind==='decide'&&data.approvalReady?'确认当前方案范围，按该方案开始开发。':'');setAnswers({});setDialog({kind,expectedRevision:d.revision,snapshotId:d.snapshotId,...data});};
- const action=(action,extra={})=>perform(async()=>{await api('/deliveries/'+d.id+'/actions',{action,expectedRevision:d.revision,...extra});refresh();});
+ const[observation,setObservation]=useState(null);
+ const action=(action,extra={})=>perform(async()=>{
+  setObservation(null);
+  const result=await api('/deliveries/'+d.id+'/actions',{action,expectedRevision:d.revision,...extra});
+  if(action==='inspect'&&result?.id===d.id&&result.roomIntegrationObservation)setObservation({id:result.id,revision:result.revision,files:result.roomIntegrationObservation.files});
+  refresh();
+ });
  const decision=decisionNote(dialog?.questions,questionAnswers,note);
  const primary=d.availableActions?.[0];
  const runPrimary=()=>{if(!primary)return;if(primary.id==='decide')begin('decide',{questions:d.questions,approvalReady:d.approvalReady,design:d.artifacts.filter(a=>a.stage==='design'&&a.valid).at(-1)});else if(primary.id==='answer_native')begin('native',{nativeQuestion:d.nativeQuestion});else if(primary.id==='adopt')begin('adopt',{newSnapshotId:d.newSnapshotId,incoming:d.incomingRequirement,previous:d.requirement});else if(primary.id==='prepare_release')setNavigation({stage:'release',tab:'release'});else action(primary.id);};
@@ -96,6 +110,7 @@ function DeliveryView({delivery:d,project,perform,refresh,back,error,busy}){
  return <div className={focus?'delivery focused':'delivery'}><div className="row between"><button className="text-button" onClick={back}>← 工作台</button><button onClick={()=>setFocus(v=>!v)}>{focus?'退出专注':'专注阅读'}</button></div><header className="page-head"><div><h1>{d.title}</h1><p>{d.project} · 来源版本 {String(d.requirement.version??'内容快照')}</p></div><State value={d.state} stage={d.stage}/></header>
  <p className="subtle">{d.integrationFrozen?`集成选择已冻结 · ${d.integrations?.origin==='legacy'?'旧版默认':'Flux '+(d.integrations?.flux?.enabled?'启用':'禁用')+' / loopx '+(d.integrations?.loopx?.enabled?'启用':'禁用')}`:''}</p><TestDelivery delivery={d} perform={perform} refresh={refresh} busy={busy}/>
  {!(d.autoRelease?.enabled&&d.autoRelease.mode==='test_pipeline')&&<DeliveryProgress delivery={d}/>}
+ {findings}
  <details className="execution-details"><summary>执行详情</summary><SessionIdentity deliveryId={d.id} attempt={d.attempt} sessions={d.sessions}/>{d.attempt?.progress&&<><h3>最近执行活动</h3><pre>{d.attempt.progress}</pre></>}</details>
  <ContinuityPanel deliveryId={d.id} revision={d.revision}/>
  <label className="check"><input type="checkbox" checked={d.notifyFeishu===true} onChange={e=>action('notifications',{enabled:e.target.checked})}/>本任务需要我处理时发飞书提醒</label>
@@ -105,7 +120,7 @@ function DeliveryView({delivery:d,project,perform,refresh,back,error,busy}){
  {d.executionMode==='room/v1'&&<RoomPanel delivery={d} refresh={refresh}/>}
  <SourceStatus delivery={d} refreshSource={()=>action('refresh_source')} adopt={()=>begin('adopt',{newSnapshotId:d.newSnapshotId,incoming:d.incomingRequirement,previous:d.requirement})} keep={()=>begin('keep_source',{issueId:d.sourceIssue.id,materialDigest:d.materialDigest??null,previous:d.requirement,incoming:d.sourceIssue.kind==='changed'?d.incomingRequirement:null})}/>
  <StageNavigation stage={stage} currentStage={d.stage} tab={tab} onStage={setStage} onTab={setTab}/>
- <RecoveryAction delivery={d} viewedStage={stage} showStatus={false} onAction={runPrimary} returnToCurrent={()=>setStage(d.stage)}/>
+ <RecoveryAction delivery={d} viewedStage={stage} showStatus={false} onAction={runPrimary} observation={observation} onContinue={action} returnToCurrent={()=>setStage(d.stage)}/>
  {stage==='design'&&<DesignDecisionPanel delivery={d} onApprove={feedback=>designDecision('approve',feedback)} onRevise={feedback=>designDecision('revise',feedback)} onAnswer={runPrimary}/>}
  {d.autoRelease?.error&&d.autoRelease.mode!=='test_pipeline'&&<div className="alert"><p>{d.autoRelease.error}</p></div>}
  {d.autoRelease?.enabled&&d.autoRelease.mode!=='test_pipeline'&&d.autoRelease.status!=='published'&&(d.autoRelease.error||d.autoRelease.gitId||d.autoRelease.releaseId)&&<button onClick={()=>action('auto_release_continue')}>核实并继续原自动发布</button>}

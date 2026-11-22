@@ -36,6 +36,7 @@ export class RoomWorkspaces {
     return ws;
   }
   prepare(d,a) {
+    const guard=()=>this.r.w.business.roomWriter(this.r.row(d.id),this.db.get('attempt',a.id));const repair=guard();
     this.assertApproved(d);const ws=this.integration(d,a.repoIndex),memberKey=`${a.memberId}:${a.repoIndex}`,old=d.roomWorkspaces?.[memberKey];
     requireValue(!this.r.active(d.id).some(x=>x.id!==a.id&&x.memberId===a.memberId&&x.purpose!=='question'),'session_busy','成员仍有在途执行，不能更新基线。');
     requireValue(this.files.capture(ws.path)===ws.roomSnapshot,'workspace_changed','整合目录已偏离宿主快照。');
@@ -47,9 +48,10 @@ export class RoomWorkspaces {
     // Review validation precedes the claim; invalid files do not poison Git ownership.
     const changes=this.files.changes(this.files.load(beforeSnapshot),this.files.load(targetSnapshot));
     if(old&&old.base!==ws.base)requireValue(d.testIntegration?.steps.some(step=>step.repoIndex===a.repoIndex&&step.workspace===ws.path),'unexpected_commit','成员 HEAD 只能随已采用的原 test 整合前移。');
-    const intent=this.intent(d,{kind:'member_baseline',memberKey,memberId:a.memberId,repoIndex:a.repoIndex,attemptId:a.id,path,root:ws.root,base:ws.base,previousHead:old?.base??ws.base,beforeSnapshot,targetSnapshot,changes},[this.gitKey(ws.root),'room-integration:'+ws.path]);
+    if(repair)requireValue(this.files.load(targetSnapshot).id===repair.observedCode,'stale_action','原故障整合基线已变化。');guard();
+    const intent=this.intent(d,{kind:'member_baseline',...(repair?{repairRef:a.repairRef}:{}),memberKey,memberId:a.memberId,repoIndex:a.repoIndex,attemptId:a.id,path,root:ws.root,base:ws.base,previousHead:old?.base??ws.base,beforeSnapshot,targetSnapshot,changes},[this.gitKey(ws.root),'room-integration:'+ws.path]);
     try {
-      if(!old)createRoomWorkspace(this.r.w.config,d.id,a.memberId,a.repoIndex,ws.root,ws.base);
+      guard();if(!old)createRoomWorkspace(this.r.w.config,d.id,a.memberId,a.repoIndex,ws.root,ws.base);
       const completed=this.recoverIntent(intent.id);
       return {cwd:path,baseSnapshot:completed.resultSnapshot,expectedHead:ws.base};
     }catch(error){this.unknown(intent,error);throw error;}
@@ -63,6 +65,7 @@ export class RoomWorkspaces {
       for(const c of i.claims)requireValue(this.db.ownership.valid(c.resource_key,'release',i.id,c.generation),'resource_busy','原资源归属已变化。');
       // Never recreate after an uncertain Git operation; recover only its exact
       // existing worktree, confirmed HEAD and common repository metadata.
+      const guard=()=>{if(i.kind!=='member_baseline')return;const d=this.r.row(i.deliveryId),a=this.db.get('attempt',i.attemptId),b=this.r.w.business.roomWriter(d,a);if(b||i.repairRef||Object.values(d.businessRepair??{}).some(x=>x.originalRepoIndex===i.repoIndex))requireValue(b&&a.repairRef===i.repairRef&&a.memberId===i.memberId&&a.repoIndex===i.repoIndex&&a.cwd===i.path&&this.files.load(i.targetSnapshot).id===b.observedCode,'stale_action','原工作区意图不属于本次受限修复。');};guard();
       if(i.kind==='workspace_init')grantWorkspace(this.r.w.config,`${d.id}-${i.repoIndex}`,i.path);
       else {grantRoomWorkspace(this.r.w.config,d.id,i.memberId,i.repoIndex,i.path);requireValue(!this.r.active(d.id).some(a=>a.id!==i.attemptId&&a.memberId===i.memberId&&a.purpose!=='question'),'session_busy','原成员还在执行。');const a=this.db.get('attempt',i.attemptId);requireValue(!a?.submitted,'session_busy','已提交成员不能更新基线。');}
       requireValue((git(i.path,['rev-parse','HEAD'])===i.base||i.kind==='member_baseline'&&git(i.path,['rev-parse','HEAD'])===i.previousHead)&&this.gitKey(i.path)===this.gitKey(i.root),'unexpected_commit','原工作区 Git 身份不符。');
@@ -71,13 +74,13 @@ export class RoomWorkspaces {
         const current=snapshotIdentity(this.files.load(this.files.capture(i.path))),known=new Map(snapshotIdentity(this.files.load(i.beforeSnapshot)).map(f=>[f.path,f]));
         for(const change of i.changes){const actual=this.files.current(i.path,change.path);requireValue(same(actual,change.before)||same(actual,change.after),'workspace_changed','成员基线出现第三种内容。');if(actual)known.set(change.path,{path:change.path,...actual});else known.delete(change.path);}
         requireValue(same(current,[...known.values()].sort((a,b)=>a.path.localeCompare(b.path))),'workspace_changed','成员基线之外出现未归属修改。');
-        for(const change of i.changes)this.files.apply(i.path,change);
-        if(git(i.path,['rev-parse','HEAD'])!==i.base){requireValue(git(i.path,['branch','--show-current'])==='','unexpected_commit','成员工作区必须保持 detached HEAD。');git(i.path,['update-ref','--no-deref','HEAD',i.base,i.previousHead]);}
-        git(i.path,['read-tree',i.base]);
+        for(const change of i.changes){guard();this.files.apply(i.path,change,i.repairRef?guard:undefined);}
+        if(git(i.path,['rev-parse','HEAD'])!==i.base){requireValue(git(i.path,['branch','--show-current'])==='','unexpected_commit','成员工作区必须保持 detached HEAD。');guard();git(i.path,['update-ref','--no-deref','HEAD',i.base,i.previousHead]);}
+        guard();git(i.path,['read-tree',i.base]);
       }
       const snapshot=this.files.capture(i.path);
       if(i.kind==='member_baseline')requireValue(same(snapshotIdentity(this.files.load(snapshot)),snapshotIdentity(this.files.load(i.targetSnapshot))),'workspace_changed','成员基线未完整应用。');
-      this.db.atomic(()=>{d=this.r.row(d.id);if(i.kind==='workspace_init'){requireValue(!d.workspaces[i.repoIndex],'workspace_changed','整合目录已登记。');const workspaces=[...d.workspaces];workspaces[i.repoIndex]={path:i.path,root:i.root,base:i.base,roomSnapshot:snapshot,roomBaseline:snapshot};this.r.update(d.id,{workspaces});}
+      this.db.atomic(()=>{guard();d=this.r.row(d.id);if(i.kind==='workspace_init'){requireValue(!d.workspaces[i.repoIndex],'workspace_changed','整合目录已登记。');const workspaces=[...d.workspaces];workspaces[i.repoIndex]={path:i.path,root:i.root,base:i.base,roomSnapshot:snapshot,roomBaseline:snapshot};this.r.update(d.id,{workspaces});}
         else this.r.update(d.id,{roomWorkspaces:{...d.roomWorkspaces,[i.memberKey]:{path:i.path,root:i.root,base:i.base,lastSnapshot:snapshot}}});
         i=this.db.update('roomIntegration',i.id,this.db.get('roomIntegration',i.id).revision,{state:'completed',resultSnapshot:snapshot});this.release(i.claims);
       });return i;

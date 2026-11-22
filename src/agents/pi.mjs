@@ -198,10 +198,11 @@ export class PiAgent {
     this.store.savePi({ id: row.id, state: 'idle', run_status: status, materialized: row.session_file && existsSync(row.session_file) ? 1 : row.materialized, error: error ?? (status === 'failed' ? 'pi 模型执行失败；请检查本机模型配置。' : null) });
     this.emit({ type: 'completed', sessionId: id, runId: run.id, status, ...(error || status === 'failed' ? { error: { message: error ?? 'pi 模型执行失败；未重发任务。', ...(run.failureCode ? { code: run.failureCode } : {}) } } : {}) });
   }
-  persistExecution(id,run,evidence) {
+  persistExecution(id,run,evidence,withReceipt) {
     const managed=this.context(id).managedExecution;
     if(!managed||typeof managed.persist!=='function')throw new Error('缺少受管执行持久化 owner。');
-    const result=managed.persist(structuredClone(evidence));
+    const save=()=>managed.persist(structuredClone(evidence));
+    const result=withReceipt ? withReceipt(save) : save();
     if(result&&typeof result.then==='function'){Promise.resolve(result).catch(()=>{});throw new Error('执行事实须同步持久化。');}
     run.evidence=structuredClone(evidence);
   }
@@ -223,7 +224,9 @@ export class PiAgent {
         if(old?.state!=='running'||event.processGroupId!==old.processGroupId||!Number.isInteger(event.exitCode))throw new Error('工具结束身份未确认。');
       }else throw new Error('无效执行状态。');
       const next={id:event.id,state:event.state,processGroupId:event.processGroupId,...(event.state==='exited'?{exitCode:event.exitCode}:{})};
-      this.persistExecution(id,run,{...run.evidence,toolGroups:[...groups.filter(g=>g.id!==event.id),next]});success=true;
+      const withReceipt=message.command && this.recordCommandGroup && (save=>this.recordCommandGroup(id,run.id,next,{command:message.command.command,cwd:message.command.cwd},save));
+      this.persistExecution(id,run,{...run.evidence,toolGroups:[...groups.filter(g=>g.id!==event.id),next]},withReceipt);
+      success=true;
     }catch{if(run)run.executionFailed=true;}
     entry.rpc.send({type:'god_execution_receipt',id:message.id,runId:message.runId,success});
   }
@@ -279,7 +282,7 @@ export class PiAgent {
     this.store.savePi({ id: row.id, state: 'active', run_id: run.id, run_status: 'inProgress', last_text: '', error: null });
     accepted(run.id);
     if(run.managed)this.persistExecution(id,run,{turnId:run.id,processGroupId:null,toolGroups:[],pendingTaskIds:[],pendingToolUseIds:[]});
-    try { await entry.rpc.control('god_begin', { runId: run.id }); await entry.rpc.request('prompt', payload); }
+    try { await entry.rpc.control('god_begin', { runId: run.id, ...(run.managed && this.context(id).observeCommands && {observeCommands:true}) }); await entry.rpc.request('prompt', payload); }
     catch (error) {
       if (entry.run === run) {
         if (error.rejected) {
@@ -354,7 +357,7 @@ export class PiAgent {
       const result = mcp ? await this.mcp.call(message.name, message.args, request.controller.signal)
         : message.name === 'project_query' ? projectQuery(row.cwd, message.args)
         : message.name === 'flux_skill' ? toolFlux.skill(message.args)
-          : await toolFlux.execute(row.cwd, message.args, id, runId, request.key,this.toolExecution?event=>this.toolExecution(id,runId,event):undefined);
+          : await toolFlux.execute(row.cwd, message.args, id, runId, request.key,this.toolExecution?event=>this.toolExecution(id,runId,event,this.context(id).observeCommands && message.args?.stdin===undefined ? {argv:[toolFlux.bin??'flux',...message.args.args],cwd:row.cwd}:undefined):undefined);
       if (!valid() || entry.tools.get(message.id) !== request) return;
       this.context(id).validate?.(this.snapshot(row));
       if (mcp && !result.isError) entry.run.mcpSucceeded = true;

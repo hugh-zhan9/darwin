@@ -1,4 +1,6 @@
-# 自迭代
+# 自迭代与交付自进化
+
+本页前半部分说明旧版 `/evolve` 和 `evolution` 配方。普通交付及小黑屋发现软件问题的配置见[交付自进化](#交付自进化)。两项能力分别启用和授权。
 
 god 可以复盘本人在可写会话中完成的任务，为 god、loopx 或 Flux 形成有证据的改进，自动执行、验证、独立审查、提交和安装本机更新。
 
@@ -70,3 +72,88 @@ god 等活动和排队任务结束后进入维护态，交给独立进程组的 
 ## 用量记录
 
 `/evolve status 编号` 按阶段显示原生用量，重复通知替换同一快照，不重复累计。Codex 的会话累计 token 与 Claude 的本轮主循环 token 分开记录；Claude 还记录包含子代理等 query-pipeline 调用的会话累计统计及后端费用估算。恢复会话可能含旧历史，不能跨运行相加。未知字段明确显示“未知”，不按零或免费处理；费用估算不是账单。数据沿用运行记录的保留周期，过期后不提供永久累计账本。其他未提供用量的后端保持未知。
+
+## 交付自进化
+
+在配对工作台打开普通交付或小黑屋，进入「交付问题记录」。首次出现可核实的失败就会留下步骤、预期、实际和证据引用。默认 `deliveryEvolution.enabled` 为 `false`，观察、归因摘要外发、修复、推送和指定实例升级分别配置。已有 `evolution.enabled`、`/evolve run` 和本机安装配方不会授权交付写入。业务缺陷由原验收分流，只有明确授权的 `test` 或 `qa` 目标可以接收业务修复，生产不在范围内。
+
+### 先启用观察，再授权工具修复
+
+1. 使用当前部署的配置文件，保持 `appId`、`ownerOpenId`、`botOpenId` 和 `stateDir` 对应原实例。`projects` 中须已有交付来源 `sourceProject` 和工具代码所属 `project`，二者可以相同。`ownerOpenId`、项目路径、目标和动作范围共同绑定权限。变更 owner、替换仓库或更改范围后，要重新审核授权；同名仓库不能继承旧绑定。
+2. 将下例保存为 `target.json`，替换示例路径、项目键和目标标识。`repositoryRoot` 是权威 Git 根目录。`allowedPaths` 仅列必要的仓库内相对路径。`attributionOrigin` 可省略，此时只配置本地观察。
+
+   ```json
+   {
+     "sourceProject": "work",
+     "project": "tools",
+     "targetId": "helper",
+     "type": "plugin",
+     "repositoryRoot": "/absolute/path/to/tools",
+     "allowedPaths": ["helper.cjs"],
+     "attributionOrigin": "http://127.0.0.1:8042"
+   }
+   ```
+
+3. 在同版本源码目录使用 Node 24 或更新版本，将 `CONFIG` 设为当前部署配置文件的绝对路径。将生成的 `deliveryEvolution` 字段按需合并到部署配置，保留此前独立的目标。脚本读取本地输入并打印草稿，默认无写入权限。`repositoryDigest` 由规范化工作树根、Git common dir 和该目录的文件系统身份计算。更换 checkout、搬迁或重建 Git 仓库后，用目标宿主重新生成。
+
+   ```sh
+   node examples/delivery-evolution-config.mjs target "$CONFIG" target.json
+   ```
+
+4. 核对 `observeProjects` 后设置 `deliveryEvolution.enabled: true`，按部署方式重新启动网关。若需要自动归因，先由 owner 审核接收方，再将生成的 `attributionScope` 加入 `deliveryEvolution.egress`。接收方使用精确 HTTPS origin 或显式 `127.0.0.1` HTTP origin，实现 `POST /v1/attribution`，返回 `{"suggestion":"business"}`、`{"suggestion":"tool"}` 或 `{"suggestion":"unknown"}`。只发送 `stage`、`expected`、`actual` 三种获准摘要字段；日志、源码和凭据留在宿主。归因建议由宿主复核原证据，例如用宿主实际执行的 `node --check` 核对范围内的 JavaScript 文件及原解析错误。只有退出码或模型建议时，仍需确认原因。
+5. 要授权走 GitHub 流程的工具修复，先按下一节登记 `formalPublication`。在 owner 批准推送前，目标的 `publications` 保持为空。由部署者安装独立的 `executor` 和 `reviewer`，在对应目标填入两份 `{ "kind": "macos-seatbelt/v1", "entry": "绝对可执行路径", "sha256": "入口文件 SHA-256", "scratchRoot": "绝对私有暂存路径" }`，审核 `allowedPaths` 后将 `repair` 改为 `true`。入口文件用 `shasum -a 256` 读取摘要。两个角色须有不同路径和不同摘要，使用工作区外的受保护文件及本用户私有的暂存目录（如模式 `0700`）。隔离执行器接收限定文件，在宿主核准的阶段返回 `delivery-candidate/v1`；独立审查器以 `delivery-review/v1` 绑定同一快照。部署者应独立审核两个入口，凭据只交给负责对应外部动作的宿主角色。当前隔离执行器要求非 root 的 macOS。审核通过后，宿主在专用修复分支提交，并从干净工作树复验原断言。
+
+### 授权推送到一个 GitHub 分支
+
+先在 owner 控制的环境核对批准的仓库、分支、分支保护和 Git 身份。`remote` 使用 `https://github.com/<组织>/<仓库>.git` 或 `ssh://git@github.com/<组织>/<仓库>.git`。生产传输禁用交互、全局 Git 配置、跳转和用户 hooks；macOS HTTPS 使用系统钥匙串助手，SSH 使用宿主的 agent 和已核验的主机密钥。执行器、审查器和草稿脚本无需这些凭据。配置文件和远端地址中只填身份及路径，凭据由部署者在宿主侧保管。
+
+将 `targetId`、`sourceProject`、批准的 `remote`、完整 `releaseRef`（如 `refs/heads/formal`）和完整 `expectedOldHead` 写入 `binding.json`。旧头由 owner 从目标分支的可信读回取得，例如在已获准接触该远端时执行 `git ls-remote --exit-code --heads --refs -- "$APPROVED_REMOTE" "$APPROVED_REF"`，与权威仓库的修复基线核对。发布器只允许已审提交在冻结旧头上前进，远端分支被推进、删除或拒绝时保留原结果。需要变更绑定时，先核对原操作并由 owner 重新批准，尤其不要为结果未知的推送改填旧头。
+
+```sh
+node examples/delivery-evolution-config.mjs push binding.json
+```
+
+先将审核过的 `formalPublication` 放入 `deliveryEvolution.formalPublications`，供工具修复选择 GitHub 流程。owner 单独批准推送时，才把 `publicationScope` 放入对应目标的 `publications`。该 scope 用 `bindingDigest` 绑定完整推送配置，仅适用于指定 GitHub 仓库、分支及冻结旧头。应用配置后检查同一证据项的进度。本地提交显示「已提交」；只有远端实际接收并读回审查提交后显示「已推送」。首个工具 Git 推送只依赖经复验和审查的 Git 提交、原分支旧头、推送及读回凭证。GitHub Release、签名 ZIP、分发渠道和虚拟机均非这一阶段的前置条件。
+
+### 可选的指定实例授权
+
+推送完成时，如果实例仍运行旧版本，工作台显示「已推送」及「实例未验证」。实例授权需要同一次已核实推送的 `pushOperationId`、`commit` 和 `receiptDigest`。从工作台复制「问题编号」到 `$FINDING_ID`，在部署者本机使用对应的 `$CONFIG`。示例以只读方式查询同一状态库的 `push` 操作，并核对操作、分支、提交和回执摘要。只提交、被拒绝或推送结果待核实时无可用回执。
+
+```sh
+node examples/delivery-evolution-config.mjs receipt "$CONFIG" "$FINDING_ID"
+node examples/delivery-evolution-config.mjs instance "$CONFIG" "$FINDING_ID" deployment.json
+```
+
+`deployment.json` 由部署者填写以下字段。脚本用真实回执补齐三项推送身份并生成独立的 `github-instance` scope。
+
+| 字段 | 填写内容 |
+| --- | --- |
+| `instanceId`、`version` | 唯一的目标实例标识、拟部署版本（如 `v1.2.3`）。 |
+| `builder` | 受保护的 `macos-seatbelt/v1` 部署描述，字段与修复执行器相同。构建角色与审查、实例操作入口隔离。 |
+| `buildInputs` | 从该推送提交取出的完整构建输入，相对路径，包含原故障断言输入。 |
+| `instance` | 受保护的 `entry`、入口 `sha256`、绝对安装 `destination` 和相对 `assertionPath`。Darwin 应用另填 `launcher`、`codeRoot`、`runtime` 相对路径及 `serviceId`。 |
+
+部署构建器从绑定提交的输入生成固定产物 `package`。Darwin 应用实例还需部署者提供完整构建输入、可核验的应用 ZIP 和 `formal-bundle` 的独立归档参考；指定插件可以使用固定文件产物。实例入口以 `activate` 执行部署；`inspect` 和 `assert` 则依据实际加载文件、服务健康和原断言，在各自的 `receipt.json` 中写出 `delivery-formal-receipt/v1`。入口互不代领权限，实例配方由部署者单独审核。服务健康但原断言失败、实例身份不同或运行文件不符，均保留已推送事实和未结案状态。
+
+经 owner 审批后，把生成的 `deployment` 放入同一条 `formalPublication.deployment`，保持原推送绑定不变。只授予实例时，可用新的 `publicationScope` 替换该目标原 Git 推送 scope。保留修复、审查及原证据授权以供复核，重新启动同一状态的网关。等待运行队列空闲后，宿主接管一次部署并核对实例真正加载该提交、服务恢复且原断言通过，工作台随之显示「已解决」。
+
+### 暂停、撤权和恢复
+
+- owner 在本人私聊使用 `/evolve pause` 暂停后续正式推送和实例动作，使用 `/evolve resume` 恢复排程。这是共享的发布暂停，观察和已授权的本地交付修复有各自的配置开关。需要停用新观察和新本地修复时，移除相应观察或修复授权，或将 `deliveryEvolution.enabled` 设为 `false`；按部署方式重新加载配置。
+- 撤销推送或升级时，从对应目标的 `publications` 移除相关 scope。宿主重新核对当前 owner 文件，已发出的操作仍按原仓库或实例身份读取证据。推送超时、断线或撤权后的恢复沿用冻结信息，只读核实，既有未决操作不会自动重发。撤销后续升级权限应覆盖相应的 `github-instance` scope。
+- 重新启动同一状态目录、使用能读取 Git 日志的 reader 7 运行时，网关会继续核实原操作。保留原分支、工作台证据及回执目录（`stateDir` 同级的 `.<state目录名>-evolution-releases/`）。读取证据不足时，工作台保留「推送结果待核实」或「指定实例升级结果待核实」。`/evolve recover 编号`、`retry`、`release` 操作旧自迭代记录；新交付问题从原交付页面查看，交付发布器自行核实原操作。
+
+### 私有验收
+
+下列命令使用临时 Git bare 仓库、脚本模型和 loopback，验证真实网关、发布读回、配对工作台、指定插件进程以及草稿脚本。实际 GitHub 账号、真实部署和替换宿主属于另行授权的运维操作。
+
+```sh
+node --test --test-concurrency=2 test/delivery-evolution-e2e.test.mjs
+```
+
+| 场景 | 可重复检查 |
+| --- | --- |
+| TC-01、TC-03、TC-06 | `test/delivery-evolution-sources-e2e.test.mjs` 检查普通交付首证据、无授权的小黑屋和业务责任分流。 |
+| TC-02、TC-04 | `test/delivery-evolution-e2e.test.mjs` 检查小黑屋工具修复、Git 回读、旧实例与配对页面，以及获准部署后的运行版本和原断言。 |
+| TC-05 | `test/delivery-evolution-business.test.mjs` 检查获准的非生产验证和业务生产禁令。 |
+| 未结案及只读恢复 | `test/delivery-evolution-git.test.mjs` 检查实例或提交不符、原断言失败、推送未知，以及撤权或更改绑定后的原目标回读。`test/delivery-findings-view.test.mjs` 检查这些状态的呈现。 |

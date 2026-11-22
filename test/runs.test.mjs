@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.mjs';
 import { Runs } from '../src/runs.mjs';
+import { ExecutionOwnership, installationKeys } from '../packages/god-core/ownership.mjs';
 import { projectQuery } from '../src/readonly.mjs';
 
 function fixture(t, extra = {}) {
@@ -69,6 +70,42 @@ test('shared capacity bounds execution and queue; sources alternate and cancella
   const cancelled = assert.rejects(chatJob.done, /取消/); f.runs.cancel(nextChat.id); await cancelled;
   assert.deepEqual(order, ['first', 'task']);
 });
+for (const admission of ['schedule', 'queued launch']) test(`live installation cancels ordinary work before ${admission}`, async t => {
+  const f = fixture(t, { maxConcurrentRuns: 1 }), peer = new Store(f.dir, f.config);
+  t.after(() => peer.close());
+  const ownership = new ExecutionOwnership(peer), key = installationKeys([join(f.dir, 'instance')])[0];
+  const claim = () => ownership.claim(key, 'tool-installation', 'formal-operation');
+  f.runs.setInstallationMaintenance(() => new ExecutionOwnership(f.store).installations().length > 0);
+  const create = () => f.runs.create({ source:'chat', project:'demo', backend:'codex' });
+  const row = create(), unexpected = () => assert.fail('work ran during installation');
+  let lease;
+  if (admission === 'schedule') {
+    lease = claim();
+    assert.throws(() => f.runs.schedule(row, unexpected), { status:'cancelled', submitted:false });
+  } else {
+    const occupying = create();
+    await f.runs.schedule(occupying, async () => {}).done;
+    const job = f.runs.schedule(row, unexpected);
+    assert.equal(job.queued, true);
+    const rejected = assert.rejects(job.done, { status:'cancelled', submitted:false });
+    const launch = f.runs.launch.bind(f.runs);
+    f.runs.launch = queued => { lease = claim(); return launch(queued); };
+    f.runs.finish(occupying.id, 'completed');
+    f.runs.launch = launch;
+    await rejected;
+  }
+  const cancelled = peer.runRecord(row.id);
+  assert.equal(cancelled.state, 'cancelled');
+  assert.ok(Number.isFinite(cancelled.endedAt));
+  assert.equal(cancelled.executionStartedAt, undefined);
+  assert.equal(f.runs.queue.length, 0);
+  assert.equal(f.runs.slots.has(row.id), false);
+  ownership.release(key, 'tool-installation', 'formal-operation', lease.generation);
+  const next = create();
+  assert.equal(await f.runs.schedule(next, async () => 'ran').done, 'ran');
+  f.runs.finish(next.id, 'completed');
+});
+
 test('execution admission timestamp excludes queued wait and queued cancellation preserves missing start', async t => {
   const f=fixture(t,{maxConcurrentRuns:1,maxConcurrentPerAgent:1});
   const create=()=>f.runs.create({source:'chat',project:'demo',backend:'codex',access:'inspect'});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WorkbenchServer } from '../packages/god-core/http.mjs';
+import { WorkbenchServer, deliveryView } from '../packages/god-core/http.mjs';
 import { workbenchFixture } from './fixtures/workbench.mjs';
 import { defaultMembers } from '../packages/god-workflow/room/team.mjs';
 
@@ -24,6 +24,12 @@ async function fixture(t) {
   const request = { projectId: 'p', objectId: '42', type: 'story', templateId: 'default', templateRevision: 0 };
   return { ...f, server, send, auth, api, request };
 }
+
+test('room inspection result projects only file location and image, never the internal intent or blob',()=>{
+ const file={repoIndex:1,path:'src/report.mjs',image:'after'},internal={intentId:'internal',files:[{...file,cwd:'/fixture/worktree',afterBlob:'internal'}]};
+ const row={executionMode:'room/v1',roomIntegrationObservation:internal};
+ assert.deepEqual(deliveryView(row).roomIntegrationObservation,{files:[file]});assert.equal(deliveryView({...row,executionMode:undefined}).roomIntegrationObservation,undefined);
+});
 
 test('paired room public start freezes team, dispatches once and exposes bounded room/task DTOs', async t => {
   const f = await fixture(t);

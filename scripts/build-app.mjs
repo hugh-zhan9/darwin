@@ -1,5 +1,6 @@
 import { runtimeCompatibility } from '../packages/god-core/runtime-compat.mjs';
 import { buildUI } from './build-ui.mjs';
+import { appBundleOptions, assertAppBundleInputs, appLauncherArguments, appInfoPlist } from './build-app-recipe.mjs';
 import { build } from 'esbuild';
 import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, rmSync, renameSync, mkdtempSync, readdirSync, lstatSync, existsSync } from 'node:fs';
 import { dirname, join, resolve, basename } from 'node:path';
@@ -41,19 +42,8 @@ try {
     run('/bin/cp', ['-cR', join(dependencySource,'node_modules'),join(code,'node_modules')]);
   } else run('npm', ['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: code });
   await buildUI(join(code, 'ui'));
-  const bundle = await build({ metafile: true, absWorkingDir: root, entryPoints: {
-    'bin/darwin': 'bin/darwin.mjs', 'bin/cli': 'src/cli.mjs',
-    'bin/pi-worker': 'src/agents/pi-worker.mjs', 'bin/attachment-worker': 'src/attachment-worker.mjs', 'bin/evolution-worker': 'src/evolution-worker.mjs',
-  }, outdir: code, outExtension: { '.js': '.mjs' }, bundle: true, packages: 'external',
-  platform: 'node', format: 'esm', target: 'node24', minify: true, keepNames: true,
-  sourcemap: false, legalComments: 'eof', define: { GOD_BUNDLED: 'true' } });
-  for (const path of ['src/workitems.mjs', 'src/sources/github.mjs', 'src/sources/meegle.mjs', 'src/sources/index.mjs', 'src/sources/cli.mjs', 'src/sources/contract.ts',
-    'src/agents/discovery.mjs', 'src/agents/history-metadata.mjs', 'src/agents/history-reader.mjs', 'src/agents/context-health.mjs',
-    'src/history.mjs', 'src/chat-continuity.mjs', 'src/continuity-management.mjs', 'src/continuity-owners.mjs',
-    'packages/god-core/continuity.mjs', 'packages/god-core/continuity-execution.mjs', 'packages/god-core/native-check-profile.mjs',
-    'packages/god-workflow/continuity.mjs', 'packages/god-workflow/room/continuity.mjs']) {
-    if (!Object.hasOwn(bundle.metafile.inputs, path)) throw new Error(`Missing bundled runtime module: ${path}`);
-  }
+  const bundle = await build(appBundleOptions(root, code));
+  assertAppBundleInputs(bundle.metafile);
   mkdirSync(join(code, 'licenses'));
   copyFileSync(join(root, 'src/feishu/HERMES-LICENSE'), join(code, 'licenses/HERMES-LICENSE'));
   copyFileSync(join(root, 'src/feishu/SOURCE.md'), join(code, 'licenses/HERMES-SOURCE.md'));
@@ -64,8 +54,7 @@ try {
   const nodeLicense = bundledRuntime ? join(nodeDir, 'LICENSE') : join(nodeDir, '../LICENSE');
   copyFileSync(nodeLicense, join(resources, 'runtime/LICENSE'));
   chmodSync(join(resources, 'runtime/node'), 0o755);
-  run('/usr/bin/clang', ['-O2', '-Wall', '-Wextra', '-Werror', join(root, 'scripts/app-launcher.c'), '-o', join(contents, 'MacOS/darwin')]);
-  run('/usr/bin/clang', ['-fobjc-arc', '-fmodules', '-O2', '-Wall', '-Wextra', '-Werror', '-framework', 'Cocoa', '-framework', 'WebKit', '-framework', 'UserNotifications', join(root, 'packages/god-desktop/main.m'), '-o', join(contents, 'MacOS/darwin-desktop')]);
+  for (const args of appLauncherArguments(root, contents)) run('/usr/bin/clang', args);
   const revision = run('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim();
   const dirty = Boolean(run('git', ['status', '--porcelain'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim());
   const hash = createHash('sha256');
@@ -85,21 +74,7 @@ try {
   for(const name of ['package.json','package-lock.json'])sourceFiles[name]=createHash('sha256').update(readFileSync(join(root,name))).digest('hex');
   const manifest = { buildFormat: 2, runtimeCompatibility, sourceDigest:createHash('sha256').update(JSON.stringify(sourceFiles)).digest('hex'), sourceFiles, appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
   writeFileSync(join(code, 'build.json'), JSON.stringify(manifest, null, 2) + '\n');
-  writeFileSync(join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>dev.god.gateway</string>
-<key>CFBundleName</key><string>Darwin</string>
-<key>CFBundleDisplayName</key><string>Darwin</string>
-<key>CFBundleExecutable</key><string>darwin</string>
-<key>CFBundleIconFile</key><string>DarwinFinch.icns</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>${pkg.version}</string>
-<key>CFBundleVersion</key><string>${pkg.version}</string>
-<key>LSUIElement</key><false/>
-<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>127.0.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
-<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.god.gateway</string><key>CFBundleURLSchemes</key><array><string>darwin</string><string>god</string></array></dict></array>
-</dict></plist>\n`);
+  writeFileSync(join(contents, 'Info.plist'), appInfoPlist(pkg.version));
   run(join(contents, 'MacOS/darwin'), ['--version'], { cwd: '/tmp', env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin' } });
   run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', app]);
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);

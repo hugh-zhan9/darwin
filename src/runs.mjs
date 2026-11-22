@@ -8,8 +8,29 @@ import { recoverInputs, holdUnsubmittedInputs } from './inputs.mjs';
 import { holdUnsubmittedWorkItems } from './workitems.mjs';
 import { logEvent } from './diagnostics.mjs';
 import { usageSnapshot } from './usage.ts';
+import { ownsDeliveryExecution, recordDeliveryHandoff, toolPreparationFailure } from './delivery-evolution-executor.mjs';
 
 const activeStates=new Set(['starting','running','waiting','unknown']);
+const repairRun=row=>row?.backend==='local' && row.purpose==='delivery-repair';
+const repairEnded=r=>!!(r?.repairIntent && r.executionEnded===true && r.repairExit?.claim===r.repairAdmission && r.repairExit?.intent===r.repairIntent &&
+  (Number.isInteger(r.repairExit.code) && r.repairExit.signal===null || r.repairExit.code===null && /^SIG[A-Z0-9]+$/.test(r.repairExit.signal)));
+const sameIntent=(fact,r)=>!!fact && !!r?.repairAdmission && !!r.repairIntent && fact.claim===r.repairAdmission && fact.intent===r.repairIntent;
+const receivedRepair=r=>repairEnded(r) && r.repairExit.code===0 && r.repairExit.problem===null && sameIntent(r.repairHandoff,r) && /^[0-9a-f]{64}$/.test(r.repairHandoff.candidateDigest);
+const missingHandoff=toolBlockReason=>Object.assign(new Error('修复候选交接未获确认，未标记完成。'),{code:'candidate_handoff_unconfirmed',...(toolBlockReason&&{toolBlockReason})});
+export const repairFailed=r=>repairRun(r) && !!r.repairAdmission && repairEnded(r) && !r.repairHandoff && r.repairNotSubmitted!==r.repairIntent && ['candidate_failed','candidate_protocol'].includes(r.repairExit.problem);
+export const unsubmitted=r=>r.repairIntent?r.repairNotSubmitted===r.repairIntent:!r.executionStartedAt || !!r.repairAdmission;
+function recordedPreparation(r){
+  const saved=r.repairPreparation, current=toolPreparationFailure(r,saved?.reason);
+  return current && current.claim===saved.claim && current.intent===saved.intent?current:null;
+}
+export function repairCancellationReason(r){
+  if(!repairRun(r) || r.state!=='cancelled' || !r.endedAt || r.repairExit || r.repairHandoff || r.repairIntent && !r.repairAdmission || !unsubmitted(r))return null;
+  return recordedPreparation(r)?.reason??'tool_run_not_submitted';
+}
+const executing=r=>repairRun(r) && r.repairIntent?!repairEnded(r) && !unsubmitted(r):!r.executionEnded;
+const pendingRepair=(row,store,work)=>repairRun(row) && ownsDeliveryExecution(work,store,row) && !row.repairIntent && !row.executionStartedAt && !row.endedAt && !row.executionEnded && ['starting','queued'].includes(row.state);
+const duplicateRepair=()=>Object.assign(new Error('修复运行已经派发或不再待派发，原运行保持不变。'),{code:'delivery_repair_already_claimed'});
+const maintenanceError=()=>Object.assign(new Error('god 正在更新本机应用，本次任务未提交，请稍后重试。'),{submitted:false,status:'cancelled'});
 function canonical(path){
   if(typeof path!=='string'||!isAbsolute(path))return null;
   try{return realpathSync(path);}catch(error){if(error.code!=='ENOENT')return null;const parent=dirname(path);if(parent===path)return null;const root=canonical(parent);return root&&join(root,basename(path));}
@@ -19,15 +40,36 @@ const readonly=row=>['inspect','read'].includes(row.access)&&!row.protected;
 const ownerKey=row=>row.source==='workflow'&&row.workflowId?'workflow:'+row.workflowId:row.source==='collaboration'&&row.collaborationId?'collaboration:'+row.collaborationId:row.source==='workitem'&&row.workItemId?'workitem:'+row.workItemId:null;
 const hash = text => createHash('sha256').update(text).digest('hex');
 export class Runs {
+  #recoveredRepairs = new Map();
   constructor({ store, config, messenger, now = Date.now, log = console.error }) {
     Object.assign(this, { store, config, messenger, now, log });
     store.fenceContinuityConfig();
     this.cache = new FileCache({ store, config, now });
     this.sending = new Set();
-    this.slots = new Set(store.runRecords().filter(row => !row.external && !row.executionEnded && ['running', 'starting', 'waiting', 'unknown'].includes(row.state)).map(row => row.id));
+    const held=store.runRecords().filter(row=>!row.external && executing(row) && activeStates.has(row.state));
+    this.slots=new Set(held.map(row=>row.id));
+    for(const row of held)this.#rememberRepair(row);
     this.queue = [];
     this.lastSource = 'task';
     this.closed = false;
+  }
+  #rememberRepair(row){
+    if(repairRun(row) && row.repairAdmission && row.repairIntent && !this.#recoveredRepairs.has(row.id))
+      this.#recoveredRepairs.set(row.id,{claim:row.repairAdmission,intent:row.repairIntent});
+  }
+  setInstallationMaintenance(check) { this.installationMaintenance = check; }
+  get maintenance() { return !!(this.maintenanceFlag || this.installationMaintenance?.()); }
+  set maintenance(value) { this.maintenanceFlag = value; }
+  #reconcileRepairSlots(){
+    let released=false;
+    for(const [id,held] of this.#recoveredRepairs){
+      const live=this.store.runRecord(id);
+      // Only the physical occupancy is ours to reconcile, not candidate receipt
+      // or lifecycle state. A replacement's terminal fact is not this slot's.
+      if(!repairRun(live) || live.external || !this.store.canExecuteRun(live) || !sameIntent(held,live) || !(repairEnded(live) || unsubmitted(live)))continue;
+      this.#recoveredRepairs.delete(id);this.slots.delete(id);released=true;
+    }
+    return released;
   }
   recover() {
     assertStateReadable(this.store.dir);
@@ -35,11 +77,16 @@ export class Runs {
     for (const row of this.store.runRecords()) {
       if (!this.store.canExecuteRun(row)) continue;
       const input = row.inputId && this.store.input(row.inputId);
-      if (input?.runId === row.id && input.phase === 'awaiting_resume' && !row.turnId) {
+      if(repairRun(row) && (['starting','queued','running','waiting'].includes(row.state) || row.state==='unknown' && (repairEnded(row) || unsubmitted(row)))) {
+        // Reconcile from the intent and wait, never from the queue label alone.
+        if(!unsubmitted(row) && !repairEnded(row)){this.slots.add(row.id);this.#rememberRepair(row);}
+        this.finish(row.id,'unknown');
+      } else if (input?.runId === row.id && input.phase === 'awaiting_resume' && !row.turnId) {
         this.finish(row.id, 'cancelled'); this.store.updateRun(row.id, { executionEnded: true, recoveryReason: 'awaiting_input_confirmation' });
       } else if (['queued', 'starting', 'running', 'waiting'].includes(row.state)) this.finish(row.id, row.state === 'queued' ? 'cancelled' : 'unknown');
       for (const item of this.store.deliveries(row.id)) if (item.state === 'sending') this.store.saveDelivery({ ...item, state: 'unknown' });
     }
+    if(this.#reconcileRepairSlots())this.drain();
     this.prune();
   }
   create(data) {
@@ -53,17 +100,47 @@ export class Runs {
     if (!row || !this.store.canExecuteRun(row) || row.backend !== backend || !['turn', 'session'].includes(scope)) return;
     this.store.updateRun(row.id, { usage: { ...row.usage, [scope]: usageSnapshot(scope, event.usage) } });
   }
-  finish(id, state) {
+  // Explicit acknowledgement by the actual receiver; durable before finish
+  // so recovery can consume the same fact without the bytes or a new launch.
+  confirmDeliveryResult(id,work,candidate){
+    if(this.closed)throw missingHandoff();
+    const receipt=recordDeliveryHandoff(this.store,id,work,candidate);
+    if(!receipt.confirmed){
+      this.finish(id,'interrupted',work);throw missingHandoff(receipt.toolBlockReason);
+    }
+    const completed=this.finish(id,'completed',work);
+    if(completed?.state!=='completed')throw missingHandoff();
+    return completed;
+  }
+  finish(id, state, repairWork, toolBlockReason) {
     const endedAt = this.now(), expiresAt = endedAt + (this.config.retentionDays ?? 7) * 86400000;
     const previous=this.store.runRecord(id);
-    // Lifecycle finish can be replayed during recovery. Preserve the first
-    // confirmed end of an admitted execution separately from that lifecycle.
-    const confirmedEnd=Number.isFinite(previous.executionStartedAt)&&previous.executionEndedAt==null&&previous.executionEnded===true&&['completed','failed','interrupted','cancelled'].includes(state);
-    const row = this.store.updateRun(id, { state, endedAt, expiresAt, ...(confirmedEnd?{executionEndedAt:endedAt}:{}) });
+    const persist=(r,next,extra)=>{
+      const confirmedEnd=Number.isFinite(r.executionStartedAt)&&r.executionEndedAt==null&&r.executionEnded===true&&['completed','failed','interrupted','cancelled'].includes(next);
+      return this.store.updateRun(id,{state:next,endedAt,expiresAt,...(confirmedEnd?{executionEndedAt:endedAt}:{}),...extra});
+    };
+    const row=repairWork || repairRun(previous)?this.store.atomic(()=>{
+      const live=this.store.runRecord(id);
+      const held=this.#recoveredRepairs.get(id);
+      if(!repairRun(live) || held && !sameIntent(held,live) || repairWork && !ownsDeliveryExecution(repairWork,this.store,live))return null;
+      if(receivedRepair(live))return live.endedAt && live.state==='completed'?live:persist(live,'completed');
+      if(live.endedAt && ['cancelled','failed','interrupted'].includes(live.state) && (unsubmitted(live) || repairEnded(live)))return live;
+      if(state==='completed')throw missingHandoff();
+      if(unsubmitted(live)){
+        const preparation=recordedPreparation(live)??toolPreparationFailure(live,toolBlockReason);
+        return persist(live,'cancelled',preparation?{repairPreparation:preparation}:undefined);
+      }
+      if(!repairEnded(live))return persist(live,'unknown');
+      if(repairFailed(live))return persist(live,'failed');
+      if(live.recoveryReason==='candidate_handoff_unconfirmed' || live.state==='unknown' || state==='unknown' || state==='interrupted')
+        return persist(live,'interrupted',{recoveryReason:'candidate_handoff_unconfirmed'});
+      return persist(live,state);
+    },{deliveryFindings:true}):persist(previous,state);
+    if(!row)return;state=row.state;
     for (const input of this.store.inputs()) if (this.store.canExecuteInput(input) && input.runId === id && input.phase === 'queued' && !input.continuationId && ['cancelled', 'failed'].includes(state)) this.store.updateInput(input.messageId, input.revision, { phase: state });
     if (!this.store.inputs().some(input => input.runId === id && input.phase === 'awaiting_resume')) this.cache.extend(id, expiresAt);
     this.diagnostic('run.finished', row);
-    if (state !== 'unknown') { this.slots.delete(id); this.drain(); }
+    if (state !== 'unknown') { this.#recoveredRepairs.delete(id);this.slots.delete(id); this.drain(); }
     return row;
   }
   overlaps(a, b) {
@@ -97,7 +174,7 @@ export class Runs {
   }
   roomRun(row) { return row.executionMode === 'room/v1' || row.source === 'workflow' && this.store.workRecord('wb_deliveries', row.workflowId)?.executionMode === 'room/v1'; }
   projectAllowed(row) {
-    const active=this.store.runRecords().filter(other=>other.id!==row.id&&!other.executionEnded&&activeStates.has(other.state)&&(this.slots.has(other.id)||other.external));
+    const active=this.store.runRecords().filter(other=>other.id!==row.id&&executing(other)&&activeStates.has(other.state)&&(this.slots.has(other.id)||other.external));
     if(row.sessionId&&active.some(other=>other.sessionId===row.sessionId))return false;
     if(readonly(row))return true;
     const owner=this.projectOwner(row),key=ownerKey(row);
@@ -105,6 +182,7 @@ export class Runs {
     return !active.some(other=>!(key&&ownerKey(other)===key&&!this.roomRun(row)&&!this.roomRun(other))&&!readonly(other)&&this.overlapsRuns(other,row));
   }
   capacity(row) {
+    this.#reconcileRepairSlots();
     const continuation=this.store.continuationForSource(row.sessionId);
     if(continuation?.inputBoundary&&!(row.purpose==='continuity-summary'&&row.continuationId===continuation.id&&continuation.state==='summarizing'&&continuation.summaryRunId===row.id))return false;
     if (!this.store.canExecuteRun(row) || this.maintenance) return false;
@@ -113,9 +191,20 @@ export class Runs {
     return active.length < (this.config.maxConcurrentRuns ?? 2) && active.filter(item => item.backend === row.backend).length < (this.config.maxConcurrentPerAgent ?? this.config.maxConcurrentRuns ?? 2);
   }
   schedule(row, work, valid = () => true) {
+    const actual=this.store.runRecord(row.id);
+    if(repairRun(actual) || repairRun(row)){
+      if(this.closed || this.store.db.isTransaction)throw new Error('修复运行须由活动的 Runs 在事务外派发。');
+      // Before maintenance, queue or slot changes, reserve this exact Run once.
+      // A second scheduler (even with a stale row) must not finish the first.
+      row=this.store.atomic(()=>{
+        const live=this.store.runRecord(row.id);
+        if(!pendingRepair(live,this.store,work) || live.repairScheduled)throw duplicateRepair();
+        const claimed=this.store.updateRun(live.id,{repairScheduled:true});if(!claimed)throw duplicateRepair();return claimed;
+      },{deliveryFindings:true});
+    }
     this.store.assertRunWritable(row);
     if (this.closed) throw new Error('网关正在关闭。');
-    if (this.maintenance) { this.finish(row.id, 'cancelled'); throw Object.assign(new Error('god 正在更新本机应用，本次任务未提交，请稍后重试。'), { submitted: false, status: 'cancelled' }); }
+    if (this.maintenance) { this.finish(row.id, 'cancelled', repairRun(row)?work:undefined); throw maintenanceError(); }
     if (row.sessionId && this.queue.some(job => job.row.sessionId === row.sessionId)) { this.finish(row.id, 'cancelled'); throw new Error('当前会话已有排队任务。'); }
     let resolve, reject;
     const done = new Promise((ok, fail) => { resolve = ok; reject = fail; });
@@ -128,16 +217,27 @@ export class Runs {
     return { queued, done };
   }
   launch(job) {
-    this.store.assertRunWritable(this.store.runRecord(job.row.id));
-    this.slots.add(job.row.id); this.lastSource = job.row.source;
-    this.store.updateRun(job.row.id, { state: 'starting', executionStartedAt: this.now() });
+    const id=job.row.id;
+    const admitted=this.store.atomic(()=>{
+      const live=this.store.runRecord(id);
+      if(repairRun(job.row) && (!pendingRepair(live,this.store,job.work) || !live.repairScheduled))return 'duplicate';
+      this.store.assertRunWritable(live);
+      if(this.maintenance)return 'maintenance';
+      return this.store.updateRun(id,{state:'starting',executionStartedAt:this.now()}) ? undefined : 'duplicate';
+    },{deliveryFindings:true});
+    if(admitted==='duplicate'){job.reject(duplicateRepair());return;}
+    if(admitted==='maintenance'){this.finish(id,'cancelled',repairRun(job.row)?job.work:undefined);job.reject(maintenanceError());return;}
+    this.slots.add(id); this.lastSource = job.row.source;
     void (async () => {
       if (!job.valid()) { const error = new Error('排队期间会话或任务已变化，未执行。'); error.status = 'cancelled'; throw error; }
       return await job.work();
     })().then(job.resolve, error => {
       const row = this.store.runRecord(job.row.id);
       this.diagnostic('run.launch_failed', row, error);
-      if (!row.endedAt) this.finish(row.id, error.status ?? 'unknown');
+      if(repairRun(job.row)){
+        if(error.code!=='delivery_repair_already_claimed' && (!row.endedAt || repairEnded(row) || unsubmitted(row)))
+          this.finish(row.id,error.status??'unknown',job.work,error.toolBlockReason??'tool_preparation_failed');
+      }else if(!row.endedAt)this.finish(row.id,error.status??'unknown');
       job.reject(error);
     });
   }
@@ -155,7 +255,7 @@ export class Runs {
     if (index < 0) throw new Error('此运行未在排队；执行中的任务请用 /stop 或 /tasks stop。');
     const [job] = this.queue.splice(index, 1);
     const error = new Error('排队任务已取消。'); error.status = 'cancelled';if(continuationHeld)error.continuationHeld=true;
-    this.finish(id, 'cancelled'); job.reject(error);
+    this.finish(id, 'cancelled',repairRun(job.row)?job.work:undefined); job.reject(error);
   }
   queued() { return this.queue.map(job => `${job.row.id} · ${job.row.project} · ${job.row.backend} · ${job.row.source}`).join('\n') || '暂无排队任务。'; }
   close() { this.closed = true;for(const id of holdUnsubmittedWorkItems(this.store))this.finish(id,'cancelled'); holdUnsubmittedInputs(this.store, this.now()); for (const job of [...this.queue]) this.cancel(job.row.id); }

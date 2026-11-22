@@ -21,14 +21,14 @@ export class WorkflowStore {
     requireValue(row && row.revision === expected, 'stale_action', '内容已变化，请查看当前结果。');
     return this.save(kind, { ...row, ...patch, id, updatedAt: Date.now() }, expected);
   }
-  atomic(fn) { return this.store.atomic(fn); }
+  atomic(fn, options) { return this.store.atomic(fn, options); }
   snapshot(source, fact) {
     const content = { title: fact.title, body: fact.body, facts: (fact.facts ?? []).map(({id,kind,text})=>({id,kind,text})) };
     const digest = hash(content), id = hash([source.id, fact.id, fact.type, digest]);
     return this.get('snapshot', id) ?? this.save('snapshot', { id, sourceId: source.id, objectId: fact.id, type: fact.type, sourceIdentity: source.config ? {provider:source.config.provider,host:source.config.host,account:source.config.account,container:source.config.container} : null, platformVersion: fact.version ?? null, contentDigest: digest, fact, createdAt: Date.now() });
   }
   active(sourceKey) { return this.all('delivery').find(d => d.active && d.sourceKey === sourceKey); }
-  operation(scope, key, input, work) {
+  operation(scope, key, input, work, options) {
     requireValue(typeof key === 'string' && key.length >= 8 && key.length <= 150, 'invalid_request', '操作标识无效。', 400);
     return this.atomic(() => {
       const id = hash([scope, key]), old = this.get('operation', id), digest = hash(input);
@@ -36,7 +36,7 @@ export class WorkflowStore {
       const result = work();
       this.save('operation', { id, scope, inputHash: digest, result, createdAt: Date.now() });
       return { result, duplicate: false };
-    });
+    }, options);
   }
   session(id) { return this.store.db.prepare('SELECT * FROM wb_sessions WHERE session_id=?').get(id); }
   addSession(id, attemptId, mode) {
