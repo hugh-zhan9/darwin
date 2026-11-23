@@ -23,6 +23,9 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
                主 Agent 同侪通信：peer help（同一用户、同一项目，本机）
                本机只读目标：verify-head --project NAME --commit SHA [--config PATH]
                查验回执：status RUN_ID [--config PATH]
+               茶话：chat --project NAME --tea [--config PATH]
+               决策、偏好、离席、异议：records --help
+               着落及约定：continuity --help
   execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
   status       查看安装、运行及启动就绪状态；支持 --json
   logs         查看最近日志；--lines N（1～1000，默认100）
@@ -70,6 +73,18 @@ export async function main(args = process.argv.slice(2), service) {
   if (args[0] === 'agent' && args[1] === 'chat') {
     const { runChatCli } = await import('../src/darwin-chat.mjs');
     return runChatCli(args.slice(2), join(root, 'config.json'));
+  }
+  if (args[0] === 'agent' && args[1] === 'records') {
+    const { runDarwinRecordsCli } = await import('../src/darwin-records-cli.mjs');
+    const { loadChatConfig, inspectChatReceipt } = await import('../src/darwin-chat.mjs');
+    return runDarwinRecordsCli(args.slice(2),{
+      loadConfig:(path,project)=>loadChatConfig(resolve(path??join(root,'config.json')),project),
+      inspectSession:inspectChatReceipt,
+    });
+  }
+  if (args[0] === 'agent' && args[1] === 'continuity') {
+    const { runContinuityCli } = await import('../src/darwin-continuity-cli.mjs');
+    return runContinuityCli(args.slice(2),join(root,'config.json'));
   }
   if (args[0] === 'agent') {
     const { parseAgentGoal, readAgentGoal, verifyAgentHead } = await import('../src/agent-goal.mjs');

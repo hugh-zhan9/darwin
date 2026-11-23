@@ -1,8 +1,8 @@
 import { openDarwinRecords } from './darwin-records.mjs';
 
 const MAX_INPUT=16*1024;
-const USAGE='用法：darwin agent records --project NAME [--config PATH] list [KIND] | show ID | export ID | add KIND --confirm | reopen ID REV --confirm | review ID REV --confirm | edit ID REV --confirm | resolve ID REV --confirm。修改内容从标准输入读取 JSON。';
-const MUTATION=new Set(['add','reopen','review','edit','resolve']);
+const USAGE='用法：darwin agent records --project NAME [--config PATH] list [KIND] | show ID | export ID | add KIND --confirm | handoff-session SESSION --confirm | reopen ID REV --confirm | review ID REV --confirm | edit ID REV --confirm | resolve ID REV --confirm。修改内容从标准输入读取 JSON。';
+const MUTATION=new Set(['add','handoff-session','reopen','review','edit','resolve']);
 
 function parse(args) {
   const opts={}, positional=[];
@@ -23,7 +23,7 @@ function parse(args) {
   if(!opts.project||writes!==!!opts.confirm||extra)throw new Error(USAGE);
   if(command==='list') {
     if(rev)throw new Error(USAGE);
-  } else if(['show','export','add'].includes(command)) {
+  } else if(['show','export','add','handoff-session'].includes(command)) {
     if(!target||rev)throw new Error(USAGE);
   } else if(!writes||!target||!/^[1-9][0-9]{0,6}$/.test(rev??''))throw new Error(USAGE);
   return {...opts,command,target,revision:rev&&Number(rev),writes};
@@ -42,16 +42,32 @@ async function readInput(input) {
 }
 
 export async function runDarwinRecordsCli(args, {
-  loadConfig, input=process.stdin, output=console.log, openRecords=openDarwinRecords,
+  loadConfig, inspectSession, input=process.stdin, output=console.log, openRecords=openDarwinRecords,
 }={}) {
   if(args.length===1&&args[0]==='--help') { output(USAGE); return; }
   const {command,target,revision,writes,project,config}=parse(args);
   if(typeof loadConfig!=='function')throw new Error('未接入 Darwin 本机配置。');
-  const records=openRecords({...loadConfig(config,project),project});
+  const loaded=loadConfig(config,project);
+  const records=openRecords({...loaded,project});
   const data=writes?await readInput(input):undefined;
   const invoke={
     list:()=>records.list(target), show:()=>records.get(target), export:()=>records.exportHandoff(target),
-    add:()=>records.add(target,data), reopen:()=>records.reopenHistory(target,revision,data),
+    add:()=>records.add(target,data),
+    'handoff-session':()=>{
+      if(!data||Object.keys(data).length!==1||typeof data.next!=='string'||typeof inspectSession!=='function')
+        throw new Error('请用 JSON {"next":"下一步"}，并指定准确会话 ID。');
+      const receipt=inspectSession(loaded,project,target);
+      const turn=receipt.lastTurn;
+      if(!turn)throw new Error('此会话没有可交接的目标回执。');
+      const bounded=v=>String(v).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu,' ').slice(0,600);
+      const observed=(turn.evidence??[]).filter(step=>step.fact).slice(-8).map((step,i)=>({
+        source:'Darwin '+receipt.id+' / '+turn.id+' / '+(i+1),
+        finding:bounded(step.action+' '+step.state+': '+JSON.stringify(step.fact)),
+      }));
+      const unknown=[receipt.writerPresent?'会话写入者仍存在；不接管或重放。':null,
+        '最近一轮状态为 '+turn.state+'；不等于已验收整个目标。'].filter(Boolean);
+      return records.add('handoff',{goal:bounded(turn.prompt),observed,unknown,next:data.next});
+    }, reopen:()=>records.reopenHistory(target,revision,data),
     review:()=>records.reviewRapport(target,revision,data), edit:()=>records.editRapport(target,revision,data),
     resolve:()=>records.resolveObjection(target,revision,data),
   };

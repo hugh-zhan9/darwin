@@ -20,7 +20,7 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 - 在配置中明确选择一个独立的 Git linked worktree，并加 `--write-worktree`，才能编辑其中已有的已跟踪文本。每次显示原文、替换、行号和当前摘要，需要终端输入 `yes`；确认后旧字节有变化即拒绝。仅改所选工作树，不创建文件、不改索引、不提交、不推送、不发布。请使用自己准备的可丢弃工作树，不与其他进程同时修改。
 - 检查工具只会用固定的 Node 语法解析检查 `.mjs` 或 `.cjs` 的确切字节，不执行项目代码。这个证据只证明指定文件、摘要和验证方式，不证明功能、测试或整体目标成功。没有通用命令、项目测试运行、外部工具和网络访问动作；模型传输本身由已配置的提供方承担。
 - `/status` 看最近记录，`/quit` 结束，Ctrl-C 取消。正常关闭可按同一 ID 接着聊，复用有限的最近摘要，而不重做工具动作；不等于自动恢复停在半途中或启动后台任务。进程异常退出或未核实写入时不会抢锁、接管或重复写；先用命令行 `--status ID` 只读查看证据并人工核对，必要时另开新会话。会话私有记录不会存工具返回的完整源码，但会保存用户输入、模型答复和精简凭据，请勿把敏感内容写入会话。
-- 本版不是七项候选能力的交付。目标级验收、项目测试、后台继续、委托协作、定时触发等仍须另行设计实现。
+- 下方七项均有有边界的本机入口；通用自动验收、项目测试、无人值守的模型续作、跨进程定时守护仍不在此版本。
 
 本地验证：`node --test test/darwin-chat.test.mjs test/agent-goal.test.mjs`；`node --test test/integration/darwin-chat-pi.test.mjs` 使用真实锁版本 pi SDK 和只在本机的合成模型服务，不使用个人账户。
 
@@ -29,3 +29,19 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 运行时加 `--allow-worker`，Darwin 可以为当前对话并发派多个独立的只读子任务，例如「分派格式和调用入口两个角色，各自调查，然后给我两份原始答复」。父 Agent 可以创建、列出、查看状态、停止、对已停止或结束的任务追问、收取准确派发版本的答复。状态查询不冒充结果；只有收取时返回对应版本的答复和步骤。子代理使用同配置模型的独立上下文，不继承父对话原文，只能查看当前项目允许的文件或执行同一个固定语法检查。不会写文件、接入终端或再生成代理。模型选择的任务和读取内容适用上面的发送确认。
 
 默认不开；每会话最多三个不同角色，最多两个任务并发运行。每个角色含初次最多三次派发，每次最多四步、30 秒。取消一个角色不会取消其他角色；尚未退出的模型请求仍占并发名额。旧版单子代理会话仍可读，下次派发再转为新版；新版记录不应交回旧二进制续接。父会话退出即请求取消，迟到答复不会更改已停止回执；若进程异常退出，只能查看已落盘记录，不接管或重派。此功能不是「茶话」的多视角讨论，也不接入 Herdr 或任意外部活动 Agent。设计参考 [Herdr 的 agents-run-agents](https://github.com/herdrdev/herdr-core/blob/master/README.md#agents-run-agents) 和 [Agent automation](https://herdr.dev/tui/docs/agent-automation/)，不引入依赖。
+
+## 七项候选能力的本机入口
+
+以下均为源码命令 `node bin/darwin.mjs` 的参数，项目与状态目录沿用上面的配置。这些是可试用的有边界功能，不等于已部署或通用目标已验收。
+
+| 能力 | 入口和边界 |
+| --- | --- |
+| 未发生的历史 | `agent records --project NAME add history --confirm` 写入 JSON；用 `reopen ID REV --confirm` 提交变化的前提、符合重开条件的理由和新证据。不会自动监控或重启方案。 |
+| 默契 | `agent records --project NAME add rapport --confirm` 提议，`review ID REV --confirm` 审核；`agent chat --project NAME --rapport ID` 才会在本次会话向模型发送那一条已批准的偏好及适用边界。每次都另有终端发送确认。偏好不是权限；编辑记录后需重新审核。 |
+| 离席 | `agent records --project NAME handoff-session SESSION --confirm` 从会话最后一轮的真实回执提取目标、工具事实和未确认状态，标准输入只填 `{"next":"交接后下一步"}`；`export ID` 输出，不会自动发送。 |
+| 且慢 | `agent records --project NAME add objection --confirm` 录入可改变结论的证据门槛，`resolve ID REV --confirm` 记录对应待决事项的本人决定。不自动拦截任意模型动作，也不执行用户决定。 |
+| 着落 | `agent continuity --help`：专用语法检查目标由程序核实指定文件和摘要；通用目标用 `chat-bind`、`chat-continue`、在原会话明确送出续接提示、`chat-capture`、`chat-accept`。只是有据可查的有人续接及人工验收，不会无人值守推动任意模型任务。 |
+| 茶话 | `agent chat --project NAME --tea` 创建一个独立只读会话，需要终端接受模型发送。两个子 Agent 独立查看真实文件，再按条件互相追问；输出建议、分歧、未解问题和各自精确派发版本的会话回执。不强求共识，不自动采取行动。引用由工具回执核对是否实际读取，不当成结论得到证实。 |
+| 约定 | `agent continuity --help`：用 `schedule-preview` 和 `schedule-confirm` 确定时机与次数；`watch` 在前台运行到关闭，或显式 `tick` / `tick --check`；只会执行选定的只读语法检查。用 `notices` 看本机收据，无外发、自启或关闭进程后的后台执行。 |
+
+创建记录需传 `--confirm`；修改已有记录还需指定当前版本，不会因聊天模型建议而写入。执行前可用 `agent records --help`、`agent continuity --help` 查看具体操作。

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { openDarwinRecords } from '../src/darwin-records.mjs';
 import { inspectChatReceipt, parseChatArgs, runDarwinChat } from '../src/darwin-chat.mjs';
 
 const answer = text => ({action:'finish',args:{text}});
@@ -20,10 +21,10 @@ function fixture(t) {
   git(original,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','baseline');
   git(original,'worktree','add','--detach',root);
   const config={root,stateDir};
-  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,signal=new AbortController().signal}) {
+  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,tea=false,rapport,signal=new AbortController().signal}) {
     const results=[], inputs=[], confirmations=[];
     let modelCalls=0;
-    const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker},signal,
+    const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker,tea,rapport},signal,
       transport:{async decide(info,abortSignal){inputs.push(info);return JSON.stringify(await decide(info,modelCalls++,abortSignal));}},
       io:{question:async()=>prompts.shift()??null,progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
         confirm:async edit=>{confirmations.push(edit);return confirm(edit);}}
@@ -339,4 +340,73 @@ test('version one receipts are readable and migrate with first explicit dispatch
   assert.equal(migrated.record.worker,undefined);
   assert.deepEqual(migrated.record.workerDispatches.map(w=>w.answer),['archive','Old answer']);
   assert.equal(migrated.record.workers[0].revision,2);
+});
+
+test('茶话 uses real scoped worker receipts across independent and cross-question revisions', async t=>{
+  const f=fixture(t), initial=new Set();
+  const result=await f.run({tea:true,write:false,prompts:['Which path should we take?'],decide:info=>{
+    assert.equal(info.role,'worker');
+    assert.match(info.goal,/Which path should we take/);
+    const explore=info.workerRole==='tea-explore';
+    if(!info.previous)initial.add(info.workerRole);
+    else {
+      assert.equal(initial.size,2);
+      assert.equal(info.previous.revision,1);
+      assert.match(info.goal,/对方的一条观点/);
+    }
+    if(!info.observations.length)return act('read',{path:'demo.mjs'});
+    assert.match(info.observations[0].result.excerpt,/value = 1/);
+    return answer(JSON.stringify({findings:[{topic:'Choice',stance:explore?'support':'oppose',
+      reason:explore?'Lower overhead':'More coupling',evidence:[{path:'demo.mjs',line:1},{path:'forged.mjs',line:3}]}],unresolved:['Need functional tests']}));
+  }});
+  const report=result.record.turns[0].tea;
+  assert.deepEqual(result.record.workers.map(w=>w.revision),[2,2]);
+  assert.notEqual(result.record.workers[0].id,result.record.workers[1].id);
+  assert.equal(report.state,'answered');
+  assert.equal(report.reports.length,4);
+  assert.equal(report.dissent[0].topic,'Choice');
+  assert.ok(report.unresolved.some(v=>v.reason==='Need functional tests'));
+  assert.doesNotMatch(JSON.stringify(report),/forged.mjs/);
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+});
+
+test('only explicitly selected, approved, project-scoped rapport reaches the model and never enables writes', async t=>{
+  const f=fixture(t);
+  const records=openDarwinRecords({root:f.root,stateDir:f.stateDir,project:'demo'});
+  const row=records.add('rapport',{topic:'QA',preference:'Prefer compiler checks',appliesWhen:'Syntax is the target',
+    doesNotApplyWhen:'The target is runtime behavior',source:'Manual synthetic fixture'});
+  await assert.rejects(f.run({rapport:row.id,write:false,decide:()=>assert.fail('not approved')}),/人工批准/);
+  records.reviewRapport(row.id,row.revision,{decision:'approve',reason:'This is durable'});
+  const normal=await f.run({write:false,decide:()=>answer('No implicit preference')});
+  assert.equal(normal.inputs[0].approvedPreferenceContext,undefined);
+  const explicit=await f.run({rapport:row.id,write:false,decide:(info,i)=>{
+    assert.equal(info.approvedPreferenceContext.preference,'Prefer compiler checks');
+    assert.equal(info.approvedPreferenceContext.doesNotApplyWhen,'The target is runtime behavior');
+    return editScript('2')(info,i);
+  }});
+  assert.equal(explicit.confirmations.length,0);
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+});
+
+test('source CLI routes records, handoff from an exact session, and continuity over isolated project fixtures',async t=>{
+  const f=fixture(t);
+  const session=await f.run({decide:(info,i)=>i===0?act('read',{path:'demo.mjs'}):answer('Summary')});
+  const config=join(f.tmp,'config.json');
+  writeFileSync(config,JSON.stringify({projects:{demo:f.root},stateDir:f.stateDir}));
+  const cli=(sub,args,input)=>JSON.parse(execFileSync(process.execPath,['bin/darwin.mjs','agent',sub,'--project','demo','--config',config,...args],
+    {encoding:'utf8',input:input&&JSON.stringify(input)}));
+  const handoff=cli('records',['handoff-session',session.record.id,'--confirm'],{next:'Run tests in follow-up'});
+  assert.match(handoff.data.observed[0].finding,/demo.mjs/);
+  assert.match(handoff.data.observed[0].source,new RegExp(session.record.turns[0].id));
+  assert.equal(cli('records',['export',handoff.id]).next,'Run tests in follow-up');
+  const continuity=(operation,...args)=>JSON.parse(execFileSync(process.execPath,['bin/darwin.mjs','agent','continuity',operation,
+    '--project','demo','--config',config,...args],{encoding:'utf8'}));
+  const goal=continuity('goal-create','--goal','Check exact syntax','--path','demo.mjs');
+  assert.equal(continuity('run','--id',goal.id,'--revision','1').state,'verified');
+  const draft=continuity('schedule-preview','--when','1 分钟后','--goal','Repeat to confirm','--path','demo.mjs');
+  assert.equal(draft.status??draft.state,'draft');
+  assert.equal(continuity('tick').due.length,0);
+  const linked=continuity('chat-bind','--session',session.record.id,'--goal','Explain this module','--acceptance','User reviews exact explanation');
+  assert.equal(linked.session,session.record.id);
+  assert.equal(linked.state,'ready');
 });
