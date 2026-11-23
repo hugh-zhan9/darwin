@@ -131,6 +131,7 @@ export class ContinuityStore {
     const stateRoot=fs.realpathSync(stateDir);
     const rel=relative(this.root,stateRoot);
     if (!rel || (!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../'))) fail('状态目录不得位于项目内。');
+    this.stateDir=stateRoot;
     this.folder=join(stateRoot,'darwin-continuity-v1');
     this.scope={project,root:identity(this.root)};
     this.clock=clock;

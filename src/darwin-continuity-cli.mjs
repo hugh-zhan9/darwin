@@ -2,9 +2,13 @@ import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs
 import { isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { ContinuityStore, watchContinuity } from './darwin-continuity.mjs';
+import { ChatGoalBridge } from './darwin-continuity-chat.mjs';
 
-const usage='darwin agent continuity <goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|notices|ack> --project NAME [--config PATH]';
+const usage='darwin agent continuity <chat-bind|chat-goals|chat-status|chat-continue|chat-capture|chat-accept|chat-abandon|goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|notices|ack> --project NAME [--config PATH]';
 const operationFlags={
+  'chat-bind':['session','goal','acceptance'], 'chat-goals':[], 'chat-status':['id'],
+  'chat-continue':['id','revision','note'], 'chat-capture':['id','revision'],
+  'chat-accept':['id','revision','evidence'], 'chat-abandon':['id','revision'],
   'goal-create':['goal','path'], goals:[], status:['id'], run:['id','revision'], pause:['id','revision'],
   resume:['id','revision'], defer:['id','revision','reason'], resolve:['id','revision','dependency','evidence'],
   cancel:['id','revision'], unknown:['id','revision','attempt'],
@@ -56,8 +60,16 @@ export async function runContinuityCli(args,defaultConfig,{emit=record=>console.
   const o=parseContinuityArgs(args);
   const store=new ContinuityStore({...configured(o.config??defaultConfig,o.project),clock});
   const {id,revision}=o;
+  const bridge=new ChatGoalBridge(store);
   let result;
   switch(o.operation) {
+    case 'chat-bind':result=bridge.bind(o);break;
+    case 'chat-goals':result=bridge.list();break;
+    case 'chat-status':result=bridge.get(id);break;
+    case 'chat-continue':result=bridge.prepare(id,revision,o.note);break;
+    case 'chat-capture':result=bridge.capture(id,revision);break;
+    case 'chat-accept':result=bridge.accept(id,revision,o.evidence);break;
+    case 'chat-abandon':result=bridge.abandon(id,revision);break;
     case 'goal-create':result=store.createGoal({goal:o.goal,path:o.path});break;
     case 'goals':result=store.goals();break;
     case 'status':result=store.goal(id);break;

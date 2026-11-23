@@ -1,0 +1,103 @@
+// A generic chat-based goal keeps its own owner-reviewed outcome; it does not inherit chat permissions.
+import { randomUUID } from 'node:crypto';
+import { inspectChatReceipt } from './darwin-chat.mjs';
+
+const idPattern=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const safe=(v,n)=>typeof v==='string'&&!!v.trim()&&v.length<=n&&
+  !/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/.test(v);
+const fail=message=>{throw new Error(message);};
+
+function ownGoal(state,id,scope) {
+  const row=state.chatGoals?.[id];
+  if(!idPattern.test(id??'')||!row||row.id!==id||row.scope.project!==scope.project||row.scope.root!==scope.root)
+    fail('该着落目标不属于当前项目。');
+  return row;
+}
+function expect(row,revision) {
+  if(!Number.isSafeInteger(revision)||row.revision!==revision)fail('着落目标版本已变化。');
+}
+function bump(row,t) {row.revision++;row.updatedAt=t;return row;}
+function settled(receipt) {
+  if(receipt.writerPresent||receipt.state==='running'||receipt.state==='unknown')
+    fail('原会话仍运行或有未确认动作。此操作不会接管或重放。');
+  return receipt.lastTurn??null;
+}
+function artifactReceipts(turn) {
+  return (turn.verifiedArtifacts??[]).filter(a=>safe(a.path,500)&&/^[a-f0-9]{64}$/.test(a.digest??'')&&a.profile==='node-syntax/v1')
+    .slice(0,8).map(({path,digest,profile})=>({path,digest,profile}));
+}
+
+export class ChatGoalBridge {
+  constructor(store,{inspect=inspectChatReceipt}={}) {this.store=store;this.inspect=inspect;}
+  receipt(session) {
+    if(!idPattern.test(session??''))fail('须提供精确的 Darwin 会话 ID。');
+    const {root,scope,stateDir}=this.store;
+    return this.inspect({root,stateDir},scope.project,session);
+  }
+  get(id) {return structuredClone(ownGoal(this.store.read(),id,this.store.scope));}
+  list() {
+    const {scope}=this.store;
+    return structuredClone(Object.values(this.store.read().chatGoals??{}).filter(x=>x.scope.project===scope.project&&x.scope.root===scope.root));
+  }
+  bind({session,goal,acceptance}) {
+    if(!safe(goal,1000)||!safe(acceptance,750))fail('请说明目标和由人明确确认的验收条件。');
+    const start=settled(this.receipt(session));
+    return this.store.write((s,t)=>{
+      s.chatGoals??={};
+      const id=randomUUID();
+      return s.chatGoals[id]={id,scope:this.store.scope,session,revision:1,state:'ready',createdAt:t,updatedAt:t,
+        contract:{goal,acceptance,kind:'owner-review/v1',permissions:'no-authority-transfer'},
+        startingTurn:start?.id??null, steps:[]};
+    });
+  }
+  prepare(id,revision,note) {
+    if(!safe(note,430))fail('续接必须是简短的新情况、证据或下一步，不能自动重放原请求。');
+    const current=this.get(id);
+    const prior=settled(this.receipt(current.session));
+    return this.store.write((s,t)=>{
+      const row=ownGoal(s,id,this.store.scope);expect(row,revision);
+      if(!['ready','awaiting_review','blocked'].includes(row.state)||row.steps.length>=16)fail('当前状态不可发起续接，或已达次序上限。');
+      const token=randomUUID(), prefix='[Darwin goal '+row.id+' '+token+']';
+      if(note===row.contract.goal)fail('请填写新的证据或下一步，不要重放原请求。');
+      const prompt=prefix+' 继续同一个目标：'+row.contract.goal+'；验收条件：'+row.contract.acceptance+'；新情况或下一步：'+note;
+      row.pending={prefix,prompt,priorTurn:prior?.id??null,at:t};
+      row.state='awaiting_user_turn';bump(row,t);
+      return {id,revision:row.revision,session:row.session,prompt,
+        next:'在同一项目使用 darwin agent chat --resume SESSION，通过现有权限流程发送这条新续接提示。此命令未调用模型。'};
+    });
+  }
+  capture(id,revision) {
+    const current=this.get(id),turn=settled(this.receipt(current.session));
+    return this.store.write((s,t)=>{
+      const row=ownGoal(s,id,this.store.scope);expect(row,revision);
+      if(row.state!=='awaiting_user_turn'||!turn||turn.id===row.pending.priorTurn||row.steps.some(x=>x.turnId===turn.id)||
+         turn.prompt!==row.pending.prompt||!idPattern.test(turn.id??''))
+        fail('尚无这次续接请求对应的精确新回执。');
+      const step={turnId:turn.id,receiptState:turn.state,at:t,artifacts:artifactReceipts(turn)};
+      row.steps.push(step);delete row.pending;
+      row.state=turn.state==='answered'?'awaiting_review':'blocked';
+      bump(row,t);return row;
+    });
+  }
+  accept(id,revision,evidence) {
+    if(!safe(evidence,800))fail('由你确认时须简述满足验收条件的依据。');
+    const current=this.get(id),turn=settled(this.receipt(current.session));
+    return this.store.write((s,t)=>{
+      const row=ownGoal(s,id,this.store.scope);expect(row,revision);
+      const accepted=row.steps.at(-1);
+      if(row.state!=='awaiting_review'||!turn||turn.state!=='answered'||turn.id!==accepted?.turnId)
+        fail('没有可审核的精确当前回执，不能确认完成。');
+      row.ownerAcceptance={at:t,turnId:turn.id,evidence};
+      row.state='accepted_by_user';bump(row,t);return row;
+    });
+  }
+  abandon(id,revision) {
+    return this.store.write((s,t)=>{
+      const row=ownGoal(s,id,this.store.scope);expect(row,revision);
+      if(row.state!=='awaiting_user_turn')fail('当前没有待认领的续接。');
+      row.state='unknown';
+      row.unconfirmed={prefix:row.pending.prefix,at:t};delete row.pending;
+      bump(row,t);return row;
+    });
+  }
+}
