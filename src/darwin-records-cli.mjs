@@ -1,0 +1,61 @@
+import { openDarwinRecords } from './darwin-records.mjs';
+
+const MAX_INPUT=16*1024;
+const USAGE='用法：darwin agent records --project NAME [--config PATH] list [KIND] | show ID | export ID | add KIND --confirm | reopen ID REV --confirm | review ID REV --confirm | edit ID REV --confirm | resolve ID REV --confirm。修改内容从标准输入读取 JSON。';
+const MUTATION=new Set(['add','reopen','review','edit','resolve']);
+
+function parse(args) {
+  const opts={}, positional=[];
+  for(let i=0;i<args.length;i++) {
+    const arg=args[i];
+    if(arg==='--confirm') {
+      if(opts.confirm)throw new Error(USAGE);
+      opts.confirm=true;
+    } else if(arg==='--project'||arg==='--config') {
+      const key=arg.slice(2);
+      if(opts[key]||!args[i+1]||args[i+1].startsWith('--'))throw new Error(USAGE);
+      opts[key]=args[++i];
+    } else if(arg.startsWith('--'))throw new Error(USAGE);
+    else positional.push(arg);
+  }
+  const [command,target,rev,extra]=positional;
+  const writes=MUTATION.has(command);
+  if(!opts.project||writes!==!!opts.confirm||extra)throw new Error(USAGE);
+  if(command==='list') {
+    if(rev)throw new Error(USAGE);
+  } else if(['show','export','add'].includes(command)) {
+    if(!target||rev)throw new Error(USAGE);
+  } else if(!writes||!target||!/^[1-9][0-9]{0,6}$/.test(rev??''))throw new Error(USAGE);
+  return {...opts,command,target,revision:rev&&Number(rev),writes};
+}
+
+async function readInput(input) {
+  const buffers=[];let size=0;
+  for await(const chunk of input) {
+    const buffer=Buffer.from(chunk);
+    size+=buffer.length;
+    if(size>MAX_INPUT)throw new Error('输入超过记录上限。');
+    buffers.push(buffer);
+  }
+  try { return JSON.parse(Buffer.concat(buffers).toString('utf8')); }
+  catch { throw new Error('请输入有效的 JSON。'); }
+}
+
+export async function runDarwinRecordsCli(args, {
+  loadConfig, input=process.stdin, output=console.log, openRecords=openDarwinRecords,
+}={}) {
+  if(args.length===1&&args[0]==='--help') { output(USAGE); return; }
+  const {command,target,revision,writes,project,config}=parse(args);
+  if(typeof loadConfig!=='function')throw new Error('未接入 Darwin 本机配置。');
+  const records=openRecords({...loadConfig(config,project),project});
+  const data=writes?await readInput(input):undefined;
+  const invoke={
+    list:()=>records.list(target), show:()=>records.get(target), export:()=>records.exportHandoff(target),
+    add:()=>records.add(target,data), reopen:()=>records.reopenHistory(target,revision,data),
+    review:()=>records.reviewRapport(target,revision,data), edit:()=>records.editRapport(target,revision,data),
+    resolve:()=>records.resolveObjection(target,revision,data),
+  };
+  const result=invoke[command]();
+  output(JSON.stringify(result,null,2));
+  return result;
+}
