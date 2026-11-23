@@ -1,0 +1,182 @@
+import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { inspectChatReceipt, parseChatArgs, runDarwinChat } from '../src/darwin-chat.mjs';
+
+const answer = text => ({action:'finish',args:{text}});
+const act = (action,args) => ({action,args});
+function fixture(t) {
+  const tmp=realpathSync(mkdtempSync(join(tmpdir(),'darwin-chat-test-')));
+  t.after(()=>rmSync(tmp,{recursive:true,force:true}));
+  const original=join(tmp,'original'),root=join(tmp,'project'),stateDir=join(tmp,'state');
+  mkdirSync(original);mkdirSync(stateDir);
+  const file=join(root,'demo.mjs'), code='export const value = 1;\n';
+  const git=(cwd,...args)=>execFileSync('/usr/bin/git',['-C',cwd,...args],{stdio:'ignore'});
+  writeFileSync(join(original,'demo.mjs'),code);
+  git(original,'init','-q');git(original,'add','demo.mjs');
+  git(original,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','baseline');
+  git(original,'worktree','add','--detach',root);
+  const config={root,stateDir};
+  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,signal=new AbortController().signal}) {
+    const results=[], inputs=[], confirmations=[];
+    let modelCalls=0;
+    const record=await runDarwinChat({config,options:{project:'demo',resume,write},signal,
+      transport:{async decide(info,abortSignal){inputs.push(info);return JSON.stringify(await decide(info,modelCalls++,abortSignal));}},
+      io:{question:async()=>prompts.shift()??null,progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
+        confirm:async edit=>{confirmations.push(edit);return confirm(edit);}}
+    });
+    return {record,results,inputs,confirmations};
+  }
+  return {tmp,root,stateDir,file,code,run};
+}
+function editScript(value) {
+  return (info,i)=>{
+    if(i===0)return act('read',{path:'demo.mjs'});
+    if(i===1)return act('edit',{path:'demo.mjs',digest:info.observations.at(-1).result.digest,find:'value = 1',replace:'value = '+value});
+    if(i===2)return act('check',{path:'demo.mjs'});
+    return answer('Reviewed');
+  };
+}
+
+test('interactive Darwin loops over model proposals, checks exact edited bytes, and resumes prior conversation without repeating the edit',async t=>{
+  const f=fixture(t);
+  const first=await f.run({decide:editScript('2')});
+  const turn=first.record.turns[0];
+  assert.equal(first.confirmations.length,1);
+  assert.equal(turn.state,'answered');
+  assert.equal(turn.verifiedArtifacts[0].digest,turn.steps[1].fact.after);
+  assert.deepEqual(turn.steps.map(s=>s.action),['read','edit','check','finish']);
+  assert.equal(turn.steps[1].fact.after,turn.steps[2].fact.digest);
+  assert.match(readFileSync(f.file,'utf8'),/2/);
+  assert.equal(readFileSync(join(f.tmp,'original','demo.mjs'),'utf8'),f.code);
+  let resumed;
+  const next=await f.run({resume:first.record.id,prompts:['why?','/quit'],decide:info=>{resumed=info;return answer('Explanation');}});
+  assert.equal(next.record.id,first.record.id);
+  assert.equal(next.record.turns[0].id,turn.id);
+  assert.equal(resumed.history[0].state,'answered');
+  assert.equal(resumed.history[0].evidence[1].fact.after,turn.steps[1].fact.after);
+  assert.equal(next.confirmations.length,0);
+  assert.equal(next.results[0].state,'answered');
+});
+
+test('a denied or stale edit is not applied and cannot be reported verified',async t=>{
+  const f=fixture(t);
+  const denied=await f.run({decide:editScript('2'),confirm:async()=>false});
+  assert.equal(denied.results[0].state,'incomplete');
+  assert.equal(denied.record.turns[0].steps[1].fact.outcome,'denied');
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  const stale=await f.run({decide:editScript('2'),confirm:async()=>{writeFileSync(f.file,'// unrelated change\n'+f.code);return true;}});
+  assert.equal(stale.results[0].state,'incomplete');
+  assert.equal(stale.record.turns[0].steps[1].state,'rejected');
+  assert.equal(readFileSync(f.file,'utf8'),'// unrelated change\n'+f.code);
+});
+
+test('file tools reject escapes, symlinks and secret paths; reports can cite bounded actual search results',async t=>{
+  const f=fixture(t),outside=join(f.tmp,'private.mjs');
+  writeFileSync(outside,'const outsideSecret = 3;\n');
+  symlinkSync(outside,join(f.root,'linked.mjs'));
+  writeFileSync(join(f.root,'.env'),'SECRET=example');
+  const script=[
+    act('read',{path:'../private.mjs'}),act('read',{path:'linked.mjs'}),act('read',{path:'.env'}),
+    act('list',{}),act('search',{text:'value'}),answer('Scoped facts')
+  ];
+  const got=await f.run({decide:(_,i)=>script[i]});
+  assert.deepEqual(got.record.turns[0].steps.slice(0,3).map(s=>s.state),['rejected','rejected','rejected']);
+  assert.deepEqual(got.inputs[4].observations.at(-1).result.paths,['demo.mjs']);
+  assert.deepEqual(got.inputs[5].observations.at(-1).result.matches.map(m=>[m.path,m.line]),[['demo.mjs',1]]);
+  assert.doesNotMatch(JSON.stringify(got.inputs),/outsideSecret|SECRET=example/);
+});
+
+test('failed checks and changed bytes cannot be reported verified',async t=>{
+  const f=fixture(t);
+  const broken=await f.run({decide:editScript(';')});
+  assert.equal(broken.results[0].state,'incomplete');
+  assert.equal(broken.record.turns[0].steps[2].fact.outcome,'fail');
+  assert.equal(broken.record.turns[0].steps[2].fact.line,1);
+  assert.doesNotMatch(JSON.stringify(broken.record),/Unexpected token|\[stdin\]/);
+  writeFileSync(f.file,f.code);
+  const moved=await f.run({decide:(info,i)=>{
+    if(i===3)writeFileSync(f.file,'// drift\n'+f.code);
+    return editScript('2')(info,i);
+  }});
+  assert.equal(moved.results[0].state,'incomplete');
+});
+
+test('unsafe model actions and endless workflows fail closed',async t=>{
+  const f=fixture(t);
+  const bad=await f.run({decide:()=>act('exec',{cmd:'anything'})});
+  assert.equal(bad.results[0].state,'incomplete');
+  assert.equal(bad.record.turns[0].steps.length,0);
+  const looping=await f.run({decide:()=>act('list',{})});
+  assert.equal(looping.record.turns[0].steps.length,12);
+  assert.equal(looping.results[0].state,'incomplete');
+  assert.equal(existsSync(join(f.stateDir,'agent-chat-v1',looping.record.id,'writer.lock')),false);
+  assert.equal(readdirSync(join(f.stateDir,'agent-chat-v1')).length,2);
+});
+
+test('interrupting a pending confirmation does not write or replay on a later resume',async t=>{
+  const f=fixture(t),abort=new AbortController();
+  const stopped=await f.run({decide:editScript('2'),signal:abort.signal,confirm:async()=>{abort.abort();return true;}});
+  assert.equal(stopped.results[0].state,'cancelled');
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  const resumed=await f.run({resume:stopped.record.id,prompts:['/quit'],decide:()=>{throw Error('must not replay');}});
+  assert.equal(resumed.record.turns.length,1);
+  assert.equal(resumed.confirmations.length,0);
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  assert.throws(()=>parseChatArgs(['--project','demo','--resume','../escape']),/无效/);
+});
+
+test('default mode cannot modify anything and opting into writes cannot use the primary checkout',async t=>{
+  const f=fixture(t);
+  const result=await f.run({write:false,decide:editScript('2')});
+  assert.equal(result.confirmations.length,0);
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  await assert.rejects(runDarwinChat({config:{root:join(f.tmp,'original'),stateDir:f.stateDir},
+    options:{project:'demo',write:true},transport:{},io:{},signal:new AbortController().signal}),/linked worktree/);
+});
+
+test('read-only receipt query works with a writer marker, but resume cannot replay that session',async t=>{
+  const f=fixture(t);
+  const first=await f.run({decide:()=>answer('original facts')});
+  const lock=join(f.stateDir,'agent-chat-v1',first.record.id,'writer.lock');
+  writeFileSync(lock,'fixture interrupted writer',{mode:0o600});
+  const status=inspectChatReceipt({root:f.root,stateDir:f.stateDir},'demo',first.record.id);
+  assert.equal(status.writerPresent,true);
+  assert.equal(status.lastTurn.id,first.record.turns[0].id);
+  await assert.rejects(f.run({resume:first.record.id,decide:()=>{throw Error('must not dispatch');}}),/不会接管或重放/);
+  assert.equal(readFileSync(lock,'utf8'),'fixture interrupted writer');
+});
+
+test('an unrelated passing syntax check proves only that exact artifact, not the goal',async t=>{
+  const f=fixture(t);
+  const result=await f.run({prompts:['Run all tests and validate deployment','/quit'],decide:(_,i)=>i===0?act('check',{path:'demo.mjs'}):answer('Done')});
+  assert.equal(result.results[0].state,'answered');
+  assert.deepEqual(result.results[0].verifiedArtifacts.map(a=>[a.path,a.profile]),[['demo.mjs','node-syntax/v1']]);
+});
+
+test('a model question is persisted and the follow-up receives the actual preceding question',async t=>{
+  const f=fixture(t);
+  let second;
+  const result=await f.run({prompts:['检查文件','demo.mjs','/quit'],decide:(input,i)=>{
+    if(i===0)return act('ask',{text:'Which file?'});
+    second=input;return answer('Thanks');
+  }});
+  assert.equal(result.results[0].state,'waiting');
+  assert.equal(second.history[0].answer,'Which file?');
+  assert.equal(second.goal,'demo.mjs');
+});
+
+test('source CLI queries exact prior session in noninteractive mode with no model or Feishu config',async t=>{
+  const f=fixture(t);
+  const first=await f.run({decide:()=>answer('summary')});
+  const file=join(f.tmp,'config.json');
+  writeFileSync(file,JSON.stringify({projects:{demo:f.root},stateDir:f.stateDir}));
+  const output=execFileSync(process.execPath,['bin/darwin.mjs','agent','chat','--project','demo','--status',first.record.id,'--config',file],{encoding:'utf8'});
+  const result=JSON.parse(output);
+  assert.equal(result.id,first.record.id);
+  assert.equal(result.lastTurn.answer,'summary');
+  assert.equal(result.writerPresent,false);
+});

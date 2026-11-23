@@ -1,0 +1,234 @@
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { createInterface } from 'node:readline/promises';
+import { actionNames, assertProjectRoot, projectDigest, useProjectTool } from './darwin-chat-tools.mjs';
+
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const maxActions = 12;
+const maxTurns = 24;
+const maxStateBytes = 256 * 1024;
+const clean = value => String(value).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,'�');
+const safeQuote = value => JSON.stringify(value).replace(/[\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+const now = () => new Date().toISOString();
+const safeStat = path => fs.lstatSync(path, { bigint: true });
+const identity = stat => [stat.dev,stat.ino].join(':');
+
+export function parseChatArgs(args) {
+  const options = {};
+  const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config' };
+  for (let i=0;i<args.length;i+=2) {
+    if(args[i]==='--write-worktree'&&!options.write){options.write=true;i--;continue;}
+    const key = keys[args[i]], value = args[i+1];
+    if (!Object.hasOwn(keys,args[i]) || Object.hasOwn(options,key) || typeof value !== 'string' || !value || value.startsWith('--'))
+      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--config PATH]');
+    options[key]=value;
+  }
+  if (!/^[\w-]{1,128}$/.test(options.project??'') || options.resume && !uuid.test(options.resume) ||
+    options.status && (!uuid.test(options.status)||options.resume||options.write)) throw new Error('项目或会话 ID 无效。');
+  return options;
+}
+
+function loadChatConfig(path, project) {
+  const item=fs.readFileSync(path,'utf8');
+  if(Buffer.byteLength(item)>64*1024)throw new Error('配置过大。');
+  let conf;
+  try { conf=JSON.parse(item); } catch { throw new Error('Darwin 本机配置无效。'); }
+  if (!conf.projects || !Object.hasOwn(conf.projects,project)) throw new Error('未配置该项目。');
+  function expand(value) {
+    if(typeof value!=='string')throw new Error('配置中的路径无效。');
+    if(value.startsWith('~/'))return join(homedir(),value.slice(2));
+    if(!isAbsolute(value))throw new Error('配置需使用绝对路径。');
+    return value;
+  }
+  const root = fs.realpathSync(expand(conf.projects[project]));
+  const stateDir = fs.realpathSync(expand(conf.stateDir ?? '~/.local/state/feishu-codex-gateway'));
+  if(!fs.statSync(root).isDirectory() || !fs.statSync(stateDir).isDirectory())throw new Error('配置中的项目和状态目录必须存在。');
+  const rel=relative(root,stateDir);
+  if(rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')))throw new Error('状态目录不能位于所选项目内。');
+  return { root,stateDir,provider:conf.piProvider,model:conf.piModel };
+}
+
+function privateDir(path,create=false) {
+  if(create)try { fs.mkdirSync(path,{mode:0o700}); } catch(e) { if(e.code!=='EEXIST')throw e; }
+  const stat=fs.lstatSync(path);
+  if(!stat.isDirectory() || stat.uid!==process.getuid() || (stat.mode&0o077)) throw new Error('会话必须存放在当前用户的私有目录。');
+  return path;
+}
+function persist(dir, record) {
+  const bytes=JSON.stringify(record);
+  if(Buffer.byteLength(bytes)>maxStateBytes)throw new Error('会话达到保存上限。');
+  const tmp=join(dir, 'next-'+randomUUID());
+  const fd=fs.openSync(tmp,'wx',0o600);
+  try { fs.writeFileSync(fd,bytes); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  fs.renameSync(tmp,join(dir,'session.json'));
+}
+function readRecord(dir) {
+  const fd=fs.openSync(join(dir,'session.json'),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try {
+    const st=fs.fstatSync(fd);
+    if(!st.isFile()||st.nlink!==1||st.uid!==process.getuid()||st.mode&0o077||st.size>maxStateBytes)
+      throw new Error('会话记录无效。');
+    return JSON.parse(fs.readFileSync(fd,'utf8'));
+  } finally { fs.closeSync(fd); }
+}
+export function inspectChatReceipt(config,project,id) {
+  if(!uuid.test(id??''))throw new Error('会话 ID 无效。');
+  const dir=privateDir(join(privateDir(join(config.stateDir,'agent-chat-v1')),id));
+  const record=readRecord(dir);
+  if(record.version!==1||record.id!==id||record.project!==project||record.rootIdentity!==identity(safeStat(config.root)))
+    throw new Error('会话与当前项目身份不一致。');
+  const latest=record.turns.at(-1);
+  return {id,project,state:record.state,writerPresent:fs.existsSync(join(dir,'writer.lock')),
+    ...(latest?{lastTurn:{id:latest.id,...publicTurn(latest)}}:{})};
+}
+
+function withSession(config, options, run) {
+  const journal=privateDir(join(config.stateDir,'agent-chat-v1'),true);
+  const id=options.resume??randomUUID();
+  const dir=join(journal,id);
+  if(!options.resume)fs.mkdirSync(dir,{mode:0o700});
+  privateDir(dir);
+  const lock=join(dir,'writer.lock');
+  let fd;
+  try { fd=fs.openSync(lock,'wx',0o600); }
+  catch(e) {
+    if(e.code==='EEXIST')throw new Error('原会话仍被占用或上次执行未正常退出；不会接管或重放。请保留原会话并另开新会话。');
+    throw e;
+  }
+  try {
+    const rootIdentity=identity(safeStat(config.root));
+    const record=options.resume?readRecord(dir):{ version:1,id,project:options.project,rootIdentity,state:'ready',startedAt:now(),turns:[] };
+    if(record.version!==1||record.id!==id||record.project!==options.project||record.rootIdentity!==rootIdentity)
+      throw new Error('会话与当前项目身份不一致。');
+    if(!options.resume)persist(dir,record);
+    return Promise.resolve(run(record,()=>persist(dir,record))).finally(()=>{fs.closeSync(fd);fs.unlinkSync(lock);});
+  } catch(error) { fs.closeSync(fd); fs.unlinkSync(lock); throw error; }
+}
+function parseReply(output) {
+  if (typeof output!=='string'||output.length>9000)throw new Error('模型答复超出约定格式。');
+  let suggestion;
+  try { suggestion=JSON.parse(output); } catch { throw new Error('模型未给出可核实的结构化动作。'); }
+  if(!suggestion||Array.isArray(suggestion)||Object.keys(suggestion).length!==2||!actionNames.includes(suggestion.action)||
+    !suggestion.args||typeof suggestion.args!=='object'||Array.isArray(suggestion.args))
+    throw new Error('模型请求的动作不在允许范围。');
+  return suggestion;
+}
+function boundedReply(args) {
+  if(Object.keys(args).length!==1||typeof args.text!=='string'||!args.text.trim()||args.text.length>3000)
+    throw new Error('模型没有给出有效的报告或问题。');
+  return clean(args.text);
+}
+const publicTurn = t=>({ prompt:t.prompt, state:t.state, ...(t.answer?{ answer:t.answer }:{}), ...(t.verifiedArtifacts?{verifiedArtifacts:t.verifiedArtifacts}:{}),
+  evidence:t.steps.map(s=>({ action:s.action, state:s.state, fact:s.fact })).slice(-8) });
+
+export async function runDarwinChat({ config, options, transport, io, signal }) {
+  assertProjectRoot(config.root,{write:options.write===true});
+  return withSession(config,options,async (record,save)=>{
+    io.progress('Darwin 会话 '+record.id);
+    if (record.state==='running'||record.state==='unknown') {
+      io.progress('原动作缺少最终回执，不会自动重放。请先人工核对，再另开新会话。');
+      return record;
+    }
+    while (!signal.aborted) {
+      const text=await io.question('你：');
+      if (text===null||text.trim()==='/quit')break;
+      if (text.trim()==='/status') {
+        const last=record.turns.at(-1);
+        io.progress(last?JSON.stringify(publicTurn(last)):'暂无目标回执。'); continue;
+      }
+      if (!text.trim()||text.length>2500) {io.progress('请输入不超过 2500 字符的目标或补充。'); continue;}
+      if (record.turns.length>=maxTurns) {io.progress('达到会话上限，请新开一个会话。'); break;}
+      const turn={ id:randomUUID(), prompt:clean(text), state:'running', steps:[], startedAt:now() };
+      record.turns.push(turn); record.state='running'; save();
+      const observations=[];
+      const turnSignal=AbortSignal.any([signal,AbortSignal.timeout(90000)]);
+      try {
+        while (turn.steps.length<maxActions) {
+          turnSignal.throwIfAborted();
+          const reply=parseReply(await transport.decide({
+            history:record.turns.slice(-5,-1).map(publicTurn), goal:turn.prompt, observations:observations.slice(-6),
+          },turnSignal));
+          turnSignal.throwIfAborted();
+          const step={ id:randomUUID(), action:reply.action, state:'proposed', at:now() };
+          turn.steps.push(step); save();
+          if(reply.action==='finish'||reply.action==='ask') {
+            turn.answer=boundedReply(reply.args);
+            step.state='returned';
+            if(reply.action==='ask')turn.state='waiting';
+            else {
+              const latest=new Map();
+              for(const entry of turn.steps)if(entry.action==='edit'&&entry.fact?.outcome==='applied')latest.set(entry.fact.path,entry.fact.after);
+              const verified=[...latest].every(([path,digest])=>projectDigest(config.root,path)===digest&&turn.steps.some(s=>s.action==='check'&&s.fact?.path===path&&s.fact?.digest===digest&&s.fact.outcome==='pass'));
+              const failed=turn.steps.some(s=>s.state==='rejected'||s.fact?.outcome==='denied'||s.action==='check'&&s.fact?.outcome==='unknown');
+              const checks=turn.steps.filter(s=>s.action==='check');
+              const finalChecks=new Map(checks.map(s=>[s.fact?.path,s.fact]));
+              turn.verifiedArtifacts=[...finalChecks.values()].filter(f=>f?.outcome==='pass'&&projectDigest(config.root,f.path)===f.digest)
+                .map(({path,digest,profile})=>({path,digest,profile}));
+              turn.state=!verified||failed||[...finalChecks.values()].some(f=>f?.outcome!=='pass'||projectDigest(config.root,f.path)!==f.digest)?'incomplete':'answered';
+            }
+            break;
+          }
+          try {
+            if(fs.realpathSync(config.root)!==config.root||identity(safeStat(config.root))!==record.rootIdentity)
+              throw new Error('项目目录身份发生变化。');
+            const tool=await useProjectTool(config.root,reply.action,reply.args,{
+              signal:turnSignal,confirm:io.confirm,allowWrite:options.write===true,
+              beforeWrite(fact){step.state='writing';step.fact=fact;save();},
+            });
+            step.state='observed';step.fact=tool.fact;
+            observations.push({ action:reply.action,result:tool.result });
+          } catch(error) {
+            if(step.state==='writing') {turn.state='unknown';step.state='unknown';save();break;}
+            if(turnSignal.aborted)throw error;
+            step.state='rejected';step.fact={outcome:'rejected'};
+            observations.push({action:reply.action,result:{outcome:'rejected',reason:'路径、输入、权限或本地状态检查未通过。'}});
+          }
+          save();
+          io.progress('步骤 '+turn.steps.length+'：'+step.action+' / '+(step.fact?.outcome??step.state));
+        }
+        if(turn.state==='running')turn.state='incomplete';
+      } catch {
+        turn.state=signal.aborted?'cancelled':'incomplete';
+      }
+      turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
+      io.answer(turn.answer??(turn.state==='cancelled'?'已取消。':turn.state==='unknown'?'写入结果未确认；请人工核对文件。':'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[]);
+      if(record.state==='unknown')break;
+    }
+    return record;
+  });
+}
+
+export async function runChatCli(args,defaultConfig) {
+  const options=parseChatArgs(args);
+  const config=loadChatConfig(resolve(options.config??defaultConfig),options.project);
+  if(options.status){console.log(JSON.stringify(inspectChatReceipt(config,options.project,options.status)));return;}
+  if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error('Darwin Agent 需在本机交互式终端运行。');
+  const rl=createInterface({input:process.stdin,output:process.stdout});
+  const abort=new AbortController();
+  let transport;
+  const stop=()=>abort.abort();
+  rl.on('SIGINT',stop);rl.once('close',stop);process.on('SIGINT',stop);
+  try {
+    const consent=await rl.question('使用已配置的 pi 模型；当前输入、最近会话摘要与项目内读取结果会发给该模型服务。继续？[输入 yes] ',{signal:abort.signal})
+      .catch(error=>{if(abort.signal.aborted)return '';throw error;});
+    if(consent.trim()!=='yes')return;
+    assertProjectRoot(config.root,{write:options.write===true});
+    const {createPiTransport}=await import('./darwin-chat-pi.mjs');
+    transport=await createPiTransport(config);
+    const question=async prompt=>{try{return await rl.question(prompt,{signal:abort.signal});}catch(e){if(abort.signal.aborted||e.code==='ERR_USE_AFTER_CLOSE')return null;throw e;}};
+    await runDarwinChat({config,options,transport,signal:abort.signal,io:{
+      question,progress:text=>console.error(clean(text)),
+      answer:(text,state,facts)=>{
+        console.log('Darwin ['+state+']：'+clean(text));
+        for(const f of facts)console.log('已核实语法：'+clean(f.path)+' '+f.digest+'（不代表目标或功能已验证）');
+      },
+      confirm:async edit=>{
+        console.log('Darwin 要修改 '+clean(edit.path)+':'+edit.line+'，仅一次（读到的 SHA-256 '+edit.digest+'）：\n原文 '+safeQuote(edit.find)+'\n替换 '+safeQuote(edit.replace));
+        return (await question('应用此修改？[输入 yes] '))?.trim()==='yes';
+      },
+    }});
+  } finally {process.off('SIGINT',stop);rl.close();await transport?.close();}
+}
