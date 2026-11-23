@@ -204,11 +204,11 @@ test('the parent creates, inspects, follows up and collects one exact worker acr
     }
   }});
   assert.equal(result.results[0].text,'Follow-up exact reply');
-  assert.equal(result.record.worker.id,id);
-  assert.equal(result.record.worker.revision,2);
-  assert.equal(result.record.worker.parentSessionId,result.record.id);
-  assert.equal(result.record.worker.parentTurnId,result.record.turns[0].id);
-  assert.equal(result.record.workerHistory[0].steps[0].action,'read');
+  assert.equal(result.record.workers[0].id,id);
+  assert.equal(result.record.workers[0].revision,2);
+  assert.equal(result.record.workers[0].parentSessionId,result.record.id);
+  assert.equal(result.record.workers[0].parentTurnId,result.record.turns[0].id);
+  assert.equal(result.record.workerDispatches[0].steps[0].action,'read');
   assert.equal(result.confirmations.length,0);
   const again=await f.run({resume:result.record.id,worker:true,prompts:['collect old','/quit'],decide:info=>{
     assert.notEqual(info.role,'worker','resume must not replay child');
@@ -216,8 +216,8 @@ test('the parent creates, inspects, follows up and collects one exact worker acr
     assert.equal(info.observations[0].result.outcome,'rejected');
     return answer('old receipt refused');
   }});
-  assert.equal(again.record.worker.revision,2);
-  assert.equal(again.record.worker.answer,'Follow-up exact reply');
+  assert.equal(again.record.workers[0].revision,2);
+  assert.equal(again.record.workers[0].answer,'Follow-up exact reply');
 });
 
 test('worker tools are disabled by default and a scoped worker cannot request edits or recurse',async t=>{
@@ -233,7 +233,7 @@ test('worker tools are disabled by default and a scoped worker cannot request ed
       if(prior.action==='worker_create')return act('worker_collect',{id:prior.result.id,revision:prior.result.revision});
       assert.equal(prior.result.state,'blocked');return answer('Denied');
     }});
-    assert.equal(result.record.worker.steps[0].state,'rejected');
+    assert.equal(result.record.workers[0].steps[0].state,'rejected');
     assert.equal(result.confirmations.length,0);
     assert.equal(readFileSync(f.file,'utf8'),f.code);
   }
@@ -252,9 +252,91 @@ test('stopping the addressed worker cancels that revision and drops a late provi
     resolveLate(answer('must not overwrite stopped receipt'));
     return answer('Stopped');
   }});
-  assert.equal(result.record.worker.state,'cancelled');
-  assert.equal(result.record.worker.answer,undefined);
+  assert.equal(result.record.workers[0].state,'cancelled');
+  assert.equal(result.record.workers[0].answer,undefined);
   const saved=inspectChatReceipt({root:f.root,stateDir:f.stateDir},'demo',result.record.id);
   assert.equal(saved.worker.state,'cancelled');
   assert.equal(saved.worker.answer,undefined);
+});
+
+test('distinct children really overlap and cannot cross roles, replies, versions or cancellation',async t=>{
+  const f=fixture(t);
+  const pending=new Map();
+  let first,second,seq=0;
+  const result=await f.run({worker:true,decide:(info,_,signal)=>{
+    if(info.role==='worker'){
+      assert.equal(info.previous,undefined);
+      assert.equal(info.history,undefined);
+      assert.deepEqual(info.observations,[]);
+      return new Promise(resolve=>pending.set(info.workerRole,{info,signal,resolve}));
+    }
+    const latest=info.observations.at(-1);
+    switch(seq++){
+      case 0:return act('worker_create',{role:'format',task:'Check format'});
+      case 1:first=latest.result;return act('worker_create',{role:'calls',task:'Check callers'});
+      case 2:
+        second=latest.result;
+        assert.notEqual(first.id,second.id);
+        assert.deepEqual([...pending.keys()],['format','calls']);
+        assert.equal(pending.get('calls').info.goal,'Check callers');
+        return act('worker_create',{role:'third',task:'No concurrent slot'});
+      case 3:
+        assert.equal(latest.result.outcome,'rejected');
+        assert.equal(pending.has('third'),false);
+        return act('worker_list',{});
+      case 4:
+        assert.deepEqual(latest.result.workers.map(w=>[w.role,w.state,w.answer]),[['format','running',undefined],['calls','running',undefined]]);
+        return act('worker_stop',{id:first.id,revision:1});
+      case 5:
+        assert.equal(pending.get('format').signal.aborted,true);
+        assert.equal(pending.get('calls').signal.aborted,false);
+        pending.get('format').resolve(answer('discard late format'));
+        pending.get('calls').resolve(answer('call sites exact reply'));
+        return act('worker_collect',{id:second.id,revision:1});
+      case 6:
+        assert.equal(latest.result.answer,'call sites exact reply');
+        return act('worker_collect',{id:first.id,revision:1});
+      default:
+        assert.equal(latest.result.state,'cancelled');
+        assert.equal(latest.result.answer,undefined);
+        return answer('Children addressed separately');
+    }
+  }});
+  const saved=inspectChatReceipt({root:f.root,stateDir:f.stateDir},'demo',result.record.id);
+  assert.deepEqual(saved.workers.map(w=>[w.role,w.state,w.answer]),[
+    ['format','cancelled',undefined],['calls','answered','call sites exact reply'],
+  ]);
+  assert.ok(saved.workers.every(w=>w.parentSessionId===result.record.id));
+});
+
+test('version one receipts are readable and migrate with first explicit dispatch, not on resume',async t=>{
+  const f=fixture(t);
+  const initial=await f.run({decide:()=>answer('old session')});
+  const legacy=initial.record;
+  const id='legacy-worker-id';
+  const oldTurn=legacy.turns[0].id;
+  legacy.worker={id,revision:1,parentSessionId:legacy.id,parentTurnId:oldTurn,task:'Old question',state:'answered',steps:[],answer:'Old answer'};
+  legacy.workerHistory=[{id,revision:0,state:'answered',steps:[],answer:'archive'}];
+  const file=join(f.stateDir,'agent-chat-v1',legacy.id,'session.json');
+  writeFileSync(file,JSON.stringify(legacy));
+  assert.equal(inspectChatReceipt({root:f.root,stateDir:f.stateDir},'demo',legacy.id).workers[0].answer,'Old answer');
+  await f.run({resume:legacy.id,worker:true,prompts:['/quit'],decide:()=>assert.fail('resume must not replay')});
+  assert.equal(JSON.parse(readFileSync(file)).version,1);
+  const migrated=await f.run({resume:legacy.id,worker:true,decide:info=>{
+    if(info.role==='worker') {
+      assert.equal(info.workerRole,'research');
+      assert.equal(info.previous.answer,'Old answer');
+      assert.equal(info.previous.parentTurnId,oldTurn);
+      return answer('new exact reply');
+    }
+    const prior=info.observations.at(-1);
+    if(!prior)return act('worker_follow_up',{id,revision:1,task:'New question'});
+    if(prior.action==='worker_follow_up')return act('worker_collect',{id,revision:2});
+    assert.equal(prior.result.answer,'new exact reply');
+    return answer('Migrated');
+  }});
+  assert.equal(migrated.record.version,2);
+  assert.equal(migrated.record.worker,undefined);
+  assert.deepEqual(migrated.record.workerDispatches.map(w=>w.answer),['archive','Old answer']);
+  assert.equal(migrated.record.workers[0].revision,2);
 });

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { useProjectTool } from './darwin-chat-tools.mjs';
 
-export const workerActions = ['worker_create','worker_status','worker_follow_up','worker_stop','worker_collect'];
+export const workerActions = ['worker_create','worker_list','worker_status','worker_follow_up','worker_stop','worker_collect'];
 const allowed = new Set(['list','search','read','check','finish','ask']);
 const maxSteps = 4;
+const maxWorkers = 3;
+const maxConcurrent = 2;
 const now = () => new Date().toISOString();
 function fields(args, keys) {
   if (Object.keys(args).length !== keys.length || keys.some(k=>!Object.hasOwn(args,k))) throw new Error('子代理动作参数无效。');
@@ -13,46 +15,56 @@ function task(text) {
   return text;
 }
 export const workerSummary = w => w && ({
-  id:w.id, revision:w.revision, state:w.state, parentTurnId:w.parentTurnId, task:w.task, startedAt:w.startedAt, finishedAt:w.finishedAt,
+  id:w.id, revision:w.revision, role:w.role??'research', parentSessionId:w.parentSessionId, state:w.state, parentTurnId:w.parentTurnId, task:w.task, startedAt:w.startedAt, finishedAt:w.finishedAt,
   steps:w.steps.map(s=>({ action:s.action,state:s.state,fact:s.fact })),
   ...(w.answer?{ answer:w.answer }:{}),
 });
 
-// One local child, correlated to the parent's session and exact dispatch.
+// Legacy version-one journals retain their worker; promote only on the next dispatch.
+export const currentWorkers = record => record.workers ?? (record.worker ? [record.worker] : []);
+export const historicalWorkers = record => record.workerDispatches ?? record.workerHistory ?? [];
+
+// Each local child is correlated to the parent's session and exact dispatch.
 // Only its active revision can add a fact. Provider output never reopens it.
 export function childManager({record,root,transport,save,parseReply,assertRoot,signal}) {
-  let active;
-  function stop(state) {
-    if(!active)return;
-    const job=active;
-    active=undefined; // fence before aborting provider call
+  const active=new Map();
+  const slots=new Set(); // retain a slot until a cancelled provider call actually settles
+  function stop(job,state) {
+    if(active.get(job.child.id)!==job)return;
+    active.delete(job.child.id); // fence before aborting provider call
     job.controller.abort();
-    if(record.worker?.revision===job.revision&&record.worker.state==='running') {
-      record.worker.state=state;
-      record.worker.finishedAt=now();
+    if(currentWorkers(record).includes(job.child)&&job.child.state==='running') {
+      job.child.state=state;
+      job.child.finishedAt=now();
       save();
     }
   }
-  function launch(text,parentTurnId,prior) {
+  function launch(text,parentTurnId,prior,role) {
     signal.throwIfAborted();
+    if(slots.size>=maxConcurrent)throw new Error('同时运行的子代理已达上限。');
+    const existing=currentWorkers(record);
     const child={ id:prior?.id??randomUUID(), revision:(prior?.revision??0)+1,
-      parentSessionId:record.id,parentTurnId,task:text,state:'running',startedAt:now(),steps:[] };
-    if(prior)record.workerHistory=[...(record.workerHistory??[]),workerSummary(prior)];
-    record.worker=child;
+      parentSessionId:record.id,parentTurnId,role,task:text,state:'running',startedAt:now(),steps:[] };
+    record.workerDispatches=prior ? [...historicalWorkers(record),workerSummary(prior)] : historicalWorkers(record);
+    record.version=2;
+    record.workers=prior ? existing.map(w=>w===prior?child:w) : [...existing,child];
+    delete record.worker;
+    delete record.workerHistory;
     save(); // persist exact identity and dispatch before any provider activity
     const controller=new AbortController(),deadline=AbortSignal.timeout(30000);
-    const job={revision:child.revision,controller};
-    active=job;
+    const job={child,controller};
+    active.set(child.id,job);
+    slots.add(job);
     const combined=AbortSignal.any([signal,controller.signal,deadline]);
-    const current=()=>active===job&&record.worker===child&&!combined.aborted;
-    const abort=()=>{if(active===job)stop(deadline.aborted?'timed_out':'cancelled');};
+    const current=()=>active.get(child.id)===job&&currentWorkers(record).includes(child)&&!combined.aborted;
+    const abort=()=>{if(active.get(child.id)===job)stop(job,deadline.aborted?'timed_out':'cancelled');};
     combined.addEventListener('abort',abort,{once:true});
     job.promise=(async()=>{
       const observations=[];
       try {
         while(current()&&child.steps.length<maxSteps) {
           const reply=parseReply(await transport.decide({
-            role:'worker',goal:text,previous:prior&&workerSummary(prior),
+            role:'worker',workerRole:role,goal:text,previous:prior&&workerSummary(prior),
             observations:observations.slice(-4),capabilities:[...allowed],
           },combined));
           if(!current())return;
@@ -86,8 +98,9 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
         if(current()&&child.state==='running')child.state='incomplete';
       }catch {if(current())child.state='incomplete';}
       finally {
+        slots.delete(job);
         combined.removeEventListener('abort',abort);
-        if(active===job){active=undefined;child.finishedAt=now();save();}
+        if(active.get(child.id)===job){active.delete(child.id);child.finishedAt=now();save();}
       }
     })();
     // Store fail-closed state when possible; never resurrect this dispatch.
@@ -102,27 +115,37 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
   return {
     async action(action,args,parentTurnId,actionSignal){
       actionSignal.throwIfAborted();
+      if(action==='worker_list'){
+        fields(args,[]);
+        const workers=currentWorkers(record).filter(w=>w.parentSessionId===record.id);
+        return {fact:{outcome:'listed',count:workers.length},result:{workers:workers.map(w=>status(w).result)}};
+      }
       if(action==='worker_create'){
-        fields(args,['task']);
-        if(record.worker)throw new Error('一个会话只允许一个子代理，请用追问继续。');
-        return status(launch(task(args.task),parentTurnId));
+        const named=Object.hasOwn(args,'role');
+        fields(args,named?['task','role']:['task']);
+        const role=named?args.role:'research';
+        if(typeof role!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(role))throw new Error('子代理角色无效。');
+        const workers=currentWorkers(record);
+        if(workers.length>=maxWorkers)throw new Error('本会话的子代理已达上限。');
+        if(workers.some(w=>(w.role??'research')===role))throw new Error('子代理角色已存在，请指定不同角色或追问。');
+        return status(launch(task(args.task),parentTurnId,undefined,role));
       }
       fields(args,action==='worker_follow_up'?['id','revision','task']:['id','revision']);
-      const child=record.worker;
+      const child=currentWorkers(record).find(w=>w.id===args.id);
       if(!child||child.parentSessionId!==record.id||child.id!==args.id||child.revision!==args.revision)
         throw new Error('子代理会话或派发版本不匹配。');
       if(action==='worker_status')return status(child);
       if(action==='worker_follow_up') {
         if(child.state==='running'||child.revision>=3)throw new Error('子代理尚未结束或已达到追问上限。');
-        return status(launch(task(args.task),parentTurnId,child));
+        return status(launch(task(args.task),parentTurnId,child,child.role??'research'));
       }
       if(action==='worker_stop') {
-        if(child.state==='running')stop('cancelled');
+        if(child.state==='running'&&active.has(child.id))stop(active.get(child.id),'cancelled');
         return status(child);
       }
       if(action==='worker_collect') {
-        const job=active;
-        if(child.state==='running'&&job?.revision===child.revision) {
+        const job=active.get(child.id);
+        if(child.state==='running'&&job?.child===child) {
           let finish;
           const aborted=new Promise(resolve=>{finish=resolve;});
           actionSignal.addEventListener('abort',finish,{once:true});
@@ -139,6 +162,6 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
       }
       throw new Error('子代理动作未开放。');
     },
-    close(){stop('cancelled');},
+    close(){for(const job of active.values())stop(job,'cancelled');},
   };
 }

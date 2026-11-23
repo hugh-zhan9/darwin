@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createPiTransport } from '../../src/darwin-chat-pi.mjs';
 import { runDarwinChat } from '../../src/darwin-chat.mjs';
 
-test('pinned pi SDK supplies real model requests and observes Darwin tool results without native tools or context files', { timeout:30000 }, async t=>{
+async function fixture(t,respond) {
   const home=realpathSync(mkdtempSync(join(tmpdir(),'darwin-pi-synthetic-')));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const profileDir=join(home,'pi'), root=join(home,'project'),stateDir=join(home,'state');
@@ -24,10 +24,11 @@ test('pinned pi SDK supplies real model requests and observes Darwin tool result
     for await(const chunk of req)raw+=chunk;
     const body=JSON.parse(raw);
     requests.push(body);
-    const result=requests.length===1?{action:'read',args:{path:'source.mjs'}}:{action:'finish',args:{text:'Observed 42.'}};
+    const number=requests.length;
+    const result=await respond(body,number);
     res.writeHead(200,{'content-type':'text/event-stream'});
     const emit=event=>res.write('event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n');
-    emit({type:'message_start',message:{id:'fixture-'+requests.length,type:'message',role:'assistant',model:'local',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:10,output_tokens:0}}});
+    emit({type:'message_start',message:{id:'fixture-'+number,type:'message',role:'assistant',model:'local',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:10,output_tokens:0}}});
     emit({type:'content_block_start',index:0,content_block:{type:'text',text:''}});
     emit({type:'content_block_delta',index:0,delta:{type:'text_delta',text:JSON.stringify(result)}});
     emit({type:'content_block_stop',index:0});
@@ -40,6 +41,11 @@ test('pinned pi SDK supplies real model requests and observes Darwin tool result
     models:[{id:'local',input:['text'],reasoning:false,contextWindow:64000,maxTokens:1024}]}}}));
   const model=await createPiTransport({profileDir});
   t.after(()=>model.close());
+  return {root,stateDir,model,requests};
+}
+const proposal=(action,args)=>({action,args});
+test('pinned pi SDK supplies real model requests and observes Darwin tool results without native tools or context files', { timeout:30000 }, async t=>{
+  const {root,stateDir,model,requests}=await fixture(t,(_,i)=>i===1?proposal('read',{path:'source.mjs'}):proposal('finish',{text:'Observed 42.'}));
   const inputs=['What is testedValue?','/quit'];
   const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,signal:new AbortController().signal,
     io:{question:async()=>inputs.shift(),progress:()=>{},answer:()=>{},confirm:async()=>false}});
@@ -48,4 +54,35 @@ test('pinned pi SDK supplies real model requests and observes Darwin tool result
   assert.match(JSON.stringify(requests[1].messages),/testedValue = 42/);
   assert.doesNotMatch(JSON.stringify(requests),/DO_NOT_SEND_AGENT_CONTEXT_FIXTURE/);
   assert.deepEqual(requests.flatMap(req=>req.tools??[]),[]);
+});
+
+test('pinned pi SDK sends concurrent isolated child contexts and returns their exact dispatch replies', {timeout:15000},async t=>{
+  const requestsByRole=new Map(),waiters=[];
+  let rootCalls=0,first,second,firstAnswer;
+  const {root,stateDir,model}=await fixture(t,body=>{
+    const blocks=body.messages.at(-1).content;
+    const input=JSON.parse(typeof blocks==='string'?blocks:blocks[0].text);
+    if(input.role==='worker'){
+      requestsByRole.set(input.workerRole,input);
+      return new Promise(resolve=>{
+        waiters.push(()=>resolve(proposal('finish',{text:'Exact reply from '+input.workerRole})));
+        if(waiters.length===2)for(const release of waiters)release();
+      });
+    }
+    const last=input.observations.at(-1)?.result;
+    switch(rootCalls++){
+      case 0:return proposal('worker_create',{role:'alpha',task:'Check first sample'});
+      case 1:first=last;return proposal('worker_create',{role:'beta',task:'Check second sample'});
+      case 2:second=last;return proposal('worker_collect',{id:first.id,revision:1});
+      case 3:firstAnswer=last?.answer;return proposal('worker_collect',{id:second.id,revision:1});
+      default:return proposal('finish',{text:firstAnswer+' | '+last?.answer});
+    }
+  });
+  const inputs=['Private parent-only sample','/quit'];
+  const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo',worker:true},transport:model,signal:AbortSignal.timeout(12000),
+    io:{question:async()=>inputs.shift(),progress:()=>{},answer:()=>{},confirm:async()=>false}});
+  assert.equal(record.turns[0].answer,'Exact reply from alpha | Exact reply from beta');
+  assert.equal(waiters.length,2);
+  assert.deepEqual([...requestsByRole.values()].map(value=>value.goal).sort(),['Check first sample','Check second sample']);
+  assert.doesNotMatch(JSON.stringify([...requestsByRole.values()]),/Private parent-only sample/);
 });

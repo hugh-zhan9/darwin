@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
 import { actionNames, assertProjectRoot, projectDigest, useProjectTool } from './darwin-chat-tools.mjs';
 
-import { childManager, workerActions, workerSummary } from './darwin-chat-worker.mjs';
+import { childManager, currentWorkers, historicalWorkers, workerActions, workerSummary } from './darwin-chat-worker.mjs';
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const maxActions = 12;
@@ -81,12 +81,12 @@ export function inspectChatReceipt(config,project,id) {
   if(!uuid.test(id??''))throw new Error('会话 ID 无效。');
   const dir=privateDir(join(privateDir(join(config.stateDir,'agent-chat-v1')),id));
   const record=readRecord(dir);
-  if(record.version!==1||record.id!==id||record.project!==project||record.rootIdentity!==identity(safeStat(config.root)))
+  if(![1,2].includes(record.version)||record.id!==id||record.project!==project||record.rootIdentity!==identity(safeStat(config.root)))
     throw new Error('会话与当前项目身份不一致。');
   const latest=record.turns.at(-1);
   return {id,project,state:record.state,writerPresent:fs.existsSync(join(dir,'writer.lock')),
     ...(latest?{lastTurn:{id:latest.id,...publicTurn(latest)}}:{}),
-    ...(record.worker?{worker:workerSummary(record.worker),previousWorkerDispatches:record.workerHistory??[]}:{})};
+    ...(currentWorkers(record).length?{workers:currentWorkers(record).map(workerSummary),worker:workerSummary(currentWorkers(record)[0]),previousWorkerDispatches:historicalWorkers(record)}:{})};
 }
 
 function withSession(config, options, run) {
@@ -105,7 +105,7 @@ function withSession(config, options, run) {
   try {
     const rootIdentity=identity(safeStat(config.root));
     const record=options.resume?readRecord(dir):{ version:1,id,project:options.project,rootIdentity,state:'ready',startedAt:now(),turns:[] };
-    if(record.version!==1||record.id!==id||record.project!==options.project||record.rootIdentity!==rootIdentity)
+    if(![1,2].includes(record.version)||record.id!==id||record.project!==options.project||record.rootIdentity!==rootIdentity)
       throw new Error('会话与当前项目身份不一致。');
     if(!options.resume)persist(dir,record);
     return Promise.resolve(run(record,()=>persist(dir,record))).finally(()=>{fs.closeSync(fd);fs.unlinkSync(lock);});
@@ -146,7 +146,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       if (text===null||text.trim()==='/quit')break;
       if (text.trim()==='/status') {
         const last=record.turns.at(-1);
-        io.progress(last?JSON.stringify({...publicTurn(last),worker:workerSummary(record.worker)}):'暂无目标回执。'); continue;
+        io.progress(last?JSON.stringify({...publicTurn(last),workers:currentWorkers(record).map(workerSummary)}):'暂无目标回执。'); continue;
       }
       if (!text.trim()||text.length>2500) {io.progress('请输入不超过 2500 字符的目标或补充。'); continue;}
       if (record.turns.length>=maxTurns) {io.progress('达到会话上限，请新开一个会话。'); break;}
@@ -160,7 +160,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
           const reply=parseReply(await transport.decide({
             role:'parent',history:record.turns.slice(-5,-1).map(publicTurn),goal:turn.prompt,
             observations:observations.slice(-6),capabilities:[...actionNames,...(options.worker?workerActions:[])],
-            ...(options.worker&&record.worker?{worker:{id:record.worker.id,revision:record.worker.revision,state:record.worker.state}}:{}),
+            ...(options.worker?{workers:currentWorkers(record).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
           },turnSignal));
           turnSignal.throwIfAborted();
           const step={ id:randomUUID(), action:reply.action, state:'proposed', at:now() };
