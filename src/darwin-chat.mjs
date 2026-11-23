@@ -3,11 +3,13 @@ import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
+import { openPeerMailbox } from './darwin-peers.mjs';
 import { actionNames, assertProjectRoot, projectDigest, useProjectTool } from './darwin-chat-tools.mjs';
 
 import { childManager, currentWorkers, historicalWorkers, workerActions, workerSummary } from './darwin-chat-worker.mjs';
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const peerReadActions = ['peer_list','peer_inbox','peer_status'];
 const maxActions = 12;
 const maxTurns = 24;
 const maxStateBytes = 256 * 1024;
@@ -22,18 +24,19 @@ export function parseChatArgs(args) {
   const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config' };
   for (let i=0;i<args.length;i+=2) {
     if(args[i]==='--write-worktree'&&!options.write){options.write=true;i--;continue;}
+    if(args[i]==='--allow-peer-read'&&!options.peerRead){options.peerRead=true;i--;continue;}
     if(args[i]==='--allow-worker'&&!options.worker){options.worker=true;i--;continue;}
     const key = keys[args[i]], value = args[i+1];
     if (!Object.hasOwn(keys,args[i]) || Object.hasOwn(options,key) || typeof value !== 'string' || !value || value.startsWith('--'))
-      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--config PATH]');
+      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-peer-read] [--config PATH]');
     options[key]=value;
   }
   if (!/^[\w-]{1,128}$/.test(options.project??'') || options.resume && !uuid.test(options.resume) ||
-    options.status && (!uuid.test(options.status)||options.resume||options.write||options.worker)) throw new Error('项目或会话 ID 无效。');
+    options.status && (!uuid.test(options.status)||options.resume||options.write||options.worker||options.peerRead)) throw new Error('项目或会话 ID 无效。');
   return options;
 }
 
-function loadChatConfig(path, project) {
+export function loadChatConfig(path, project) {
   const item=fs.readFileSync(path,'utf8');
   if(Buffer.byteLength(item)>64*1024)throw new Error('配置过大。');
   let conf;
@@ -67,6 +70,10 @@ function persist(dir, record) {
   try { fs.writeFileSync(fd,bytes); fs.fsyncSync(fd); }
   finally { fs.closeSync(fd); }
   fs.renameSync(tmp,join(dir,'session.json'));
+  // The file contents and rename must both reach stable storage before a peer
+  // mailbox may report that this session checkpointed a receipt.
+  const directory=fs.openSync(dir,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
+  try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
 }
 function readRecord(dir) {
   const fd=fs.openSync(join(dir,'session.json'),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
@@ -89,7 +96,7 @@ export function inspectChatReceipt(config,project,id) {
     ...(currentWorkers(record).length?{workers:currentWorkers(record).map(workerSummary),worker:workerSummary(currentWorkers(record)[0]),previousWorkerDispatches:historicalWorkers(record)}:{})};
 }
 
-function withSession(config, options, run) {
+export function withSession(config, options, run) {
   const journal=privateDir(join(config.stateDir,'agent-chat-v1'),true);
   const id=options.resume??randomUUID();
   const dir=join(journal,id);
@@ -115,7 +122,7 @@ function parseReply(output) {
   if (typeof output!=='string'||output.length>9000)throw new Error('模型答复超出约定格式。');
   let suggestion;
   try { suggestion=JSON.parse(output); } catch { throw new Error('模型未给出可核实的结构化动作。'); }
-  if(!suggestion||Array.isArray(suggestion)||Object.keys(suggestion).length!==2||![...actionNames,...workerActions].includes(suggestion.action)||
+  if(!suggestion||Array.isArray(suggestion)||Object.keys(suggestion).length!==2||![...actionNames,...workerActions,...peerReadActions].includes(suggestion.action)||
     !suggestion.args||typeof suggestion.args!=='object'||Array.isArray(suggestion.args))
     throw new Error('模型请求的动作不在允许范围。');
   return suggestion;
@@ -127,6 +134,20 @@ function boundedReply(args) {
 }
 const publicTurn = t=>({ prompt:t.prompt, state:t.state, ...(t.answer?{ answer:t.answer }:{}), ...(t.verifiedArtifacts?{verifiedArtifacts:t.verifiedArtifacts}:{}),
   evidence:t.steps.map(s=>({ action:s.action, state:s.state, fact:s.fact })).slice(-8) });
+
+function observePeers(mailbox, action, args) {
+  if (!mailbox?.isEnabled()) throw new Error('当前主会话未显式开启同侪读取。');
+  const keys=Object.keys(args);
+  let metadata;
+  if(action==='peer_status'&&keys.length===1&&keys[0]==='requestId'&&uuid.test(args.requestId??'')) {
+    const {requestId,from,to,phase,delivery}=mailbox.inspect(args.requestId);
+    metadata={requestId,from,to,phase,delivery};
+  } else if(action==='peer_list'&&!keys.length) metadata=mailbox.peers().slice(0,16);
+  else if(action==='peer_inbox'&&!keys.length) metadata=mailbox.pending().slice(0,16)
+    .map(({requestId,from,to,phase,delivery})=>({requestId,from,to,phase,delivery}));
+  else throw new Error('同侪读取参数不符。');
+  return {fact:{outcome:'observed-metadata'},result:{outcome:'observed-metadata',metadata}};
+}
 
 export async function runDarwinChat({ config, options, transport, io, signal }) {
   assertProjectRoot(config.root,{write:options.write===true});
@@ -140,6 +161,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       if(fs.realpathSync(config.root)!==config.root||identity(safeStat(config.root))!==record.rootIdentity)
         throw new Error('项目目录身份发生变化。');
     };
+    const mailbox=options.peerRead?openPeerMailbox({stateDir:config.stateDir,projectRoot:config.root,project:options.project,sessionId:record.id}):null;
     const workers=childManager({record,root:config.root,transport,parseReply,save,assertRoot,signal});
     try { while (!signal.aborted) {
       const text=await io.question('你：');
@@ -159,7 +181,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
           turnSignal.throwIfAborted();
           const reply=parseReply(await transport.decide({
             role:'parent',history:record.turns.slice(-5,-1).map(publicTurn),goal:turn.prompt,
-            observations:observations.slice(-6),capabilities:[...actionNames,...(options.worker?workerActions:[])],
+            observations:observations.slice(-6),capabilities:[...actionNames,...(options.worker?workerActions:[]),...(mailbox?.isEnabled()?peerReadActions:[])],
             ...(options.worker?{workers:currentWorkers(record).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
           },turnSignal));
           turnSignal.throwIfAborted();
@@ -186,7 +208,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             assertRoot();
             const workerAction=workerActions.includes(reply.action);
             if(workerAction&&!options.worker)throw new Error('当前会话未启用子代理。');
-            const tool=workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
+            const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
               signal:turnSignal,confirm:io.confirm,allowWrite:options.write===true,
               beforeWrite(fact){step.state='writing';step.fact=fact;save();},
             });
@@ -224,7 +246,8 @@ export async function runChatCli(args,defaultConfig) {
   const stop=()=>abort.abort();
   rl.on('SIGINT',stop);rl.once('close',stop);process.on('SIGINT',stop);
   try {
-    const consent=await rl.question('使用已配置的 pi 模型；当前输入、最近会话摘要与项目内读取结果会发给该模型服务。继续？[输入 yes] ',{signal:abort.signal})
+    const consent=await rl.question('使用已配置的 pi 模型；当前输入、最近会话摘要与项目内读取结果会发给该模型服务。'+
+      (options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+'继续？[输入 yes] ',{signal:abort.signal})
       .catch(error=>{if(abort.signal.aborted)return '';throw error;});
     if(consent.trim()!=='yes')return;
     assertProjectRoot(config.root,{write:options.write===true});

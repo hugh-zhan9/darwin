@@ -55,7 +55,7 @@ function nativeBinding(stateDir, sessionId, project, rootIdentity) {
       const n = fs.readSync(fd, bytes, 0, bytes.length, 0);
       if (n !== stat.size) throw unsupported();
       const record = JSON.parse(bytes.subarray(0, n).toString('utf8'));
-      if (record.version !== 1 || record.id !== sessionId || record.project !== project ||
+      if (![1,2].includes(record.version) || record.id !== sessionId || record.project !== project ||
           record.rootIdentity !== rootIdentity || !Array.isArray(record.turns)) throw unsupported();
       return record;
     } finally { fs.closeSync(fd); }
@@ -215,6 +215,18 @@ export function openPeerMailbox({ stateDir, projectRoot, project, sessionId }) {
           .all(sessionId, maxOutstanding).map(r => view(r));
       }, []);
     },
+    // Explicit owner redisplay after confirmed delivery; never a claim,
+    // transcript injection, or model run.
+    readReceived(requestId) {
+      const found=access(false, (db, actor) => {
+        const selected = own(db, requestId);
+        if (selected.receiver !== sessionId || !selected.checkpoint) throw unavailable();
+        verifyMarker(actor, selected, selected.checkpoint);
+        return view(selected,true);
+      }, null);
+      if (!found) throw unavailable();
+      return found;
+    },
     claim(requestId) {
       id(requestId);
       return access(true, db => {
@@ -261,6 +273,24 @@ export function openPeerMailbox({ stateDir, projectRoot, project, sessionId }) {
         if (selected.phase === 'refused' && selected.reply === reason) return view(selected);
         if (!['queued','claimed','received'].includes(selected.phase)) throw unavailable();
         db.prepare("UPDATE message SET phase='refused',reply=?,changed=? WHERE id=?").run(reason, now(), requestId);
+        return view(row(db, requestId));
+      });
+    },
+    // CLI owner replies in a later process. Authority comes from the verified
+    // native receiver binding plus its exact durable checkpoint, not a bearer
+    // token, peer message, alias, or model result.
+    respondAsOwner({ requestId, body, refuse = false }) {
+      text(body);
+      if (typeof refuse !== 'boolean') throw unavailable();
+      return access(true, (db, actor) => {
+        const selected = own(db, requestId);
+        if (selected.receiver !== sessionId) throw unavailable();
+        const phase = refuse ? 'refused' : 'replied';
+        if (selected.checkpoint) verifyMarker(actor, selected, selected.checkpoint);
+        if (selected.phase === phase && selected.reply === body) return view(selected);
+        if (!(selected.phase === 'received' && selected.checkpoint && enabled(db, sessionId)) &&
+            !(refuse && selected.phase === 'queued')) throw unavailable();
+        db.prepare('UPDATE message SET phase=?,reply=?,changed=? WHERE id=?').run(phase, body, now(), requestId);
         return view(row(db, requestId));
       });
     },

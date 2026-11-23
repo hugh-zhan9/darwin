@@ -18,8 +18,9 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
   stop         停止网关，保留下次登录自启和 Codex 后端
   restart      正常停止并重启网关；Codex 任务不受影响
   ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
-  agent        本机交互 Agent：chat --project NAME [--resume ID] [--write-worktree] [--allow-worker] [--config PATH]
+  agent        本机交互 Agent：chat --project NAME [--resume ID] [--write-worktree] [--allow-worker] [--allow-peer-read] [--config PATH]
                查看会话回执：chat --project NAME --status ID [--config PATH]
+               主 Agent 同侪通信：peer help（同一用户、同一项目，本机）
                本机只读目标：verify-head --project NAME --commit SHA [--config PATH]
                查验回执：status RUN_ID [--config PATH]
   execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
@@ -61,6 +62,10 @@ export async function main(args = process.argv.slice(2), service) {
     const { runService } = await import('../src/service-runner.mjs');
     await runService(root, args[2]);
     return;
+  }
+  if (args[0] === 'agent' && args[1] === 'peer') {
+    const { runPeerCli } = await import('../src/darwin-peer-cli.mjs');
+    return runPeerCli(args.slice(2), join(root, 'config.json'));
   }
   if (args[0] === 'agent' && args[1] === 'chat') {
     const { runChatCli } = await import('../src/darwin-chat.mjs');
