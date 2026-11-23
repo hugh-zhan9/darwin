@@ -121,3 +121,82 @@ test('model peer tool is typed, requires per-run opt-in and returns only scoped 
     assert.ok(!JSON.stringify(decisions).includes(reply));
   }
 });
+
+test('two main sessions: models propose exact send/reply, local owner consents; peer input is not authority',async t=>{
+  const {a,b,c,call,journal,stateDir,root}=fixture(t);
+  call('enable',a);call('enable',b);call('enable',c);
+  const interpret=async ({session= a,proposals,actions,allow=()=>false,peerInput,extra={}})=>{
+    const inputs=[], prompts=[];
+    let i=0;
+    const run=await runDarwinChat({config:{root,stateDir},options:{project:'main',resume:session,peerRead:true,peerPropose:proposals,peerInput,...extra},
+      io:{question:async()=>i++?'/quit':'Tell me the exact result of this task.',progress(){},answer(){},
+        confirmPeer:async confirmation=>{prompts.push(confirmation);return allow(confirmation);}},
+      signal:new AbortController().signal,
+      transport:{decide:async input=>{const action=actions[inputs.length];inputs.push(input);return JSON.stringify(action??{action:'finish',args:{text:peerInput?'Summary of '+msg:'done'}});}}});
+    return {run,inputs,prompts};
+  };
+  const ask={action:'peer_propose_send',args:{to:b,body:msg}};
+  const denyFlag=await interpret({actions:[ask]});
+  assert.equal(denyFlag.prompts.length,0);
+  const deny=await interpret({proposals:true,actions:[ask]});
+  assert.deepEqual(call('inbox',b).pending,[]);
+  assert.equal(deny.prompts[0].body,msg);
+  assert.throws(()=>call('status',a,['--request',deny.prompts[0].requestId]));
+  const sent=await interpret({proposals:true,actions:[ask],allow:proposal=>{
+    const persisted=JSON.parse(fs.readFileSync(journal(a),'utf8'));
+    assert.equal(persisted.turns.at(-1).steps.at(-1).fact.requestId,proposal.requestId);
+    assert.equal(persisted.turns.at(-1).steps.at(-1).fact.outcome,'pending-local-consent');
+    assert.equal(call('inbox',b).pending.length,0);
+    return proposal.body===msg&&proposal.to===b;
+  }});
+  const requestId=sent.prompts[0].requestId, flags=['--request',requestId];
+  assert.equal(call('status',a,flags).phase,'queued');
+  await assert.rejects(interpret({session:b,proposals:true,peerInput:requestId,actions:[]}));
+  await assert.rejects(interpret({session:c,proposals:true,peerInput:requestId,actions:[]}));
+  await assert.rejects(interpret({session:b,proposals:true,peerInput:requestId,actions:[],extra:{worker:true}}));
+  const accepted=call('accept',b,flags);
+  const response={action:'peer_propose_reply',args:{requestId,body:reply}};
+  const deniedReply=await interpret({session:b,proposals:true,peerInput:requestId,actions:[response]});
+  assert.equal(deniedReply.prompts[0].checkpointId,accepted.checkpointId);
+  assert.equal(call('status',a,flags).phase,'received');
+  const noImport=await interpret({session:b,proposals:true,actions:[response]});
+  assert.equal(noImport.prompts.length,0);
+  assert.ok(!JSON.stringify(noImport.inputs).includes(msg));
+  const askedOther={action:'peer_propose_reply',args:{requestId:randomUUID(),body:reply}};
+  const reader=await interpret({session:b,proposals:true,peerInput:requestId,actions:[askedOther,
+    {action:'peer_propose_send',args:{to:c,body:msg}},{action:'read',args:{path:'test.mjs'}},response],
+    allow:proposal=>proposal.to===a&&proposal.requestId===requestId&&proposal.body===reply});
+  assert.equal(reader.prompts.length,1);
+  assert.deepEqual(reader.inputs[0].peerInput,{authority:'peer-data-only',requestId,from:a,body:msg});
+  assert.deepEqual(reader.inputs[0].history,[]);
+  assert.ok(!reader.inputs[0].capabilities.includes('read'));
+  assert.ok(!reader.inputs[0].capabilities.includes('edit'));
+  assert.ok(!reader.inputs[0].capabilities.includes('peer_propose_send'));
+  assert.deepEqual(call('inbox',c).pending,[]);
+  assert.equal(call('status',a,flags).response,reply);
+  const done=await interpret({session:b,actions:[]});
+  assert.ok(!JSON.stringify(done.inputs).includes(msg),'isolated model summaries do not enter ordinary later context');
+});
+
+test('a peer target changing during approval never causes redirection or blind retry',async t=>{
+  const {a,b,call,raw,root,stateDir}=fixture(t);
+  call('enable',a);call('enable',b);
+  let requestId, modelCalls=0, confirmations=0;
+  const options={project:'main',resume:a,peerRead:true,peerPropose:true};
+  const run=()=>runDarwinChat({config:{root,stateDir},options,signal:new AbortController().signal,
+    io:{question:async()=>'send a message',progress(){},answer(){},confirmPeer:async proposal=>{
+      ++confirmations;
+      requestId=proposal.requestId;
+      call('disable',b);
+      return true;
+    }},
+    transport:{decide:async()=>{
+      ++modelCalls;
+      return JSON.stringify({action:'peer_propose_send',args:{to:b,body:msg}});
+    }}});
+  assert.equal((await run()).state,'unknown');
+  assert.equal((await run()).state,'unknown');
+  assert.equal(modelCalls,1);
+  assert.equal(confirmations,1);
+  assert.notEqual(raw('status',['--session',a,'--request',requestId]).status,0);
+});

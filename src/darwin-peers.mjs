@@ -20,7 +20,7 @@ function id(value) {
   return value;
 }
 
-function text(value) {
+export function assertPeerText(value) {
   if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 4096 ||
       /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(value)) {
     throw new Error('同侪消息必须是 4 KiB 以内的普通文本。');
@@ -93,7 +93,7 @@ export function peerReceiptMarker(claim, checkpointId) {
   if (claim?.phase !== 'claimed' || claim.bodyAuthority !== 'peer-data-only') throw unavailable();
   return {
     requestId: id(claim.requestId), from: id(claim.from), to: id(claim.to),
-    checkpointId: id(checkpointId), bodyDigest: digest(text(claim.body)),
+    checkpointId: id(checkpointId), bodyDigest: digest(assertPeerText(claim.body)),
   };
 }
 
@@ -184,7 +184,7 @@ export function openPeerMailbox({ stateDir, projectRoot, project, sessionId }) {
       }, []);
     },
     send({ requestId, to, body }) {
-      id(requestId); id(to); text(body);
+      id(requestId); id(to); assertPeerText(body);
       if (to === sessionId) throw unsupported();
       return access(true, db => {
         const previous = row(db, requestId);
@@ -252,7 +252,7 @@ export function openPeerMailbox({ stateDir, projectRoot, project, sessionId }) {
       });
     },
     reply({ requestId, claimToken, checkpointId, body }) {
-      id(claimToken); id(checkpointId); text(body);
+      id(claimToken); id(checkpointId); assertPeerText(body);
       return access(true, db => {
         const selected = own(db, requestId);
         if (selected.receiver !== sessionId || selected.claim_hash !== digest(claimToken) || selected.checkpoint !== checkpointId)
@@ -265,7 +265,7 @@ export function openPeerMailbox({ stateDir, projectRoot, project, sessionId }) {
     },
     refuse({ requestId, claimToken, reason }) {
       if (claimToken !== undefined) id(claimToken);
-      text(reason);
+      assertPeerText(reason);
       return access(true, db => {
         const selected = own(db, requestId);
         if (selected.receiver !== sessionId || (selected.claim_hash === null ? claimToken !== undefined : !claimToken ||
@@ -279,12 +279,14 @@ export function openPeerMailbox({ stateDir, projectRoot, project, sessionId }) {
     // CLI owner replies in a later process. Authority comes from the verified
     // native receiver binding plus its exact durable checkpoint, not a bearer
     // token, peer message, alias, or model result.
-    respondAsOwner({ requestId, body, refuse = false }) {
-      text(body);
+    respondAsOwner({ requestId, body, refuse = false, expectedSender, expectedCheckpoint }) {
+      assertPeerText(body);
       if (typeof refuse !== 'boolean') throw unavailable();
       return access(true, (db, actor) => {
         const selected = own(db, requestId);
-        if (selected.receiver !== sessionId) throw unavailable();
+        if (selected.receiver !== sessionId ||
+            expectedSender !== undefined && id(expectedSender) !== selected.sender ||
+            expectedCheckpoint !== undefined && id(expectedCheckpoint) !== selected.checkpoint) throw unavailable();
         const phase = refuse ? 'refused' : 'replied';
         if (selected.checkpoint) verifyMarker(actor, selected, selected.checkpoint);
         if (selected.phase === phase && selected.reply === body) return view(selected);
