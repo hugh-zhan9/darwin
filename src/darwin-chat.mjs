@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
 import { actionNames, assertProjectRoot, projectDigest, useProjectTool } from './darwin-chat-tools.mjs';
 
+import { childManager, workerActions, workerSummary } from './darwin-chat-worker.mjs';
+
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const maxActions = 12;
 const maxTurns = 24;
@@ -20,13 +22,14 @@ export function parseChatArgs(args) {
   const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config' };
   for (let i=0;i<args.length;i+=2) {
     if(args[i]==='--write-worktree'&&!options.write){options.write=true;i--;continue;}
+    if(args[i]==='--allow-worker'&&!options.worker){options.worker=true;i--;continue;}
     const key = keys[args[i]], value = args[i+1];
     if (!Object.hasOwn(keys,args[i]) || Object.hasOwn(options,key) || typeof value !== 'string' || !value || value.startsWith('--'))
-      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--config PATH]');
+      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--config PATH]');
     options[key]=value;
   }
   if (!/^[\w-]{1,128}$/.test(options.project??'') || options.resume && !uuid.test(options.resume) ||
-    options.status && (!uuid.test(options.status)||options.resume||options.write)) throw new Error('项目或会话 ID 无效。');
+    options.status && (!uuid.test(options.status)||options.resume||options.write||options.worker)) throw new Error('项目或会话 ID 无效。');
   return options;
 }
 
@@ -82,7 +85,8 @@ export function inspectChatReceipt(config,project,id) {
     throw new Error('会话与当前项目身份不一致。');
   const latest=record.turns.at(-1);
   return {id,project,state:record.state,writerPresent:fs.existsSync(join(dir,'writer.lock')),
-    ...(latest?{lastTurn:{id:latest.id,...publicTurn(latest)}}:{})};
+    ...(latest?{lastTurn:{id:latest.id,...publicTurn(latest)}}:{}),
+    ...(record.worker?{worker:workerSummary(record.worker),previousWorkerDispatches:record.workerHistory??[]}:{})};
 }
 
 function withSession(config, options, run) {
@@ -111,7 +115,7 @@ function parseReply(output) {
   if (typeof output!=='string'||output.length>9000)throw new Error('模型答复超出约定格式。');
   let suggestion;
   try { suggestion=JSON.parse(output); } catch { throw new Error('模型未给出可核实的结构化动作。'); }
-  if(!suggestion||Array.isArray(suggestion)||Object.keys(suggestion).length!==2||!actionNames.includes(suggestion.action)||
+  if(!suggestion||Array.isArray(suggestion)||Object.keys(suggestion).length!==2||![...actionNames,...workerActions].includes(suggestion.action)||
     !suggestion.args||typeof suggestion.args!=='object'||Array.isArray(suggestion.args))
     throw new Error('模型请求的动作不在允许范围。');
   return suggestion;
@@ -132,12 +136,17 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       io.progress('原动作缺少最终回执，不会自动重放。请先人工核对，再另开新会话。');
       return record;
     }
-    while (!signal.aborted) {
+    const assertRoot=()=>{
+      if(fs.realpathSync(config.root)!==config.root||identity(safeStat(config.root))!==record.rootIdentity)
+        throw new Error('项目目录身份发生变化。');
+    };
+    const workers=childManager({record,root:config.root,transport,parseReply,save,assertRoot,signal});
+    try { while (!signal.aborted) {
       const text=await io.question('你：');
       if (text===null||text.trim()==='/quit')break;
       if (text.trim()==='/status') {
         const last=record.turns.at(-1);
-        io.progress(last?JSON.stringify(publicTurn(last)):'暂无目标回执。'); continue;
+        io.progress(last?JSON.stringify({...publicTurn(last),worker:workerSummary(record.worker)}):'暂无目标回执。'); continue;
       }
       if (!text.trim()||text.length>2500) {io.progress('请输入不超过 2500 字符的目标或补充。'); continue;}
       if (record.turns.length>=maxTurns) {io.progress('达到会话上限，请新开一个会话。'); break;}
@@ -149,7 +158,9 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
         while (turn.steps.length<maxActions) {
           turnSignal.throwIfAborted();
           const reply=parseReply(await transport.decide({
-            history:record.turns.slice(-5,-1).map(publicTurn), goal:turn.prompt, observations:observations.slice(-6),
+            role:'parent',history:record.turns.slice(-5,-1).map(publicTurn),goal:turn.prompt,
+            observations:observations.slice(-6),capabilities:[...actionNames,...(options.worker?workerActions:[])],
+            ...(options.worker&&record.worker?{worker:{id:record.worker.id,revision:record.worker.revision,state:record.worker.state}}:{}),
           },turnSignal));
           turnSignal.throwIfAborted();
           const step={ id:randomUUID(), action:reply.action, state:'proposed', at:now() };
@@ -172,9 +183,10 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             break;
           }
           try {
-            if(fs.realpathSync(config.root)!==config.root||identity(safeStat(config.root))!==record.rootIdentity)
-              throw new Error('项目目录身份发生变化。');
-            const tool=await useProjectTool(config.root,reply.action,reply.args,{
+            assertRoot();
+            const workerAction=workerActions.includes(reply.action);
+            if(workerAction&&!options.worker)throw new Error('当前会话未启用子代理。');
+            const tool=workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
               signal:turnSignal,confirm:io.confirm,allowWrite:options.write===true,
               beforeWrite(fact){step.state='writing';step.fact=fact;save();},
             });
@@ -196,7 +208,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
       io.answer(turn.answer??(turn.state==='cancelled'?'已取消。':turn.state==='unknown'?'写入结果未确认；请人工核对文件。':'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[]);
       if(record.state==='unknown')break;
-    }
+    } } finally {workers.close();}
     return record;
   });
 }

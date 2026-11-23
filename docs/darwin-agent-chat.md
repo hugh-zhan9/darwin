@@ -23,3 +23,9 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 - 本版不是七项候选能力的交付。目标级验收、项目测试、后台继续、委托协作、定时触发等仍须另行设计实现。
 
 本地验证：`node --test test/darwin-chat.test.mjs test/agent-goal.test.mjs`；`node --test test/integration/darwin-chat-pi.test.mjs` 使用真实锁版本 pi SDK 和只在本机的合成模型服务，不使用个人账户。
+
+## Agent 管理：限定的只读子代理
+
+运行时加 `--allow-worker`，Darwin 可以为当前对话派一个独立的只读子任务，例如「让一个子代理先查数据格式，我想同时了解调用入口，最后给我它的原始答复」。父 Agent 可以创建、查看状态、停止、对已停止或结束的任务追问、收取准确派发版本的答复。状态查询不冒充结果；只有收取时返回对应版本的答复和步骤。子代理使用同配置模型的独立上下文，不继承父对话原文，只能查看当前项目允许的文件或执行同一个固定语法检查。不会写文件、接入终端或再生成代理。模型选择的任务和读取内容适用上面的发送确认。
+
+默认不开；每会话最多一个子代理，含初次最多三次派发，每次最多四步、30 秒。父会话退出即请求取消，迟到答复不会更改已停止回执；若进程异常退出，只能查看已落盘记录，不接管或重派。此功能不是「茶话」的多视角讨论，也不接入 Herdr 或任意外部活动 Agent。设计参考 [Herdr 的 agents-run-agents](https://github.com/herdrdev/herdr-core/blob/master/README.md#agents-run-agents) 和 [Agent automation](https://herdr.dev/tui/docs/agent-automation/)，不引入依赖。

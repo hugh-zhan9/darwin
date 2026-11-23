@@ -20,10 +20,10 @@ function fixture(t) {
   git(original,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','baseline');
   git(original,'worktree','add','--detach',root);
   const config={root,stateDir};
-  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,signal=new AbortController().signal}) {
+  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,signal=new AbortController().signal}) {
     const results=[], inputs=[], confirmations=[];
     let modelCalls=0;
-    const record=await runDarwinChat({config,options:{project:'demo',resume,write},signal,
+    const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker},signal,
       transport:{async decide(info,abortSignal){inputs.push(info);return JSON.stringify(await decide(info,modelCalls++,abortSignal));}},
       io:{question:async()=>prompts.shift()??null,progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
         confirm:async edit=>{confirmations.push(edit);return confirm(edit);}}
@@ -179,4 +179,82 @@ test('source CLI queries exact prior session in noninteractive mode with no mode
   assert.equal(result.id,first.record.id);
   assert.equal(result.lastTurn.answer,'summary');
   assert.equal(result.writerPresent,false);
+});
+
+test('the parent creates, inspects, follows up and collects one exact worker across dispatch revisions',async t=>{
+  const f=fixture(t);
+  let parent=0,id;
+  const result=await f.run({worker:true,decide:(info)=>{
+    if(info.role==='worker') {
+      assert.ok(!info.capabilities.includes('edit'));
+      assert.ok(!info.capabilities.includes('worker_create'));
+      if(info.goal==='look up file')return info.observations.length?answer('Observed value 1'):act('read',{path:'demo.mjs'});
+      assert.equal(info.previous.answer,'Observed value 1');
+      assert.equal(info.previous.revision,1);
+      return answer('Follow-up exact reply');
+    }
+    const previous=info.observations.at(-1)?.result;
+    switch(parent++){
+      case 0:return act('worker_create',{task:'look up file'});
+      case 1:id=previous.id;return act('worker_status',{id,revision:1});
+      case 2:assert.equal(previous.answer,undefined);return act('worker_collect',{id,revision:1});
+      case 3:assert.equal(previous.answer,'Observed value 1');return act('worker_follow_up',{id,revision:1,task:'confirm follow-up'});
+      case 4:return act('worker_collect',{id,revision:2});
+      default:assert.equal(previous.answer,'Follow-up exact reply');return answer(previous.answer);
+    }
+  }});
+  assert.equal(result.results[0].text,'Follow-up exact reply');
+  assert.equal(result.record.worker.id,id);
+  assert.equal(result.record.worker.revision,2);
+  assert.equal(result.record.worker.parentSessionId,result.record.id);
+  assert.equal(result.record.worker.parentTurnId,result.record.turns[0].id);
+  assert.equal(result.record.workerHistory[0].steps[0].action,'read');
+  assert.equal(result.confirmations.length,0);
+  const again=await f.run({resume:result.record.id,worker:true,prompts:['collect old','/quit'],decide:info=>{
+    assert.notEqual(info.role,'worker','resume must not replay child');
+    if(!info.observations.length)return act('worker_collect',{id,revision:1});
+    assert.equal(info.observations[0].result.outcome,'rejected');
+    return answer('old receipt refused');
+  }});
+  assert.equal(again.record.worker.revision,2);
+  assert.equal(again.record.worker.answer,'Follow-up exact reply');
+});
+
+test('worker tools are disabled by default and a scoped worker cannot request edits or recurse',async t=>{
+  const f=fixture(t);
+  const normal=await f.run({decide:info=>info.observations.length?answer('Denied'):act('worker_create',{task:'look up file'})});
+  assert.equal(normal.record.worker,undefined);
+  assert.equal(normal.record.turns[0].steps[0].state,'rejected');
+  for(const denied of [act('edit',{path:'demo.mjs'}),act('worker_create',{task:'recursive'})]){
+    const result=await f.run({worker:true,decide:info=>{
+      if(info.role==='worker')return denied;
+      const prior=info.observations.at(-1);
+      if(!prior)return act('worker_create',{task:'malicious request'});
+      if(prior.action==='worker_create')return act('worker_collect',{id:prior.result.id,revision:prior.result.revision});
+      assert.equal(prior.result.state,'blocked');return answer('Denied');
+    }});
+    assert.equal(result.record.worker.steps[0].state,'rejected');
+    assert.equal(result.confirmations.length,0);
+    assert.equal(readFileSync(f.file,'utf8'),f.code);
+  }
+});
+
+test('stopping the addressed worker cancels that revision and drops a late provider reply',async t=>{
+  const f=fixture(t);
+  let resolveLate;
+  const result=await f.run({worker:true,decide:info=>{
+    if(info.role==='worker')return new Promise(resolve=>{ resolveLate=resolve; });
+    const prev=info.observations.at(-1);
+    if(!prev)return act('worker_create',{task:'remain active'});
+    if(prev.action==='worker_create')return act('worker_stop',{id:prev.result.id,revision:prev.result.revision});
+    if(prev.action==='worker_stop')return act('worker_collect',{id:prev.result.id,revision:prev.result.revision});
+    assert.equal(prev.result.state,'cancelled');
+    resolveLate(answer('must not overwrite stopped receipt'));
+    return answer('Stopped');
+  }});
+  assert.equal(result.record.worker.state,'cancelled');
+  assert.equal(result.record.worker.answer,undefined);
+  const saved=inspectChatReceipt({root:f.root,stateDir:f.stateDir},'demo',result.record.id);
+  assert.equal(saved.worker.state,'cancelled');
+  assert.equal(saved.worker.answer,undefined);
 });
