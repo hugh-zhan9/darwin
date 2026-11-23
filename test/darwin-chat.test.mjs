@@ -21,12 +21,12 @@ function fixture(t) {
   git(original,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','baseline');
   git(original,'worktree','add','--detach',root);
   const config={root,stateDir};
-  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,tea=false,rapport,signal=new AbortController().signal}) {
+  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,tea=false,rapport,objection=false,confirmObjection,signal=new AbortController().signal}) {
     const results=[], inputs=[], confirmations=[];
     let modelCalls=0;
-    const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker,tea,rapport},signal,
+    const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker,tea,rapport,objection},signal,
       transport:{async decide(info,abortSignal){inputs.push(info);return JSON.stringify(await decide(info,modelCalls++,abortSignal));}},
-      io:{question:async()=>prompts.shift()??null,progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
+      io:{confirmObjection,question:async()=>prompts.shift()??null,progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
         confirm:async edit=>{confirmations.push(edit);return confirm(edit);}}
     });
     return {record,results,inputs,confirmations};
@@ -409,4 +409,41 @@ test('source CLI routes records, handoff from an exact session, and continuity o
   const linked=continuity('chat-bind','--session',session.record.id,'--goal','Explain this module','--acceptance','User reviews exact explanation');
   assert.equal(linked.session,session.record.id);
   assert.equal(linked.state,'ready');
+});
+
+test('live objection uses tracked evidence and an exact human decision, never creating edit authority',async t=>{
+  const f=fixture(t), records=openDarwinRecords({root:f.root,stateDir:f.stateDir,project:'demo'});
+  for(const choice of ['stop','continue']){
+    let confirms=0;
+    const result=await f.run({write:false,objection:true,confirmObjection:async item=>{
+      confirms++;
+      assert.equal(item.evidence.path,'demo.mjs');
+      assert.equal(item.evidence.line,1);
+      const {recordId,revision,decisionId}=item;
+      return {recordId,revision,decisionId,choice,reason:'Local fixture decision'};
+    },decide:(info,i)=>{
+      assert.ok(info.capabilities.includes('objection'));
+      if(i===0)return act('read',{path:'demo.mjs'});
+      if(i===1)return act('objection',{evidenceId:info.observations.at(-1).result.evidenceId,
+        proposedAction:'Modify demo',risk:'Could change the fixture contract',whatWouldChange:'Approved fixture spec'});
+      assert.equal(choice,'continue');
+      if(i===2){
+        assert.equal(info.observations.at(-1).result.authority,'no-new-permission');
+        return act('edit',{path:'demo.mjs',digest:info.observations.find(v=>v.action==='read').result.digest,find:'value = 1',replace:'value = 2'});
+      }
+      return answer('No write');
+    }});
+    assert.equal(confirms,1);
+    assert.equal(result.confirmations.length,0);
+    assert.equal(readFileSync(f.file,'utf8'),f.code);
+    assert.equal(records.list('objection').at(-1).status,choice==='continue'?'proceed':'decline');
+    assert.equal(result.record.turns[0].state,choice==='continue'?'incomplete':'waiting');
+  }
+  const dormant=await f.run({write:false,decide:(info,i)=>{
+    assert.ok(!info.capabilities.includes('objection'));
+    if(i===0)return act('read',{path:'demo.mjs'});
+    assert.equal(info.observations[0].result.evidenceId,undefined);
+    return answer('No automatic permission');
+  }});
+  assert.equal(dormant.record.turns[0].state,'answered');
 });

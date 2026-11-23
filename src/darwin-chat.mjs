@@ -8,6 +8,7 @@ import { actionNames, assertProjectRoot, projectDigest, useProjectTool } from '.
 
 import { runTea, teaPerspectiveTask, teaResponseFromWorker } from './darwin-tea.mjs';
 import { openDarwinRecords } from './darwin-records.mjs';
+import { createDarwinObjectionAction } from './darwin-objection-action.mjs';
 import { childManager, currentWorkers, historicalWorkers, workerActions, workerSummary } from './darwin-chat-worker.mjs';
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -30,16 +31,18 @@ export function parseChatArgs(args) {
     if(args[i]==='--allow-peer-propose'&&!options.peerPropose){options.peerPropose=true;i--;continue;}
     if(args[i]==='--allow-peer-read'&&!options.peerRead){options.peerRead=true;i--;continue;}
     if(args[i]==='--tea'&&!options.tea){options.tea=true;i--;continue;}
+    if(args[i]==='--allow-objection'&&!options.objection){options.objection=true;i--;continue;}
     if(args[i]==='--allow-worker'&&!options.worker){options.worker=true;i--;continue;}
     const key = keys[args[i]], value = args[i+1];
     if (!Object.hasOwn(keys,args[i]) || Object.hasOwn(options,key) || typeof value !== 'string' || !value || value.startsWith('--'))
-      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST]] [--rapport ID] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
+      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-objection] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST]] [--rapport ID] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
     options[key]=value;
   }
   if (!/^[\w-]{1,128}$/.test(options.project??'') || options.resume && !uuid.test(options.resume) ||
     options.rapport && !uuid.test(options.rapport) ||
-    options.tea && (options.resume||options.write||options.worker||options.rapport||options.peerRead) ||
-    options.status && (!uuid.test(options.status)||options.resume||options.write||options.worker||options.tea||options.rapport||options.peerRead) ||
+    options.objection&&options.peerInput ||
+    options.tea && (options.objection||options.resume||options.write||options.worker||options.rapport||options.peerRead) ||
+    options.status && (options.objection||!uuid.test(options.status)||options.resume||options.write||options.worker||options.tea||options.rapport||options.peerRead) ||
     options.peerPropose&&!options.peerRead || options.peerInput&&(!uuid.test(options.peerInput)||!options.peerRead||!options.resume||options.write||options.worker||options.rapport)) throw new Error('项目或会话 ID 无效。');
   return options;
 }
@@ -130,7 +133,7 @@ function parseReply(output) {
   if (typeof output!=='string'||output.length>9000)throw new Error('模型答复超出约定格式。');
   let suggestion;
   try { suggestion=JSON.parse(output); } catch { throw new Error('模型未给出可核实的结构化动作。'); }
-  if(!suggestion||Array.isArray(suggestion)||Object.keys(suggestion).length!==2||![...actionNames,...workerActions,...peerReadActions,...peerProposals].includes(suggestion.action)||
+  if(!suggestion||Array.isArray(suggestion)||Object.keys(suggestion).length!==2||![...actionNames,...workerActions,...peerReadActions,...peerProposals,'objection'].includes(suggestion.action)||
     !suggestion.args||typeof suggestion.args!=='object'||Array.isArray(suggestion.args))
     throw new Error('模型请求的动作不在允许范围。');
   return suggestion;
@@ -195,6 +198,8 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
     throw new Error('分析已知同侪输入时，只开放读取和独立确认的原请求回复。');
   assertProjectRoot(config.root,{write:options.write===true});
   if(options.tea&&(options.resume||options.write||options.worker||options.rapport||options.peerRead))throw new Error('茶话只在新的独立只读会话开始。');
+  if(options.objection&&(options.peerInput||options.tea))throw new Error('且慢不接入同侪隔离输入或茶话子代理。');
+  const objectionRecords=options.objection&&typeof io.confirmObjection==='function'?openDarwinRecords({...config,project:options.project}):null;
   let rapport;
   if(options.rapport){
     const row=openDarwinRecords({...config,project:options.project}).get(options.rapport);
@@ -230,6 +235,10 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       record.turns.push(turn); record.state='running'; save();
       const observations=[];
       const turnSignal=AbortSignal.any([signal,AbortSignal.timeout(90000)]);
+      const objection=objectionRecords?createDarwinObjectionAction({
+        records:objectionRecords,sessionId:record.id,turnId:turn.id,signal:turnSignal,
+        confirm:item=>io.confirmObjection(item,turnSignal),currentDigest:path=>{try {assertRoot();return projectDigest(config.root,path);} catch {return null;}},
+      }):null;
       try {
         if(options.tea){
           turn.tea=await discuss({workers,record,question:turn.prompt,turn,signal:turnSignal});
@@ -238,11 +247,12 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
         }
         while (turn.state==='running'&&turn.steps.length<maxActions) {
           turnSignal.throwIfAborted();
+          objection?.assertCanContinue();
           const reply=parseReply(await transport.decide({
             role:'parent',...(rapport?{approvedPreferenceContext:rapport}:{}),history:peerInput?[]:record.turns.slice(0,-1).filter(t=>t.inputClass!=='peer-data-only').slice(-4).map(publicTurn),goal:turn.prompt,
             ...(peerInput?{peerInput:{authority:'peer-data-only',requestId:peerInput.requestId,from:peerInput.from,
               body:peerInput.body}}:{}),
-            observations:observations.slice(-6),capabilities:[...(peerInput?['ask','finish']:actionNames),...(options.worker?workerActions:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
+            observations:observations.slice(-6),capabilities:[...(peerInput?['ask','finish']:actionNames),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
               ...(options.peerPropose&&mailbox?.isEnabled()?[peerInput?'peer_propose_reply':'peer_propose_send']:[])],
             ...(options.worker?{workers:currentWorkers(record).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
           },turnSignal));
@@ -270,6 +280,24 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             assertRoot();
             const workerAction=workerActions.includes(reply.action);
             if(workerAction&&!options.worker)throw new Error('当前会话未启用子代理。');
+            if(reply.action==='objection') {
+              if(!objection)throw new Error('本轮未启用且慢。');
+              let decision;
+              try {decision=await objection.propose(reply.args);}
+              catch(error) {
+                try {objection.assertCanContinue();} catch {
+                  step.state='rejected';step.fact={outcome:'objection-unresolved'};
+                  turn.state=signal.aborted?'cancelled':'waiting';save();break;
+                }
+                throw error;
+              }
+              step.state='observed';step.fact=decision;
+              if(decision.outcome==='stop'){
+                turn.state='waiting'; turn.answer='你选择停止了这项且慢所涉及的操作，本轮未继续。';save();break;
+              }
+              observations.push({action:reply.action,result:{...decision,authority:'no-new-permission'}});
+              save();continue;
+            }
             if(peerProposals.includes(reply.action)) {
               if(!options.peerPropose||typeof io.confirmPeer!=='function')
                 throw new Error('未启用同侪提案审批。');
@@ -305,7 +333,8 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
               beforeWrite(fact){step.state='writing';step.fact=fact;save();},
             });
             step.state='observed';step.fact=tool.fact;
-            observations.push({ action:reply.action,result:tool.result });
+            const evidenceId=objection?.observe(reply.action,tool);
+            observations.push({action:reply.action,result:evidenceId?{...tool.result,evidenceId}:tool.result});
           } catch(error) {
             if(step.state==='writing') {turn.state='unknown';step.state='unknown';save();break;}
             if(turnSignal.aborted)throw error;
@@ -359,6 +388,14 @@ export async function runChatCli(args,defaultConfig) {
         console.log('同侪提案 '+(action==='peer_propose_reply'?'回复':'发送')+'：\n会话 '+to+'\n请求 '+requestId+
           (checkpointId?'\n回执 '+checkpointId:'')+'\n完整正文 '+safeQuote(body));
         return (await question('仅提交这条本机同侪消息？[输入 yes] ',signal))?.trim()==='yes';
+      },
+      confirmObjection:async (item,signal)=>{
+        console.log('且慢 '+item.recordId+'：'+safeQuote(item.proposedAction)+'\n风险 '+safeQuote(item.risk)+
+          '\n可改变判断的条件 '+safeQuote(item.whatWouldChange)+'\n证据 '+safeQuote(item.evidence));
+        const response=(await question('本轮继续或停止？[continue/stop] ',signal))?.trim();
+        if(response!=='continue'&&response!=='stop')return null;
+        const reason=await question('记录你的判断依据：',signal);
+        return {recordId:item.recordId,revision:item.revision,decisionId:item.decisionId,choice:response,reason};
       },
       confirm:async edit=>{
         console.log('Darwin 要修改 '+clean(edit.path)+':'+edit.line+'，仅一次（读到的 SHA-256 '+edit.digest+'）：\n原文 '+safeQuote(edit.find)+'\n替换 '+safeQuote(edit.replace));

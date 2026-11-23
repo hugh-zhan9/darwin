@@ -39,9 +39,13 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 | 未发生的历史 | `agent records --project NAME add history --confirm` 写入 JSON；用 `reopen ID REV --confirm` 提交变化的前提、符合重开条件的理由和新证据。不会自动监控或重启方案。 |
 | 默契 | `agent records --project NAME add rapport --confirm` 提议，`review ID REV --confirm` 审核；`agent chat --project NAME --rapport ID` 才会在本次会话向模型发送那一条已批准的偏好及适用边界。每次都另有终端发送确认。偏好不是权限；编辑记录后需重新审核。 |
 | 离席 | `agent records --project NAME handoff-session SESSION --confirm` 从会话最后一轮的真实回执提取目标、工具事实和未确认状态，标准输入只填 `{"next":"交接后下一步"}`；`export ID` 输出，不会自动发送。 |
-| 且慢 | `agent records --project NAME add objection --confirm` 录入可改变结论的证据门槛，`resolve ID REV --confirm` 记录对应待决事项的本人决定。不自动拦截任意模型动作，也不执行用户决定。 |
-| 着落 | `agent continuity --help`：专用语法检查目标由程序核实指定文件和摘要；通用目标用 `chat-bind`、`chat-continue`、在原会话明确送出续接提示、`chat-capture`、`chat-accept`。只是有据可查的有人续接及人工验收，不会无人值守推动任意模型任务。 |
+| 且慢 | `agent records --project NAME add objection --confirm` 录入并由本人决定；`agent chat --project NAME --allow-objection` 才开放本轮证据绑定的暂停。只接受本轮读过且摘要未变的文件或失败语法检查，终端显示证据和风险，由人选继续或停止。继续不增加编辑或发信权限，也不是全局自动拦截。 |
+| 着落 | `agent continuity --help`：专用语法检查目标由程序核实指定文件和摘要；通用目标用 `chat-bind`、`chat-continue`、在原会话明确送出续接提示、`chat-capture`、`chat-accept`。已明确确认的续作也可用 `chat-run-read-only --allow-provider` 在同一会话执行一次只读模型轮次；由所有者审核接受，不会后台循环或无人值守修复。 |
 | 茶话 | `agent chat --project NAME --tea` 创建一个独立只读会话，需要终端接受模型发送。两个子 Agent 独立查看真实文件，再按条件互相追问；输出建议、分歧、未解问题和各自精确派发版本的会话回执。不强求共识，不自动采取行动。引用由工具回执核对是否实际读取，不当成结论得到证实。 |
 | 约定 | `agent continuity --help`：用 `schedule-preview` 和 `schedule-confirm` 确定时机与次数；`watch` 在前台运行到关闭，或显式 `tick` / `tick --check`；只会执行选定的只读语法检查。用 `notices` 看本机收据，无外发、自启或关闭进程后的后台执行。 |
 
 创建记录需传 `--confirm`；修改已有记录还需指定当前版本，不会因聊天模型建议而写入。执行前可用 `agent records --help`、`agent continuity --help` 查看具体操作。
+
+## 主 Agent 同侪通信
+
+`agent peer --help`：仅同一用户、同一项目中显式登记的本机主会话互通；送达回执和实际答复不同，使用准确收件人和请求 ID。默认聊天不读取同侪数据。用 `--allow-peer-read` 才可查看元数据；加 `--allow-peer-propose` 只允许模型提议发送，本人须就完整正文和接收者逐次确认。接收方先在 CLI 明确 `accept`，再选择用 `agent chat --resume ID --allow-peer-read --allow-peer-propose --peer-input REQUEST --project NAME` 仅对那条正文做隔离分析及提议回复；再次确认才提交。此模式无项目读取/写入、无子 Agent、无默契、无旧模型上下文，不能转移授权或自动处理/重发。
