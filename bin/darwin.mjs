@@ -18,6 +18,8 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
   stop         停止网关，保留下次登录自启和 Codex 后端
   restart      正常停止并重启网关；Codex 任务不受影响
   ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
+  agent        本机只读目标：verify-head --project NAME --commit SHA [--config PATH]
+               查验回执：status RUN_ID [--config PATH]
   execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
   status       查看安装、运行及启动就绪状态；支持 --json
   logs         查看最近日志；--lines N（1～1000，默认100）
@@ -56,6 +58,19 @@ export async function main(args = process.argv.slice(2), service) {
     process.loadEnvFile(join(root, '.env'));
     const { runService } = await import('../src/service-runner.mjs');
     await runService(root, args[2]);
+    return;
+  }
+  if (args[0] === 'agent') {
+    const { parseAgentGoal, readAgentGoal, verifyAgentHead } = await import('../src/agent-goal.mjs');
+    const goal = parseAgentGoal(args.slice(1));
+    const config = goal.configPath
+      ? (await import('../src/config.mjs')).loadConfig(resolve(goal.configPath), {}, false)
+      : (service ?? new Service({ root, codeRoot, executable })).config();
+    const receipt = goal.operation === 'status'
+      ? readAgentGoal(config.stateDir, goal.id)
+      : verifyAgentHead(config, goal, id => console.error(`目标运行 ID: ${id}`));
+    console.log(JSON.stringify(receipt));
+    if (goal.operation !== 'status' && receipt.state !== 'verified') process.exitCode = 2;
     return;
   }
   const options = parse(args);
