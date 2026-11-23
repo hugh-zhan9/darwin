@@ -1,6 +1,6 @@
 // A generic chat-based goal keeps its own owner-reviewed outcome; it does not inherit chat permissions.
 import { randomUUID } from 'node:crypto';
-import { inspectChatReceipt } from './darwin-chat.mjs';
+import { inspectChatReceipt, runDarwinChat } from './darwin-chat.mjs';
 
 const idPattern=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const safe=(v,n)=>typeof v==='string'&&!!v.trim()&&v.length<=n&&
@@ -50,7 +50,7 @@ export class ChatGoalBridge {
         startingTurn:start?.id??null, steps:[]};
     });
   }
-  prepare(id,revision,note) {
+  prepare(id,revision,note,{readOnly=false}={}) {
     if(!safe(note,430))fail('续接必须是简短的新情况、证据或下一步，不能自动重放原请求。');
     const current=this.get(id);
     const prior=settled(this.receipt(current.session));
@@ -60,9 +60,9 @@ export class ChatGoalBridge {
       const token=randomUUID(), prefix='[Darwin goal '+row.id+' '+token+']';
       if(note===row.contract.goal)fail('请填写新的证据或下一步，不要重放原请求。');
       const prompt=prefix+' 继续同一个目标：'+row.contract.goal+'；验收条件：'+row.contract.acceptance+'；新情况或下一步：'+note;
-      row.pending={prefix,prompt,priorTurn:prior?.id??null,at:t};
+      row.pending={prefix,prompt,priorTurn:prior?.id??null,at:t,...(readOnly?{mode:"read-only/v1"}:{})};
       row.state='awaiting_user_turn';bump(row,t);
-      return {id,revision:row.revision,session:row.session,prompt,
+      return {id,revision:row.revision,session:row.session,prompt,priorTurn:row.pending.priorTurn,
         next:'在同一项目使用 darwin agent chat --resume SESSION，通过现有权限流程发送这条新续接提示。此命令未调用模型。'};
     });
   }
@@ -100,4 +100,33 @@ export class ChatGoalBridge {
       bump(row,t);return row;
     });
   }
+}
+
+// Executes one explicitly authorized, newly scoped chat turn. A failed or interrupted
+// attempt leaves the reservation available for capture or abandonment, never dispatch again.
+export async function continueReadOnly(bridge,{id,revision,note,transport,signal=new AbortController().signal}) {
+  if(typeof transport?.decide!=='function')fail('缺少已授权的模型连接。');
+  signal.throwIfAborted();
+  const pending=bridge.prepare(id,revision,note,{readOnly:true});
+  const {root,stateDir,scope:{project}}=bridge.store;
+  let sent=false;
+  await runDarwinChat({config:{root,stateDir},options:{project,resume:pending.session,write:false,worker:false},signal,
+    transport:{decide(input,turnSignal) {
+      return transport.decide({...input,capabilities:input.capabilities.filter(x=>x!=='edit')},turnSignal);
+    }},
+    io:{async question() {
+      if(sent||signal.aborted)return null;
+      // The chat writer lock is held here: an intervening session turn must not change the task's context.
+      const head=bridge.receipt(pending.session);
+      const goal=bridge.get(id);
+      if(head.state!=='ready'||(head.lastTurn?.id??null)!==pending.priorTurn||
+         goal.revision!==pending.revision||goal.pending?.prompt!==pending.prompt)
+        fail('会话或目标已变化；未发送续接请求。');
+      sent=true;
+      return pending.prompt;
+    },progress(){},answer(){},async confirm(){return false;}}});
+  const goal=bridge.capture(id,pending.revision);
+  // When a later chat turn exists, never present its answer as this goal's outcome.
+  const last=bridge.receipt(pending.session).lastTurn;
+  return {goal,...(last?.id===goal.steps.at(-1)?.turnId&&last.answer?{answer:last.answer}:{})};
 }

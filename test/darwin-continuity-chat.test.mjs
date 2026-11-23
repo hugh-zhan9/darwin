@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,realpathSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {runDarwinChat} from '../src/darwin-chat.mjs';
 import {ContinuityStore} from '../src/darwin-continuity.mjs';
-import {ChatGoalBridge} from '../src/darwin-continuity-chat.mjs';
+import {ChatGoalBridge,continueReadOnly} from '../src/darwin-continuity-chat.mjs';
+import {runContinuityCli} from '../src/darwin-continuity-cli.mjs';
 
 function fixture(t) {
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'darwin-cont-chat-')));
@@ -26,7 +27,7 @@ function fixture(t) {
       io:{question:async()=>questions.shift(),progress:()=>{},answer:()=>{},confirm:async()=>assert.fail('no write')}});
     return {rec,calls};
   }
-  return {store,chat};
+  return {store,chat,dir,root,stateDir,project};
 }
 
 test('generic 着落 binds a real Darwin session, reads only exact new follow-up, and does not turn syntax evidence into generic verification',async t=>{
@@ -72,4 +73,55 @@ test('blocked replies do not become accepted; abandoning unconfirmed follow-up n
   assert.equal(unknown.state,'unknown');
   assert.throws(()=>bridge.prepare(item.id,5,'Do it again'),/不可发起续接/);
   assert.equal(new ChatGoalBridge(f.store()).get(item.id).steps.length,1);
+});
+
+test('authorized CLI runs one new read-only turn on the bound real chat and leaves the result for owner review',async t=>{
+  const f=fixture(t), start=await f.chat('Original request');
+  const bridge=new ChatGoalBridge(f.store());
+  const item=bridge.bind({session:start.rec.id,goal:'Find the implementation',acceptance:'Owner confirms the relevant file'});
+  const config=join(f.dir,'config.json');
+  writeFileSync(config,JSON.stringify({projects:{fixture:f.root},stateDir:f.stateDir}));
+  const args=['chat-run-read-only','--project','fixture','--id',item.id,'--revision','1','--note','Check file.mjs'];
+  let started=0,closed=0;
+  const calls=[];
+  const dependencies={emit(){},createTransport:async()=>{
+    started++;
+    return {async decide(input){
+      calls.push(input);
+      return JSON.stringify(calls.length===1?{action:'read',args:{path:'file.mjs'}}:
+        {action:'finish',args:{text:'Found file.mjs.'}});
+    },close(){closed++;}};
+  }};
+  await assert.rejects(runContinuityCli(args,config,dependencies),/--allow-provider/);
+  assert.equal(started,0);
+  const result=await runContinuityCli([...args,'--allow-provider'],config,dependencies);
+  assert.equal(started,1);assert.equal(closed,1);
+  assert.equal(result.goal.state,'awaiting_review');
+  assert.equal(result.goal.session,start.rec.id);
+  assert.equal(result.answer,'Found file.mjs.');
+  assert.equal(calls.length,2);
+  assert.match(calls[0].goal,/继续同一个目标：Find the implementation/);
+  assert.equal(calls[0].history.at(-1).prompt,'Original request');
+  assert.deepEqual(calls[0].capabilities,['list','search','read','check','finish','ask']);
+  assert.equal(bridge.receipt(start.rec.id).lastTurn.id,result.goal.steps[0].turnId);
+  assert.equal(result.goal.ownerAcceptance,undefined);
+  await assert.rejects(runContinuityCli([...args,'--allow-provider'],config,dependencies),/版本已变化/);
+  assert.equal(calls.length,2);
+});
+
+test('read-only driver rejects model-proposed writes and does not replay an unclaimed reservation after restart',async t=>{
+  const f=fixture(t), start=await f.chat('Start');
+  const bridge=new ChatGoalBridge(f.store());
+  const item=bridge.bind({session:start.rec.id,goal:'Inspect implementation',acceptance:'Report what is present'});
+  let calls=0;
+  const result=await continueReadOnly(bridge,{id:item.id,revision:1,note:'Inspect file.mjs',transport:{async decide(){
+    return JSON.stringify(++calls===1?{action:'edit',args:{path:'file.mjs',digest:'a'.repeat(64),find:'x=1',replace:'x=2'}}:
+      {action:'finish',args:{text:'Tried to edit.'}});
+  }}});
+  assert.equal(result.goal.state,'blocked');
+  assert.equal(readFileSync(join(f.root,'file.mjs'),'utf8'),'export const x=1;\n');
+  const pending=bridge.prepare(item.id,result.goal.revision,'Review available evidence',{readOnly:true});
+  const reopened=new ChatGoalBridge(f.store());
+  await assert.rejects(continueReadOnly(reopened,{id:item.id,revision:pending.revision,note:'Replay',transport:{async decide(){assert.fail('no replay');}}}),/不可发起续接/);
+  assert.equal(reopened.get(item.id).pending.mode,'read-only/v1');
 });

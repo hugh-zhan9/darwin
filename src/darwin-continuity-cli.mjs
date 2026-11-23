@@ -2,12 +2,12 @@ import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs
 import { isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { ContinuityStore, watchContinuity } from './darwin-continuity.mjs';
-import { ChatGoalBridge } from './darwin-continuity-chat.mjs';
+import { ChatGoalBridge, continueReadOnly } from './darwin-continuity-chat.mjs';
 
-const usage='darwin agent continuity <chat-bind|chat-goals|chat-status|chat-continue|chat-capture|chat-accept|chat-abandon|goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|notices|ack> --project NAME [--config PATH]';
+const usage='darwin agent continuity <chat-bind|chat-goals|chat-status|chat-continue|chat-run-read-only|chat-capture|chat-accept|chat-abandon|goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|notices|ack> --project NAME [--config PATH]';
 const operationFlags={
   'chat-bind':['session','goal','acceptance'], 'chat-goals':[], 'chat-status':['id'],
-  'chat-continue':['id','revision','note'], 'chat-capture':['id','revision'],
+  'chat-continue':['id','revision','note'], 'chat-run-read-only':['id','revision','note'], 'chat-capture':['id','revision'],
   'chat-accept':['id','revision','evidence'], 'chat-abandon':['id','revision'],
   'goal-create':['goal','path'], goals:[], status:['id'], run:['id','revision'], pause:['id','revision'],
   resume:['id','revision'], defer:['id','revision','reason'], resolve:['id','revision','dependency','evidence'],
@@ -23,6 +23,7 @@ export function parseContinuityArgs(args) {
   const opts={operation};
   const allowed=['project','config',...operationFlags[operation]];
   for(let i=0;i<flags.length;i++){
+    if(operation==='chat-run-read-only'&&flags[i]==='--allow-provider'&&!opts.allowProvider){opts.allowProvider=true;continue;}
     if(operation==='tick'&&flags[i]==='--check'&&!opts.check){opts.check=true;continue;}
     const key=flags[i].startsWith('--')?flags[i].slice(2):null;
     const value=flags[++i];
@@ -34,6 +35,7 @@ export function parseContinuityArgs(args) {
     if(!/^\d{1,12}$/.test(opts.revision)||Number(opts.revision)<1)throw new Error('记录版本须为正整数。');
     opts.revision=Number(opts.revision);
   }
+  if(operation==='chat-run-read-only'&&!opts.allowProvider)throw new Error('此命令会把续接提示、近期摘要与项目内读取结果发送给已配置模型。请明确提供 --allow-provider。');
   return opts;
 }
 
@@ -52,13 +54,14 @@ function configured(path,project) {
     if(isAbsolute(value))return value;
     throw new Error('项目或状态路径须为绝对路径。');
   };
-  return {project,root:full(c.projects[project]),stateDir:full(c.stateDir??'~/.local/state/feishu-codex-gateway')};
+  return {project,root:full(c.projects[project]),stateDir:full(c.stateDir??'~/.local/state/feishu-codex-gateway'),provider:c.piProvider,model:c.piModel};
 }
 
-export async function runContinuityCli(args,defaultConfig,{emit=record=>console.log(JSON.stringify(record)),clock=Date.now}={}) {
-  if(args.length===1&&args[0]==='--help'){emit({usage,flags:operationFlags,example:'schedule-preview --project NAME --when "每隔 30 分钟共 3 次" --goal "确认模块语法" --path "src/example.mjs"'});return;}
+export async function runContinuityCli(args,defaultConfig,{emit=record=>console.log(JSON.stringify(record)),clock=Date.now,createTransport}={}) {
+  if(args.length===1&&args[0]==='--help'){emit({usage,flags:operationFlags,providerConsent:'chat-run-read-only requires --allow-provider; goals remain owner-reviewed',example:'schedule-preview --project NAME --when "每隔 30 分钟共 3 次" --goal "确认模块语法" --path "src/example.mjs"'});return;}
   const o=parseContinuityArgs(args);
-  const store=new ContinuityStore({...configured(o.config??defaultConfig,o.project),clock});
+  const config=configured(o.config??defaultConfig,o.project);
+  const store=new ContinuityStore({...config,clock});
   const {id,revision}=o;
   const bridge=new ChatGoalBridge(store);
   let result;
@@ -67,6 +70,20 @@ export async function runContinuityCli(args,defaultConfig,{emit=record=>console.
     case 'chat-goals':result=bridge.list();break;
     case 'chat-status':result=bridge.get(id);break;
     case 'chat-continue':result=bridge.prepare(id,revision,o.note);break;
+    case 'chat-run-read-only': {
+      const controller=new AbortController(), stop=()=>controller.abort();
+      process.once('SIGINT',stop);process.once('SIGTERM',stop);
+      let transport;
+      try {
+        const factory=createTransport??(await import('./darwin-chat-pi.mjs')).createPiTransport;
+        transport=await factory(config);
+        result=await continueReadOnly(bridge,{id,revision,note:o.note,transport,signal:controller.signal});
+      } finally {
+        process.off('SIGINT',stop);process.off('SIGTERM',stop);
+        await transport?.close?.();
+      }
+      break;
+    }
     case 'chat-capture':result=bridge.capture(id,revision);break;
     case 'chat-accept':result=bridge.accept(id,revision,o.evidence);break;
     case 'chat-abandon':result=bridge.abandon(id,revision);break;
