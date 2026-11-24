@@ -225,3 +225,98 @@ export function readChatDiagnosticLogs({directory=defaultChatDiagnosticDirectory
   records.sort((a,b)=>a.row.ts.localeCompare(b.row.ts)||a.row.runId.localeCompare(b.row.runId)||a.part-b.part||a.line-b.line);
   return records.slice(-limit).map(record=>record.row);
 }
+
+// This cursor is a position in one retained diagnostic stream, not a task token.
+// Offsets survive close's atomic rename, and ordering never depends on wall time.
+const runCursor=/^([a-f0-9-]{36}):(0|[1-9]\d{0,5}):(0|[1-9]\d{0,5})$/;
+export function readChatRunEvents({directory=defaultChatDiagnosticDirectory(),runId,after,limit=50}={}) {
+  const cursor=typeof after==='string'?runCursor.exec(after):null;
+  if(typeof runId!=='string'||!UUID.test(runId)||!Number.isSafeInteger(limit)||limit<1||limit>200||
+     (after!==undefined&&(!cursor||cursor[1]!==runId||Number(cursor[3])>FILE_BYTES)))
+    throw new Error('Invalid Darwin run ID, cursor, or page size.');
+  const result={runId,state:'unavailable',cursor:after??null,gap:false,events:[]};
+  let dir;
+  try{dir=safeDirectory(directory);}catch(e){if(e.code==='ENOENT')return result;throw e;}
+  const files=scan(dir).filter(x=>x.runId===runId).sort((a,b)=>a.part-b.part);
+  if(!files.length)return result;
+  // During segment pruning/close, a captured name can disappear. Retry the
+  // same cursor on the next poll rather than returning any partial page.
+  if(files.length>3||files.some((f,i)=>i>0&&f.part!==files[i-1].part+1))return result;
+  const part=cursor?Number(cursor[2]):files[0].part, offset=cursor?Number(cursor[3]):0;
+  if(part>files.at(-1).part)throw new Error('Cursor is ahead of the retained Darwin run.');
+  if(part<files[0].part){result.gap=true;result.state='cursor-expired';return result;}
+  result.gap=!cursor&&part>0;
+  const rows=[];
+  let terminal=false,closed=true,checkpoint=null;
+  for(const file of files){
+    checkDir(dir);
+    let fd;
+    try {
+      const path=join(dir.path,file.name), selected=fs.lstatSync(path);
+      if(!regular(selected))return {...result,state:'unavailable'};
+      fd=fs.openSync(path,fs.constants.O_RDONLY|flags);
+      const st=fs.fstatSync(fd);
+      if(!regular(st)||st.size>FILE_BYTES||st.ino!==selected.ino||st.dev!==selected.dev)return result;
+      const bytes=Buffer.alloc(st.size);
+      if(fs.readSync(fd,bytes,0,bytes.length,0)!==bytes.length)return result;
+      checkDir(dir);
+      closed&&=file.done;
+      const from=file.part===part?offset:0;
+      if(file.part===part&&(from>bytes.length||(from>0&&bytes[from-1]!==10)))
+        throw new Error('Cursor is not at a complete retained event boundary.');
+      for(let start=0;start<bytes.length;){
+        const end=bytes.indexOf(10,start);
+        if(end<0)break;
+        if(end-start<=1024){
+          let row;
+          try{row=JSON.parse(bytes.subarray(start,end).toString('utf8'));}catch{/* incomplete or malformed event */}
+          if(row?.v===V&&row.runId===runId&&typeof row.ts==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(row.ts)){
+            const safe=normalize(row.event,row);
+            if(safe){
+              terminal||=safe.event==='cli-exit';
+              if(file.part>=part&&start>=from&&rows.length<=limit)rows.push({position:end+1,part:file.part,event:{v:V,ts:row.ts,runId,...safe}});
+              if(file.part===part&&end+1===offset)checkpoint=safe;
+            }
+          }
+        }
+        start=end+1;
+      }
+    }catch(e){if(['ENOENT','ELOOP'].includes(e.code))return result;throw e;}
+    finally{if(fd!==undefined)fs.closeSync(fd);}
+  }
+  if(cursor&&offset>0&&!checkpoint)throw new Error('Cursor does not identify a retained Darwin event.');
+  const page=rows.slice(0,limit), last=page.at(-1);
+  return {
+    ...result,state:terminal?'exited':closed?'closed-without-exit':'recorded',
+    cursor:last?runId+':'+last.part+':'+last.position:after??(runId+':'+part+':0'),
+    more:rows.length>limit,events:page.map(x=>x.event),
+  };
+}
+
+export async function runChatObserveCli(args,{directory,write=console.log,signal}={}){
+  let runId,after,limit=50,follow=false;
+  const seen=new Set();
+  while(args.length){
+    const [flag,value]=args;
+    if(seen.has(flag))throw new Error('Duplicate Darwin run observation option.');
+    seen.add(flag);
+    if(flag==='--follow'){follow=true;args=args.slice(1);continue;}
+    if(flag==='--run')runId=value;
+    else if(flag==='--after')after=value;
+    else if(flag==='--lines'&&/^[1-9]\d{0,2}$/.test(value??''))limit=Number(value);
+    else throw new Error('Usage: darwin agent logs --run UUID [--after CURSOR] [--lines 1-200] [--follow]');
+    if(value===undefined||value.startsWith('--'))throw new Error('Missing Darwin run observation option value.');
+    args=args.slice(2);
+  }
+  const {setTimeout:delay}=await import('node:timers/promises');
+  const stop=AbortSignal.any([AbortSignal.timeout(30_000),...(signal?[signal]:[])]);
+  let lastState;
+  while(!stop.aborted){
+    const page=readChatRunEvents({directory,runId,after,limit});
+    if(!follow||page.events.length||page.state!==lastState||page.gap)write(JSON.stringify(page));
+    lastState=page.state;
+    if(!follow||page.state==='cursor-expired'||(!page.more&&(page.state==='exited'||page.state==='closed-without-exit')))return;
+    after=page.cursor??after;
+    if(!page.more){try{await delay(500,undefined,{signal:stop});}catch(e){if(!stop.aborted)throw e;}}
+  }
+}
