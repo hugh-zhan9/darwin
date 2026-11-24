@@ -316,3 +316,57 @@ test('a final claim wins over later schedule cancellation without losing its rec
   await assert.rejects(f.run('schedule-cancel','--id',draft.id,'--revision',String(schedule.revision)),/已处理/);
   assert.equal(f.reopen().goal(slot.id).attempts.length,1);
 });
+
+test('confirmed schedule policies control durable notifications without changing check results',async t=>{
+  const f=fixture(t), ids={};
+  const plan=(rule)=>f.run('schedule-preview','--when','every 1 minute for 2 times','--goal',goal,'--path',path,'--notify',rule);
+  await assert.rejects(()=>plan('unknown-mode'),/通知规则/);
+  for(const rule of ['changed','problem','always','never']){
+    const draft=await plan(rule);
+    assert.equal(draft.preview.notify,rule);
+    assert.equal(draft.preview.graceMinutes,1);
+    ids[draft.id]=rule;
+    await f.run('schedule-confirm','--id',draft.id,'--revision','1');
+  }
+  f.advance(60_000);
+  assert.equal((await f.run('tick','--check')).checks.filter(g=>g.state==='blocked').length,4);
+  const first=await f.run('notices');
+  assert.deepEqual(first.map(n=>ids[n.scheduleId]).sort(),['always','changed','problem']);
+  for(const n of first)await f.run('ack','--id',n.id);
+
+  f.advance(60_000);
+  assert.equal((await f.run('tick','--check')).checks.filter(g=>g.state==='blocked').length,4);
+  assert.deepEqual((await f.run('notices')).map(n=>ids[n.scheduleId]).sort(),['always','problem']);
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+
+  writeFileSync(f.file,'export const valid = true;');
+  const healthy=await plan('problem');
+  await f.run('schedule-confirm','--id',healthy.id,'--revision','1');
+  f.advance(60_000);
+  assert.equal((await f.run('tick','--check')).checks[0].state,'verified');
+  assert.equal((await f.run('notices')).some(n=>n.scheduleId===healthy.id),false);
+});
+
+test('confirmed shorter grace controls a missed trigger and a ready occurrence across separate invocations',async t=>{
+  const f=fixture(t), cli=(minutes)=>f.run('schedule-preview','--when','every 3 minutes for 3 times','--goal',goal,'--path',path,'--grace-minutes',minutes);
+  await assert.rejects(()=>cli('4'),/不能超过周期/);
+  await assert.rejects(()=>cli('0'),/正整数/);
+  const draft=await cli('1');
+  assert.equal(draft.preview.graceMinutes,1);
+  await f.run('schedule-confirm','--id',draft.id,'--revision','1');
+  f.advance(4*60_000);
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+  assert.equal(f.reopen().schedules()[0].missedOutsideGrace,1);
+
+  f.advance(2*60_000);
+  const {due:[queued]}=await f.run('tick');
+  f.advance(60_000);
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+  assert.deepEqual(f.reopen().goal(queued.id).attempts,[]);
+
+  f.advance(2*60_000);
+  const final=await f.run('tick','--check');
+  assert.equal(final.checks.length,1);
+  assert.equal(final.due[0].slot,2);
+  assert.notEqual(final.checks[0].id,queued.id);
+});

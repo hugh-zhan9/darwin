@@ -11,6 +11,7 @@ const STALE_DRAFT_MS = 15 * 60_000;
 const MAX_CHECKS = 32;
 const MAX_REPEAT = 30;
 const TARGET_PROFILE = 'node-syntax/v1';
+const notifications = new Set(['changed','problem','always','never']);
 const own = (x,key) => Object.hasOwn(x,key);
 const clone = value => structuredClone(value);
 const idPattern = /^[a-f0-9-]{36}$|^[a-f0-9]{64}$/;
@@ -115,9 +116,15 @@ function bump(row,now) { row.revision++;row.updatedAt=now; }
 function expect(row,revision) {
   if(!Number.isSafeInteger(revision)||revision!==row.revision)fail('记录版本已变化；请刷新后重新确认。');
 }
+function scheduleGrace(schedule) {
+  const bound=schedule.timing.everyMs??3600_000;
+  const grace=schedule.graceMs??bound;
+  if(!Number.isSafeInteger(grace)||grace<60_000||grace>bound)fail('已保存计划补跑期限无效。');
+  return grace;
+}
 function scheduleAllowsClaim(schedule,goal,now) {
   return !!schedule && ['active','ended'].includes(schedule.state) &&
-    now>=goal.schedule.scheduledAt && now<goal.schedule.scheduledAt+(schedule.timing.everyMs??3600_000);
+    now>=goal.schedule.scheduledAt && now<goal.schedule.scheduledAt+scheduleGrace(schedule);
 }
 function publicTask(row) {
   return clone({...row, ...(row.state==='running'?{lastActionUnconfirmed:true}:{})});
@@ -264,13 +271,18 @@ export class ContinuityStore {
       return this.markUnknown(c.id,c.revision,c.attempt.id);
     }
   }
-  previewSchedule({phrase,goal,path}) {
+  previewSchedule({phrase,goal,path,notify='changed',graceMinutes}) {
     const spec=target(goal,path);
+    if(!notifications.has(notify))fail('通知规则须为 changed、problem、always 或 never。');
     return this.write((s,t)=>{
       const timing=parseDarwinSchedule(phrase,t), id=randomUUID();
+      if(graceMinutes!==undefined&&(!Number.isSafeInteger(graceMinutes)||graceMinutes<1||
+         graceMinutes*60_000>(timing.everyMs??3600_000)))fail('补跑期限须为正整数分钟，不能超过周期或一次性默认的 60 分钟。');
+      const graceMs=graceMinutes===undefined?(timing.everyMs??3600_000):graceMinutes*60_000;
       return s.schedules[id]={ id,scope:this.scope,revision:1,state:'draft',createdAt:t,updatedAt:t,
         confirmBefore:Math.min(t+STALE_DRAFT_MS,timing.firstAt),timing,
-        preview:{firstAt:new Date(timing.firstAt).toISOString(),endAt:new Date(timing.endAt).toISOString()},spec,next:0, policy:'latest-only' };
+        preview:{firstAt:new Date(timing.firstAt).toISOString(),endAt:new Date(timing.endAt).toISOString(),graceMinutes:graceMs/60_000,notify},
+        spec,next:0,policy:'latest-only',graceMs,notify };
     });
   }
   confirmSchedule(id,revision) {
@@ -290,7 +302,7 @@ export class ContinuityStore {
         if(g.schedule?.id!==row.id||g.schedule.scheduledAt!==row.timing.endAt)fail('最后一次触发记录无效。');
         if(g.state==='running')fail('最后一次触发已领取；不会停止或重放原检查。');
         if(g.state!=='ready'||g.attempts.length)fail('最后一次触发已处理；不会覆盖原回执。');
-        if(t>=g.schedule.scheduledAt+(row.timing.everyMs??3600_000))fail('最后一次触发已过期；没有待取消的检查。');
+        if(t>=g.schedule.scheduledAt+scheduleGrace(row))fail('最后一次触发已过期；没有待取消的检查。');
         g.state='cancelled';bump(g,t);
       } else if(!['draft','active'].includes(row.state))fail('计划不是可取消状态。');
       row.state='cancelled';bump(row,t);return row;
@@ -310,13 +322,16 @@ export class ContinuityStore {
           (everyMs===null?count!==1:!Number.isSafeInteger(everyMs)||everyMs<60_000) ||
           firstAt+(count-1)*(everyMs??0)!==endAt)fail('已保存计划格式无效。');
         if(t<firstAt)continue;
-        // A missed last occurrence expires after one interval (one hour for a one-shot).
-        // This lets a late host tick catch up briefly without running a stale plan indefinitely.
-        if(t>=endAt+(everyMs??3600_000)) {row.state='expired';bump(row,t);continue;}
+        const grace=scheduleGrace(row);
+        if(t>=endAt+grace) {row.state='expired';bump(row,t);continue;}
         const slot=everyMs===null?0:Math.min(count-1,Math.floor((t-firstAt)/everyMs));
         if(slot<row.next)continue;
         const scheduledAt=firstAt+slot*(everyMs??0);
         const id=hash(row.id+':'+scheduledAt);
+        if(t>=scheduledAt+grace) {
+          row.missedOutsideGrace=(row.missedOutsideGrace??0)+slot-row.next+1;
+          row.next=slot+1;bump(row,t);continue;
+        }
         // Coalesce a backlog to the most recent scheduled instant; do not fabricate new occurrences.
         if(!own(s.goals,id)) {
           const schedule={id:row.id,scheduledAt,slot,skipped:slot-row.next};
@@ -362,10 +377,15 @@ export class ContinuityStore {
     if(!g.schedule)return;
     const row=entry(s.schedules,g.schedule.id,this.scope);
     const signature=g.state+':'+(g.attempts.at(-1)?.fact?.outcome??'unknown');
-    if(g.schedule.scheduledAt<(row.noticeScheduledAt??0))return;
-    row.noticeScheduledAt=g.schedule.scheduledAt;
-    if(row.noticeSignature===signature)return;
-    row.noticeSignature=signature;
+    const notify=row.notify??'changed';
+    if(!notifications.has(notify))fail('已保存计划通知规则无效。');
+    if(notify==='never'||(notify==='problem'&&g.state==='verified'))return;
+    if(notify==='changed') {
+      if(g.schedule.scheduledAt<(row.noticeScheduledAt??0))return;
+      row.noticeScheduledAt=g.schedule.scheduledAt;
+      if(row.noticeSignature===signature)return;
+      row.noticeSignature=signature;
+    }
     const id=hash(g.id+':'+g.revision);
     s.notices[id]={id,scope:this.scope,scheduleId:row.id,goalId:g.id,state:g.state,at:t,read:false};
   }

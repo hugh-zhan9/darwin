@@ -16,12 +16,13 @@ const operationFlags={
   'schedule-cancel':['id','revision'], schedules:[], tick:[], watch:[], notices:[], ack:['id'],
 };
 const own=(x,k)=>Object.hasOwn(x,k);
+const optionalFlags={'schedule-preview':['notify','grace-minutes']};
 
 export function parseContinuityArgs(args) {
   const [operation,...flags]=args;
   if(!own(operationFlags,operation))throw new Error(usage);
   const opts={operation};
-  const allowed=['project','config',...operationFlags[operation]];
+  const allowed=['project','config',...operationFlags[operation],...(optionalFlags[operation]??[])];
   for(let i=0;i<flags.length;i++){
     if(operation==='chat-run-read-only'&&flags[i]==='--allow-provider'&&!opts.allowProvider){opts.allowProvider=true;continue;}
     if(operation==='tick'&&flags[i]==='--check'&&!opts.check){opts.check=true;continue;}
@@ -35,6 +36,7 @@ export function parseContinuityArgs(args) {
     if(!/^\d{1,12}$/.test(opts.revision)||Number(opts.revision)<1)throw new Error('记录版本须为正整数。');
     opts.revision=Number(opts.revision);
   }
+  if(own(opts,'grace-minutes')&&!/^\d{1,6}$/.test(opts['grace-minutes']))throw new Error('补跑期限须为正整数分钟。');
   if(operation==='chat-run-read-only'&&!opts.allowProvider)throw new Error('此命令会把续接提示、近期摘要与项目内读取结果发送给已配置模型。请明确提供 --allow-provider。');
   return opts;
 }
@@ -58,7 +60,7 @@ function configured(path,project) {
 }
 
 export async function runContinuityCli(args,defaultConfig,{emit=record=>console.log(JSON.stringify(record)),clock=Date.now,createTransport}={}) {
-  if(args.length===1&&args[0]==='--help'){emit({usage,flags:operationFlags,providerConsent:'chat-run-read-only requires --allow-provider; goals remain owner-reviewed',example:'schedule-preview --project NAME --when "每隔 30 分钟共 3 次" --goal "确认模块语法" --path "src/example.mjs"'});return;}
+  if(args.length===1&&args[0]==='--help'){emit({usage,flags:operationFlags,optionalFlags,notificationRules:{changed:'结果变化（默认）',problem:'仅失败或未确认',always:'每次有回执',never:'不通知'},providerConsent:'chat-run-read-only requires --allow-provider; goals remain owner-reviewed',example:'schedule-preview --project NAME --when "每隔 30 分钟共 3 次" --goal "确认模块语法" --path "src/example.mjs"'});return;}
   const o=parseContinuityArgs(args);
   const config=configured(o.config??defaultConfig,o.project);
   const store=new ContinuityStore({...config,clock});
@@ -97,7 +99,7 @@ export async function runContinuityCli(args,defaultConfig,{emit=record=>console.
     case 'resolve':result=store.resolveDependency(id,revision,o.dependency,o.evidence);break;
     case 'cancel':result=store.cancel(id,revision);break;
     case 'unknown':result=store.markUnknown(id,revision,o.attempt);break;
-    case 'schedule-preview':result=store.previewSchedule({phrase:o.when,goal:o.goal,path:o.path});break;
+    case 'schedule-preview':result=store.previewSchedule({phrase:o.when,goal:o.goal,path:o.path,notify:o.notify,graceMinutes:own(o,'grace-minutes')?Number(o['grace-minutes']):undefined});break;
     case 'schedule-confirm':result=store.confirmSchedule(id,revision);break;
     case 'schedule-cancel':result=store.cancelSchedule(id,revision);break;
     case 'schedules':result=store.schedules();break;
