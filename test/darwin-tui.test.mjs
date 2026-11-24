@@ -37,28 +37,78 @@ test('TTY capability uses existing terminal geometry and explicitly rejects dumb
   assert.ok(!supported('xterm-256color'));
 });
 
-test('native transcript is appended once; only the active composer redraws and survives resize',async t=>{
+function screen(output){
+  const rows=Array(output.rows).fill('');
+  let row=0,col=0;
+  for(const part of output.writes.join('').split(/(\x1b\[[0-?]*[ -/]*[@-~])/u)){
+    if(part==='\x1b[2J'){rows.fill('');continue;}
+    const position=/^\x1b\[(\d+);(\d+)H$/.exec(part);
+    if(position){row=+position[1]-1;col=+position[2]-1;continue;}
+    if(part==='\x1b[K'){
+      if(row>=0&&row<rows.length)rows[row]=rows[row].slice(0,col);
+    }else if(part&&!part.startsWith('\x1b')&&row>=0&&row<rows.length){
+      rows[row]=rows[row].slice(0,col)+part;
+      col+=part.length;
+    }
+  }
+  return rows;
+}
+
+test('absolute viewport paints a tight header, middle transcript and physical footer through resize',async t=>{
   const {input,output,tui}=fixture(t);
-  tui.setHeader({project:'demo',cwd:'/project/demo',model:'grok/fixture',mode:'只读'});
-  tui.append('role-body\x1b[2J', {tone:'assistant'});
+  tui.setHeader({project:'demo',cwd:'/project/demo',model:'grok/fixture',mode:'只读',effort:'high',version:'0.1'});
   const answer=tui.question('Your goal',{kind:'compose'});
-  input.send('你好');
-  input.send('\n');
-  input.send('保留第二行');
-  output.columns=19;output.rows=8;output.emit('resize');
+  const initial=screen(output);
+  assert.match(initial[0],/^Darwin ·|^Darwin {2}·/);
+  assert.equal(initial[1],'/project/demo');
+  assert.match(initial[2],/grok\/fixture/);
+  assert.match(initial[20],/── Your goal/);
+  assert.match(initial[21],/^› /);
+  assert.match(initial[22],/Ctrl-J/);
+  assert.match(initial[23],/只读.*grok\/fixture.*high/);
+  assert.ok(initial.slice(3,20).every(row=>!row));
+  tui.append('one-role-body\x1b[2J',{tone:'assistant'});
+  tui.append('two-tool-body',{tone:'tool'});
+  const active=screen(output);
+  assert.match(active[3],/one-role-body�\[2J/);
+  assert.match(active[4],/two-tool-body/);
+  assert.equal(active[21],initial[21]);
+  assert.equal(active[23],initial[23]);
+  input.send('你好');input.send('\n');input.send('保留第二行');
+  for (const [columns,rows] of [[48,12],[32,8],[110,30]]) {
+    output.columns=columns;output.rows=rows;output.emit('resize');
+    const frame=screen(output);
+    assert.match(frame.at(-1),/只读/);
+    assert.match(frame.join('\n'),/保留第二行/);
+  }
   input.send('\r');
   assert.equal(await answer,'你好\n保留第二行');
   tui.close();
   const all=output.writes.join('');
-  assert.equal(all.split('role-body').length,2);
-  assert.match(all,/Darwin  ·  demo  ·  \/project\/demo  ·  grok\/fixture  ·  只读/);
-  assert.match(all,/role-body�\[2J/);
-  assert.doesNotMatch(all,/\x1b\[(?:2J|\?1049[hl])/);
+  assert.match(all,/\x1b\[\?1049h/);
+  assert.match(all,/\x1b\[\?1049l/);
   assert.match(all,/\x1b\[\?2004h/);
   assert.match(all,/\x1b\[\?2004l/);
   assert.equal(input.isRaw,false);
   assert.equal(input.paused,true);
   assert.deepEqual(input.transitions,[true,false]);
+});
+
+test('approval can scroll all exact details without moving footer or clipping long content',async t=>{
+  const {input,output,tui}=fixture(t);
+  output.columns=48;output.rows=12;output.emit('resize');
+  const details=['EXACT START',...Array.from({length:35},(_,i)=>'line '+i+' detail'),'EXACT END'].join('\n');
+  let settled=false;
+  const answer=tui.question(details,{kind:'approval'}).then(value=>{settled=true;return value;});
+  assert.match(screen(output).join('\n'),/EXACT END/);
+  assert.match(screen(output).at(-2),/PgUp/);
+  for(let i=0;i<20;i++)input.send('\x1b[5~');
+  assert.match(screen(output).join('\n'),/EXACT START/);
+  assert.doesNotMatch(screen(output).join('\n'),/EXACT END/);
+  for(let i=0;i<20;i++)input.send('\x1b[6~');
+  assert.match(screen(output).join('\n'),/EXACT END/);
+  assert.equal(settled,false);
+  input.send('yes\r');assert.equal(await answer,'yes');
 });
 
 test('command menu and grapheme-width-aware cursor share the active footer',async t=>{
@@ -150,7 +200,7 @@ try:
     assert termios.tcgetattr(slave) == initial, 'tty mode not restored'
     assert b'\x1b[?2004h' in observed and b'\x1b[?2004l' in observed, 'bracketed paste not restored'
     assert observed.endswith(b'\x1b[?25h'), 'cursor not visible after exit'
-    assert b'\x1b[?1049h' not in observed, 'classic transcript must stay on native scrollback'
+    assert b'\x1b[?1049h' in observed and b'\x1b[?1049l' in observed, 'alternate buffer not restored'
 finally:
     if node.poll() is None: node.kill()
     node.wait()
@@ -187,4 +237,15 @@ test('restores a draft only in the next composer and keeps it editable after loc
   const next=tui.question('目标',{kind:'compose',draft:'x'.repeat(11000)});
   input.send('\r');
   assert.equal((await next).length,10000);
+});
+
+
+test('unsent proposal can opt out of history echo until the adapter commits consent',async t=>{
+  const {input,output,tui}=fixture(t);
+  const pending=tui.question('Composer',{echo:false});
+  input.send('unapproved-draft\r');
+  assert.equal(await pending,'unapproved-draft');
+  assert.doesNotMatch(screen(output).join('\n'),/unapproved-draft/);
+  tui.append('unapproved-draft',{tone:'user'});
+  assert.equal(screen(output).filter(row=>row.includes('unapproved-draft')).length,1);
 });

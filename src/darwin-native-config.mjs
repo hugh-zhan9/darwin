@@ -57,3 +57,39 @@ export function readDarwinNativeConfig(input,{requireOwner=false}={}) {
 export function nativeModelFields(config){
   return {modelProviders:config.modelProviders,defaultModel:config.defaultModel,[PRIVATE_INLINE_AUTH]:config[PRIVATE_INLINE_AUTH]===true};
 }
+
+// Optional first-paint metadata. It never grants credentials, opens a model,
+// traverses workspaces, invokes Git, or returns a URL or the original config.
+export async function readDarwinModelPreview(input,cwd){
+  const path=resolve(input),dir=dirname(path), uid=BigInt(process.getuid());
+  if(contains(cwd,path))return null;
+  let fd;
+  try{
+    const parent=await fs.promises.lstat(dir,{bigint:true});
+    if(!parent.isDirectory()||parent.uid!==uid||(parent.mode&0o077n)!==0n||await fs.promises.realpath(dir)!==dir)return null;
+    fd=await fs.promises.open(path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    const stat=await fd.stat({bigint:true});
+    if(!stat.isFile()||stat.uid!==uid||stat.nlink!==1n||(stat.mode&0o177n)!==0n||stat.size>BigInt(maxBytes))return null;
+    const buf=Buffer.alloc(Number(stat.size)+1);
+    let offset=0;
+    while(offset<buf.length){
+      const {bytesRead}=await fd.read(buf,offset,buf.length-offset,offset);
+      if(!bytesRead)break;
+      offset+=bytesRead;
+    }
+    if(offset!==Number(stat.size)||stamp(stat)!==stamp(await fd.stat({bigint:true}))||
+      stamp(stat)!==stamp(await fs.promises.lstat(path,{bigint:true}))||
+      stamp(parent)!==stamp(await fs.promises.lstat(dir,{bigint:true})))return null;
+    const config=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(buf.subarray(0,offset)));
+    const model=config?.defaultModel, providers=config?.modelProviders;
+    if(!record(model)||!record(providers)||typeof model.provider!=='string'||typeof model.id!=='string'||
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(model.provider)||
+      !/^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,159}$/.test(model.id)||model.id.includes('://')||
+      !own(providers,model.provider)||!Array.isArray(providers[model.provider]?.models)||
+      !providers[model.provider].models.some(row=>row?.id===model.id))return null;
+    const label=model.provider+'/'+model.id;
+    if(Object.values(providers).some(row=>typeof row?.apiKey==='string'&&row.apiKey&&label.includes(row.apiKey)))return null;
+    return {model:label+' · 已配置',effort:'提供方默认'};
+  }catch{return null;}
+  finally{await fd?.close().catch(()=>{});}
+}

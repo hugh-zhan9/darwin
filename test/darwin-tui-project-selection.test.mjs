@@ -83,7 +83,7 @@ async function setup(t,{nested=false,attemptCrossScope=false}={}) {
   // Use a copied entrypoint so the bare command really consults this test's
   // default config, with the source packages symlinked read-only.
   const runtime=join(temp,'runtime'), binDir=join(runtime,'bin'), entry=join(binDir,'darwin.mjs');
-  mkdirSync(binDir,{recursive:true});
+  mkdirSync(binDir,{recursive:true,mode:0o700});
   const target=process.env.DARWIN_TUI_TEST_BIN??defaultBin, {copyFileSync,symlinkSync}=await import('node:fs');
   const {dirname,resolve}=await import('node:path');
   const source=resolve(dirname(target),'..');
@@ -119,7 +119,8 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
     await f.waitFor(exact(f.cwd));
     await f.waitFor(/输入任务/);
     assert.match(f.log(),/本地输入.*首次发送前确认/);
-    assert.doesNotMatch(f.log(),/模型未连接|尚未授权/);
+    if(nested)await f.waitFor(/模型 fixture\/local · 已配置/);
+    assert.doesNotMatch(f.log(),/模型未连接|尚未授权|127\.0\.0\.1/);
     assert.doesNotMatch(f.log(),/请输入项目编号|\d+\. (?:left|right|third)|选择 Darwin 项目|Darwin 将使用/);
     assert.equal(f.requests.length,0);
     assert.ok(!existsSync(join(f.stateDir,'agent-chat-v1')));

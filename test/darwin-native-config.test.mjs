@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {describeDarwinModel} from '../src/darwin-chat-http.mjs';
-import {readDarwinNativeConfig,nativeModelFields} from '../src/darwin-native-config.mjs';
+import {readDarwinNativeConfig,nativeModelFields,readDarwinModelPreview} from '../src/darwin-native-config.mjs';
 import {loadConfig} from '../src/config.mjs';
 
 const token='synthetic-private-file-0f4ba';
@@ -67,4 +67,20 @@ test('inline and env reference cannot be combined; env-only remains compatible',
   delete f.config.modelProviders.fixture.apiKey;
   f.write();fs.chmodSync(f.path,0o644);
   assert.equal(describeDarwinModel(nativeModelFields(readDarwinNativeConfig(f.path))).selection.id,'model');
+});
+
+test('idle TUI projects only local model display fields, never endpoint, inline auth, or workspace config',async t=>{
+  const f=fixture(t);f.write();
+  const preview=await readDarwinModelPreview(f.path,f.repo);
+  assert.deepEqual(preview,{model:'fixture/model · 已配置',effort:'提供方默认'});
+  assert.ok(!JSON.stringify(preview).includes(token));
+  assert.ok(!JSON.stringify(preview).includes('example.invalid'));
+  assert.equal(await readDarwinModelPreview(f.path,f.dir),null);
+  fs.chmodSync(f.path,0o644);
+  assert.equal(await readDarwinModelPreview(f.path,f.repo),null);
+  fs.chmodSync(f.path,0o600);
+  const alias=join(f.privateDir,'alias.json');fs.symlinkSync(f.path,alias);
+  assert.equal(await readDarwinModelPreview(alias,f.repo),null);
+  f.config.defaultModel.id=token; f.config.modelProviders.fixture.models=[{id:token}]; f.write();
+  assert.equal(await readDarwinModelPreview(f.path,f.repo),null);
 });

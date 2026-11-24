@@ -1,4 +1,4 @@
-import { nativeModelFields, readDarwinNativeConfig } from './darwin-native-config.mjs';
+import { nativeModelFields, readDarwinModelPreview, readDarwinNativeConfig } from './darwin-native-config.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -351,6 +351,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       if(!isRapportCurrent(workerContext(worker).rapportContext))throw new Error('子代理的默契上下文已撤回。');
     };
     async function modelDecision(input,turnSignal,beforeDispatch,turnId){
+      if(input.role!=='worker')io.activity?.('等待模型');
       const begin=Date.now();
       event('model-start',{turnId,phase:input.role==='worker'?'worker':'model'});
       try{
@@ -473,6 +474,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             }
             break;
           }
+          io.activity?.('执行工具');
           const toolStart=Date.now();
           event('tool-start',{turnId:turn.id,phase:'tool',action:step.action});
           try {
@@ -613,10 +615,12 @@ export async function runBareChatCli(defaultConfig,cwd=process.cwd(),{plain=fals
 
 export async function runChatCli(args,defaultConfig) {
   return withChatDiagnostic((logger,setPhase,setWarning)=>{
-    const options=parseChatArgs(args);
-    const config=loadChatConfig(resolve(options.config??defaultConfig),options.project);
-    if(options.status){console.log(JSON.stringify(inspectChatReceipt(config,options.project,options.status)));return;}
-    return interactiveChat(options,config,null,logger,setPhase,setWarning);
+    const options=parseChatArgs(args), configPath=resolve(options.config??defaultConfig);
+    if(options.status){
+      const config=loadChatConfig(configPath,options.project);
+      console.log(JSON.stringify(inspectChatReceipt(config,options.project,options.status)));return;
+    }
+    return interactiveChat(options,{configPath},null,logger,setPhase,setWarning);
   });
 }
 
@@ -635,7 +639,27 @@ export function runChatLogsCli(args){
   else for(const event of events)console.log(JSON.stringify(event));
 }
 
-async function interactiveChat(options,config,startup,logger,setPhase,setWarning) {
+function shippedVersion(){
+  try{
+    const value=JSON.parse(fs.readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
+    return typeof value==='string'&&/^[0-9A-Za-z][0-9A-Za-z.+-]{0,47}$/.test(value)?value:undefined;
+  }catch{return undefined;}
+}
+function chatHeaderPermissions(config,options){
+  const canRead=!config.cwdMode||!!config.cwdWorkspace;
+  const flags=[canRead?'仅 Git 跟踪文件':'无文件访问'];
+  if(options.write)flags.push('每次写入须确认');
+  if(options.worker||options.tea)flags.push('只读子 Agent');
+  if(options.peerRead)flags.push('同侪元数据');
+  if(options.peerInput||options.peerReply)flags.push('指定同侪正文');
+  if(options.peerPropose||options.peerReply)flags.push('同侪发送须确认');
+  if(options.rapport)flags.push('选定默契');
+  if(options.objection)flags.push('异议由你决定');
+  if(options.handoff)flags.push('仅本轮交接');
+  return {mode:options.write?'独立工作树':canRead?'只读':'仅聊天',permissions:flags.join(' · ')};
+}
+
+async function interactiveChat(options,launch,startup,logger,setPhase,setWarning) {
   if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error('Darwin Agent 需在本机交互式终端运行。');
   const abort=new AbortController();
   let transport,fallback;
@@ -646,20 +670,38 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
   const ui=await createDarwinChatUi({plain:options?.plain??startup?.plain??false,commands:chatSlashCommands,
     onInterrupt:interrupt,onEof:eof});
   process.on('SIGINT',interrupt);
-  const question=(prompt,signal=abort.signal,kind='choice',draft)=>ui.question(prompt,{signal,kind,draft});
+  const question=async (prompt,signal=abort.signal,kind='choice',draft,echo)=>{
+    ui.setHeader({state:kind==='approval'?'待确认':kind==='choice'?'本机选择':'等待输入'});
+    const answer=await ui.question(prompt,{signal,kind,draft,echo});
+    ui.setHeader({state:signal.aborted?'已停止':'处理中'});
+    return answer;
+  };
   const display=value=>ui.display(clean(value));
   const progress=value=>ui.progress(clean(value));
   try {
     setWarning(progress);
-    let initialGoal=null,draft='';
-    const cwd=startup?fs.realpathSync(startup.cwd):config.root;
+    let initialGoal=null,draft='',config,initial,handoff;
+    const requestedProject=options?.project;
+    const cwd=fs.realpathSync(startup?.cwd??process.cwd());
     const cwdIdentity=startup?identity(safeStat(cwd)):null;
-    const startHeader=()=>ui.setHeader({project:startup?'当前目录':options.project,cwd,model:'',state:'本地输入 · 首次发送前确认'});
+    const projectLabel=startup?'当前目录':requestedProject;
+    const version=ui.isTui?shippedVersion():undefined;
+    const startHeader=(configuredModel='')=>ui.setHeader({version,
+      project:projectLabel,cwd:config?.root??cwd,model:configuredModel||'首次提交时确认',
+      effort:'未选择',mode:'本地输入',permissions:'本地输入 · 首次发送前确认',state:'等待输入'});
     startHeader();
-    const composerFirst=Boolean(startup&&ui.isTui);
+    const composerFirst=Boolean(ui.isTui&&(startup||!isScopedChat(options)));
+    let previewOpen=Boolean(composerFirst&&startup);
+    if(previewOpen){
+      // Keep input live while reading only a projection of the local default model.
+      // Consent always reloads/validates its own configuration independently.
+      void readDarwinModelPreview(startup.defaultConfig,cwd).then(meta=>{
+        if(previewOpen&&meta&&!abort.signal.aborted)ui.setHeader(meta);
+      }).catch(()=>{});
+    }
     async function composeBeforeConsent(){
       while(!abort.signal.aborted){
-        const text=await question('输入任务',abort.signal,'composer',draft);
+        const text=await question('输入任务',abort.signal,'composer',draft,false);
         if(text===null||['/exit','/quit'].includes(text.trim()))return null;
         if(!text.trim()||text.length>2500){display('请输入不超过 2500 字符的目标。');draft=text;continue;}
         if(text.trim()==='/help'){
@@ -674,51 +716,78 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
       }
       return null;
     }
-    if(composerFirst){
-      initialGoal=await composeBeforeConsent();
-      if(initialGoal===null)return;
-    }
-    if(startup) {
-      let conf;
-      try {conf=readDarwinNativeConfig(startup.defaultConfig);}
-      catch(error) {
-        if(error.code==='ENOENT')throw new Error('未找到 Darwin 配置：'+safeQuote(startup.defaultConfig)+
-          '\n首次使用：在上述路径创建 config.json，配置已存在的私有 stateDir，再运行 darwin agent setup 配置模型。裸启动使用当前目录，无需配置项目。');
-        throw error;
-      }
-      options={project:'cwd-'+createHash('sha256').update(cwd).digest('hex').slice(0,32)};
-      config=configForCwd(conf,cwd,cwdIdentity);
-      if(!composerFirst)display('Darwin · '+cwd+'（当前目录；/help 查看命令，/exit 退出）');
-    }
-    const handoff=loadHandoff(config,options);
-    if(handoff)progress('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
     const {createDarwinTransport,describeDarwinModel}=await import('./darwin-chat-http.mjs');
     const describe=(selection)=>describeDarwinModel({...config,...(selection?{selectedModel:selection}:{})});
     const modelLabel=({selection,destination})=>safeQuote(selection.provider+'/'+selection.id)+'（'+safeQuote(destination)+'）';
-    let initial;
-    try {initial=describe();}
-    catch {throw new Error('Darwin 原生模型未配置或配置无效。请运行 darwin agent setup，或核对 config.json 的 modelProviders 和 defaultModel。');}
-    setPhase('consent');
+    const initialize=()=>{
+      setPhase('config');
+      if(startup){
+        let conf;
+        try {conf=readDarwinNativeConfig(startup.defaultConfig);}
+        catch(error){
+          if(error.code==='ENOENT')throw new Error('未找到 Darwin 配置：'+safeQuote(startup.defaultConfig)+
+            '\n首次使用：在上述路径创建 config.json，配置已存在的私有 stateDir，再运行 darwin agent setup 配置模型。裸启动使用当前目录，无需配置项目。');
+          throw error;
+        }
+        options={project:'cwd-'+createHash('sha256').update(cwd).digest('hex').slice(0,32)};
+        config=configForCwd(conf,cwd,cwdIdentity);
+      }else config=loadChatConfig(launch.configPath,requestedProject);
+      handoff=loadHandoff(config,options);
+      try {initial=describe();}
+      catch {throw new Error('Darwin 原生模型未配置或配置无效。请运行 darwin agent setup，或核对 config.json 的 modelProviders 和 defaultModel。');}
+    };
     while(true){
-      ui.setHeader({project:startup?'当前目录':options.project,cwd:config.root,model:initial.selection.provider+'/'+initial.selection.id,state:'等待模型授权'});
+      if(composerFirst){
+        initialGoal=await composeBeforeConsent();
+        previewOpen=false;
+        if(initialGoal===null)return;
+      }
+      try {initialize();}
+      catch(error){
+        if(!composerFirst)throw error;
+        logger.event('cli-error',{phase:'config',outcome:'error',errorCode:'config_error'});
+        progress('尚不能发送：请在另一个终端运行 darwin agent setup，或核对本机私有配置及状态目录。修正后可在这里重新提交草稿；没有发送数据。');
+        draft=initialGoal;config=null;
+        startHeader('模型待配置');
+        continue;
+      }
+      if(startup&&!composerFirst)display('Darwin · '+cwd+'（当前目录；/help 查看命令，/exit 退出）');
+      if(handoff)progress('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
+      setPhase('consent');
+      const selected=initial.selection.provider+'/'+initial.selection.id;
+      ui.setHeader({project:projectLabel,cwd:config.root,model:selected,effort:'提供方默认',
+        ...chatHeaderPermissions(config,options),state:'等待模型授权'});
       const consent=await question('Darwin 将使用 '+modelLabel(initial)+'。'+
         (startup?'当前目录：'+safeQuote(config.root)+'。'+(config.cwdWorkspace?
           '仅可读取此目录内的 Git 跟踪文件；当前输入、近期对话以及读取结果可能发送给该模型。':
           '此目录仅聊天，不读取项目文件；当前输入与近期对话可能发送给该模型。'):
-          '当前输入、最近会话摘要与项目内读取结果会发给该模型服务。')+
+          '项目范围：'+safeQuote(config.root)+'。当前输入、最近会话摘要与此项目 Git 跟踪文件的读取结果可能发送。'+
+            (options.write?'仅独立工作树允许写入，且每次仍须确认。':''))+
         (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',abort.signal,'approval');
-      if(consent?.trim()==='yes')break;
-      logger.event('cli-ready',{phase:'consent',outcome:'denied'});
-      if(!composerFirst||abort.signal.aborted)return;
-      draft=initialGoal;
-      startHeader();
-      initialGoal=await composeBeforeConsent();
-      if(initialGoal===null)return;
+      if(consent?.trim()!=='yes'){
+        logger.event('cli-ready',{phase:'consent',outcome:'denied'});
+        if(!composerFirst||abort.signal.aborted)return;
+        draft=initialGoal;
+        startHeader(selected);
+        continue;
+      }
+      setPhase('transport');
+      try {
+        if(!config.cwdMode)assertProjectRoot(config.root,{write:options.write===true});
+        transport=await createDarwinTransport(config);
+      }catch(error){
+        if(!composerFirst){
+          if(error?.code!=='config_error')throw error;
+          throw new Error('无法开启 Darwin 原生模型。请核对私有配置或凭据环境变量是否已设置；未发送请求。');
+        }
+        logger.event('cli-error',{phase:'transport',outcome:'error',errorCode:'transport_error'});
+        progress('无法开启会话。请检查项目范围与私有模型配置，或重新设置凭据后重试；没有发送数据。');
+        draft=initialGoal;
+        startHeader(selected);
+        continue;
+      }
+      break;
     }
-    setPhase('transport');
-    if(!config.cwdMode)assertProjectRoot(config.root,{write:options.write===true});
-    try {transport=await createDarwinTransport(config);}
-    catch {throw new Error('无法开启 Darwin 原生模型。请核对私有配置或凭据环境变量是否已设置；未发送请求。');}
     logger.event('cli-ready',{phase:'transport',outcome:'ready'});
     setPhase('session');
     let restart;
@@ -726,7 +795,10 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
       restart=null;
       try{await runDarwinChat({config,options,transport,logger,signal:abort.signal,io:{
       async sessionStarted(){
-        ui.setHeader({project:startup?'当前目录':options.project,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,state:options.write?'独立工作树 · 写入须确认':config.cwdMode&&!config.cwdWorkspace?'仅聊天':'只读'});
+        let effort='provider-default';
+        try{effort=(await transport.effort()).current;}catch{/* no network; keep the unknown default label */}
+        ui.setHeader({project:projectLabel,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,
+          effort:effort==='provider-default'?'提供方默认':effort,...chatHeaderPermissions(config,options),state:'就绪'});
         if(!fallback)return;
         const previous=fallback.transport;
         fallback=null;
@@ -839,6 +911,7 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
           try{
             const result=await transport.effort(args[0]);
             if(!result.accepted)display('当前模型不支持请求的推理档位。');
+            ui.setHeader({effort:result.current==='provider-default'?'提供方默认':result.current});
             display('当前推理档位：'+result.current+'；可用：'+result.levels.join('、')+'。仅当前会话生效。');
           }catch{display('无法检查此模型的推理档位；原设置未改变。');}
         } else if(cmd==='/skills'&&(!args.length||args.length===2&&args[0]==='show')){
@@ -847,11 +920,13 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
           display(localChatAssets.mcp(config.mcpServers));
         } else display('未知或格式错误的本机命令：'+safeQuote(cmd)+'。使用 /help 查看命令。');
       },
+      activity:state=>ui.setHeader({state}),
       question:prompt=>{
-        if(initialGoal!==null){const goal=initialGoal;initialGoal=null;return goal;}
+        if(initialGoal!==null){const goal=initialGoal;initialGoal=null;ui.user(clean(goal));ui.setHeader({state:'处理中'});return goal;}
         return question(prompt,abort.signal,'composer');
       },progress,
       answer:(text,state,facts,acceptance)=>{
+        ui.setHeader({state:state==='unknown'?'结果待核对':state==='cancelled'?'已停止':'本轮结束'});
         display('Darwin ['+state+']：'+clean(text));
         if(acceptance)display('JSON 验收 ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+
           ' '+safeQuote(acceptance.pointer)+' = '+safeQuote(acceptance.expected)+(acceptance.digest?' SHA-256 '+acceptance.digest:''));
