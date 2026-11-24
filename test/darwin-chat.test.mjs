@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -491,4 +492,22 @@ test('stale cited objection ends the run before a fresh read or ordinary edit ap
   assert.equal(readFileSync(f.file,'utf8'),changed);
   assert.equal(result.results[0].state,'waiting');
   assert.match(result.results[0].text,/证据已改变/);
+});
+
+test('edit requires the exact tracked parent read in this turn, not a supplied or prior-turn digest',async t=>{
+  const f=fixture(t);
+  const digest=createHash('sha256').update(f.code).digest('hex');
+  const edit=act('edit',{path:'demo.mjs',digest,find:'value = 1',replace:'value = 2'});
+  const guessed=await f.run({decide:(_,i)=>i===0?edit:answer('done')});
+  assert.equal(guessed.confirmations.length,0);
+  assert.equal(guessed.record.turns[0].steps[0].state,'rejected');
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  const prior=await f.run({decide:(_,i)=>i===0?act('read',{path:'demo.mjs'}):answer('saw bytes')});
+  const resumed=await f.run({resume:prior.record.id,decide:(_,i)=>i===0?edit:answer('done')});
+  assert.equal(resumed.confirmations.length,0);
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  const result=await f.run({resume:prior.record.id,decide:editScript('2')});
+  assert.equal(result.confirmations.length,1);
+  assert.equal(readFileSync(f.file,'utf8'),'export const value = 2;\n');
+  assert.equal(result.record.turns.at(-1).verifiedArtifacts[0].profile,'node-syntax/v1');
 });

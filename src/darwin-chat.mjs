@@ -238,6 +238,9 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
         ...(peerInput?{inputClass:'peer-data-only'}:{}) };
       record.turns.push(turn); record.state='running'; save();
       const observations=[];
+      // Only a successful parent read in this exact turn can authorize a
+      // matching edit proposal, never history, a known hash or worker output.
+      const readDigests=new Map();
       const turnSignal=AbortSignal.any([signal,AbortSignal.timeout(90000)]);
       const objection=objectionRecords?createDarwinObjectionAction({
         records:objectionRecords,sessionId:record.id,turnId:turn.id,signal:turnSignal,
@@ -335,10 +338,14 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             }
             if(peerInput&&!peerReadActions.includes(reply.action))
               throw new Error('同侪数据分析不读取、执行或修改项目文件。');
+            if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
+              throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
               signal:turnSignal,confirm:io.confirm,allowWrite:options.write===true,
               beforeWrite(fact){step.state='writing';step.fact=fact;save();},
             });
+            if(reply.action==='read')readDigests.set(tool.fact.path,tool.fact.digest);
+            if(reply.action==='edit'&&tool.fact.outcome==='applied')readDigests.delete(tool.fact.path);
             step.state='observed';step.fact=tool.fact;
             const evidenceId=objection?.observe(reply.action,tool);
             observations.push({action:reply.action,result:evidenceId?{...tool.result,evidenceId}:tool.result});
