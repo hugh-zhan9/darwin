@@ -90,6 +90,8 @@ FEISHU_APP_SECRET=替换为应用密钥
 
 ### 启动
 
+终端 Agent（`darwin`）和前台网关（`node src/cli.mjs start`）可在 macOS 和 Linux 上运行；网关使用的本地 Codex 后端需要支持 Unix 域套接字。当前项目不提供 Linux 系统服务安装器；Darwin.app、`darwin install/start/stop/restart/status/logs` 的 LaunchAgent 服务管理只支持 macOS。在 Linux 终端，Agent 诊断可用 `darwin agent logs`，这和网关服务日志是两个命令。
+
 macOS 下构建独立应用并安装当前用户的登录自启服务（构建需要 Xcode Command Line Tools 和官方 Node.js 24+，例如通过 nvm 安装）：
 
 ```sh

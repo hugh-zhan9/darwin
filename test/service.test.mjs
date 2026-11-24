@@ -224,6 +224,43 @@ test('legacy takeover never signals an unrelated process with a misleading comma
   assert.equal(child.exitCode, null); assert.equal(child.signalCode, null);
 });
 
+test('legacy takeover requires both exact process arguments and project cwd before signaling',
+  {skip:!['linux','darwin'].includes(process.platform)}, async t => {
+    const f = fixture(t);
+    const foreign = join(f.dir, 'foreign');
+    mkdirSync(join(f.stateDir, 'instance.lock'), { recursive: true });
+    for (const cwd of [f.root, foreign]) {
+      mkdirSync(join(cwd, 'src'), { recursive: true });
+      writeFileSync(join(cwd, 'src/cli.mjs'), 'console.log("ready");setInterval(()=>{},1000);\n');
+    }
+    f.service.run = spawnSync;
+    f.service.timeoutMs = 3000;
+    async function start(cwd) {
+      const child = spawn(process.execPath, ['src/cli.mjs', 'start'], { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+      const exited = new Promise((resolve,reject) => {
+        child.once('error',reject);
+        child.once('exit',(code,signal)=>resolve({code,signal}));
+      });
+      t.after(async () => { if (child.exitCode === null && !child.signalCode) child.kill('SIGTERM'); await exited; });
+      await new Promise((resolve,reject) => {
+        child.stdout.once('data',resolve);
+        child.once('error',reject);
+        child.once('exit',()=>reject(new Error('Fixture exited before it was ready')));
+      });
+      return { child, exited };
+    }
+    const incorrect = await start(foreign);
+    const correct = await start(f.root);
+    const pidPath = join(f.stateDir, 'instance.lock/pid');
+    writeFileSync(pidPath, String(incorrect.child.pid));
+    await assert.rejects(f.service.stopLegacy(), /不属于本项目/);
+    assert.equal(incorrect.child.signalCode, null);
+    writeFileSync(pidPath, String(correct.child.pid));
+    await f.service.stopLegacy();
+    assert.deepEqual(await correct.exited, {code:null,signal:'SIGTERM'});
+    assert.equal(incorrect.child.signalCode, null);
+  });
+
 test('uncertain live backend startup cannot spawn a duplicate on restart', async t => {
   const { ensureBackend } = await import('../src/service-runner.mjs');
   const f = fixture(t);

@@ -129,20 +129,54 @@ export class Service {
     const config = this.config(); const file = join(config.stateDir, 'instance.lock/pid');
     if (!existsSync(file)) return;
     const pid = Number(readFileSync(file, 'utf8').trim());
-    if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error('旧实例 PID 无效，未停止任何进程。');
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) throw new Error('旧实例 PID 无效，未停止任何进程。');
     if (!alive(pid)) return;
-    const ps = this.command('/bin/ps', ['-p', String(pid), '-o', 'command=']).stdout.trim();
-    const cwd = this.command('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn']).stdout.split('\n').find(line => line.startsWith('n'))?.slice(1);
-    const accepted = new Set();
+    const accepted = [];
     for (const node of new Set([process.execPath, this.binary('node')])) {
-      for (const env of ['', '--env-file=.env ', `--env-file=${join(this.root, '.env')} `]) {
+      for (const env of [[], ['--env-file=.env'], [`--env-file=${join(this.root, '.env')}`]]) {
         for (const entry of ['src/cli.mjs', join(this.root, 'src/cli.mjs')]) {
-          for (const config of ['', ' --config config.json', ` --config ${join(this.root, 'config.json')}`]) accepted.add(`${node} ${env}${entry} start${config}`);
+          for (const config of [[], ['--config', 'config.json'], ['--config', join(this.root, 'config.json')]])
+            accepted.push([node, ...env, entry, 'start', ...config]);
         }
       }
     }
-    const expected = accepted.has(ps) && cwd === this.root;
-    if (!expected) throw new Error('旧 PID 不属于本项目的网关，未发送停止信号。');
+    const refused = () => new Error('旧 PID 不属于本项目的网关，或无法核实其身份，未发送停止信号。');
+    if (process.platform === 'linux') {
+      try {
+        const proc = `/proc/${pid}`;
+        const start = () => {
+          const row = readFileSync(join(proc, 'stat'), 'utf8');
+          // The comm field can contain spaces and parentheses. Field 22 (starttime)
+          // is twentieth in the suffix starting at field 3 (process state).
+          const tick = row.slice(row.lastIndexOf(')') + 2).split(' ')[19];
+          return /^\d+$/.test(tick ?? '') ? tick : null;
+        };
+        const original = start();
+        if (!original || statSync(proc).uid !== process.getuid()) throw refused();
+        const fd = openSync(join(proc, 'cmdline'), constants.O_RDONLY | constants.O_NOFOLLOW);
+        const buffer = Buffer.alloc(8192);
+        let count = 0;
+        try {
+          while (count < buffer.length) {
+            const n = readSync(fd, buffer, count, buffer.length - count, null);
+            if (!n) break;
+            count += n;
+          }
+        } finally { closeSync(fd); }
+        if (count === buffer.length || !count || buffer[count - 1] !== 0) throw refused();
+        const command = buffer.subarray(0, count).toString('utf8').split('\0').slice(0, -1);
+        const exact = accepted.find(args => args.length === command.length && args.every((arg,i) => arg === command[i]));
+        if (!exact || readlinkSync(join(proc, 'cwd')) !== this.root ||
+          readlinkSync(join(proc, 'exe')) !== realpathSync(exact[0]) || start() !== original)
+          throw refused();
+      } catch { throw refused(); }
+    } else if (process.platform === 'darwin') {
+      const ps = this.command('/bin/ps', ['-p', String(pid), '-o', 'command=']);
+      const lsof = this.command('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn']);
+      const cwd = lsof.stdout.split('\n').find(line => line.startsWith('n'))?.slice(1);
+      if (ps.status !== 0 || lsof.status !== 0 || cwd !== this.root ||
+        !accepted.some(args => args.join(' ') === ps.stdout.trim())) throw refused();
+    } else throw refused();
     process.kill(pid, 'SIGTERM');
     await this.until(() => !alive(pid), '旧网关停止超时；未强杀或启动第二个实例。');
   }
