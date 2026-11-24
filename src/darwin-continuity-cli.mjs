@@ -111,10 +111,12 @@ export async function runContinuityCli(args,defaultConfig,{emit=record=>console.
       finally {process.off('SIGINT',stop);process.off('SIGTERM',stop);}
     }
     case 'tick':{
-      const due=store.tick();
-      const checks=[];
-      if(o.check)for(const item of due)checks.push(await store.runCheck(item.id,1));
-      result={due,checks};
+      if(o.check) {
+        // Share claim and recovery semantics with the foreground watcher. A previous
+        // tick may have recorded a still-valid slot without reaching its check.
+        const {due,checks}=await store.runDueChecks();
+        result={due,checks};
+      } else result={due:store.tick(),checks:[]};
       break;
     }
   }

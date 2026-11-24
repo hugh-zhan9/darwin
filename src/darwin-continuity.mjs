@@ -117,7 +117,7 @@ function expect(row,revision) {
 }
 function scheduleAllowsClaim(schedule,goal,now) {
   return !!schedule && ['active','ended'].includes(schedule.state) &&
-    now<goal.schedule.scheduledAt+(schedule.timing.everyMs??3600_000);
+    now>=goal.schedule.scheduledAt && now<goal.schedule.scheduledAt+(schedule.timing.everyMs??3600_000);
 }
 function publicTask(row) {
   return clone({...row, ...(row.state==='running'?{lastActionUnconfirmed:true}:{})});

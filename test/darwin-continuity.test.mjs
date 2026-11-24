@@ -210,3 +210,72 @@ test('cancelling a schedule prevents its previously queued but unclaimed slot fr
   assert.deepEqual((await f.reopen().runDueChecks()).checks,[]);
   assert.equal(f.store.goal(queued.id).attempts.length,0);
 });
+
+test('scheduled CLI restart dispatches a materialized ready occurrence once, never an expired one-shot',async t=>{
+  const f=fixture(t);
+  writeFileSync(f.file,'export const x=1;');
+  const repeat=await f.run('schedule-preview','--when','every 30 minutes for 3 times','--goal',goal,'--path',path);
+  const once=await f.run('schedule-preview','--when','1 分钟后','--goal',goal,'--path',path);
+  for(const row of [repeat,once])await f.run('schedule-confirm','--id',row.id,'--revision','1');
+
+  // Simulate no launch while asleep, then interruption between recording the due slot and launching its check.
+  f.advance(91*60_000);
+  const materialized=await f.run('tick');
+  assert.deepEqual(materialized.checks,[]);
+  assert.equal(materialized.due.length,1);
+  const [slot]=materialized.due;
+  assert.equal(slot.scheduleId,repeat.id);
+  assert.equal(slot.slot,2);
+  assert.equal(slot.skipped,2);
+  assert.equal(f.reopen().goal(slot.id).state,'ready');
+  assert.equal(f.reopen().schedules().find(row=>row.id===once.id).state,'expired');
+
+  const recovered=await f.run('tick','--check');
+  assert.deepEqual(recovered.due,[]);
+  assert.equal(recovered.checks.length,1);
+  assert.equal(recovered.checks[0].id,slot.id);
+  assert.equal(recovered.checks[0].state,'verified');
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+  const [notice]=await f.run('notices');
+  assert.equal(notice.goalId,slot.id);
+  await f.run('ack','--id',notice.id);
+  assert.deepEqual(await f.run('notices'),[]);
+  assert.equal(f.reopen().goal(slot.id).attempts.length,1);
+  assert.deepEqual(f.reopen().goals().map(row=>row.id),[slot.id]);
+});
+
+test('scheduled CLI restart never reclaims running, unknown or cancelled work',async t=>{
+  const f=fixture(t), scheduled=[];
+  for(let i=0;i<3;i++) {
+    const row=await f.run('schedule-preview','--when','every 30 minutes for 2 times','--goal',goal,'--path',path);
+    scheduled.push(row);
+    await f.run('schedule-confirm','--id',row.id,'--revision','1');
+  }
+  f.advance(30*60_000);
+  const {due}=await f.run('tick');
+  const [running,unknown,cancelled]=scheduled.map(row=>due.find(item=>item.scheduleId===row.id));
+  const pending=f.reopen().claim(running.id,1);
+  const uncertain=f.reopen().claim(unknown.id,1);
+  await f.run('unknown','--id',unknown.id,'--revision',String(uncertain.revision),'--attempt',uncertain.attempt.id);
+  await f.run('schedule-cancel','--id',cancelled.scheduleId,'--revision','3');
+
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+  assert.equal(f.reopen().goal(running.id).lastActionUnconfirmed,true);
+  assert.deepEqual(f.reopen().goal(running.id).attempts.map(a=>a.id),[pending.attempt.id]);
+  assert.equal(f.reopen().goal(unknown.id).state,'unknown');
+  assert.deepEqual(f.reopen().goal(unknown.id).attempts.map(a=>a.id),[uncertain.attempt.id]);
+  assert.deepEqual(f.reopen().goal(cancelled.id).attempts,[]);
+});
+
+test('a previously queued one-shot cannot run before its scheduled time or after its grace window',async t=>{
+  const f=fixture(t);
+  const once=await f.run('schedule-preview','--when','1 分钟后','--goal',goal,'--path',path);
+  await f.run('schedule-confirm','--id',once.id,'--revision','1');
+  f.advance(60_000);
+  const {due:[queued]}=await f.run('tick');
+  f.advance(-1);
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+  f.advance(3600_001);
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+  assert.deepEqual(f.reopen().goal(queued.id).attempts,[]);
+});
