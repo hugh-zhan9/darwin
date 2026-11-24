@@ -619,7 +619,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
                 }
                 const allow=await io.confirm(edit,turnSignal);
                 assertTurnRapport();return allow;
-              },allowWrite:canWrite,
+              },allowWrite:canWrite,preserveOrdinaryMetadata:interactiveEdit,
               beforeWrite(fact){assertTurnRapport();checkEditMetadata(fact.path,fact.before);step.state='writing';step.fact=fact;save();},
               beforeCommit:()=>{
                 assertTurnRapport();assertRoot();

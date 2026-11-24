@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { eligibleForAutomaticEdit } from '../src/darwin-chat-tools.mjs';
+import { eligibleForAutomaticEdit, useProjectTool } from '../src/darwin-chat-tools.mjs';
 import { openDarwinRecords } from '../src/darwin-records.mjs';
 import { inspectChatReceipt, parseChatArgs, runDarwinChat } from '../src/darwin-chat.mjs';
 
@@ -832,4 +832,20 @@ test('automatic edits refuse mode changes and filesystem attributes hidden from 
   git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','executable');
   chmodSync(file,0o644);
   assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+});
+
+
+test('interactive atomic edit refuses a staged attribute mismatch before replacing existing bytes',async t=>{
+  const f=fixture(t);
+  if(process.platform!=='darwin'&&(process.platform!=='linux'||!existsSync('/usr/bin/python3')))return t.skip('attribute probe unavailable');
+  const digest=createHash('sha256').update(f.code).digest('hex');
+  await assert.rejects(useProjectTool(f.root,'edit',{path:'demo.mjs',digest,find:'value = 1',replace:'value = 2'},
+    {signal:new AbortController().signal,allowWrite:true,preserveOrdinaryMetadata:true,confirm:async()=>true,beforeWrite(){},
+      beforeCommit(){
+        const staged=join(f.root,readdirSync(f.root).find(path=>path.startsWith('.darwin-edit-')));
+        if(process.platform==='darwin')execFileSync('/usr/bin/xattr',['-w','com.darwin.fixture','mismatch',staged]);
+        else execFileSync('/usr/bin/python3',['-I','-c','import os,sys; os.setxattr(sys.argv[1], "user.darwin_fixture", b"mismatch")',staged]);
+      }}),/Staged file does not preserve/);
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  assert.ok(!readdirSync(f.root).some(path=>path.startsWith('.darwin-edit-')));
 });
