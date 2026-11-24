@@ -238,3 +238,14 @@ test('restores a draft only in the next composer and keeps it editable after loc
   input.send('\r');
   assert.equal((await next).length,10000);
 });
+
+
+test('unsent proposal can opt out of history echo until the adapter commits consent',async t=>{
+  const {input,output,tui}=fixture(t);
+  const pending=tui.question('Composer',{echo:false});
+  input.send('unapproved-draft\r');
+  assert.equal(await pending,'unapproved-draft');
+  assert.doesNotMatch(screen(output).join('\n'),/unapproved-draft/);
+  tui.append('unapproved-draft',{tone:'user'});
+  assert.equal(screen(output).filter(row=>row.includes('unapproved-draft')).length,1);
+});

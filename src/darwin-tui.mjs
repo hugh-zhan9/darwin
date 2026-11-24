@@ -198,7 +198,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(!pending)return;
     if(token==='\r'){
       const text=draft.join('');
-      if(pending.kind==='compose'&&text.trim())append(text,{tone:'user'});
+      if(pending.kind==='compose'&&pending.echo&&text.trim())append(text,{tone:'user'});
       settle(text);
     }else if(token==='\n'){
       if(pending.kind==='compose')insert('\n');
@@ -274,13 +274,13 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   return {
     setHeader(next){header={...header,...next};paint();},
     append,
-    question(prompt,{signal,kind='compose',draft:initialDraft}={}){
+    question(prompt,{signal,kind='compose',draft:initialDraft,echo=true}={}){
       if(closed||signal?.aborted)return Promise.resolve(null);
       if(pending)throw new Error('Darwin TUI 已有一项待输入操作。');
       if(!['compose','approval','select'].includes(kind))throw new Error('Darwin TUI 输入模式无效。');
       return new Promise(resolve=>{
         const abort=()=>settle(null);
-        pending={prompt,kind,signal,resolve,abort};
+        pending={prompt,kind,signal,resolve,abort,echo:echo!==false};
         // A restored draft is display/edit state only. Never pre-fill approval or selection.
         if(kind==='compose'&&typeof initialDraft==='string')insert(initialDraft.slice(0,10000));
         signal?.addEventListener('abort',abort,{once:true});
