@@ -20,7 +20,7 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 - 在配置中明确选择一个独立的 Git linked worktree，并加 `--write-worktree`，才能编辑其中已有的已跟踪文本。每次显示原文、替换、行号和当前摘要，需要终端输入 `yes`；确认后旧字节有变化即拒绝。仅改所选工作树，不创建文件、不改索引、不提交、不推送、不发布。请使用自己准备的可丢弃工作树，不与其他进程同时修改。
 - 检查工具只会用固定的 Node 语法解析检查 `.mjs` 或 `.cjs` 的确切字节，不执行项目代码。这个证据只证明指定文件、摘要和验证方式，不证明功能、测试或整体目标成功。没有通用命令、项目测试运行、外部工具和网络访问动作；模型传输本身由已配置的提供方承担。
 - `/status` 看最近记录，`/quit` 结束，Ctrl-C 取消。正常关闭可按同一 ID 接着聊，复用有限的最近摘要，而不重做工具动作；不等于自动恢复停在半途中或启动后台任务。进程异常退出或未核实写入时不会抢锁、接管或重复写；先用命令行 `--status ID` 只读查看证据并人工核对，必要时另开新会话。会话私有记录不会存工具返回的完整源码，但会保存用户输入、模型答复和精简凭据，请勿把敏感内容写入会话。
-- 下方七项均有有边界的本机入口；通用自动验收、项目测试、无人值守的模型续作、跨进程定时守护仍不在此版本。
+- 下方七项均有有边界的本机入口；通用自动验收、项目测试、无人值守的模型续作仍不在此版本；已确认的只读约定可由单独进程运行。
 
 本地验证：`node --test test/darwin-chat.test.mjs test/agent-goal.test.mjs`；`node --test test/integration/darwin-chat-pi.test.mjs` 使用真实锁版本 pi SDK 和只在本机的合成模型服务，不使用个人账户。
 
@@ -51,7 +51,7 @@ node bin/darwin.mjs agent chat --project demo --write-worktree --config /绝对�
 | 且慢 | `agent records --project NAME add objection --confirm` 录入并由本人决定；`agent chat --project NAME --allow-objection` 才开放本轮证据绑定的暂停。只接受本轮读过且摘要未变的文件或失败语法检查，终端显示证据和风险，由人选继续或停止。引用本轮真实证据但该证据已失效时，本轮直接停止，不落盘为有效异议、也不转入普通编辑审批。继续不增加编辑或发信权限，也不是全局自动拦截。 |
 | 着落 | `agent continuity --help`：专用语法检查目标由程序核实指定文件和摘要；通用目标用 `chat-bind`、`chat-continue`、在原会话明确送出续接提示、`chat-capture`、`chat-accept`。已明确确认的续作也可用 `chat-run-read-only --allow-provider` 在同一会话执行一次只读模型轮次；由所有者审核接受，不会后台循环或无人值守修复。 |
 | 茶话 | `agent chat --project NAME --tea` 创建一个独立只读会话，需要终端接受模型发送。两个子 Agent 独立查看真实文件，再按条件互相追问；输出建议、反对意见、分歧、未解问题（空答标为不完整）和各自精确派发版本的会话回执。不强求共识，不自动采取行动。引用由工具回执核对是否实际读取，不当成结论得到证实。 |
-| 约定 | `agent continuity --help`：用 `schedule-preview` 和 `schedule-confirm` 确定时机与次数；`watch` 在前台运行到关闭，或显式 `tick` / `tick --check`；只会执行选定的只读语法检查。用 `notices` 看本机收据，无外发、自启或关闭进程后的后台执行。 |
+| 约定 | `agent continuity --help`：用 `schedule-preview` 和 `schedule-confirm` 确定时机与次数；`watch` 前台运行、`serve` 无终端运行，或显式 `tick` / `tick --check`；只会执行选定的只读语法检查。用 `notices` 看本机收据，不外发、不自动安装，也不执行模型续作。 |
 
 创建记录需传 `--confirm`；修改已有记录还需指定当前版本，不会因聊天模型建议而写入。执行前可用 `agent records --help`、`agent continuity --help` 查看具体操作。
 
@@ -60,3 +60,30 @@ node bin/darwin.mjs agent chat --project demo --write-worktree --config /绝对�
 `agent peer --help`：仅同一用户、同一项目中显式登记的本机主会话互通；送达回执和实际答复不同，使用准确收件人和请求 ID。默认聊天不读取同侪数据。用 `--allow-peer-read` 才可查看元数据；加 `--allow-peer-propose` 只允许模型提议发送，本人须就完整正文和接收者逐次确认。接收方先在 CLI 明确 `accept`，再选择用 `agent chat --resume ID --allow-peer-read --allow-peer-propose --peer-input REQUEST --project NAME` 仅对那条正文做隔离分析及提议回复；再次确认才提交。此模式无项目读取/写入、无子 Agent、无默契、无旧模型上下文，不能转移授权或自动处理/重发。
 
 发起方收到答复后，可显式在原会话运行 `agent chat --resume ID --allow-peer-read --peer-reply REQUEST --project NAME`，单独确认把准确答复作为不可信资料发给模型。仅导入原请求的正式答复，不导入拒绝理由、未签收或未回复的消息；不会启动其他会话、读取项目文件、发送消息或把答复带进后续普通对话。
+
+
+### 约定：无终端服务
+
+`node /path/to/darwin/bin/darwin.mjs agent continuity serve --project NAME --config /absolute/config.json`
+在当前用户下持续运行，不需要终端、模型凭据或飞书。只执行已明确确认的本项目语法约定，输出本机 JSON Lines 生命周期与通知。终止用 SIGTERM 或 SIGINT。重启只补跑仍在已确认补跑期限内、尚未认领的约定；已认领但无确切回执的不自动重跑，先人工核对。异常退出若留下写锁，服务会拒绝自动接管；请在确认原进程已结束之后检查状态，再人工处理。
+
+例如，用 Linux **用户** systemd 监管（仅示例，不会随 Darwin 自动安装）：
+
+```ini
+[Unit]
+Description=Darwin schedule runner for NAME
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+ExecStart=/absolute/node /absolute/darwin/bin/darwin.mjs agent continuity serve --project NAME --config /absolute/config.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target
+```
+
+替换路径与项目名并使用拥有工作区和状态目录的用户。只运行一个监管实例；不要与同一状态目录的长期 `watch` 重复部署。服务不需要网络、不会代你安装或启用开机运行。在其他支持 Node 的主机上，可用对应进程监管器运行相同命令并发送 SIGTERM 停止。

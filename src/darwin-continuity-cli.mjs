@@ -2,9 +2,10 @@ import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs
 import { isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { ContinuityStore, watchContinuity } from './darwin-continuity.mjs';
+import { serveDarwinSchedules } from './darwin-schedule-service.mjs';
 import { ChatGoalBridge, continueReadOnly } from './darwin-continuity-chat.mjs';
 
-const usage='darwin agent continuity <chat-bind|chat-goals|chat-status|chat-handoff|chat-continue|chat-run-read-only|chat-capture|chat-accept|chat-abandon|goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|notices|ack> --project NAME [--config PATH]';
+const usage='darwin agent continuity <chat-bind|chat-goals|chat-status|chat-handoff|chat-continue|chat-run-read-only|chat-capture|chat-accept|chat-abandon|goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|serve|notices|ack> --project NAME [--config PATH]';
 const operationFlags={
   'chat-bind':['session','goal','acceptance'], 'chat-goals':[], 'chat-status':['id'], 'chat-handoff':['id','revision'],
   'chat-continue':['id','revision','note'], 'chat-run-read-only':['id','revision','note'], 'chat-capture':['id','revision'],
@@ -13,7 +14,7 @@ const operationFlags={
   resume:['id','revision'], defer:['id','revision','reason'], resolve:['id','revision','dependency','evidence'],
   cancel:['id','revision'], unknown:['id','revision','attempt'],
   'schedule-preview':['when','goal','path'], 'schedule-confirm':['id','revision'],
-  'schedule-cancel':['id','revision'], schedules:[], tick:[], watch:[], notices:[], ack:['id'],
+  'schedule-cancel':['id','revision'], schedules:[], tick:[], watch:[], serve:[], notices:[], ack:['id'],
 };
 const own=(x,k)=>Object.hasOwn(x,k);
 const optionalFlags={'schedule-preview':['notify','grace-minutes']};
@@ -106,6 +107,7 @@ export async function runContinuityCli(args,defaultConfig,{emit=record=>console.
     case 'schedules':result=store.schedules();break;
     case 'notices':result=store.notices();break;
     case 'ack':result=store.acknowledgeNotice(id);break;
+    case 'serve':return await serveDarwinSchedules(store,{emit});
     case 'watch': {
       const controller=new AbortController();
       const stop=()=>controller.abort();
