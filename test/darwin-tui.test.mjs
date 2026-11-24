@@ -63,8 +63,8 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
   assert.match(initial[19],/^─+$/);
   assert.equal(initial[20],'› Type a task…');
   assert.match(initial[21],/^─+$/);
-  assert.equal(initial[22],'Read only');
-  assert.equal(initial[23],'grok/fixture  ·  /project/demo');
+  assert.equal(initial[22],'grok/fixture  ·  /project/demo');
+  assert.equal(initial[23],'Read only');
   assert.ok(initial.slice(1,19).every(row=>!row));
   assert.doesNotMatch(initial.join('\n'),/Your goal|Ctrl-J|PgUp/);
   assert.match(output.writes.join(''),/\x1b\[2;90m› Type a task…\x1b\[0m/);
@@ -83,8 +83,8 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
   for (const [columns,rows] of [[48,12],[32,8],[110,30]]) {
     output.columns=columns;output.rows=rows;output.emit('resize');
     const frame=screen(output);
-    assert.match(frame.at(-1),/grok\/fixture/);
-    assert.doesNotMatch(frame.at(-1),/Read only|Effort/);
+     assert.match(frame.at(-2),/grok\/fixture/);
+    assert.match(frame.at(-1),/Read only/);
     assert.match(frame.join('\n'),/保留第二行/);
   }
   input.send('\r');
@@ -135,7 +135,7 @@ test('bracketed multiline paste cannot send a goal or approve even when split ac
   const {input,tui}=fixture(t);
   let sent=false;
   const text=tui.question('').then(value=>{sent=true;return value;});
-  for(const chunk of ['\x1b[20','0~起始\r\n','末尾\x1b[20','1~'])input.send(chunk);
+  for(const chunk of ['\x1b[20','0~起始\r\n','末尾\x1b[20','1~\r\x1b[Z'])input.send(chunk);
   await Promise.resolve();
   assert.equal(sent,false);
   input.send('\r');
@@ -269,14 +269,14 @@ test('elevated scope and active confirmation still have a contextual permission 
   const {tui,output,input}=fixture(t);
   tui.setHeader({cwd:'/repo/worktree',model:'fixture/local',mode:'Git worktree',permissions:'Tracked Git files only · Confirm each write'});
   const draft=tui.question('输入任务');
-  assert.match(screen(output).at(-2),/Confirm each write/);
+  assert.match(screen(output).at(-1),/Confirm each write/);
   input.send('review\r');
   assert.equal(await draft,'review');
   const approval=tui.question('精确文件范围',{kind:'approval'});
   const active=screen(output).join('\n');
   assert.match(active,/精确文件范围/);
   assert.match(active,/Type to confirm/);
-  assert.match(active,/Confirm each write.*Confirmation required/);
+  assert.match(active,/Confirm each write/);
   input.send('no\r');
   assert.equal(await approval,'no');
 });
@@ -299,18 +299,18 @@ test('transcript visually separates user, model, tools and non-persistent pendin
   tui.setHeader({modelPending:true});
   let visible=screen(output).join('\n');
   assert.match(visible,/^› 用户提问/m);
-  assert.match(visible,/… Waiting for model/);
+  assert.match(visible,/Pondering…/);
   assert.doesNotMatch(visible,/^● /m);
   assert.match(output.writes.join(''),/\x1b\[48;5;254;38;5;235m› /);
   tui.setHeader({modelPending:false});
   tui.append('读取返回摘要',{tone:'tool'});
   tui.append('模型答复',{tone:'assistant'});
   visible=screen(output).join('\n');
-  assert.doesNotMatch(visible,/… Waiting for model|工具  |你  |Darwin Darwin/);
+  assert.doesNotMatch(visible,/Pondering…|工具  |你  |Darwin Darwin/);
   assert.match(visible,/^  读取返回摘要/m);
   assert.match(visible,/^● 模型答复/m);
-  assert.equal(screen(output).at(-1),'fixture/local  ·  /repo/demo');
-  assert.match(screen(output).at(-2),/Chat only/);
+  assert.equal(screen(output).at(-2),'fixture/local  ·  /repo/demo');
+  assert.match(screen(output).at(-1),/Chat only/);
 });
 
 
@@ -319,7 +319,30 @@ test('shows the exact English retry ordinal only while an actual request is pend
   tui.setHeader({modelPending:true,modelRetry:{attempt:7,maxRetries:10}});
   assert.match(screen(output).join('\n'),/… Retrying 7\/10/);
   tui.setHeader({modelPending:true,modelRetry:{attempt:11,maxRetries:10}});
-  assert.match(screen(output).join('\n'),/… Waiting for model/);
+  assert.match(screen(output).join('\n'),/Pondering…/);
   tui.setHeader({modelPending:false,modelRetry:null});
-  assert.doesNotMatch(screen(output).join('\n'),/Waiting for model|Retrying/);
+  assert.doesNotMatch(screen(output).join('\n'),/Pondering|Retrying/);
+});
+
+
+test('Shift+Tab works only on the composer; Escape dismisses slash suggestions without discarding the draft',async t=>{
+  const {input,output,tui}=fixture(t);
+  let cycles=0,stopped;
+  tui.onCyclePermission(()=>cycles++);
+  tui.onInterrupt(reason=>{stopped=reason;});
+  tui.setHeader({canCyclePermission:true,mode:'Read only',cwd:'/scope',model:'fixture/local'});
+  const compose=tui.question('');
+  assert.match(screen(output).at(-1),/Read only.*Shift\+Tab/);
+  input.send('/mo');
+  input.send('\x1b[Z');assert.equal(cycles,0);
+  input.send('\x1b');await wait(60);
+  assert.match(screen(output).join('\n'),/› \/mo/);
+  assert.doesNotMatch(screen(output).join('\n'),/Tab \/model/);
+  input.send('\x1b[Z');assert.equal(cycles,1);
+  input.send('\r');assert.equal(await compose,'/mo');
+  const approval=tui.question('Exact approval',{kind:'approval'});
+  input.send('\x1b[Z');assert.equal(cycles,1);
+  input.send('\x1b');await wait(60);assert.equal(await approval,null);
+  assert.equal(stopped,undefined);
+  input.send('\x1b');await wait(60);assert.equal(stopped,'escape');
 });

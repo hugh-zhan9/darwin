@@ -202,7 +202,7 @@ test('footer has no pre-created id and tracks the persisted session through clea
   await f.waitFor(/Type a task…/);
   await f.waitFor(/fixture\/local/);
   const uuid=/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/;
-  const footerIds=()=>[...f.raw().matchAll(/\x1b\[30;1H(?:\x1b\[[0-9;]+m)?([^\x1b]*)/g)]
+  const footerIds=()=>[...f.raw().matchAll(/\x1b\[29;1H(?:\x1b\[[0-9;]+m)?([^\x1b]*)/g)]
     .map(match=>match[1].match(uuid)?.[0]).filter(Boolean);
   const journal=join(f.stateDir,'agent-chat-v1');
   assert.deepEqual(footerIds(),[]);
