@@ -3,13 +3,29 @@ import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { describeDarwinModel } from '../src/darwin-chat-http.mjs';
 import { runDarwinChat } from '../src/darwin-chat.mjs';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const python=['/usr/bin/python3','/usr/local/bin/python3'].find(existsSync);
 const cc=['/usr/bin/cc','/usr/bin/clang'].find(existsSync);
+const forbidPi='data:text/javascript,'+encodeURIComponent(`
+  import{registerHooks}from'node:module';
+  registerHooks({resolve(specifier,context,next){
+    if(specifier.includes('@earendil-works/pi')||specifier.includes('darwin-chat-pi'))
+      throw Error('NATIVE_DARWIN_MUST_NOT_LOAD_PI');
+    return next(specifier,context);
+  }});
+`);
+const localProvider=(id,port=1)=>({baseUrl:'http://127.0.0.1:'+port+'/v1',allowLocal:true,models:[{id}]});
+const nativeModels={
+  defaultModel:{provider:'offline-a',id:'one'},
+  modelProviders:{'offline-a':localProvider('one'),'offline-b':localProvider('two')},
+};
 const ptyCode=String.raw`
 import errno, os, pty, re, select, signal, sys, time
 sep = sys.argv.index("--")
@@ -64,9 +80,10 @@ function fixture(t) {
   symlinkSync(entry,join(path,'darwin'));
   const home=join(dir,'home'),profile=join(home,'pi');
   mkdirSync(profile,{recursive:true,mode:0o700});
-  const env={...process.env,HOME:home,PI_CODING_AGENT_DIR:profile,PATH:path+':'+process.env.PATH};
+  writeFileSync(join(profile,'settings.json'),'INVALID_PI_PROFILE_SENTINEL');
+  const env={...process.env,HOME:home,PI_CODING_AGENT_DIR:profile,NODE_OPTIONS:'--import='+forbidPi,PATH:path+':'+process.env.PATH};
   function config(overrides={}) {
-    writeFileSync(join(runtime,'config.json'),JSON.stringify({projects:{outer,inner},stateDir,piProvider:'fixture-local',piModel:'offline',...overrides}));
+    writeFileSync(join(runtime,'config.json'),JSON.stringify({projects:{outer,inner},stateDir,...nativeModels,...overrides}));
   }
   function command(args=[],cwd=elsewhere) {
     return spawnSync('darwin',args,{cwd,env,encoding:'utf8',input:'yes\n',timeout:8000});
@@ -74,7 +91,11 @@ function fixture(t) {
   function interactive(cwd,steps=[],args=[]) {
     return spawnSync(python,['-I','-c',ptyCode,...steps.flat(),'--',...args],{cwd,env,encoding:'utf8',timeout:10000});
   }
-  return {outer,inner,elsewhere,stateDir,profile,config,command,interactive,configPath:join(runtime,'config.json')};
+  function interactiveAsync(cwd,steps=[],args=[]) {
+    return promisify(execFile)(python,['-I','-c',ptyCode,...steps.flat(),'--',...args],
+      {cwd,env,encoding:'utf8',timeout:10000});
+  }
+  return {outer,inner,elsewhere,stateDir,home,config,command,interactive,interactiveAsync,configPath:join(runtime,'config.json')};
 }
 
 test('the actual darwin command keeps pipes and explicit options out of chat',t=>{
@@ -129,20 +150,18 @@ test('bare PATH command gives setup guidance without claiming a model when setup
   assert.equal(logs.status,0,logs.stderr);
   assert.match(logs.stdout,/"event":"cli-error".*"phase":"config".*"errorCode":"config_error"/);
   assert.doesNotMatch(logs.stdout,/config\.json|Git 项目绝对路径/);
-  f.config({piProvider:null,piModel:null});
-  const fallback=f.interactive(f.inner,[['继续？','no']]);
-  assert.equal(fallback.status,0,fallback.stderr);
-  assert.match(fallback.stdout,/pi 默认模型/);
+  f.config({modelProviders:undefined,defaultModel:undefined,piProvider:'legacy-only',piModel:'old'});
+  const fallback=f.interactive(f.inner);
+  assert.equal(fallback.status,1,fallback.stdout);
+  assert.match(fallback.stdout,/darwin agent setup|modelProviders/);
+  assert.doesNotMatch(fallback.stdout,/legacy-only|INVALID_PI_PROFILE_SENTINEL|继续？/);
 });
 
-test('bare PATH command with isolated pi default reaches the actual prompt and quits cleanly',requiresPty,t=>{
+test('bare PATH command reaches chat with no Pi package or valid Pi profile',requiresPty,t=>{
   const f=fixture(t);
-  f.config({piProvider:null,piModel:null});
+  f.config();
   const init=spawnSync('/usr/bin/git',['-C',f.inner,'init','-q'],{encoding:'utf8'});
   assert.equal(init.status,0,init.stderr);
-  writeFileSync(join(f.profile,'settings.json'),JSON.stringify({defaultProvider:'fixture',defaultModel:'local'}));
-  writeFileSync(join(f.profile,'models.json'),JSON.stringify({providers:{fixture:{baseUrl:'http://127.0.0.1:1',
-    api:'anthropic-messages',apiKey:'fixture-only',models:[{id:'local',input:['text'],reasoning:false,contextWindow:64000,maxTokens:1024}]}}}));
   const run=f.interactive(f.inner,[['继续？','yes'],['你：','/quit']]);
   assert.equal(run.status,0,run.stderr);
   assert.match(run.stdout,/Darwin 会话 .*你：/s);
@@ -152,19 +171,41 @@ test('bare PATH command with isolated pi default reaches the actual prompt and q
 });
 
 
+test('real PATH PTY dispatches a model turn over native HTTP when Pi imports are blocked',requiresPty,async t=>{
+  const f=fixture(t), requests=[];
+  const fixtureServer=createServer(async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    requests.push({path:req.url,body:JSON.parse(raw)});
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',
+      content:JSON.stringify({action:'finish',args:{text:'Native PTY fixture reply.'}})}}]}));
+  });
+  await new Promise((resolve,reject)=>{fixtureServer.once('error',reject);fixtureServer.listen(0,'127.0.0.1',resolve);});
+  t.after(()=>{fixtureServer.closeAllConnections();return new Promise(resolve=>fixtureServer.close(resolve));});
+  const port=fixtureServer.address().port;
+  f.config({modelProviders:{'offline-a':localProvider('one',port)}});
+  const git=spawnSync('/usr/bin/git',['-C',f.inner,'init','-q'],{encoding:'utf8'});
+  assert.equal(git.status,0,git.stderr);
+  const declined=await f.interactiveAsync(f.inner,[['继续？','no']]);
+  assert.match(declined.stdout,new RegExp('127\\.0\\.0\\.1:'+port));
+  assert.equal(requests.length,0);
+  const run=await f.interactiveAsync(f.inner,[['继续？','yes'],['你：','Native PTY fixture goal'],['Native PTY fixture reply.','/exit']]);
+  assert.match(run.stdout,/Darwin \[answered\]：Native PTY fixture reply/);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].path,'/v1/chat/completions');
+  assert.equal(JSON.parse(requests[0].body.messages[1].content).goal,'Native PTY fixture goal');
+});
+
 function configureSlash(f){
-  f.config({piProvider:null,piModel:null,mcpServers:{'local-fixture':{url:'DO_NOT_SHOW_MCP_URL'}}});
+  f.config({mcpServers:{'local-fixture':{url:'DO_NOT_SHOW_MCP_URL'}}});
   const result=spawnSync('/usr/bin/git',['-C',f.inner,'init','-q'],{encoding:'utf8'});
   assert.equal(result.status,0,result.stderr);
-  writeFileSync(join(f.profile,'settings.json'),JSON.stringify({defaultProvider:'offline-a',defaultModel:'one'}));
-  const model=id=>({id,input:['text'],reasoning:false,contextWindow:64000,maxTokens:1024});
-  const provider=id=>({baseUrl:'http://127.0.0.1:1',api:'anthropic-messages',apiKey:'fixture-slash-key',models:[model(id)]});
-  writeFileSync(join(f.profile,'models.json'),JSON.stringify({providers:{'offline-a':provider('one'),'offline-b':provider('two')}}));
   return join(f.stateDir,'agent-chat-v1');
 }
 test('real darwin handles local commands, rejects unsupported effort, and clears into a distinct empty session',requiresPty,t=>{
   const f=fixture(t),journal=configureSlash(f);
-  const skills=join(f.profile,'skills','review');
+  const skills=join(f.home,'.darwin','skills','review');
   mkdirSync(skills,{recursive:true});
   writeFileSync(join(skills,'SKILL.md'),'Unique local preview.');
   const output=f.interactive(f.inner,[['继续？','yes'],['你：','/help'],['你：','/skills'],
@@ -203,13 +244,20 @@ test('real darwin refuses model switch without consent, accepts explicitly, and 
   assert.equal(resume.status,1,resume.stdout);
   assert.match(resume.stdout,/未发送旧上下文/);
   assert.equal(existsSync(join(journal,switched.id,'writer.lock')),false);
+  const original=rows.find(row=>row.modelSelection.provider==='offline-a');
+  f.config({modelProviders:{...nativeModels.modelProviders,'offline-a':localProvider('one',2)}});
+  const reroute=f.interactive(f.inner,[['继续？','yes']],['agent','chat','--project','inner','--resume',original.id,'--config',f.configPath]);
+  assert.equal(reroute.status,1,reroute.stdout);
+  assert.match(reroute.stdout,/提供方地址与当前配置不一致.*未发送旧上下文/);
+  assert.match(reroute.stdout,/127\.0\.0\.1:2/);
+  assert.equal(existsSync(join(journal,original.id,'writer.lock')),false);
 });
 
 test('real darwin forks safe completed ordinary dialogue, with independent record and no approvals',requiresPty,async t=>{
   const f=fixture(t),journal=configureSlash(f);
   const inputs=['//src/main.mjs','/exit'];
   const source=await runDarwinChat({config:{root:f.inner,stateDir:f.stateDir},options:{project:'inner'},
-    transport:{selection:{provider:'offline-a',id:'one'},decide:async payload=>{
+    transport:{...describeDarwinModel(nativeModels),decide:async payload=>{
       assert.equal(payload.goal,'/src/main.mjs');
       return JSON.stringify({action:'finish',args:{text:'Ordinary fixture answer'}});
     }},signal:new AbortController().signal,io:{question:async()=>inputs.shift(),progress(){},answer(){}}});

@@ -16,12 +16,13 @@ function preview(path){
   } finally {closeSync(fd);}
 }
 export const localChatAssets={
-  skills(name,profile=process.env.PI_CODING_AGENT_DIR??join(homedir(),'.pi','agent')){
+  skills(name,home=homedir()){
     let dir;
-    const intro='本机 Pi skills（只供预览，未加载到 Agent 或发给模型）：';
+    const intro='Darwin 本机技能（只供预览，未加载到 Agent 或发给模型）：';
     let entries;
     try {
-      dir=join(realpathSync(resolve(profile)),'skills');
+      dir=join(realpathSync(resolve(home)),'.darwin','skills');
+      if(realpathSync(dir)!==dir)return intro+'目录不是普通目录。';
       if(!lstatSync(dir).isDirectory())return intro+'目录不是普通目录。';
       entries=readdirSync(dir,{withFileTypes:true})
         .filter(entry=>entry.isDirectory()&&validName.test(entry.name))

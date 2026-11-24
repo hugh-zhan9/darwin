@@ -5,12 +5,16 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { Service } from '../src/service.mjs';
 
 const codeRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const bundled = typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED;
 const root = bundled ? resolve(process.env.GOD_DATA_DIR ?? join(homedir(), 'Library/Application Support/darwin')) : codeRoot;
 const executable = bundled ? resolve(codeRoot, '../../MacOS/darwin') : undefined;
+// The native terminal agent must not load gateway dependencies just to start.
+async function gatewayService(){
+  const { Service } = await import('../src/service.mjs');
+  return new Service({root,codeRoot,executable});
+}
 const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .darwin）
 用法：darwin [命令] [选项]
   darwin       在交互式终端直接打开本机只读 Agent（不启动网关）
@@ -20,6 +24,7 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
   restart      正常停止并重启网关；Codex 任务不受影响
   ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
   agent        本机交互 Agent：chat --project NAME [--resume ID] [--write-worktree] [--allow-worker] [--allow-objection] [--rapport ID] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--config PATH]
+               交互式模型配置：setup [--config PATH] [--allow-local]
                可选本机验收：--assert-json PATH --json-pointer PTR --json-equals SCALAR
                查看会话回执：chat --project NAME --status ID [--config PATH]
                主 Agent 同侪通信：peer help（同一用户、同一项目，本机）
@@ -73,6 +78,10 @@ export async function main(args = process.argv.slice(2), service) {
     await runService(root, args[2]);
     return;
   }
+  if (args[0] === 'agent' && args[1] === 'setup') {
+    const { runAgentSetup } = await import('../src/darwin-agent-setup.mjs');
+    return runAgentSetup(args.slice(2),join(root,'config.json'));
+  }
   if (args[0] === 'agent' && args[1] === 'peer') {
     const { runPeerCli } = await import('../src/darwin-peer-cli.mjs');
     return runPeerCli(args.slice(2), join(root, 'config.json'));
@@ -102,7 +111,7 @@ export async function main(args = process.argv.slice(2), service) {
     const goal = parseAgentGoal(args.slice(1));
     const config = goal.configPath
       ? (await import('../src/config.mjs')).loadConfig(resolve(goal.configPath), {}, false)
-      : (service ?? new Service({ root, codeRoot, executable })).config();
+      : (service ?? await gatewayService()).config();
     const receipt = goal.operation === 'status'
       ? readAgentGoal(config.stateDir, goal.id)
       : verifyAgentHead(config, goal, id => console.error(`目标运行 ID: ${id}`));
@@ -113,7 +122,7 @@ export async function main(args = process.argv.slice(2), service) {
   const options = parse(args);
   if (options.command === 'help') return console.log(help);
   if (options.command === 'version') return console.log(JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version);
-  service ??= new Service({ root, codeRoot, executable });
+  service ??= await gatewayService();
   if(options.command==='execution'){console.log(JSON.stringify(await executionControl(service.config().stateDir,options)));return;}
   if(options.command==='ui'){const url=await workbenchURL(service.config().stateDir,{deliveryId:options.deliveryId});if(options.url)console.log(url);else {const result=spawnSync('/usr/bin/open',[url],{stdio:'ignore'});if(result.error||result.status!==0)throw new Error('无法打开浏览器，请从 Darwin 应用进入工作台。');}return;}
   if (options.command === 'logs') return process.stdout.write(service.logs(options.lines));

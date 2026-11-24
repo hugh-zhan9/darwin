@@ -11,7 +11,7 @@ const WORDS=value=>new Set(value.split(' '));
 const events=WORDS('cli-start cli-ready cli-exit cli-error session-start session-end turn-start turn-end command model-start model-end tool-start tool-end recovery log-read');
 const phases=WORDS('config consent transport session turn model tool input output shutdown read write startup cleanup rapport peer worker');
 const outcomes=WORDS('ok error denied cancelled waiting answered incomplete unknown ready running blocked verified discarded accepted unsupported stopped observed rejected proposed pass fail returned writing');
-const codes=WORDS('invalid_input config_error transport_error provider_error timeout cancelled session_error tool_error policy_denied receipt_unknown not_found io_error unexpected unsupported stale_revision interrupt eof turn_timeout model_timeout model_incomplete model_format provider_unclassified');
+const codes=WORDS('invalid_input config_error transport_error provider_error provider_auth provider_rate_limit provider_status timeout cancelled session_error tool_error policy_denied receipt_unknown not_found io_error unexpected unsupported stale_revision interrupt eof turn_timeout model_timeout model_incomplete model_format provider_unclassified');
 const actions=WORDS('list search read edit check finish ask objection worker_create worker_status worker_follow_up worker_stop worker_collect peer_send peer_reply peer_status peer_list peer_read peer_inbox peer_accept peer_refuse worker_list peer_propose_send peer_propose_reply');
 const commands=WORDS('/help /status /model /models /diff /logs /exit /quit /clear /reset /new /resume /compact /cancel /stop /yes /no /fork /effort /context /agents /mcp /skills');
 const warning='Darwin：无法写入本地诊断日志；本次命令仍会继续。';

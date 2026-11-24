@@ -1,6 +1,6 @@
 # Darwin 本机交互 Agent
 
-Darwin 接受自然语言目标，保存自己的会话与步骤，向 pi 的现有模型请求一个结构化的下一步。模型不直接运行工具，Darwin 检查并执行允许的动作，把真实观察结果交还给模型，再决定下一步。旧的交付、渠道、会话和 `darwin agent verify-head` 不变。
+Darwin 接受自然语言目标，保存自己的会话与步骤，直接向你配置的模型 API 请求一个结构化的下一步。模型不直接运行工具，Darwin 检查并执行允许的动作，把真实观察结果交还给模型，再决定下一步。旧的交付、渠道、会话和 `darwin agent verify-head` 不变。
 
 ## 启动终端 Agent
 
@@ -24,7 +24,24 @@ darwin
 }
 ```
 
-使用 pi 已选的默认模型，或额外配置成对的 `piProvider` 和 `piModel`。终端会先取得发送确认，只有模型成功解析才会开启会话。
+然后运行 `darwin agent setup` 配置自己的模型。Darwin 原生 Agent 不读取 Pi 的配置、登录或技能。当前原生传输支持 OpenAI 兼容的 Chat Completions 接口（下方使用示例域名，不是预配置提供方）：
+
+```json
+{
+  "projects": {"demo": "/项目绝对路径"},
+  "stateDir": "/私有状态目录绝对路径",
+  "modelProviders": {
+    "my-provider": {
+      "baseUrl": "https://model-api.example/v1",
+      "apiKeyEnv": "DARWIN_MODEL_API_KEY",
+      "models": [{"id": "your-model"}]
+    }
+  },
+  "defaultModel": {"provider": "my-provider", "id": "your-model"}
+}
+```
+
+凭据只从指定环境变量读取，不写入 Darwin 配置或回执。配置后运行 `darwin`，确认显示的模型和确切接口地址才可发送；启动、配置、列模型本身不发送请求。本地模型只在显式接受本机 HTTP 且目标为 `127.0.0.1` 或 `[::1]` 时允许使用 HTTP。只给实际支持推理档位的模型声明可选的 `efforts`（例如 `["low","medium","high"]`），Darwin 按当前会话档位发送 `reasoning_effort`，不猜测服务端能力。
 
 ## 显式命令（兼容）
 
@@ -34,17 +51,17 @@ node bin/darwin.mjs agent chat --project demo --resume <会话ID> --config /绝�
 node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝对路径/config.json
 ```
 
-`projects.demo` 指向 Git 工作树根，`stateDir` 需存在且不能位于该项目内。使用 pi 已选的默认模型，或在 Darwin 配置填写 `piProvider`、`piModel`。不需要飞书配置、运行中的 Darwin 服务或新增 SDK。现有已安装命令尚未更新时须从源码入口运行。
+`projects.demo` 指向 Git 工作树根，`stateDir` 需存在且不能位于该项目内。使用自己在 `modelProviders`、`defaultModel` 显式配置的模型。不需要飞书配置、运行中的 Darwin 服务或新增 SDK。现有已安装命令尚未更新时须从源码入口运行。
 
-每次新开或续接会话都会询问是否向选定模型服务发送问题、近期会话摘要和为完成目标而读取的项目内容。不希望发送的项目不要选用；这里只过滤隐私路径和明显密钥文件名，不是内容级秘密扫描。不会向模型加载 pi 扩展、技能、额外项目上下文或原生命令工具。模型如果选错格式或请求未开放动作，不能执行该动作。工具结果和模型报告不是授权。
+每次新开或续接会话都会询问是否向选定模型服务发送问题、近期会话摘要和为完成目标而读取的项目内容。不希望发送的项目不要选用；这里只过滤隐私路径和明显密钥文件名，不是内容级秘密扫描。不会向模型自动加载本机技能、额外项目上下文或原生命令工具。模型如果选错格式或请求未开放动作，不能执行该动作。工具结果和模型报告不是授权。
 
 ## 交互指令
 
 - `/help` 查看列表（Tab 可补全）；`/exit` 退出，`/quit` 仍可使用。未知斜杠命令不发给模型。若要发送以 `/` 开头的普通文本，多写一个 `/`，例如 `//src/main.mjs`。
-- `/model` 列本机注册模型和当前模型，不验证云端可用性。`/model 编号` 明确同意后切换到新会话，不发旧上下文、不改全局设置。会话绑定实际模型；显式续接配置不匹配时会拒绝。`/effort [档位]` 查看或设置模型支持的推理档位，仅影响当前会话。
+- `/model` 列本机注册模型和当前模型，不验证云端可用性。`/model 编号` 明确同意后切换到新会话，不发旧上下文、不改全局设置。会话绑定实际模型及 API 地址；显式续接时二者任一变化都会拒绝。旧 Pi 会话仍可用 `--status` 离线查阅，但不会带着旧历史向新连接发送，请新开会话。`/effort [档位]` 查看或设置模型支持的推理档位，仅影响当前会话。
 - `/clear` 新开空白会话；`/fork` 则用最近最多四轮未调用工具的普通对话摘录开启分支。两者都保留旧回执，不沿用旧操作、权限或特殊输入。`/resume [ID]` 查看同项目可续接的普通回执并在确认后用原模型恢复，不会接管锁、恢复未核实的操作或重放动作。
 - `/status` 看当前回执，`/context` 核对下一轮可能外发的上下文范围，`/agents` 看本机子代理状态，`/diff` 查看当前项目已跟踪改动的本机摘要和有限行级补丁（不执行外部 diff 或转换器）。
-- `/skills [show 名称]` 列出 Pi 配置目录 `skills/<名称>/SKILL.md` 或本机预览，不向模型发送。`/mcp` 仅列本机 Darwin `config.json` 的可选 `mcpServers` 映射中的名字，不输出连接细节；交互 Agent 不会连接它们或继承约定的 MCP 能力。
+- `/skills [show 名称]` 列出 Darwin 本机目录 `~/.darwin/skills/<名称>/SKILL.md` 或本机预览，不向模型发送。`/mcp` 仅列本机 Darwin `config.json` 的可选 `mcpServers` 映射中的名字，不输出连接细节；交互 Agent 不会连接它们或继承约定的 MCP 能力。
 
 - `/logs [行数]` 查看当前终端这次运行的最近事件；启动失败后可用 `darwin agent logs --lines 50`，支持 `--session ID`。诊断记录仅存本机私有目录 `~/.darwin/chat-diagnostics-v1`，滚动保留；不写提示词、模型正文、文件内容、凭据或错误原文。现有网关命令 `darwin logs` 不变。
 
@@ -56,7 +73,9 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 - Ctrl-C 取消。正常关闭可按同一 ID 接着聊，复用有限的最近摘要，而不重做工具动作；不等于自动恢复停在半途中或启动后台任务。进程异常退出或未核实写入时不会抢锁、接管或重复写；先用命令行 `--status ID` 只读查看证据并人工核对，必要时另开新会话。会话私有记录不会存工具返回的完整源码，但会保存用户输入、模型答复和精简凭据，请勿把敏感内容写入会话。
 - 下方七项均有有边界的本机入口；通用自动验收、项目测试、无人值守的模型续作仍不在此版本；已确认的只读约定可由单独进程运行。
 
-本地验证：`node --test test/darwin-chat.test.mjs test/agent-goal.test.mjs`；`node --test test/integration/darwin-chat-pi.test.mjs` 使用真实锁版本 pi SDK 和只在本机的合成模型服务，不使用个人账户。
+原生终端 Agent、子代理、茶话及着落的原生只读续接均用 Darwin 自己的运行时；已有飞书网关的可选 Pi/Codex/Claude 兼容后端是另一条入口，未被移除，也不会被原生 Agent 调用。
+
+本地验证：`node --test test/darwin-chat.test.mjs test/agent-goal.test.mjs`；`node --test test/integration/darwin-native-agent.test.mjs` 使用本机合成模型，不使用个人账户。
 
 对于配置修改，可以由操作者预先指定一个固定的 JSON 验收条件：
 
