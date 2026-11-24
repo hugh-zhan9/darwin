@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createDarwinChatUi } from './darwin-chat-ui.mjs';
 import { assertPeerText, openPeerMailbox } from './darwin-peers.mjs';
-import { actionNames, assertProjectRoot, eligibleForAutomaticEdit, inspectCwdWorkspace, isSafeProjectRelativePath, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
+import { actionNames, assertProjectRoot, eligibleForAutomaticEdit, hasOrdinaryEditMetadata, inspectCwdWorkspace, isSafeProjectRelativePath, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
 
 import { runTea, teaPerspectiveTask, teaResponseFromWorker } from './darwin-tea.mjs';
 import { openDarwinRecords } from './darwin-records.mjs';
@@ -606,17 +606,24 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
               throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
             let autoEdit=null;
+            const interactiveEdit=chosen==='Manual'||chosen==='Accept edits';
+            const checkEditMetadata=(path,digest)=>{
+              if(interactiveEdit&&!hasOrdinaryEditMetadata(config.root,path,digest))
+                throw new Error('File metadata is special or cannot be checked; no edit was authorized.');
+            };
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
               signal:turnSignal,confirm:async edit=>{
+                checkEditMetadata(edit.path,edit.digest);
                 if(chosen==='Accept edits'&&io.acceptEdits?.()===true&&eligibleForAutomaticEdit(config.root,edit.path,edit.digest)){
                   autoEdit=edit;return true;
                 }
                 const allow=await io.confirm(edit,turnSignal);
                 assertTurnRapport();return allow;
               },allowWrite:canWrite,
-              beforeWrite(fact){assertTurnRapport();step.state='writing';step.fact=fact;save();},
+              beforeWrite(fact){assertTurnRapport();checkEditMetadata(fact.path,fact.before);step.state='writing';step.fact=fact;save();},
               beforeCommit:()=>{
                 assertTurnRapport();assertRoot();
+                if(interactiveEdit)checkEditMetadata(reply.args.path,reply.args.digest);
                 if(autoEdit&&(io.acceptEdits?.()!==true||!eligibleForAutomaticEdit(config.root,autoEdit.path,autoEdit.digest)))
                   throw new Error('Accept edits grant or clean preimage changed.');
               },

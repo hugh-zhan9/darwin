@@ -807,14 +807,25 @@ test('automatic edits refuse mode changes and filesystem attributes hidden from 
   const f=fixture(t), root=join(f.tmp,'original'), file=join(root,'demo.mjs');
   const digest=createHash('sha256').update(f.code).digest('hex');
   const git=(...args)=>execFileSync('/usr/bin/git',['-C',root,...args]);
+  async function verifyManualRefuses() {
+    let asks=0,i=0,prompts=['set value','/quit'];
+    const record=await runDarwinChat({config:{root,stateDir:f.stateDir},options:{project:'ordinary'},
+      signal:new AbortController().signal,transport:{decide:async input=>JSON.stringify(editScript('2')(input,i++))},
+      io:{permission:()=> 'Manual',question:async()=>prompts.shift(),progress(){},answer(){},confirm:async()=>{asks++;return true;}}});
+    assert.equal(asks,0);
+    assert.equal(record.turns[0].steps[1].state,'rejected');
+    assert.equal(readFileSync(file,'utf8'),f.code);
+  }
   if(process.platform==='linux'&&existsSync('/usr/bin/python3')){
     execFileSync('/usr/bin/python3',['-I','-c',
       'import os,sys; os.setxattr(sys.argv[1], "user.darwin_fixture", b"unseen")',file]);
     assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+    await verifyManualRefuses();
     execFileSync('/usr/bin/python3',['-I','-c','import os,sys; os.removexattr(sys.argv[1], "user.darwin_fixture")',file]);
   }else if(process.platform==='darwin'){
     execFileSync('/usr/bin/xattr',['-w','com.darwin.fixture','unseen',file]);
     assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+    await verifyManualRefuses();
     execFileSync('/usr/bin/xattr',['-d','com.darwin.fixture',file]);
   }
   chmodSync(file,0o755);git('add','demo.mjs');

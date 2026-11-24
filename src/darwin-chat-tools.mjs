@@ -50,7 +50,7 @@ function sample(root, path) {
   } finally { fs.closeSync(fd); }
 }
 function git(root,args) {
-  const r=spawnSync('/usr/bin/git',['--no-optional-locks','--literal-pathspecs','-C',root,...args],{
+  const r=spawnSync('/usr/bin/git',['--no-optional-locks','--literal-pathspecs','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-C',root,...args],{
     shell:false,encoding:'utf8',timeout:2000,maxBuffer:256*1024,
     env:{PATH:'/usr/bin:/bin',LANG:'C',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
       GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:'',GIT_TERMINAL_PROMPT:'0'},
@@ -118,10 +118,15 @@ export function eligibleForAutomaticEdit(root,path,digest) {
     const head=git(root,['ls-tree','-z','HEAD','--',path]);
     if(!head.startsWith(mode+' blob '+oid+'\t')||head.split('\0').filter(Boolean).length!==1)return false;
     if(hash(git(root,['cat-file','blob',oid]))!==digest)return false;
+    return hasOrdinaryEditMetadata(root,path,digest)&&requireTracked(root,path)===index;
+  }catch{return false;}
+}
+export function hasOrdinaryEditMetadata(root,path,digest) {
+  try {
     const file=sample(root,path), directory=fs.lstatSync(dirname(file.target),{bigint:true});
     if(file.digest!==digest||file.stat.uid!==BigInt(process.getuid())||file.stat.gid!==BigInt(process.getgid())||
        ![0o600n,0o644n].includes(file.stat.mode&0o7777n)||directory.uid!==file.stat.uid||
-       (directory.mode&0o022n)||requireTracked(root,path)!==index)return false;
+       (directory.mode&0o022n))return false;
     const parent=dirname(file.target), environment={PATH:'/usr/bin:/bin',LC_ALL:'C'};
     // Atomic replacement cannot safely preserve unfamiliar metadata. Use a
     // platform xattr-name probe (never values) and fail closed if unavailable.
