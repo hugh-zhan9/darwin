@@ -1,0 +1,77 @@
+name: Darwin platform checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Socket and Agent checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Confirm PTY prerequisites
+        shell: bash
+        run: |
+          # Use the same interpreter path order as darwin-bare-cli.test.mjs.
+          python=''
+          for candidate in /usr/bin/python3 /usr/local/bin/python3; do
+            if test -e "$candidate"; then
+              python="$candidate"
+              break
+            fi
+          done
+          test -n "$python"
+          "$python" -I -c 'import os, pty, sys; assert sys.version_info >= (3, 9); master, slave = pty.openpty(); os.close(slave); os.close(master)'
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check JavaScript and TypeScript
+        run: npm run check
+      - name: Verify real local Unix socket round trip
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { strict as assert } from 'node:assert';
+          import { once } from 'node:events';
+          import { mkdtempSync, rmSync } from 'node:fs';
+          import { createConnection, createServer } from 'node:net';
+          import { join } from 'node:path';
+          const dir = mkdtempSync('/tmp/darwin-ci-');
+          const path = join(dir, 'probe.sock');
+          const server = createServer(socket => socket.end('darwin'));
+          const watchdog = setTimeout(() => { throw new Error('Unix socket probe timed out'); }, 5000);
+          let client;
+          try {
+            server.listen(path);
+            await once(server, 'listening');
+            client = createConnection(path).setEncoding('utf8');
+            let reply = '';
+            for await (const chunk of client) reply += chunk;
+            assert.equal(reply, 'darwin');
+          } finally {
+            clearTimeout(watchdog);
+            client?.destroy();
+            if (server.listening) await new Promise(resolve => server.close(resolve));
+            rmSync(dir, { force: true, recursive: true });
+          }
+          JS
+      - name: Test socket-backed services and Darwin Agent
+        shell: bash
+        run: |
+          node --test --test-timeout=60000 --test-concurrency=2 \
+            test/daemon-backend.test.mjs test/service.test.mjs test/dark-room-compat.test.mjs \
+            test/agent-goal.test.mjs test/darwin-*.test.mjs test/integration/darwin-chat-pi.test.mjs
