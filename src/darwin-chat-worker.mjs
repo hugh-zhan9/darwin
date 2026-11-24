@@ -170,6 +170,7 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
       }
       throw new Error('子代理动作未开放。');
     },
+    cancelTurn(turnId){for(const job of active.values())if(job.child.parentTurnId===turnId)stop(job,'cancelled');},
     close(){for(const job of active.values())stop(job,'cancelled');},
   };
 }

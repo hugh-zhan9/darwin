@@ -393,11 +393,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         event('model-end',{turnId,phase:input.role==='worker'?'worker':'model',outcome:'ok',durationMs:Date.now()-begin});
         return output;
       }catch(error){
-        const reason=signal.aborted?'cancelled':turnSignal.aborted?(input.role==='worker'?'timeout':'turn_timeout'):
+        const reason=signal.aborted||turnSignal.reason==='turn_interrupt'?'cancelled':turnSignal.aborted?(input.role==='worker'?'timeout':'turn_timeout'):
           ['model_timeout','model_format','model_incomplete','provider_auth','provider_rate_limit','provider_status','provider_error','rapport_changed'].includes(error?.code)?
             (error.code==='rapport_changed'?'stale_revision':error.code):'provider_unclassified';
         event('model-end',{turnId,phase:input.role==='worker'?'worker':'model',
-          outcome:signal.aborted?'cancelled':'error',errorCode:reason,durationMs:Date.now()-begin});
+          outcome:reason==='cancelled'?'cancelled':'error',errorCode:reason,durationMs:Date.now()-begin});
         if(retrying)throw Object.assign(new Error('Model retry failed.'),{code:reason,retryUsed:retrying});
         throw error;
       }finally{
@@ -445,6 +445,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         io.progress('Selected preferences changed or were withdrawn. They will no longer be used.');
       }
       const selected=rapport;
+      const chosen=cycleAllowed(config,options)?io.permission?.():null;
+      const chatOnly=chosen==='Chat only';
+      const canWrite=options.write===true&&(!chosen||chosen==='Controlled edits');
+      const allowedActions=chatOnly?conversationActions:(canWrite?baseActions:baseActions.filter(action=>action!=='edit'));
+      const visibleActions=config.cwdMode?wireActions:allowedActions;
       const assertTurnRapport=()=>assertRapportCurrent(selected);
       const turn={ id:randomUUID(), prompt:clean(text), state:'running', steps:[], startedAt:now(),
         modelContextVersion:1,...(isScopedChat(options)?{scopedChat:true}:{}),rapportContext:selected?{id:selected.id,revision:selected.revision}:null,
@@ -460,7 +465,9 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       const readDigests=new Map();
       const turnBudget=foreground?135000:90000;
       const turnDeadline=Date.now()+turnBudget;
-      const turnSignal=AbortSignal.any([signal,AbortSignal.timeout(turnBudget)]);
+      const turnController=new AbortController();
+      const turnSignal=AbortSignal.any([signal,turnController.signal,AbortSignal.timeout(turnBudget)]);
+      io.turnController?.(turnController);
       const objection=objectionRecords?createDarwinObjectionAction({
         records:objectionRecords,sessionId:record.id,turnId:turn.id,signal:turnSignal,
         confirm:item=>io.confirmObjection(item,turnSignal),currentDigest:path=>{try {assertRoot();return trackedProjectDigest(config.root,path);} catch {return null;}},
@@ -468,7 +475,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       try {
         if(options.tea){
           turn.tea=await discuss({workers,record,question:turn.prompt,turn,signal:turnSignal});
-          turn.state=turn.tea.state==='answered'?'answered':signal.aborted?'cancelled':'incomplete';
+          turn.state=turn.tea.state==='answered'?'answered':signal.aborted||turnController.signal.aborted?'cancelled':'incomplete';
           turn.answer=JSON.stringify(turn.tea);
           modelReply=turn.tea.state==='answered';
         }
@@ -478,15 +485,15 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           assertTurnRapport();
           const output=await modelDecision({
             role:'parent',goal:turn.prompt,
-            ...(shareEarlierHistory?
+            ...(shareEarlierHistory&&!chatOnly?
               (peerInput||handoff?{history:[]}:modelHistory(record.turns.slice(0,-1),selected)):plainChat.length?{history:plainChat.slice()}:{}),
             ...(selected?{approvedPreferenceContext:selected}:{}),
-            ...(record.forkContext&&shareForkContext?
+            ...(record.forkContext&&shareForkContext&&!chatOnly?
               {forkContext:{authority:'historical-data-only',summary:record.forkContext}}:{}),
             ...(peerInput?{peerInput:{authority:'peer-data-only',requestId:peerInput.requestId,from:peerInput.from,
               body:peerInput.body,...(options.peerReply?{kind:'reply',checkpointId:peerInput.checkpointId}:{})}}:{}),
             ...(handoff?{handoffInput:{authority:'handoff-data-only',recordId:options.handoff,checkpoint:handoff}}:{}),
-            ...(!config.cwdMode||observations.length?{observations:observations.slice(-6)}:{}),capabilities:[...(peerInput?conversationActions:handoff?handoffActions:wireActions),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
+            ...(!config.cwdMode||observations.length?{observations:observations.slice(-6)}:{}),capabilities:[...(peerInput?conversationActions:handoff?handoffActions:visibleActions),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
               ...(options.peerPropose&&mailbox?.isEnabled()?[peerInput?'peer_propose_reply':'peer_propose_send']:[])],
             ...(options.worker?{workers:currentWorkers(record).filter(safeWorker).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
           },turnSignal,assertTurnRapport,turn.id,turnDeadline);
@@ -519,11 +526,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             }
             break;
           }
-          io.activity?.('执行工具');
+          io.activity?.('Running tool');
           const toolStart=Date.now();
           event('tool-start',{turnId:turn.id,phase:'tool',action:step.action});
           try {
-            if(config.cwdMode&&!baseActions.includes(reply.action))
+            if((config.cwdMode||chatOnly||reply.action==='edit')&&!allowedActions.includes(reply.action))
               throw new Error('当前目录未开放此工具。');
             if(config.cwdMode&&projectDataActions.includes(reply.action)){
               if(projectDataDenied)throw new Error('当前回合未同意发送项目数据。');
@@ -544,7 +551,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
               catch(error) {
                 try {objection.assertCanContinue();} catch {
                   step.state='rejected';step.fact={outcome:'objection-unresolved'};
-                  turn.state=signal.aborted?'cancelled':'waiting';
+                  turn.state=signal.aborted||turnController.signal.aborted?'cancelled':'waiting';
                   if(error?.code==='objection_evidence_stale')
                     turn.answer='且慢所引用的证据已改变或不再被跟踪。本轮未继续；请核对新证据，再发起一轮。';
                   save();break;
@@ -594,7 +601,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
               throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
-              signal:turnSignal,confirm:async edit=>{const allow=await io.confirm(edit,turnSignal);assertTurnRapport();return allow;},allowWrite:options.write===true,
+              signal:turnSignal,confirm:async edit=>{const allow=await io.confirm(edit,turnSignal);assertTurnRapport();return allow;},allowWrite:canWrite,
               beforeWrite(fact){assertTurnRapport();step.state='writing';step.fact=fact;save();},
               beforeCommit:assertTurnRapport,
             });
@@ -622,7 +629,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         }
         if(turn.state==='running')turn.state='incomplete';
       } catch (error) {
-        turn.state=signal.aborted?'cancelled':error?.code==='rapport_changed'?'waiting':'incomplete';
+        turn.state=signal.aborted||turnController.signal.aborted?'cancelled':error?.code==='rapport_changed'?'waiting':'incomplete';
         if(error?.code==='rapport_changed'){turn.answer='The selected preferences changed or were withdrawn. The turn stopped.';modelReply=false;}
         if(turn.state==='incomplete'){
           const code=turnSignal.aborted?'turn_timeout':error?.code;
@@ -630,6 +637,8 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           retryUsed=Number.isInteger(error?.retryUsed)?error.retryUsed:0;
         }
       }
+      io.turnController?.(null);
+      if(turnController.signal.aborted)workers.cancelTurn(turn.id);
       turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
       if(rememberPlainChat&&['answered','waiting'].includes(turn.state)&&turn.steps.length===1&&
         ['ask','finish'].includes(turn.steps[0].action)&&turn.answer){
@@ -637,7 +646,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         if(plainChat.length>4)plainChat.shift();
       }
       event('turn-end',{turnId:turn.id,phase:'turn',outcome:turn.state,durationMs:Date.now()-turnStart,
-        errorCode:turn.state==='unknown'?'receipt_unknown':turnSignal.aborted&&!signal.aborted?'turn_timeout':undefined});
+        errorCode:turn.state==='unknown'?'receipt_unknown':turnSignal.aborted&&!signal.aborted&&!turnController.signal.aborted?'turn_timeout':undefined});
       const unknownPeer=turn.steps.find(s=>s.state==='unknown'&&peerProposals.includes(s.action));
       io.answer(turn.answer??(turn.state==='cancelled'?'Cancelled.':unknownPeer?
         '同侪提交结果未确认；请使用 peer status 核对请求 '+unknownPeer.fact.requestId+'，不要自动重发。':
@@ -645,7 +654,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           modelFailure?(retryUsed?'Retried '+retryUsed+(retryUsed===1?' time. ':' times. '):'')+safeModelFailure[modelFailure]:'Not enough evidence to complete the task.'),turn.state,turn.verifiedArtifacts??[],turn.acceptance,{modelReply,modelFailure,retryUsed});
       if(handoff||options.tea||record.state==='unknown')break;
     } } finally {
-      try{workers.close();}finally{event('session-end',{phase:'session',outcome:signal.aborted?'cancelled':record.state});}
+      try{io.turnController?.(null);workers.close();}finally{event('session-end',{phase:'session',outcome:signal.aborted?'cancelled':record.state});}
     }
     return record;
   });
@@ -710,7 +719,13 @@ function shippedVersion(){
     return typeof value==='string'&&/^[0-9A-Za-z][0-9A-Za-z.+-]{0,47}$/.test(value)?value:undefined;
   }catch{return undefined;}
 }
-function chatHeaderPermissions(config,options){
+const permissionModes=['Chat only','Read only','Controlled edits'];
+function cycleAllowed(config,options) {
+  return !!config&&Object.keys(options).every(key=>['project','config','resume','forkContext','slashResume','plain','write'].includes(key));
+}
+function chatHeaderPermissions(config,options,chosen){
+  if(chosen==='Chat only')return {mode:chosen,permissions:'No file access'};
+  if(chosen==='Read only'&&options.write)options={...options,write:false};
   const canRead=!config.cwdMode||!!config.cwdWorkspace;
   const flags=[options.write?'Controlled edits':canRead?'Git-tracked files':'No file access'];
   if(options.write)flags.push('Confirm each write');
@@ -727,13 +742,23 @@ function chatHeaderPermissions(config,options){
 async function interactiveChat(options,launch,startup,logger,setPhase,setWarning) {
   if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error('Darwin Agent 需在本机交互式终端运行。');
   const abort=new AbortController();
-  let transport,fallback;
+  let transport,fallback,activeTurn,permission,permissionCeiling;
   let closing=false;
   const stop=(reason)=>{if(!abort.signal.aborted)abort.abort(reason);};
-  const interrupt=()=>stop('interrupt');
+  const interrupt=reason=>{
+    if(reason==='escape'){activeTurn?.abort('turn_interrupt');return;}
+    stop('interrupt');
+  };
   const eof=()=>{if(!closing)stop('eof');};
+  let updatePermissions=()=>{};
   const ui=await createDarwinChatUi({plain:options?.plain??startup?.plain??false,commands:chatSlashCommands,
-    onInterrupt:interrupt,onEof:eof});
+    onInterrupt:interrupt,onEof:eof,onCyclePermission:()=>{
+      if(activeTurn||!permissionCeiling)return;
+      const max=permissionModes.indexOf(permissionCeiling);
+      if(max<1)return;
+      permission=permissionModes[(permissionModes.indexOf(permission)+1)%(max+1)];
+      updatePermissions();
+    }});
   process.on('SIGINT',interrupt);
   const question=async (prompt,signal=abort.signal,kind='choice',draft,echo)=>{
     ui.setHeader({state:kind==='approval'?'Approval required':kind==='choice'?'Choose an option':'Waiting for input'});
@@ -746,6 +771,8 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
   try {
     setWarning(progress);
     let initialGoal=null,draft='',config,initial,handoff;
+    updatePermissions=()=>ui.setHeader({...chatHeaderPermissions(config,options,permission),
+      canCyclePermission:permissionModes.indexOf(permissionCeiling)>0});
     const requestedProject=options?.project;
     const cwd=fs.realpathSync(startup?.cwd??process.cwd());
     const cwdIdentity=startup?identity(safeStat(cwd)):null;
@@ -859,12 +886,14 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     let restart;
     do {
       restart=null;
+      permission=chatHeaderPermissions(config,options).mode;
+      permissionCeiling=cycleAllowed(config,options)?permission:null;
       try{await runDarwinChat({config,options,transport,logger,foreground:true,signal:abort.signal,io:{
       async sessionStarted(sessionId){
         let effort='provider-default';
         try{effort=(await transport.effort()).current;}catch{/* no network; keep the unknown default label */}
         ui.setHeader({project:projectLabel,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,sessionId,
-          effort:effort==='provider-default'?'Provider default':effort,...chatHeaderPermissions(config,options),state:'Ready'});
+          effort:effort==='provider-default'?'Provider default':effort,...chatHeaderPermissions(config,options,permission),canCyclePermission:permissionModes.indexOf(permissionCeiling)>0,state:'Ready'});
         if(!fallback)return ui.isTui===true;
         const previous=fallback.transport;
         fallback=null;
@@ -994,6 +1023,8 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
           display(localChatAssets.mcp(config.mcpServers));
         } else display('Unknown or invalid local command: '+safeQuote(cmd)+'. Use /help.');
       },
+      permission:()=>permission,
+      turnController:controller=>{activeTurn=controller;},
       activity:state=>ui.setHeader({state}),
       modelPending:value=>ui.setHeader({modelPending:value}),
       modelRetry:value=>{

@@ -118,15 +118,15 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const state=line(header.state)||active;
   const mode=line(header.permissions??header.mode);
   const access=line(header.mode);
-  const effort=line(header.effort);
   const draftTone=showPlaceholder?'muted':'plain';
   const elevated=/controlled edits|git worktree|confirm each write|subagents|peers|handoff|preferences|objection/i.test(mode);
-  const idle=normal&&['Waiting for input','Input'].includes(state);
-  const status=clip([
-    (elevated||kind==='approval')?mode:['Chat only','Read only','Controlled edits'].includes(access)?access:null,
-    !idle&&!header.modelPending?state:null,
-    !idle&&effort&&!['Default','Not selected','Provider default'].includes(effort)?'Effort '+effort:null,
-  ].filter(Boolean).join('  ·  '),contentWidth);
+  const accessLabel=(elevated||kind==='approval')?mode:['Chat only','Read only','Controlled edits'].includes(access)?access:'';
+  const shortcut=header.canCyclePermission===true&&normal?'Shift+Tab to cycle':'';
+  const status=clip([accessLabel,shortcut].filter(Boolean).join('  ·  '),contentWidth);
+  const {attempt,maxRetries}=header.modelRetry??{};
+  const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
+  const pendingLabel=header.modelPending===true?(retry?'… Retrying '+attempt+'/'+maxRetries:'Pondering…'):'';
+  const runtime=pendingLabel||(kind==='busy'&&state==='Running tool'?'Running tool…':'');
   const meta=footerIdentity(header,contentWidth);
   // Shrinking a live terminal never clears the draft or exits raw mode. The
   // start-up gate chooses readline for already-small terminals.
@@ -140,7 +140,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const top=[clip(['Darwin',line(header.version)].filter(Boolean).join('  ·  '),contentWidth)];
   const approvalHint='Type to confirm · Esc decline · PgUp details';
   const contextual=h>=8&&(suggestions.length?'Tab '+suggestions.join('  '):
-    kind==='approval'?approvalHint:kind==='select'?'Esc back':kind==='busy'?'Esc / Ctrl-C interrupt':/^(Handoff|Tea)/.test(prompt)?line(prompt):'');
+    kind==='approval'?approvalHint:kind==='select'?'Esc back':(kind==='busy'||runtime)?[runtime,'Esc to interrupt'].filter(Boolean).join('  ·  '):/^(Handoff|Tea)/.test(prompt)?line(prompt):'');
   const rule='─'.repeat(contentWidth);
   const frameBox=h>=8;
   const footer=[
@@ -148,8 +148,8 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     ...(frameBox?[[rule,'muted']]:[]),
     ...draftLines.map((text,i)=>[text,i===0?draftTone:'plain']),
     ...(frameBox?[[rule,'muted']]:[]),
-    ...(status?[[status,'muted']]:[]),
     ...(h>=6&&meta?[[meta,'muted']]:[]),
+    ...(status?[[status,'muted']]:[]),
   ];
   const bodyHeight=Math.max(0,h-top.length-footer.length);
   const history=entries.flatMap(entry=>rowsFor(entry,contentWidth).map(text=>[text,
@@ -157,14 +157,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const maxOffset=Math.max(0,history.length-bodyHeight);
   const boundedOffset=Math.min(maxOffset,Math.max(0,offset));
   const end=history.length-boundedOffset;
-  const showPending=!boundedOffset&&bodyHeight>0&&header.modelPending===true;
-  const room=bodyHeight-(showPending?1:0);
-  const recent=history.slice(Math.max(0,end-room),end);
-  if(showPending) {
-    const {attempt,maxRetries}=header.modelRetry??{};
-    const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
-    recent.push([retry?`… Retrying ${attempt}/${maxRetries}`:'… Waiting for model','muted']);
-  }
+  const recent=history.slice(Math.max(0,end-bodyHeight),end);
   if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip('History · PgDn to latest',contentWidth),'muted'];
   const inputRow=top.length+bodyHeight+(contextual?1:0)+(frameBox?1:0)+1;
   // Keep the transcript under the header and pad the middle, never the prompt.
@@ -182,7 +175,8 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   let header={},entries=[],entryLength=0,draft=[],caret=0,offset=0,closed=false,pending=null;
   let buffered='',pasting=false,pasted='',discardPaste=false,frame,escapeTimer,geometry='';
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
-  const interrupts=new Set(),eofs=new Set();
+  const interrupts=new Set(),eofs=new Set(),cycles=new Set();
+  let suggestionsHidden=false;
   const validCommands=commands.filter(cmd=>typeof cmd==='string'&&/^\/[\w.-]{1,40}$/.test(cmd));
   function paint(){
     if(closed)return;
@@ -190,7 +184,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const resized=geometry!==currentGeometry;
     geometry=currentGeometry;
     frame=renderDarwinFrame({columns:output.columns,rows:output.rows,header,entries,offset,
-      kind:pending?.kind??(entries.length?'busy':'compose'),prompt:pending?.prompt,draft,caret,commands:validCommands});
+      kind:pending?.kind??(entries.length?'busy':'compose'),prompt:pending?.prompt,draft,caret,commands:suggestionsHidden?[]:validCommands});
     offset=Math.min(offset,frame.maxOffset);
     const ansi=(row,col)=>CSI+row+';'+col+'H';
     const plane=frame.lines.map((text,i)=>{
@@ -216,10 +210,11 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(!pending)return;
     const {resolve,signal,abort}=pending;
     signal?.removeEventListener('abort',abort);
-    pending=null;draft=[];caret=0;offset=0;paint();
+    pending=null;draft=[];caret=0;offset=0;suggestionsHidden=false;paint();
     resolve(value);
   }
   function insert(text){
+    suggestionsHidden=false;
     const usable=clusters(scrub(text).slice(0,10000));
     const capacity=Math.max(0,10000-draft.length);
     const added=usable.slice(0,capacity).join('');
@@ -231,14 +226,14 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   function key(token){
     if(token==='\x03'){
       if(pending?.kind==='compose'&&draft.length){draft=[];caret=0;return;}
-      for(const call of interrupts)call();
+      for(const call of interrupts)call('ctrl-c');
       settle(null);
       return;
     }
     if(token==='\x1b'){
       if(pending?.kind==='approval'||pending?.kind==='select')settle(null);
-      else if(pending?.kind==='compose'){draft=[];caret=0;}
-      else for(const call of interrupts)call();
+      else if(pending?.kind==='compose'){suggestionsHidden=true;}
+      else for(const call of interrupts)call('escape');
       return;
     }
     if(token==='\x04'&&!draft.length){
@@ -249,6 +244,11 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(token===CSI+'5~'){offset=Math.min(frame.maxOffset,offset+Math.max(1,(output.rows||24)-9));return;}
     if(token===CSI+'6~'){offset=Math.max(0,offset-Math.max(1,(output.rows||24)-9));return;}
     if(!pending)return;
+    if(token===CSI+'Z'){
+      if(pending.kind==='compose'&&!frame.suggestions.length&&header.canCyclePermission===true)
+        for(const call of cycles)call();
+      return;
+    }
     if(token==='\r'){
       const text=draft.join('');
       if(pending.kind==='compose'&&pending.echo&&text.trim())append(text,{tone:'user'});
@@ -284,7 +284,9 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
           buffered=buffered.slice(count);break;
         }
         if(!discardPaste&&pending?.kind==='compose')insert((pasted+buffered.slice(0,end)).slice(0,10000));
-        buffered=discardPaste?'':buffered.slice(end+pasteEnd.length);pasting=false;pasted='';continue;
+        // Keystrokes in the paste packet are untrusted; do not allow a
+        // pasted delimiter plus Enter or Shift+Tab to escape into the UI.
+        buffered='';pasting=false;pasted='';continue;
       }
       if(buffered.startsWith(pasteStart)){
         buffered=buffered.slice(pasteStart.length);pasting=true;discardPaste=pending?.kind!=='compose';continue;
@@ -343,6 +345,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       });
     },
     onInterrupt(callback){interrupts.add(callback);return ()=>interrupts.delete(callback);},
+    onCyclePermission(callback){cycles.add(callback);return ()=>cycles.delete(callback);},
     onEof(callback){eofs.add(callback);return ()=>eofs.delete(callback);},
     close,
   };

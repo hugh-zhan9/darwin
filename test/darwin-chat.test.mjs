@@ -723,3 +723,45 @@ test('exact handoff continues with live read-only evidence; its model echo stays
   assert.equal(resumed.inputs[0].history[0].prompt,'Check tracked file now');
   await assert.rejects(runDarwinChat({config,options:{...options,project:'other'},signal,io:{},transport:{}}),/未找到记录/);
 });
+
+test('interrupting a turn keeps its session open and never dispatches a second decision',async t=>{
+  const f=fixture(t), prompts=['stop this turn','keep chatting','/quit'], answers=[];
+  let controller, calls=0;
+  const sessionSignal=new AbortController().signal;
+  const record=await runDarwinChat({config:{root:f.root,stateDir:f.stateDir},options:{project:'demo'},
+    signal:sessionSignal,
+    transport:{decide:async(input,signal)=>{
+      calls++;
+      if(input.goal==='stop this turn'){
+        controller.abort('turn_interrupt');
+        signal.throwIfAborted();
+      }
+      return JSON.stringify(answer('same session response'));
+    }},
+    io:{turnController:value=>{controller=value;},question:async()=>prompts.shift(),progress(){},answer:(...args)=>answers.push(args)},
+  });
+  assert.equal(sessionSignal.aborted,false);
+  assert.equal(controller,null);
+  assert.equal(calls,2);
+  assert.deepEqual(record.turns.map(turn=>turn.state),['cancelled','answered']);
+  assert.deepEqual(record.turns[0].steps,[]);
+  assert.equal(answers[1][0],'same session response');
+});
+
+test('lowered Chat only does not send earlier project data or execute a proposed read',async t=>{
+  const f=fixture(t), prompts=['read once','chat now','/quit'], payloads=[];
+  let permission='Read only';
+  const record=await runDarwinChat({config:{root:f.root,stateDir:f.stateDir},options:{project:'demo'},
+    signal:new AbortController().signal,
+    transport:{decide:async input=>{
+      payloads.push(input);
+      if(!input.observations.length)return JSON.stringify(act('read',{path:'demo.mjs'}));
+      return JSON.stringify(answer(input.goal==='read once'?'Previous content: '+f.code:'Analysis stopped when read was denied'));
+    }},
+    io:{permission:()=>permission,question:async()=>{const next=prompts.shift();if(next==='chat now')permission='Chat only';return next;},progress(){},answer(){}},
+  });
+  assert.match(JSON.stringify(payloads[1]),/export const/);
+  assert.deepEqual(payloads[2].capabilities,['ask','finish']);
+  assert.doesNotMatch(JSON.stringify(payloads.slice(2)),/export const|demo\.mjs/);
+  assert.equal(record.turns[1].steps[0].state,'rejected');
+});

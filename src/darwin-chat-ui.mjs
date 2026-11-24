@@ -3,13 +3,13 @@ import { createInterface } from 'node:readline/promises';
 
 export async function createDarwinChatUi({
   input=process.stdin,output=process.stdout,errorOutput=process.stderr,env=process.env,
-  plain=false,commands=[],onInterrupt=()=>{},onEof=()=>{},
+  plain=false,commands=[],onInterrupt=()=>{},onEof=()=>{},onCyclePermission=()=>{},
 }={}) {
   if(!plain&&input.isTTY&&output.isTTY&&env.TERM!=='dumb'){
     const {canUseDarwinTui,createDarwinTui}=await import('./darwin-tui.mjs');
     if(canUseDarwinTui({input,output,env})){
       const screen=createDarwinTui({input,output,commands,env});
-      const offInterrupt=screen.onInterrupt(onInterrupt), offEof=screen.onEof(onEof);
+      const offInterrupt=screen.onInterrupt(onInterrupt), offEof=screen.onEof(onEof), offCycle=screen.onCyclePermission(onCyclePermission);
       let closed=false;
       return {
         isTui:true,
@@ -21,7 +21,7 @@ export async function createDarwinChatUi({
         question(prompt,{signal,kind='choice',draft,echo}={}){
           return screen.question(prompt,{signal,kind:kind==='composer'?'compose':kind==='approval'?'approval':'select',draft,echo});
         },
-        close(){if(closed)return;closed=true;offInterrupt();offEof();screen.close();},
+        close(){if(closed)return;closed=true;offInterrupt();offEof();offCycle();screen.close();},
       };
     }
   }
