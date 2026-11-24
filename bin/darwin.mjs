@@ -17,13 +17,13 @@ async function gatewayService(){
 }
 const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .darwin）
 用法：darwin [命令] [选项]
-  darwin       在交互式终端直接打开本机只读 Agent（不启动网关）
+  darwin        在交互式终端打开 Agent；--plain 使用纯文本模式（不启动网关）
   install      安装到 ~/.local/bin，启用 macOS 登录自启并立即启动
   start        启动已安装的网关；复用或启动 Codex 后端
   stop         停止网关，保留下次登录自启和 Codex 后端
   restart      正常停止并重启网关；Codex 任务不受影响
   ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
-  agent        本机交互 Agent：chat --project NAME [--resume ID] [--write-worktree] [--allow-worker] [--allow-objection] [--rapport ID] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--config PATH]
+  agent        本机交互 Agent：chat --project NAME [--plain] [--resume ID] [--write-worktree] [--allow-worker] [--allow-objection] [--rapport ID] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--config PATH]
                交互式模型配置：setup [--config PATH] [--allow-local]
                可选本机验收：--assert-json PATH --json-pointer PTR --json-equals SCALAR
                查看会话回执：chat --project NAME --status ID [--config PATH]
@@ -47,7 +47,7 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
 重启/停止会终止网关拥有的 Claude 任务；Codex 共享后端保持运行。`;
 
 export function parse(args) {
-  if (!args.length || (args.length === 1 && ['--help', 'help'].includes(args[0]))) return { command: 'help' };
+  if (!args.length || (args.length === 1 && ['--help', 'help', '--plain'].includes(args[0]))) return { command: 'help' };
   if (args.length === 1 && args[0] === '--version') return { command: 'version' };
   const [command, ...options] = args;
   if (command === 'execution') {
@@ -67,9 +67,9 @@ export function parse(args) {
 }
 
 export async function main(args = process.argv.slice(2), service) {
-  if(!args.length&&process.stdin.isTTY&&process.stdout.isTTY) {
+  if((!args.length||args.length===1&&args[0]==='--plain')&&process.stdin.isTTY&&process.stdout.isTTY) {
     const {runBareChatCli}=await import('../src/darwin-chat.mjs');
-    return runBareChatCli(join(root,'config.json'));
+    return runBareChatCli(join(root,'config.json'),process.cwd(),{plain:args[0]==='--plain'});
   }
   if (bundled && args[0] === '--run-service') {
     if (args.length !== 3 || realpathSync(args[1]) !== realpathSync(root)) throw new Error('内部启动参数无效。');

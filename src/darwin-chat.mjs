@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { createInterface } from 'node:readline/promises';
+import { createDarwinChatUi } from './darwin-chat-ui.mjs';
 import { assertPeerText, openPeerMailbox } from './darwin-peers.mjs';
 import { actionNames, assertProjectRoot, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
 
@@ -17,7 +17,7 @@ import { childManager, currentWorkers, historicalWorkers, workerActions, workerS
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const peerProposals = ['peer_propose_send','peer_propose_reply'];
 const handoffActions=actionNames.filter(action=>action!=='edit');
-const isScopedChat=options=>Object.keys(options).some(key=>!['project','config','resume','forkContext','slashResume'].includes(key));
+const isScopedChat=options=>Object.keys(options).some(key=>!['project','config','resume','forkContext','slashResume','plain'].includes(key));
 const peerReadActions = ['peer_list','peer_inbox','peer_status'];
 const maxActions = 12;
 const maxTurns = 24;
@@ -60,6 +60,7 @@ export function parseChatArgs(args) {
   const options = {};
   const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config', '--peer-input':'peerInput', '--peer-reply':'peerReply', '--rapport':'rapport', '--handoff':'handoff', '--assert-json':'assertJson', '--json-pointer':'jsonPointer', '--json-equals':'jsonEquals' };
   for (let i=0;i<args.length;i+=2) {
+    if(args[i]==='--plain'&&!options.plain){options.plain=true;i--;continue;}
     if(args[i]==='--write-worktree'&&!options.write){options.write=true;i--;continue;}
     if(args[i]==='--allow-peer-propose'&&!options.peerPropose){options.peerPropose=true;i--;continue;}
     if(args[i]==='--allow-peer-read'&&!options.peerRead){options.peerRead=true;i--;continue;}
@@ -68,7 +69,7 @@ export function parseChatArgs(args) {
     if(args[i]==='--allow-worker'&&!options.worker){options.worker=true;i--;continue;}
     const key = keys[args[i]], value = args[i+1];
     if (!Object.hasOwn(keys,args[i]) || Object.hasOwn(options,key) || typeof value !== 'string' || !value || value.startsWith('--'))
-      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-objection] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--rapport ID] [--handoff ID] [--assert-json PATH --json-pointer PTR --json-equals SCALAR] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
+      throw new Error('用法：darwin agent chat --project NAME [--plain] [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-objection] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--rapport ID] [--handoff ID] [--assert-json PATH --json-pointer PTR --json-equals SCALAR] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
     options[key]=value;
   }
   assertHandoffMode(options);
@@ -524,7 +525,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
               throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
-              signal:turnSignal,confirm:async edit=>{const allow=await io.confirm(edit);assertTurnRapport();return allow;},allowWrite:options.write===true,
+              signal:turnSignal,confirm:async edit=>{const allow=await io.confirm(edit,turnSignal);assertTurnRapport();return allow;},allowWrite:options.write===true,
               beforeWrite(fact){assertTurnRapport();step.state='writing';step.fact=fact;save();},
               beforeCommit:assertTurnRapport,
             });
@@ -570,7 +571,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
   });
 }
 
-async function chooseStartupProject(conf,question,cwd) {
+async function chooseStartupProject(conf,question,cwd,ui) {
   const projects=conf.projects;
   if(!projects||typeof projects!=='object'||Array.isArray(projects))
     throw new Error('未配置项目；请在 config.json 的 projects 中添加项目名称和绝对路径。');
@@ -591,37 +592,39 @@ async function chooseStartupProject(conf,question,cwd) {
   }).sort((a,b)=>b.root.length-a.root.length);
   if(matches.length&&(matches.length===1||matches[0].root!==matches[1].root))return matches[0].name;
   const choices=matches.length?matches.filter(e=>e.root===matches[0].root):entries;
-  console.log('选择 Darwin 项目：\n'+choices.map(({name},index)=>`  ${index+1}. ${name}`).join('\n'));
+  ui.display('选择 Darwin 项目：\n'+choices.map(({name},index)=>`  ${index+1}. ${name}`).join('\n'));
   for(;;) {
     const selection=(await question('请输入项目编号（q 退出）：'))?.trim();
     if(!selection||selection==='q'||['/quit','/exit'].includes(selection))return null;
     if(/^[1-9]\d*$/.test(selection)&&Number(selection)<=choices.length)return choices[Number(selection)-1].name;
-    console.error('项目编号无效。');
+    ui.progress('项目编号无效。');
   }
 }
 
 async function withChatDiagnostic(run){
-  const logger=createChatDiagnosticLog({onWarning:message=>console.error(message)});
+  const defaultWarning=message=>console.error(message);
+  let warn=defaultWarning;
+  const logger=createChatDiagnosticLog({onWarning:message=>warn(message)});
   logger.event('cli-start',{phase:'startup'});
   let failurePhase='config';
   const setPhase=phase=>{failurePhase=phase;};
-  try{return await run(logger,setPhase);}
+  try{return await run(logger,setPhase,value=>{warn=value??defaultWarning;});}
   catch(error){
     logger.event('cli-error',{phase:failurePhase,outcome:'error',errorCode:failurePhase==='config'?'config_error':
       failurePhase==='transport'?'transport_error':failurePhase==='session'?'session_error':'unexpected'});
     throw error;
   }finally{logger.event('cli-exit',{phase:'shutdown'});logger.close();}
 }
-export async function runBareChatCli(defaultConfig,cwd=process.cwd()) {
-  return withChatDiagnostic((logger,setPhase)=>interactiveChat(null,null,{defaultConfig:resolve(defaultConfig),cwd},logger,setPhase));
+export async function runBareChatCli(defaultConfig,cwd=process.cwd(),{plain=false}={}) {
+  return withChatDiagnostic((logger,setPhase,setWarning)=>interactiveChat(null,null,{defaultConfig:resolve(defaultConfig),cwd,plain},logger,setPhase,setWarning));
 }
 
 export async function runChatCli(args,defaultConfig) {
-  return withChatDiagnostic((logger,setPhase)=>{
+  return withChatDiagnostic((logger,setPhase,setWarning)=>{
     const options=parseChatArgs(args);
     const config=loadChatConfig(resolve(options.config??defaultConfig),options.project);
     if(options.status){console.log(JSON.stringify(inspectChatReceipt(config,options.project,options.status)));return;}
-    return interactiveChat(options,config,null,logger,setPhase);
+    return interactiveChat(options,config,null,logger,setPhase,setWarning);
   });
 }
 
@@ -640,20 +643,23 @@ export function runChatLogsCli(args){
   else for(const event of events)console.log(JSON.stringify(event));
 }
 
-async function interactiveChat(options,config,startup,logger,setPhase) {
+async function interactiveChat(options,config,startup,logger,setPhase,setWarning) {
   if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error('Darwin Agent 需在本机交互式终端运行。');
-  const rl=createInterface({input:process.stdin,output:process.stdout,completer(line){
-    return [chatSlashCommands.filter(command=>command.startsWith(line)&&line.startsWith('/')),line];
-  }});
   const abort=new AbortController();
   let transport,fallback;
   let closing=false;
   const stop=(reason)=>{if(!abort.signal.aborted)abort.abort(reason);};
   const interrupt=()=>stop('interrupt');
   const eof=()=>{if(!closing)stop('eof');};
-  rl.on('SIGINT',interrupt);rl.once('close',eof);process.on('SIGINT',interrupt);
-  const question=async (prompt,signal=abort.signal)=>{try{return await rl.question(prompt,{signal});}catch(e){if(signal.aborted||e.code==='ERR_USE_AFTER_CLOSE')return null;throw e;}};
+  const ui=await createDarwinChatUi({plain:options?.plain??startup?.plain??false,commands:chatSlashCommands,
+    onInterrupt:interrupt,onEof:eof});
+  process.on('SIGINT',interrupt);
+  const question=(prompt,signal=abort.signal,kind='choice')=>ui.question(prompt,{signal,kind});
+  const display=value=>ui.display(clean(value));
+  const progress=value=>ui.progress(clean(value));
   try {
+    setWarning(progress);
+    ui.setHeader({cwd:startup?.cwd??config?.root,state:'准备中 · 尚未授权'});
     if(startup) {
       let conf;
       try {conf=readDarwinNativeConfig(startup.defaultConfig);}
@@ -662,14 +668,14 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
           '\n首次使用：在上述路径创建 config.json，设置 projects（名称 → Git 项目绝对路径）和已存在且在项目外的私有 stateDir。再运行 darwin agent setup 配置 Darwin 自己的模型。');
         throw error;
       }
-      const project=await chooseStartupProject(conf,question,startup.cwd);
+      const project=await chooseStartupProject(conf,question,startup.cwd,ui);
       if(!project)return;
       options={project};
       config=configForProject(conf,project);
-      console.log('Darwin · '+project+'（只读；/help 查看命令，/exit 退出）');
+      display('Darwin · '+project+'（只读；/help 查看命令，/exit 退出）');
     }
     const handoff=loadHandoff(config,options);
-    if(handoff)console.error('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
+    if(handoff)progress('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
     const {createDarwinTransport,describeDarwinModel}=await import('./darwin-chat-http.mjs');
     const describe=(selection)=>describeDarwinModel({...config,...(selection?{selectedModel:selection}:{})});
     const modelLabel=({selection,destination})=>safeQuote(selection.provider+'/'+selection.id)+'（'+safeQuote(destination)+'）';
@@ -677,11 +683,11 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
     try {initial=describe();}
     catch {throw new Error('Darwin 原生模型未配置或配置无效。请运行 darwin agent setup，或核对 config.json 的 modelProviders 和 defaultModel。');}
     setPhase('consent');
-    const consent=await rl.question('Darwin 将使用 '+modelLabel(initial)+'。'+
+    ui.setHeader({project:options.project,cwd:config.root,model:initial.selection.provider+'/'+initial.selection.id,state:'等待模型授权'});
+    const consent=await question('Darwin 将使用 '+modelLabel(initial)+'。'+
       '当前输入、最近会话摘要与项目内读取结果会发给该模型服务。'+
-      (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',{signal:abort.signal})
-      .catch(error=>{if(abort.signal.aborted)return '';throw error;});
-    if(consent.trim()!=='yes'){logger.event('cli-ready',{phase:'consent',outcome:'denied'});return;}
+      (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',abort.signal,'approval');
+    if(consent?.trim()!=='yes'){logger.event('cli-ready',{phase:'consent',outcome:'denied'});return;}
     setPhase('transport');
     assertProjectRoot(config.root,{write:options.write===true});
     try {transport=await createDarwinTransport(config);}
@@ -689,11 +695,11 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
     logger.event('cli-ready',{phase:'transport',outcome:'ready'});
     setPhase('session');
     let restart;
-    const display=value=>console.log(clean(value));
     do {
       restart=null;
       try{await runDarwinChat({config,options,transport,logger,signal:abort.signal,io:{
       async sessionStarted(){
+        ui.setHeader({project:options.project,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,state:options.write?'独立工作树 · 写入须确认':'只读'});
         if(!fallback)return;
         const previous=fallback.transport;
         fallback=null;
@@ -733,7 +739,7 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
           if(candidate.provider===selected.provider&&candidate.id===selected.id){display('仍使用 '+label(selected)+'。');return;}
           let target;
           try{target=describe(candidate);}catch{display('该模型配置无效，仍使用 '+label(selected)+'。');return;}
-          if((await question('切换到 '+modelLabel(target)+'，并将新会话输入及相关项目读取结果发给它？旧上下文不会发送。[输入 yes] '))?.trim()!=='yes'){
+          if((await question('切换到 '+modelLabel(target)+'，并将新会话输入及相关项目读取结果发给它？旧上下文不会发送。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
             display('未切换模型。');return;
           }
           try{
@@ -763,7 +769,7 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
             if(binding!==target.binding)throw new Error('changed endpoint');
           }catch{display('无法用原模型及地址恢复，未发送旧上下文。');return;}
           const label=modelLabel(target);
-          if((await question('恢复 '+id+'？接下来的问题可能将该会话的近期上下文发给 '+label+'。[输入 yes] '))?.trim()!=='yes'){
+          if((await question('恢复 '+id+'？接下来的问题可能将该会话的近期上下文发给 '+label+'。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
             display('未恢复会话。');return;
           }
           const selected=transport.selection;
@@ -811,29 +817,29 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
           display(localChatAssets.mcp(config.mcpServers));
         } else display('未知或格式错误的本机命令：'+safeQuote(cmd)+'。使用 /help 查看命令。');
       },
-      question,progress:text=>console.error(clean(text)),
+      question:prompt=>question(prompt,abort.signal,'composer'),progress,
       answer:(text,state,facts,acceptance)=>{
-        console.log('Darwin ['+state+']：'+clean(text));
-        if(acceptance)console.log('JSON 验收 ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+
+        display('Darwin ['+state+']：'+clean(text));
+        if(acceptance)display('JSON 验收 ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+
           ' '+safeQuote(acceptance.pointer)+' = '+safeQuote(acceptance.expected)+(acceptance.digest?' SHA-256 '+acceptance.digest:''));
-        for(const f of facts)console.log('已核实语法：'+clean(f.path)+' '+f.digest+'（不代表目标或功能已验证）');
+        for(const f of facts)display('已核实语法：'+clean(f.path)+' '+f.digest+'（不代表目标或功能已验证）');
       },
       confirmPeer:async ({action,to,requestId,body,checkpointId},signal)=>{
-        console.log('同侪提案 '+(action==='peer_propose_reply'?'回复':'发送')+'：\n会话 '+to+'\n请求 '+requestId+
+        display('同侪提案 '+(action==='peer_propose_reply'?'回复':'发送')+'：\n会话 '+to+'\n请求 '+requestId+
           (checkpointId?'\n回执 '+checkpointId:'')+'\n完整正文 '+safeQuote(body));
-        return (await question('仅提交这条本机同侪消息？[输入 yes] ',signal))?.trim()==='yes';
+        return (await question('仅提交这条本机同侪消息？[输入 yes] ',signal,'approval'))?.trim()==='yes';
       },
       confirmObjection:async (item,signal)=>{
-        console.log('且慢 '+item.recordId+'：'+safeQuote(item.proposedAction)+'\n风险 '+safeQuote(item.risk)+
+        display('且慢 '+item.recordId+'：'+safeQuote(item.proposedAction)+'\n风险 '+safeQuote(item.risk)+
           '\n可改变判断的条件 '+safeQuote(item.whatWouldChange)+'\n证据 '+safeQuote(item.evidence));
-        const response=(await question('本轮继续或停止？[continue/stop] ',signal))?.trim();
+        const response=(await question('本轮继续或停止？[continue/stop] ',signal,'approval'))?.trim();
         if(response!=='continue'&&response!=='stop')return null;
         const reason=await question('记录你的判断依据：',signal);
         return {recordId:item.recordId,revision:item.revision,decisionId:item.decisionId,choice:response,reason};
       },
-      confirm:async edit=>{
-        console.log('Darwin 要修改 '+clean(edit.path)+':'+edit.line+'，仅一次（读到的 SHA-256 '+edit.digest+'）：\n原文 '+safeQuote(edit.find)+'\n替换 '+safeQuote(edit.replace));
-        return (await question('应用此修改？[输入 yes] '))?.trim()==='yes';
+      confirm:async (edit,signal)=>{
+        display('Darwin 要修改 '+clean(edit.path)+':'+edit.line+'，仅一次（读到的 SHA-256 '+edit.digest+'）：\n原文 '+safeQuote(edit.find)+'\n替换 '+safeQuote(edit.replace));
+        return (await question('应用此修改？[输入 yes] ',signal,'approval'))?.trim()==='yes';
       },
       }});
       }catch(error){
@@ -862,7 +868,8 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
   } finally {
     closing=true;
     process.off('SIGINT',interrupt);
-    rl.close();
+    setWarning();
+    ui.close();
     if(abort.signal.aborted)logger.event('cli-exit',{phase:'input',outcome:'cancelled',errorCode:abort.signal.reason});
     await transport?.close();
     if(fallback?.transport!==transport)await fallback?.transport.close();
