@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
 import { assertPeerText, openPeerMailbox } from './darwin-peers.mjs';
-import { actionNames, assertProjectRoot, projectDigest, useProjectTool } from './darwin-chat-tools.mjs';
+import { actionNames, assertProjectRoot, parseJsonExpectation, projectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
 
 import { runTea, teaPerspectiveTask, teaResponseFromWorker } from './darwin-tea.mjs';
 import { openDarwinRecords } from './darwin-records.mjs';
@@ -25,7 +25,7 @@ const identity = stat => [stat.dev,stat.ino].join(':');
 
 export function parseChatArgs(args) {
   const options = {};
-  const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config', '--peer-input':'peerInput', '--peer-reply':'peerReply', '--rapport':'rapport' };
+  const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config', '--peer-input':'peerInput', '--peer-reply':'peerReply', '--rapport':'rapport', '--assert-json':'assertJson', '--json-pointer':'jsonPointer', '--json-equals':'jsonEquals' };
   for (let i=0;i<args.length;i+=2) {
     if(args[i]==='--write-worktree'&&!options.write){options.write=true;i--;continue;}
     if(args[i]==='--allow-peer-propose'&&!options.peerPropose){options.peerPropose=true;i--;continue;}
@@ -35,7 +35,7 @@ export function parseChatArgs(args) {
     if(args[i]==='--allow-worker'&&!options.worker){options.worker=true;i--;continue;}
     const key = keys[args[i]], value = args[i+1];
     if (!Object.hasOwn(keys,args[i]) || Object.hasOwn(options,key) || typeof value !== 'string' || !value || value.startsWith('--'))
-      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-objection] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--rapport ID] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
+      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-objection] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--rapport ID] [--assert-json PATH --json-pointer PTR --json-equals SCALAR] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
     options[key]=value;
   }
   const peerImport=options.peerInput??options.peerReply;
@@ -45,7 +45,15 @@ export function parseChatArgs(args) {
     options.tea && (options.objection||options.resume||options.write||options.worker||options.rapport||options.peerRead) ||
     options.status && (options.objection||!uuid.test(options.status)||options.resume||options.write||options.worker||options.tea||options.rapport||options.peerRead) ||
     options.peerInput&&options.peerReply || options.peerPropose&&(!options.peerRead||options.peerReply) || peerImport&&(!uuid.test(peerImport)||!options.peerRead||!options.resume||options.write||options.worker||options.rapport)) throw new Error('项目或会话 ID 无效。');
+  chatExpectation(options);
   return options;
+}
+
+function chatExpectation(options) {
+  if(!['assertJson','jsonPointer','jsonEquals'].some(key=>Object.hasOwn(options,key))) return null;
+  if(options.status||options.tea||options.peerInput||options.peerReply)
+    throw new Error('JSON 验收只可用于一般 Agent 对话。');
+  return parseJsonExpectation(options.assertJson,options.jsonPointer,options.jsonEquals);
 }
 
 export function loadChatConfig(path, project) {
@@ -104,7 +112,7 @@ export function inspectChatReceipt(config,project,id) {
     throw new Error('会话与当前项目身份不一致。');
   const latest=record.turns.at(-1);
   return {id,project,state:record.state,writerPresent:fs.existsSync(join(dir,'writer.lock')),
-    ...(latest?{lastTurn:{id:latest.id,...publicTurn(latest)}}:{}),
+    ...(latest?{lastTurn:{id:latest.id,...publicTurn(latest),...(latest.acceptance?{acceptance:latest.acceptance}:{})}}:{}),
     ...(currentWorkers(record).length?{workers:currentWorkers(record).map(workerSummary),worker:workerSummary(currentWorkers(record)[0]),previousWorkerDispatches:historicalWorkers(record)}:{})};
 }
 
@@ -209,6 +217,7 @@ function proposePeer(mailbox, action, args, peerInput) {
 }
 
 export async function runDarwinChat({ config, options, transport, io, signal }) {
+  const expectation=chatExpectation(options);
   const peerImport=options.peerInput??options.peerReply;
   if(options.peerInput&&options.peerReply || options.peerPropose&&(!options.peerRead||options.peerReply) ||
     peerImport&&(!uuid.test(peerImport)||!options.peerRead||!options.resume||options.write||options.worker||options.rapport))
@@ -259,7 +268,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       if (text===null||text.trim()==='/quit')break;
       if (text.trim()==='/status') {
         const last=record.turns.at(-1);
-        io.progress(last?JSON.stringify({...publicTurn(last),workers:currentWorkers(record).map(workerSummary)}):'暂无目标回执。'); continue;
+        io.progress(last?JSON.stringify({...publicTurn(last),...(last.acceptance?{acceptance:last.acceptance}:{}),workers:currentWorkers(record).map(workerSummary)}):'暂无目标回执。'); continue;
       }
       if (!text.trim()||text.length>2500) {io.progress('请输入不超过 2500 字符的目标或补充。'); continue;}
       if (record.turns.length>=maxTurns) {io.progress('达到会话上限，请新开一个会话。'); break;}
@@ -271,7 +280,8 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       const assertTurnRapport=()=>assertRapportCurrent(selected);
       const turn={ id:randomUUID(), prompt:clean(text), state:'running', steps:[], startedAt:now(),
         modelContextVersion:1,rapportContext:selected?{id:selected.id,revision:selected.revision}:null,
-        ...(peerInput?{inputClass:'peer-data-only'}:{}) };
+        ...(peerInput?{inputClass:'peer-data-only'}:{}),
+        ...(expectation?{acceptance:{profile:'json-scalar/v1',path:expectation.path,pointer:expectation.pointer,expected:expectation.expected,outcome:'not-checked'}}:{}) };
       record.turns.push(turn); record.state='running'; save();
       const observations=[];
       // Only a successful parent read in this exact turn can authorize a
@@ -310,15 +320,21 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             step.state='returned';
             if(reply.action==='ask')turn.state='waiting';
             else {
+              if(expectation) {
+                assertRoot();
+                turn.acceptance=verifyJsonExpectation(config.root,expectation);
+              }
               const latest=new Map();
               for(const entry of turn.steps)if(entry.action==='edit'&&entry.fact?.outcome==='applied')latest.set(entry.fact.path,entry.fact.after);
-              const verified=[...latest].every(([path,digest])=>projectDigest(config.root,path)===digest&&turn.steps.some(s=>s.action==='check'&&s.fact?.path===path&&s.fact?.digest===digest&&s.fact.outcome==='pass'));
+              const verified=[...latest].every(([path,digest])=>projectDigest(config.root,path)===digest&&
+                (turn.steps.some(s=>s.action==='check'&&s.fact?.path===path&&s.fact?.digest===digest&&s.fact.outcome==='pass')||
+                  turn.acceptance?.outcome==='pass'&&turn.acceptance.path===path&&turn.acceptance.digest===digest));
               const failed=turn.steps.some(s=>s.state==='rejected'||s.fact?.outcome==='denied'||s.action==='check'&&s.fact?.outcome==='unknown');
               const checks=turn.steps.filter(s=>s.action==='check');
               const finalChecks=new Map(checks.map(s=>[s.fact?.path,s.fact]));
               turn.verifiedArtifacts=[...finalChecks.values()].filter(f=>f?.outcome==='pass'&&projectDigest(config.root,f.path)===f.digest)
                 .map(({path,digest,profile})=>({path,digest,profile}));
-              turn.state=!verified||failed||[...finalChecks.values()].some(f=>f?.outcome!=='pass'||projectDigest(config.root,f.path)!==f.digest)?'incomplete':'answered';
+              turn.state=!verified||failed||expectation&&turn.acceptance.outcome!=='pass'||[...finalChecks.values()].some(f=>f?.outcome!=='pass'||projectDigest(config.root,f.path)!==f.digest)?'incomplete':'answered';
             }
             break;
           }
@@ -412,7 +428,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       const unknownPeer=turn.steps.find(s=>s.state==='unknown'&&peerProposals.includes(s.action));
       io.answer(turn.answer??(turn.state==='cancelled'?'已取消。':unknownPeer?
         '同侪提交结果未确认；请使用 peer status 核对请求 '+unknownPeer.fact.requestId+'，不要自动重发。':
-        turn.state==='unknown'?'写入结果未确认；请人工核对文件。':'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[]);
+        turn.state==='unknown'?'写入结果未确认；请人工核对文件。':'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[],turn.acceptance);
       if(options.tea||record.state==='unknown')break;
     } } finally {workers.close();}
     return record;
@@ -440,8 +456,10 @@ export async function runChatCli(args,defaultConfig) {
     const question=async (prompt,signal=abort.signal)=>{try{return await rl.question(prompt,{signal});}catch(e){if(signal.aborted||e.code==='ERR_USE_AFTER_CLOSE')return null;throw e;}};
     await runDarwinChat({config,options,transport,signal:abort.signal,io:{
       question,progress:text=>console.error(clean(text)),
-      answer:(text,state,facts)=>{
+      answer:(text,state,facts,acceptance)=>{
         console.log('Darwin ['+state+']：'+clean(text));
+        if(acceptance)console.log('JSON 验收 ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+
+          ' '+safeQuote(acceptance.pointer)+' = '+safeQuote(acceptance.expected)+(acceptance.digest?' SHA-256 '+acceptance.digest:''));
         for(const f of facts)console.log('已核实语法：'+clean(f.path)+' '+f.digest+'（不代表目标或功能已验证）');
       },
       confirmPeer:async ({action,to,requestId,body,checkpointId},signal)=>{

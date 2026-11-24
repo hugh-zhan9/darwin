@@ -22,10 +22,10 @@ function fixture(t) {
   git(original,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','baseline');
   git(original,'worktree','add','--detach',root);
   const config={root,stateDir};
-  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,tea=false,rapport,beforePrompt,objection=false,confirmObjection,signal=new AbortController().signal}) {
+  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,tea=false,rapport,beforePrompt,objection=false,confirmObjection,expectation={},signal=new AbortController().signal}) {
     const results=[], inputs=[], confirmations=[];
     let modelCalls=0,promptCalls=0;
-    const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker,tea,rapport,objection},signal,
+    const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker,tea,rapport,objection,...expectation},signal,
       transport:{async decide(info,abortSignal){inputs.push(info);return JSON.stringify(await decide(info,modelCalls++,abortSignal));}},
       io:{confirmObjection,question:async()=>{beforePrompt?.(promptCalls++);return prompts.shift()??null;},progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
         confirm:async edit=>{confirmations.push(edit);return confirm(edit);}}
@@ -590,4 +590,39 @@ test('untagged legacy history retains only user-authored prompts, not potentiall
   const resumed=await f.run({resume:first.record.id,write:false,decide:()=>answer('ok')});
   assert.deepEqual(resumed.inputs[0].history,[{prompt:'fix it',context:'user-prompt-only'}]);
   assert.doesNotMatch(JSON.stringify(resumed.inputs[0]),new RegExp(marker));
+});
+
+
+test('explicit owner JSON assertion verifies actual tracked edited bytes rather than a model success claim',async t=>{
+  const f=fixture(t);
+  const path='fixture.json', file=join(f.root,path);
+  writeFileSync(file,'{"feature":{"a/b":1}}');
+  execFileSync('/usr/bin/git',['-C',f.root,'add','--',path]);
+  const expectation={assertJson:path,jsonPointer:'/feature/a~1b',jsonEquals:'2'};
+  function change(from,to) {return (info,i)=>{
+    if(i===0)return act('read',{path});
+    if(i===1)return act('edit',{path,digest:info.observations.at(-1).result.digest,find:'"a/b":'+from,replace:'"a/b":'+to});
+    return answer('Changed it to 2');
+  };}
+  const wrong=await f.run({decide:change(1,99),expectation});
+  assert.equal(wrong.record.turns[0].state,'incomplete');
+  assert.equal(wrong.record.turns[0].acceptance.outcome,'fail');
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).feature['a/b'],99);
+  assert.deepEqual(wrong.record.turns[0].verifiedArtifacts,[]);
+  assert.ok(!wrong.inputs.some(input=>Object.hasOwn(input,'acceptance')));
+  const correct=await f.run({decide:change(99,2),expectation});
+  const receipt=correct.record.turns[0];
+  assert.equal(receipt.state,'answered');
+  assert.deepEqual(receipt.acceptance,{profile:'json-scalar/v1',path,pointer:'/feature/a~1b',expected:2,
+    digest:createHash('sha256').update(readFileSync(file)).digest('hex'),outcome:'pass'});
+  assert.deepEqual(receipt.verifiedArtifacts,[]);
+  const status=JSON.parse(execFileSync(process.execPath,['bin/darwin.mjs','agent','chat','--project','demo','--status',correct.record.id,'--config',
+    (()=>{const file=join(f.tmp,'assert-config.json');writeFileSync(file,JSON.stringify({stateDir:f.stateDir,projects:{demo:f.root}}));return file;})()],
+    {encoding:'utf8'}));
+  assert.deepEqual(status.lastTurn.acceptance,receipt.acceptance);
+  writeFileSync(join(f.root,'untracked.json'),'{"feature":{"a/b":2}}');
+  const untracked=await f.run({decide:()=>answer('done'),expectation:{...expectation,assertJson:'untracked.json'}});
+  assert.equal(untracked.record.turns[0].state,'incomplete');
+  assert.equal(untracked.record.turns[0].acceptance.outcome,'unknown');
+  await assert.rejects(f.run({decide:()=>answer('done'),expectation:{...expectation,jsonEquals:'{}'}}));
 });

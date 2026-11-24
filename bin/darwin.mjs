@@ -19,6 +19,7 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
   restart      正常停止并重启网关；Codex 任务不受影响
   ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
   agent        本机交互 Agent：chat --project NAME [--resume ID] [--write-worktree] [--allow-worker] [--allow-objection] [--rapport ID] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--config PATH]
+               可选本机验收：--assert-json PATH --json-pointer PTR --json-equals SCALAR
                查看会话回执：chat --project NAME --status ID [--config PATH]
                主 Agent 同侪通信：peer help（同一用户、同一项目，本机）
                本机只读目标：verify-head --project NAME --commit SHA [--config PATH]

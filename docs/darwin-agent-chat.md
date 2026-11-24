@@ -24,6 +24,15 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 
 本地验证：`node --test test/darwin-chat.test.mjs test/agent-goal.test.mjs`；`node --test test/integration/darwin-chat-pi.test.mjs` 使用真实锁版本 pi SDK 和只在本机的合成模型服务，不使用个人账户。
 
+对于配置修改，可以由操作者预先指定一个固定的 JSON 验收条件：
+
+```sh
+node bin/darwin.mjs agent chat --project demo --write-worktree --config /绝对路径/config.json \
+  --assert-json settings/feature.json --json-pointer /flags/enabled --json-equals true
+```
+
+仅检查当前项目已跟踪的普通 JSON 文件，在模型结束后由程序读取实际字节，回执记录预先指定的路径、标量和文件 SHA-256。条件不满足或无法核实时，本轮不能标为已答复；模型的文字不覆盖回执。该检查不执行应用或脚本，不验证其他行为，也不会自动回滚错误编辑。数字按 JavaScript 的 JSON 数值语义比较。条件将保存在本机会话里，也可能出现在终端历史；不要填写敏感数据。
+
 ## Agent 管理：限定的只读子代理
 
 运行时加 `--allow-worker`，Darwin 可以为当前对话并发派多个独立的只读子任务，例如「分派格式和调用入口两个角色，各自调查，然后给我两份原始答复」。父 Agent 可以创建、列出、查看状态、停止、对已停止或结束的任务追问、收取准确派发版本的答复。状态查询不冒充结果；只有收取时返回对应版本的答复和步骤。子代理使用同配置模型的独立上下文，不继承父对话原文，只能查看当前项目允许的文件或执行同一个固定语法检查。不会写文件、接入终端或再生成代理。模型选择的任务和读取内容适用上面的发送确认。

@@ -93,6 +93,41 @@ function bounded(value, max) {
 }
 export function projectDigest(root,path){try{return sample(root,path).digest;}catch{return null;}}
 
+// Fixed host verifier. No project code, schema hooks, models, or shell run.
+export function parseJsonExpectation(path,pointer,expectedJson) {
+  if(typeof path!=='string'||path.length>240||!path.endsWith('.json')||!path.split('/').every(visible)||
+      typeof pointer!=='string'||pointer.length>256||!pointer.startsWith('/')||/~(?![01])/.test(pointer)||
+      /[\u0000-\u001f\u007f-\u009f]/.test(pointer)||typeof expectedJson!=='string'||expectedJson.length>512)
+    throw new Error('JSON 验收需要项目内普通 .json 路径、以 / 开头的 JSON Pointer 和 JSON 标量。');
+  let expected;
+  try {expected=JSON.parse(expectedJson);}catch{throw new Error('JSON 验收目标必须是有效 JSON 标量。');}
+  if(expected!==null&&typeof expected!=='string'&&typeof expected!=='boolean'&&
+      !(typeof expected==='number'&&Number.isFinite(expected)&&(!Number.isInteger(expected)||Number.isSafeInteger(expected))))
+    throw new Error('JSON 验收仅支持 null、字符串、布尔值和有界数字。');
+  return {path,pointer,expected,parts:pointer.slice(1).split('/').map(x=>x.replace(/~1/g,'/').replace(/~0/g,'~'))};
+}
+export function verifyJsonExpectation(root,{path,pointer,expected,parts}) {
+  const evidence={profile:'json-scalar/v1',path,pointer,expected};
+  let digest;
+  try {
+    requireTracked(root,path);
+    const file=sample(root,path);
+    digest=file.digest;
+    let value=JSON.parse(file.text), found=true;
+    for(const key of parts) {
+      if(!value||typeof value!=='object'||!Object.hasOwn(value,key)||Array.isArray(value)&&!/^(?:0|[1-9][0-9]*)$/.test(key)) {
+        found=false;break;
+      }
+      value=value[key];
+    }
+    requireTracked(root,path);
+    if(sample(root,path).identity!==file.identity)return {...evidence,digest,outcome:'unknown'};
+    return {...evidence,digest,outcome:found&&expected===value?'pass':'fail'};
+  } catch {
+    return {...evidence,...(digest?{digest}:{}),outcome:'unknown'};
+  }
+}
+
 export async function useProjectTool(root, action, args, control) {
   const controls = control.signal;
   controls.throwIfAborted();
