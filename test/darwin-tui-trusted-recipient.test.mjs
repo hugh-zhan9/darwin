@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -109,7 +109,7 @@ async function setup(t,{trust='matching',historyScenario=false}={}) {
       child.stdout.on('data',check);child.on('exit',stopped);check();
     });
   }
-  return {cwd,stateDir,child,requests,log,waitFor,sourcePath,privateText,send:text=>child.stdin.write(text)};
+  return {cwd,stateDir,child,requests,log,raw:()=>out,waitFor,sourcePath,privateText,send:text=>child.stdin.write(text)};
 }
 
 
@@ -194,5 +194,45 @@ test('same window remembers only pure chat; file turn and cleared history never 
   f.send('new fixture question\r');
   await f.waitFor(/fixture fresh answer/);
   assert.deepEqual(Object.keys(payload(f.requests[4])).sort(),['capabilities','goal','role']);
+  await stop(f);
+});
+
+test('footer has no pre-created id and tracks the persisted session through clear, resume, and fork',requiresPty,async t=>{
+  const f=await setup(t,{historyScenario:true});
+  await f.waitFor(/输入任务…/);
+  await f.waitFor(/fixture\/local/);
+  const uuid=/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/;
+  const footerIds=()=>[...f.raw().matchAll(/\x1b\[30;1H(?:\x1b\[[0-9;]+m)?([^\x1b]*)/g)]
+    .map(match=>match[1].match(uuid)?.[0]).filter(Boolean);
+  const journal=join(f.stateDir,'agent-chat-v1');
+  assert.deepEqual(footerIds(),[]);
+  assert.equal(existsSync(journal),false);
+  f.send(oneGoal+'\r');
+  await f.waitFor(/fixture pure answer/);
+  await f.waitFor(/输入任务…/);
+  const first=footerIds().at(-1);
+  assert.match(first??'',uuid);
+  assert.equal(JSON.parse(readFileSync(join(journal,first,'session.json'),'utf8')).id,first);
+  f.send('/clear\r');
+  await f.waitFor(/已清空聊天上下文/);
+  await f.waitFor(/输入任务…/);
+  const second=footerIds().at(-1);
+  assert.match(second??'',uuid);assert.notEqual(second,first);
+  assert.equal(JSON.parse(readFileSync(join(journal,second,'session.json'),'utf8')).id,second);
+  f.send('/resume '+first+'\r');
+  await f.waitFor(/仅接受键入确认/);
+  f.send('yes\r');
+  await f.waitFor(/输入任务…/);
+  assert.equal(footerIds().at(-1),first);
+  f.send('/fork\r');
+  await f.waitFor(/仅接受键入确认/);
+  f.send('yes\r');
+  await f.waitFor(/已分支/);
+  await f.waitFor(/输入任务…/);
+  const third=footerIds().at(-1);
+  assert.match(third??'',uuid);assert.notEqual(third,first);assert.notEqual(third,second);
+  assert.deepEqual(readdirSync(journal).sort(),[first,second,third].sort());
+  assert.equal(JSON.parse(readFileSync(join(journal,third,'session.json'),'utf8')).id,third);
+  assert.doesNotMatch(JSON.stringify(f.requests),uuid);
   await stop(f);
 });

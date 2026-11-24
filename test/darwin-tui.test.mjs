@@ -279,3 +279,14 @@ test('elevated scope and active confirmation still have a contextual permission 
   input.send('no\r');
   assert.equal(await approval,'no');
 });
+
+test('footer keeps a genuine complete session UUID before compacting directory and model',()=>{
+  const sessionId='de189fb2-bae6-45b7-b907-651b9bc52202';
+  const header={model:'fixture/local-with-a-long-model-name',cwd:'/workspace/projects/a-long-repository',sessionId};
+  const wide=renderDarwinFrame({columns:132,rows:30,header});
+  assert.equal(wide.lines.at(-1),header.model+'  ·  '+header.cwd+'  ·  '+sessionId);
+  for(const columns of [37,40,48,55])
+    assert.ok(renderDarwinFrame({columns,rows:25,header}).lines.at(-1).endsWith(sessionId));
+  assert.ok(!renderDarwinFrame({columns:26,rows:14,header}).lines.at(-1).includes(sessionId.slice(0,8)));
+  assert.ok(!renderDarwinFrame({columns:112,rows:30,header:{...header,sessionId:''}}).lines.at(-1).includes(sessionId));
+});

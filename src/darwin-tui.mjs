@@ -71,6 +71,24 @@ function clipPath(value,max){
   return clip(text,1)+'…'+tail.join('');
 }
 
+const sessionUuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+function footerIdentity(header,contentWidth){
+  const sep='  ·  ', sepWidth=cells(sep), model=line(header.model), cwd=line(header.cwd);
+  const id=typeof header.sessionId==='string'&&sessionUuid.test(header.sessionId)&&header.sessionId.length<=contentWidth?
+    header.sessionId:'';
+  // The UUID is never elided. If there is no room beside it, compact the
+  // other fields (directory first among them), or omit them entirely.
+  const budget=contentWidth-(id?id.length+sepWidth:0);
+  if(budget<1)return id;
+  const textFields=[model,cwd].filter(Boolean);
+  if(cells(textFields.join(sep))<=budget)return [...textFields,id].filter(Boolean).join(sep);
+  let modelName=clip(model,cwd?Math.floor(budget/2):budget);
+  let pathWidth=budget-cells(modelName)-(modelName&&cwd?sepWidth:0);
+  if(cwd&&pathWidth<6){modelName='';pathWidth=budget;}
+  const path=clipPath(cwd,Math.max(0,pathWidth));
+  return [modelName,path,id].filter(Boolean).join(sep);
+}
+
 export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offset=0,
   prompt='',kind='compose',draft=[],caret=draft.length,commands=[]}={}){
   const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
@@ -96,7 +114,6 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     commands.filter(command=>command.startsWith(before)).slice(0,5):[];
   const state=line(header.state)||active;
   const mode=line(header.permissions??header.mode);
-  const model=line(header.model);
   const effort=line(header.effort);
   const draftTone=showPlaceholder?'muted':'plain';
   const elevated=/独立工作树|每次写入须确认|子 Agent|同侪|交接|默契|异议/.test(mode);
@@ -106,10 +123,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     !idle?state:null,
     !idle&&effort&&!['默认','未选择','提供方默认'].includes(effort)?'推理 '+effort:null,
   ].filter(Boolean).join('  ·  '),contentWidth);
-  const modelName=clip(model,Math.max(8,Math.floor(contentWidth/2)));
-  const metaSeparator=modelName?'  ·  ':'';
-  const pathWidth=contentWidth-cells(modelName)-cells(metaSeparator);
-  const meta=clip(modelName+(header.cwd&&pathWidth>=6?metaSeparator+clipPath(header.cwd,pathWidth):''),contentWidth);
+  const meta=footerIdentity(header,contentWidth);
   // Shrinking a live terminal never clears the draft or exits raw mode. The
   // start-up gate chooses readline for already-small terminals.
   if(h<5) {

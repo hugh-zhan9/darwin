@@ -329,10 +329,10 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         save();
       }
     }
-    await io.sessionStarted?.();
+    const sessionIdShown=await io.sessionStarted?.(record.id);
     const event=(name,detail={})=>logger?.event(name,{sessionId:record.id,...detail});
     event('session-start',{phase:'session',outcome:'ready'});
-    io.progress('Darwin 会话 '+record.id);
+    if(sessionIdShown!==true)io.progress('Darwin 会话 '+record.id);
     if (record.state==='running'||record.state==='unknown') {
       event('recovery',{phase:'session',outcome:'blocked',errorCode:'receipt_unknown'});
       event('session-end',{phase:'session',outcome:'unknown'});
@@ -718,7 +718,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     const projectLabel=startup?'当前目录':requestedProject;
     const version=ui.isTui?shippedVersion():undefined;
     const startHeader=(configuredModel='')=>ui.setHeader({version,
-      project:projectLabel,cwd:config?.root??cwd,model:configuredModel,
+      project:projectLabel,cwd:config?.root??cwd,model:configuredModel,sessionId:'',
       effort:'未选择',mode:'',permissions:'',state:'等待输入'});
     startHeader();
     const composerFirst=Boolean(ui.isTui&&(startup||!isScopedChat(options)));
@@ -826,15 +826,16 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     do {
       restart=null;
       try{await runDarwinChat({config,options,transport,logger,signal:abort.signal,io:{
-      async sessionStarted(){
+      async sessionStarted(sessionId){
         let effort='provider-default';
         try{effort=(await transport.effort()).current;}catch{/* no network; keep the unknown default label */}
-        ui.setHeader({project:projectLabel,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,
+        ui.setHeader({project:projectLabel,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,sessionId,
           effort:effort==='provider-default'?'提供方默认':effort,...chatHeaderPermissions(config,options),state:'就绪'});
-        if(!fallback)return;
+        if(!fallback)return ui.isTui===true;
         const previous=fallback.transport;
         fallback=null;
         if(previous!==transport)await previous.close();
+        return ui.isTui===true;
       },
       async slash(cmd,args,inspect){
         const scoped=isScopedChat(options);
@@ -1025,6 +1026,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         fallback=null;
       }
       if(restart&&!abort.signal.aborted){
+        ui.setHeader({sessionId:''});
         const previous=transport;
         if(restart.resume)fallback={transport,options:{...options,resume:restart.previousId}};
         transport=restart.transport;
