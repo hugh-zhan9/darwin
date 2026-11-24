@@ -20,6 +20,17 @@ const peerProposals = ['peer_propose_send','peer_propose_reply'];
 const handoffActions=actionNames.filter(action=>action!=='edit');
 const conversationActions=['ask','finish'];
 const projectDataActions=['list','search','read','check'];
+const safeModelFailure=Object.freeze({
+  model_timeout:'等待模型超时。未收到本轮回复，可手动重试。',
+  turn_timeout:'本轮已超时，未再继续。',
+  model_format:'模型回复的格式不符合 Darwin 协议，本轮未继续。',
+  model_incomplete:'模型没有返回完整回复，本轮未完成。',
+  provider_auth:'模型服务拒绝了认证或权限，请检查本机模型设置。',
+  provider_rate_limit:'模型服务限制了请求频率，请稍后再试。',
+  provider_status:'模型服务未接受本次请求。',
+  provider_error:'未能连接模型服务，本轮未完成。',
+});
+
 const isScopedChat=options=>Object.keys(options).some(key=>!['project','config','resume','forkContext','slashResume','plain'].includes(key));
 const peerReadActions = ['peer_list','peer_inbox','peer_status'];
 const maxActions = 12;
@@ -362,8 +373,9 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       if(!safeWorker(worker))throw new Error('子代理上下文不属于当前默契版本。');
       if(!isRapportCurrent(workerContext(worker).rapportContext))throw new Error('子代理的默契上下文已撤回。');
     };
+    let pendingModels=0;
     async function modelDecision(input,turnSignal,beforeDispatch,turnId){
-      if(input.role!=='worker')io.activity?.('等待模型');
+      if(pendingModels++===0)io.modelPending?.(true);
       const begin=Date.now();
       event('model-start',{turnId,phase:input.role==='worker'?'worker':'model'});
       try{
@@ -379,7 +391,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         event('model-end',{turnId,phase:input.role==='worker'?'worker':'model',
           outcome:signal.aborted?'cancelled':'error',errorCode:reason,durationMs:Date.now()-begin});
         throw error;
-      }
+      }finally{if(--pendingModels===0)io.modelPending?.(false);}
     }
     const workers=childManager({record,root:config.root,transport:{decide:modelDecision},
       diagnostic:event,parseReply,save,assertRoot,signal,visible:safeWorker,guard:guardWorker});
@@ -430,7 +442,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       event('turn-start',{phase:'turn',turnId:turn.id});
       record.turns.push(turn); record.state='running'; save();
       const observations=[];
-      let projectDataDenied=false;
+      let projectDataDenied=false,modelReply=false,modelFailure;
       // Only a successful parent read in this exact turn can authorize a
       // matching edit proposal, never history, a known hash or worker output.
       const readDigests=new Map();
@@ -444,6 +456,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           turn.tea=await discuss({workers,record,question:turn.prompt,turn,signal:turnSignal});
           turn.state=turn.tea.state==='answered'?'answered':signal.aborted?'cancelled':'incomplete';
           turn.answer=JSON.stringify(turn.tea);
+          modelReply=turn.tea.state==='answered';
         }
         while (turn.state==='running'&&turn.steps.length<maxActions) {
           turnSignal.throwIfAborted();
@@ -470,6 +483,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           turn.steps.push(step); save();
           if(reply.action==='finish'||reply.action==='ask') {
             turn.answer=boundedReply(reply.args);
+            modelReply=true;
             step.state='returned';
             if(reply.action==='ask')turn.state='waiting';
             else {
@@ -595,7 +609,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         if(turn.state==='running')turn.state='incomplete';
       } catch (error) {
         turn.state=signal.aborted?'cancelled':error?.code==='rapport_changed'?'waiting':'incomplete';
-        if(error?.code==='rapport_changed')turn.answer='默契已变更或撤回，本轮已停止；请重新明确目标。';
+        if(error?.code==='rapport_changed'){turn.answer='默契已变更或撤回，本轮已停止；请重新明确目标。';modelReply=false;}
+        if(turn.state==='incomplete'){
+          const code=turnSignal.aborted?'turn_timeout':error?.code;
+          if(Object.hasOwn(safeModelFailure,code))modelFailure=code;
+        }
       }
       turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
       if(rememberPlainChat&&['answered','waiting'].includes(turn.state)&&turn.steps.length===1&&
@@ -608,7 +626,8 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       const unknownPeer=turn.steps.find(s=>s.state==='unknown'&&peerProposals.includes(s.action));
       io.answer(turn.answer??(turn.state==='cancelled'?'已取消。':unknownPeer?
         '同侪提交结果未确认；请使用 peer status 核对请求 '+unknownPeer.fact.requestId+'，不要自动重发。':
-        turn.state==='unknown'?'写入结果未确认；请人工核对文件。':'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[],turn.acceptance);
+        turn.state==='unknown'?'写入结果未确认；请人工核对文件。':
+          modelFailure?safeModelFailure[modelFailure]:'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[],turn.acceptance,{modelReply,modelFailure});
       if(handoff||options.tea||record.state==='unknown')break;
     } } finally {
       try{workers.close();}finally{event('session-end',{phase:'session',outcome:signal.aborted?'cancelled':record.state});}
@@ -678,7 +697,7 @@ function shippedVersion(){
 }
 function chatHeaderPermissions(config,options){
   const canRead=!config.cwdMode||!!config.cwdWorkspace;
-  const flags=[canRead?'仅 Git 跟踪文件':'无文件访问'];
+  const flags=[options.write?'受控写入':canRead?'仅 Git 跟踪文件':'无文件访问'];
   if(options.write)flags.push('每次写入须确认');
   if(options.worker||options.tea)flags.push('只读子 Agent');
   if(options.peerRead)flags.push('同侪元数据');
@@ -687,7 +706,7 @@ function chatHeaderPermissions(config,options){
   if(options.rapport)flags.push('选定默契');
   if(options.objection)flags.push('异议由你决定');
   if(options.handoff)flags.push('仅本轮交接');
-  return {mode:options.write?'独立工作树':canRead?'只读':'仅聊天',permissions:flags.join(' · ')};
+  return {mode:options.write?'受控写入':canRead?'只读':'仅聊天',permissions:flags.join(' · ')};
 }
 
 async function interactiveChat(options,launch,startup,logger,setPhase,setWarning) {
@@ -961,13 +980,20 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         } else display('未知或格式错误的本机命令：'+safeQuote(cmd)+'。使用 /help 查看命令。');
       },
       activity:state=>ui.setHeader({state}),
+      modelPending:value=>ui.setHeader({modelPending:value}),
       question:prompt=>{
         if(initialGoal!==null){const goal=initialGoal;initialGoal=null;ui.user(clean(goal));ui.setHeader({state:'处理中'});return goal;}
         return question(prompt,abort.signal,'composer');
       },progress,
-      answer:(text,state,facts,acceptance)=>{
+      answer:(text,state,facts,acceptance,{modelReply,modelFailure}={})=>{
         ui.setHeader({state:state==='unknown'?'结果待核对':state==='cancelled'?'已停止':'本轮结束'});
-        display('Darwin ['+state+']：'+clean(text));
+        if(ui.isTui){
+          if(modelReply)ui.answer(clean(text));
+          else progress(clean(text));
+          if(state==='incomplete'&&modelReply&&!modelFailure)progress('本轮未完成。');
+          else if(state==='cancelled')progress('本轮已停止。');
+          else if(state==='unknown')progress('结果仍待核对。');
+        }else ui.answer('Darwin ['+state+']：'+clean(text));
         if(acceptance)display('JSON 验收 ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+
           ' '+safeQuote(acceptance.pointer)+' = '+safeQuote(acceptance.expected)+(acceptance.digest?' SHA-256 '+acceptance.digest:''));
         for(const f of facts)display('已核实语法：'+clean(f.path)+' '+f.digest+'（不代表目标或功能已验证）');

@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createDarwinTransport } from '../../src/darwin-chat-http.mjs';
 import { runDarwinChat } from '../../src/darwin-chat.mjs';
 import { runContinuityCli } from '../../src/darwin-continuity-cli.mjs';
@@ -12,7 +13,7 @@ import { ChatGoalBridge } from '../../src/darwin-continuity-chat.mjs';
 import { ContinuityStore } from '../../src/darwin-continuity.mjs';
 import { createChatDiagnosticLog, readChatDiagnosticLogs } from '../../src/darwin-chat-log.mjs';
 
-async function fixture(t,respond,{reasoning=false}={}) {
+async function fixture(t,respond,{reasoning=false,timeoutMs}={}) {
   const home=realpathSync(mkdtempSync(join(tmpdir(),'darwin-native-synthetic-')));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const root=join(home,'project'),stateDir=join(home,'state');
@@ -40,7 +41,7 @@ async function fixture(t,respond,{reasoning=false}={}) {
       models:[{id:'local',...(reasoning?{efforts:['low','medium','high']}:{})}]}},
     defaultModel:{provider:'fixture',id:'local'},
   };
-  const model=await createDarwinTransport(config);
+  const model=await createDarwinTransport(config,{timeoutMs});
   t.after(()=>model.close());
   return {root,stateDir,model,requests,requestAuth,config,home};
 }
@@ -145,4 +146,22 @@ test('native read-only goal continuation uses its bound endpoint and refuses rer
   const payload=JSON.parse(requests[1].messages.at(-1).content);
   assert.equal(payload.history.at(-1).prompt,'Original fixture prompt');
   assert.ok(!payload.capabilities.includes('edit'));
+});
+
+test('native late model response has true pending lifecycle and renders a specific safe timeout',async t=>{
+  const marker='LATE_RESPONSE_MUST_NOT_RENDER';
+  const {root,stateDir,model,requests}=await fixture(t,async()=>{
+    await delay(180);
+    return proposal('finish',{text:marker});
+  },{timeoutMs:80});
+  const prompts=['fixture question','/quit'],pending=[],answers=[];
+  const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,signal:AbortSignal.timeout(3500),
+    io:{question:async()=>prompts.shift(),progress(){},modelPending:value=>pending.push(value),answer:(...args)=>answers.push(args)}});
+  assert.equal(requests.length,1);
+  assert.deepEqual(pending,[true,false]);
+  assert.equal(record.turns[0].state,'incomplete');
+  assert.match(answers[0][0],/等待模型超时/);
+  assert.equal(answers[0][4].modelFailure,'model_timeout');
+  assert.equal(answers[0][4].modelReply,false);
+  assert.doesNotMatch(JSON.stringify(answers),new RegExp(marker));
 });

@@ -48,12 +48,15 @@ export function canUseDarwinTui({input=process.stdin,output=process.stdout,env=p
 
 // Returns the text plane and cursor only, with no terminal control sequences.
 // Treat everything belonging to the user/model/project as text, including ESC.
-const toneLabel={user:'你  ',assistant:'Darwin  ',tool:'工具  ',notice:'',approval:'审批  '};
+const toneLabel={user:'› ',assistant:'● ',tool:'  ',notice:'',approval:'审批  '};
 const wrappedCache=new WeakMap();
 function rowsFor(entry,width){
   let cached=wrappedCache.get(entry);
   if(cached?.width===width&&cached.text===entry.text&&cached.tone===entry.tone)return cached.rows;
-  const rows=wrap((Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'')+scrub(entry.text),width);
+  const prefix=Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'';
+  const columns=cells(prefix);
+  const rows=wrap(scrub(entry.text),Math.max(1,width-columns))
+    .map((text,i)=>(i?' '.repeat(columns):prefix)+text);
   wrappedCache.set(entry,{width,text:entry.text,tone:entry.tone,rows});
   return rows;
 }
@@ -114,13 +117,14 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     commands.filter(command=>command.startsWith(before)).slice(0,5):[];
   const state=line(header.state)||active;
   const mode=line(header.permissions??header.mode);
+  const access=line(header.mode);
   const effort=line(header.effort);
   const draftTone=showPlaceholder?'muted':'plain';
   const elevated=/独立工作树|每次写入须确认|子 Agent|同侪|交接|默契|异议/.test(mode);
   const idle=normal&&['等待输入','输入'].includes(state);
   const status=clip([
-    (elevated||kind==='approval')?mode:null,
-    !idle?state:null,
+    (elevated||kind==='approval')?mode:['仅聊天','只读','受控写入'].includes(access)?access:null,
+    !idle&&!header.modelPending?state:null,
     !idle&&effort&&!['默认','未选择','提供方默认'].includes(effort)?'推理 '+effort:null,
   ].filter(Boolean).join('  ·  '),contentWidth);
   const meta=footerIdentity(header,contentWidth);
@@ -144,29 +148,33 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     ...(frameBox?[[rule,'muted']]:[]),
     ...draftLines.map((text,i)=>[text,i===0?draftTone:'plain']),
     ...(frameBox?[[rule,'muted']]:[]),
-    ...(h>=6&&meta?[[meta,'muted']]:[]),
     ...(status?[[status,'muted']]:[]),
+    ...(h>=6&&meta?[[meta,'muted']]:[]),
   ];
   const bodyHeight=Math.max(0,h-top.length-footer.length);
-  const history=entries.flatMap(entry=>rowsFor(entry,contentWidth));
+  const history=entries.flatMap(entry=>rowsFor(entry,contentWidth).map(text=>[text,
+    entry.tone==='user'?'user':entry.tone==='tool'?'muted':'plain']));
   const maxOffset=Math.max(0,history.length-bodyHeight);
   const boundedOffset=Math.min(maxOffset,Math.max(0,offset));
   const end=history.length-boundedOffset;
-  const recent=history.slice(Math.max(0,end-bodyHeight),end);
-  // The idle footer never carries a shortcut billboard. Only when someone
-  // actually scrolls the transcript do we show the way back to its bottom.
-  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=clip('历史 · PgDn 返回最新',contentWidth);
+  const showPending=!boundedOffset&&bodyHeight>0&&header.modelPending===true;
+  const room=bodyHeight-(showPending?1:0);
+  const recent=history.slice(Math.max(0,end-room),end);
+  if(showPending)recent.push(['… 等待模型','muted']);
+  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip('历史 · PgDn 返回最新',contentWidth),'muted'];
   const inputRow=top.length+bodyHeight+(contextual?1:0)+(frameBox?1:0)+1;
-  // Keep the first transcript row under the header without shifting the
-  // footer as output grows. Pad the middle, never the prompt.
-  const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??'');
-  const paintedRows=[...top.map(text=>[text,'plain']),...body.map((text,i)=>[text,boundedOffset&&i===bodyHeight-1?'muted':'plain']),...footer];
+  // Keep the transcript under the header and pad the middle, never the prompt.
+  const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??['','plain']);
+  const paintedRows=[...top.map(text=>[text,'plain']),...body,...footer];
   return {lines:paintedRows.map(([text])=>clip(text,contentWidth)),styles:paintedRows.map(([,style])=>style),
     row:Math.min(h,inputRow+(index-first)),column:Math.min(w,col),maxOffset,suggestions};
 }
 
 export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[],env=process.env}={}){
   const color=!env.NO_COLOR;
+  const background=Number(String(env.COLORFGBG??'').split(';').at(-1));
+  const light=background===7||background===15||background>=244&&background<=255;
+  const userShade=CSI+(light?'48;5;254;38;5;235m':'48;5;238;38;5;255m');
   let header={},entries=[],entryLength=0,draft=[],caret=0,offset=0,closed=false,pending=null;
   let buffered='',pasting=false,pasted='',discardPaste=false,frame,escapeTimer,geometry='';
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
@@ -184,7 +192,8 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const plane=frame.lines.map((text,i)=>{
       const style=frame.styles[i];
       if(!resized&&previous?.lines[i]===text&&previous?.styles[i]===style)return '';
-      const presented=color&&style==='muted'&&text?muted+text+resetStyle:text;
+      const presented=!color||!text?text:style==='muted'?muted+text+resetStyle:style==='user'?
+        userShade+text+' '.repeat(Math.max(0,Math.min(360,output.columns||80)-1-cells(text)))+resetStyle:text;
       return ansi(i+1,1)+presented+CSI+'K';
     }).join('');
     output.write(CSI+'?25l'+(resized?CSI+'2J':'')+plane+ansi(frame.row,frame.column)+CSI+'?25h');

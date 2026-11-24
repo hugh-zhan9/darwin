@@ -60,11 +60,12 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
   const answer=tui.question('Your goal',{kind:'compose'});
   const initial=screen(output);
   assert.match(initial[0],/^Darwin ·|^Darwin {2}·/);
-  assert.match(initial[20],/^─+$/);
-  assert.equal(initial[21],'› 输入任务…');
-  assert.match(initial[22],/^─+$/);
+  assert.match(initial[19],/^─+$/);
+  assert.equal(initial[20],'› 输入任务…');
+  assert.match(initial[21],/^─+$/);
+  assert.equal(initial[22],'只读');
   assert.equal(initial[23],'grok/fixture  ·  /project/demo');
-  assert.ok(initial.slice(1,20).every(row=>!row));
+  assert.ok(initial.slice(1,19).every(row=>!row));
   assert.doesNotMatch(initial.join('\n'),/Your goal|Ctrl-J|PgUp/);
   assert.match(output.writes.join(''),/\x1b\[2;90m› 输入任务…\x1b\[0m/);
   tui.append('one-role-body\x1b[2J',{tone:'assistant'});
@@ -72,7 +73,7 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
   const active=screen(output);
   assert.match(active[1],/one-role-body�\[2J/);
   assert.match(active[2],/two-tool-body/);
-  assert.equal(active[21],initial[21]);
+  assert.equal(active[20],initial[20]);
   assert.equal(active[23],initial[23]);
   input.send('你好');
   assert.match(output.writes.at(-1),/› 你好/);
@@ -268,7 +269,7 @@ test('elevated scope and active confirmation still have a contextual permission 
   const {tui,output,input}=fixture(t);
   tui.setHeader({cwd:'/repo/worktree',model:'fixture/local',mode:'独立工作树',permissions:'仅 Git 跟踪文件 · 每次写入须确认'});
   const draft=tui.question('输入任务');
-  assert.match(screen(output).at(-1),/每次写入须确认/);
+  assert.match(screen(output).at(-2),/每次写入须确认/);
   input.send('review\r');
   assert.equal(await draft,'review');
   const approval=tui.question('精确文件范围',{kind:'approval'});
@@ -289,4 +290,25 @@ test('footer keeps a genuine complete session UUID before compacting directory a
     assert.ok(renderDarwinFrame({columns,rows:25,header}).lines.at(-1).endsWith(sessionId));
   assert.ok(!renderDarwinFrame({columns:26,rows:14,header}).lines.at(-1).includes(sessionId.slice(0,8)));
   assert.ok(!renderDarwinFrame({columns:112,rows:30,header:{...header,sessionId:''}}).lines.at(-1).includes(sessionId));
+});
+
+test('transcript visually separates user, model, tools and non-persistent pending state',t=>{
+  const {tui,output}=fixture(t,{COLORFGBG:'0;15'});
+  tui.setHeader({cwd:'/repo/demo',model:'fixture/local',mode:'仅聊天',state:'处理中'});
+  tui.append('用户提问',{tone:'user'});
+  tui.setHeader({modelPending:true});
+  let visible=screen(output).join('\n');
+  assert.match(visible,/^› 用户提问/m);
+  assert.match(visible,/… 等待模型/);
+  assert.doesNotMatch(visible,/^● /m);
+  assert.match(output.writes.join(''),/\x1b\[48;5;254;38;5;235m› /);
+  tui.setHeader({modelPending:false});
+  tui.append('读取返回摘要',{tone:'tool'});
+  tui.append('模型答复',{tone:'assistant'});
+  visible=screen(output).join('\n');
+  assert.doesNotMatch(visible,/… 等待模型|工具  |你  |Darwin Darwin/);
+  assert.match(visible,/^  读取返回摘要/m);
+  assert.match(visible,/^● 模型答复/m);
+  assert.equal(screen(output).at(-1),'fixture/local  ·  /repo/demo');
+  assert.match(screen(output).at(-2),/仅聊天/);
 });

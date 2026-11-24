@@ -91,7 +91,7 @@ test('modern terminal offers its composer before model consent; refusal starts n
   assert.ok(result.stdout.includes(f.repo));
   const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
   assert.ok(result.stdout.split(/\r?\n/).some(line=>line.includes('Darwin')&&line.includes(version)));
-  assert.doesNotMatch(result.stdout,/你  viewport fixture task/); // Denied draft never becomes a transcript entry.
+  assert.doesNotMatch(result.stdout,/\x1b\[48;5;\d+;38;5;\d+m› viewport fixture task/); // Denied draft never becomes a transcript entry.
   assert.match(result.stdout,/仅 Git 跟踪文件/);
   assert.match(result.stdout,/127\.0\.0\.1:1/);
   assert.ok(result.stdout.indexOf('输入任务…')<result.stdout.indexOf('127.0.0.1:1'));
