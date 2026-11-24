@@ -115,7 +115,9 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
   {skip:!python||process.platform==='win32',timeout:14_000},async t=>{
     const f=await setup(t,{nested});
     await f.waitFor(exact(f.cwd));
-    await f.waitFor(/Enter|你：/);
+    await f.waitFor(/输入任务/);
+    assert.match(f.log(),/本地输入.*首次发送前确认/);
+    assert.doesNotMatch(f.log(),/模型未连接|尚未授权/);
     assert.doesNotMatch(f.log(),/请输入项目编号|\d+\. (?:left|right|third)|选择 Darwin 项目|Darwin 将使用/);
     assert.equal(f.requests.length,0);
     assert.ok(!existsSync(join(f.stateDir,'agent-chat-v1')));
@@ -148,7 +150,7 @@ test('nested Git cwd cannot read ancestor files and lists only tracked paths rel
   {skip:!python||process.platform==='win32',timeout:14_000},async t=>{
     const f=await setup(t,{nested:true,attemptCrossScope:true});
     await f.waitFor(exact(f.cwd));
-    await f.waitFor(/你：/);
+    await f.waitFor(/输入任务/);
     f.send('inspect this directory\r');
     await f.waitFor(/仅接受键入确认/);
     f.send('yes\r');

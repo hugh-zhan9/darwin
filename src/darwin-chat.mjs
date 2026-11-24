@@ -654,12 +654,12 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
     let initialGoal=null,draft='';
     const cwd=startup?fs.realpathSync(startup.cwd):config.root;
     const cwdIdentity=startup?identity(safeStat(cwd)):null;
-    const startHeader=()=>ui.setHeader({project:startup?'当前目录':options.project,cwd,model:'模型未连接',state:'尚未授权'});
+    const startHeader=()=>ui.setHeader({project:startup?'当前目录':options.project,cwd,model:'',state:'本地输入 · 首次发送前确认'});
     startHeader();
     const composerFirst=Boolean(startup&&ui.isTui);
     async function composeBeforeConsent(){
       while(!abort.signal.aborted){
-        const text=await question('你：',abort.signal,'composer',draft);
+        const text=await question('输入任务',abort.signal,'composer',draft);
         if(text===null||['/exit','/quit'].includes(text.trim()))return null;
         if(!text.trim()||text.length>2500){display('请输入不超过 2500 字符的目标。');draft=text;continue;}
         if(text.trim()==='/help'){
