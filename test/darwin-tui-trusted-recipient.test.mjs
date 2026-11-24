@@ -38,7 +38,7 @@ finally:
     except ProcessLookupError: pass
 `;
 
-async function setup(t,{trust='matching',historyScenario=false}={}) {
+async function setup(t,{trust='matching',historyScenario=false,permissionScenario=false}={}) {
   // Keep exact-path assertions within the 115-column fixture on macOS, where
   // the default TMPDIR's long /var/folders path legitimately wraps the header.
   const temp=realpathSync(mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'darwin-tui-project-')));
@@ -50,6 +50,7 @@ async function setup(t,{trust='matching',historyScenario=false}={}) {
   const sourcePath='fixture-private-source.mjs', privateText='unique-file-content-that-must-not-be-sent-before-exact-permission';
   writeFileSync(join(cwd,sourcePath),`export const value = '${privateText}';\n`);
   execFileSync('/usr/bin/git',['-C',cwd,'add',sourcePath]);
+  if(permissionScenario)execFileSync('/usr/bin/git',['-C',cwd,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture']);
   const requests=[];
   const server=createServer(async(req,res)=>{
     try {
@@ -58,7 +59,10 @@ async function setup(t,{trust='matching',historyScenario=false}={}) {
       requests.push(JSON.parse(json));
       const finish=text=>({action:'finish',args:{text}});
       const fileRead={action:'read',args:{path:sourcePath}};
-      const action=historyScenario?
+      const last=payload(requests.at(-1)).observations?.at(-1);
+      const edit={action:'edit',args:{path:sourcePath,digest:last?.result?.digest??'0'.repeat(64),find:privateText,replace:'fixture clean value'}};
+      const action=permissionScenario?([finish('permission test ready'),edit,finish('plan rejected the edit'),
+        fileRead,edit,finish('clean edit completed')][requests.length-1]??finish('unexpected')):historyScenario?
         ([finish('fixture pure answer'),fileRead,finish('fixture file answer'),finish('fixture follow-up answer'),
           finish('fixture fresh answer')][requests.length-1]??finish('unexpected')):
         requests.length===1?fileRead:finish('fixture-project-reply');
@@ -236,3 +240,35 @@ test('footer has no pre-created id and tracks the persisted session through clea
   assert.doesNotMatch(JSON.stringify(f.requests),uuid);
   await stop(f);
 });
+
+test('actual terminal defaults to Manual, Shift+Tab enters Plan, and Accept edits requires local opt-in plus separate disclosure',
+  requiresPty,async t=>{
+    const f=await setup(t,{permissionScenario:true});
+    await start(f);
+    await f.waitFor(/permission test ready/);
+    await f.waitFor(/Type a task…/);
+    assert.match(f.log(),/Manual.*Confirm each edit/);
+    f.send('\x1b[Z');
+    await f.waitFor(/Plan.*Explore without edits/);
+    f.send('fixture planning only\r');
+    await f.waitFor(/plan rejected the edit/);
+    await f.waitFor(/Type a task…/);
+    assert.ok(!payload(f.requests[1]).capabilities.includes('edit'));
+    assert.match(readFileSync(join(f.cwd,f.sourcePath),'utf8'),/unique-file-content/);
+    f.send('/permissions accept-edits\r');
+    await f.waitFor(/Type to confirm/);
+    assert.match(f.log(),/Enable Accept edits for this session only/);
+    assert.equal(f.requests.length,3);
+    f.send('yes\r');
+    await f.waitFor(/Accept edits.*Scoped edits only/);
+    await f.waitFor(/Type a task…/);
+    f.send('fixture clean target edit\r');
+    await f.waitFor(/Type to confirm/);
+    assert.equal(f.requests.length,4);
+    assert.ok(!JSON.stringify(f.requests[3]).includes(f.privateText));
+    f.send('yes\r');
+    await f.waitFor(/clean edit completed/);
+    assert.equal(f.requests.length,6);
+    assert.match(readFileSync(join(f.cwd,f.sourcePath),'utf8'),/fixture clean value/);
+    await stop(f);
+  });

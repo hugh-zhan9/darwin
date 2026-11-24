@@ -765,3 +765,39 @@ test('lowered Chat only does not send earlier project data or execute a proposed
   assert.doesNotMatch(JSON.stringify(payloads.slice(2)),/export const|demo\.mjs/);
   assert.equal(record.turns[1].steps[0].state,'rejected');
 });
+
+test('Manual and Plan enforce exact project edit permission on an ordinary Git checkout',async t=>{
+  const f=fixture(t), root=join(f.tmp,'original'), file=join(root,'demo.mjs');
+  const invoke=async(mode,approve)=>{
+    let i=0,prompts=['set value safely','/quit'], confirmations=0;
+    const result=await runDarwinChat({config:{root,stateDir:f.stateDir},options:{project:'ordinary'},
+      signal:new AbortController().signal,transport:{decide:async input=>JSON.stringify(editScript('2')(input,i++))},
+      io:{permission:()=>mode,question:async()=>prompts.shift(),progress(){},answer(){},confirm:async()=>{confirmations++;return approve;}}});
+    return {result,confirmations};
+  };
+  assert.equal((await invoke('Plan',true)).confirmations,0);
+  assert.equal(readFileSync(file,'utf8'),f.code);
+  assert.equal((await invoke('Manual',false)).confirmations,1);
+  assert.equal(readFileSync(file,'utf8'),f.code);
+  assert.equal((await invoke('Manual',true)).confirmations,1);
+  assert.match(readFileSync(file,'utf8'),/value = 2/);
+});
+
+test('Accept edits bypasses only individual confirmation for pristine ordinary files and falls back for dirty bytes',async t=>{
+  const f=fixture(t), root=join(f.tmp,'original'), file=join(root,'demo.mjs');
+  async function invoke(granted) {
+    let i=0, prompts=['set value safely','/quit'], confirmations=0;
+    await runDarwinChat({config:{root,stateDir:f.stateDir},options:{project:'ordinary'},
+      signal:new AbortController().signal,transport:{decide:async input=>JSON.stringify(editScript('2')(input,i++))},
+      io:{permission:()=> 'Accept edits',acceptEdits:()=>granted,question:async()=>prompts.shift(),progress(){},answer(){},confirm:async()=>{confirmations++;return false;}}});
+    return confirmations;
+  }
+  assert.equal(await invoke(false),0);
+  assert.equal(readFileSync(file,'utf8'),f.code);
+  writeFileSync(file,'// local edit\n'+f.code);
+  assert.equal(await invoke(true),1);
+  assert.match(readFileSync(file,'utf8'),/local edit[\s\S]*value = 1/);
+  writeFileSync(file,f.code);
+  assert.equal(await invoke(true),0);
+  assert.match(readFileSync(file,'utf8'),/value = 2/);
+});

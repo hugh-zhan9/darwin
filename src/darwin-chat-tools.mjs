@@ -108,6 +108,28 @@ function bounded(value, max) {
   return typeof value === 'string' && value.length > 0 && value.length <= max && !value.includes('\u0000');
 }
 export function projectDigest(root,path){try{return sample(root,path).digest;}catch{return null;}}
+// Never let Git stat-cache flags or filters turn a dirty preimage into an
+// automatic approval. Compare exact sampled bytes to the current HEAD blob.
+export function eligibleForAutomaticEdit(root,path,digest) {
+  try {
+    const index=requireTracked(root,path);
+    const [mode,oid]=index.split(' ');
+    const head=git(root,['ls-tree','-z','HEAD','--',path]);
+    if(!head.startsWith(mode+' blob '+oid+'\t')||head.split('\0').filter(Boolean).length!==1)return false;
+    if(hash(git(root,['cat-file','blob',oid]))!==digest)return false;
+    const file=sample(root,path), directory=fs.lstatSync(dirname(file.target),{bigint:true});
+    if(file.digest!==digest||file.stat.uid!==BigInt(process.getuid())||file.stat.gid!==BigInt(process.getgid())||
+       ![0o600n,0o644n].includes(file.stat.mode&0o7777n)||directory.uid!==file.stat.uid||
+       (directory.mode&0o022n)||requireTracked(root,path)!==index)return false;
+    // The default listing flags exceptional ACL/xattr metadata on macOS
+    // and ACL/security labels on Linux. Defer marked/unfamiliar files to
+    // explicit manual approval instead of assuming ownership survives rename.
+    const metadata=spawnSync('/bin/ls',['-ldn',file.target],{
+      env:{PATH:'/usr/bin:/bin',LC_ALL:'C'},encoding:'utf8',timeout:1000,maxBuffer:8192,
+    });
+    return metadata.status===0&&/^-rw-(?:r--|---)(?:r--|---) /.test(metadata.stdout);
+  }catch{return false;}
+}
 export function trackedProjectDigest(root,path) {
   try {
     requireTracked(root,path);

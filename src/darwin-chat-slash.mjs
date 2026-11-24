@@ -2,7 +2,7 @@ import { closeSync, constants, lstatSync, openSync, readSync, readdirSync, fstat
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-export const chatSlashCommands=['/exit','/quit','/help','/status','/clear','/model','/skills','/mcp','/effort','/fork','/resume','/context','/diff','/agents','/logs'];
+export const chatSlashCommands=['/exit','/quit','/help','/status','/clear','/model','/skills','/mcp','/effort','/fork','/resume','/context','/diff','/agents','/logs','/permissions'];
 const validName=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
 const maxPreviewBytes=8192;
 function preview(path){

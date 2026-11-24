@@ -140,7 +140,7 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
     assert.equal(f.requests.length,nested?1:2);
     const request=JSON.parse(f.requests[0].messages.at(-1).content);
     assert.equal(request.goal,marker+' recovered');
-    assert.deepEqual(request.capabilities,['list','search','read','check','finish','ask']);
+    assert.deepEqual(request.capabilities,['list','search','read','edit','check','finish','ask']);
     if(!nested){
       const fallback=JSON.parse(f.requests[1].messages.at(-1).content);
       assert.equal(fallback.observations.at(-1).result.outcome,'rejected');

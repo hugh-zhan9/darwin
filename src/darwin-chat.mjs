@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createDarwinChatUi } from './darwin-chat-ui.mjs';
 import { assertPeerText, openPeerMailbox } from './darwin-peers.mjs';
-import { actionNames, assertProjectRoot, inspectCwdWorkspace, isSafeProjectRelativePath, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
+import { actionNames, assertProjectRoot, eligibleForAutomaticEdit, inspectCwdWorkspace, isSafeProjectRelativePath, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
 
 import { runTea, teaPerspectiveTask, teaResponseFromWorker } from './darwin-tea.mjs';
 import { openDarwinRecords } from './darwin-records.mjs';
@@ -295,7 +295,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
   if(config.cwdMode&&(fs.realpathSync(config.root)!==config.root||identity(safeStat(config.root))!==config.cwdIdentity))
     throw new Error('启动目录已变化；未发出模型请求。');
   if(!config.cwdMode)assertProjectRoot(config.root,{write:options.write===true});
-  const baseActions=config.cwdMode?(config.cwdWorkspace?handoffActions:conversationActions):actionNames;
+  const baseActions=config.cwdMode?(config.cwdWorkspace?actionNames:conversationActions):actionNames;
   // Keep the bare wire protocol identical in Git and non-Git folders. The
   // host separately gates actual permissions, so tool proposals reveal no
   // workspace status until a chosen, permitted result can be supplied.
@@ -447,9 +447,14 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       const selected=rapport;
       const chosen=cycleAllowed(config,options)?io.permission?.():null;
       const chatOnly=chosen==='Chat only';
-      const canWrite=options.write===true&&(!chosen||chosen==='Controlled edits');
+      const canWrite=(!config.cwdMode||!!config.cwdWorkspace)&&(
+        chosen==='Manual'||chosen==='Accept edits'&&io.acceptEdits?.()===true||
+        options.write===true&&(!chosen||chosen==='Controlled edits'));
       const allowedActions=chatOnly?conversationActions:(canWrite?baseActions:baseActions.filter(action=>action!=='edit'));
-      const visibleActions=config.cwdMode?wireActions:allowedActions;
+      // The bare protocol does not disclose whether cwd belongs to Git.
+      // Manual always offers the bounded proposal vocabulary on the wire;
+      // the local mode and canonical Git check decide if it can be acted on.
+      const visibleActions=config.cwdMode?(io.permission&&chosen!=='Plan'?actionNames:wireActions):allowedActions;
       const assertTurnRapport=()=>assertRapportCurrent(selected);
       const turn={ id:randomUUID(), prompt:clean(text), state:'running', steps:[], startedAt:now(),
         modelContextVersion:1,...(isScopedChat(options)?{scopedChat:true}:{}),rapportContext:selected?{id:selected.id,revision:selected.revision}:null,
@@ -600,10 +605,21 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
               throw new Error('同侪数据分析不读取、执行或修改项目文件。');
             if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
               throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
+            let autoEdit=null;
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
-              signal:turnSignal,confirm:async edit=>{const allow=await io.confirm(edit,turnSignal);assertTurnRapport();return allow;},allowWrite:canWrite,
+              signal:turnSignal,confirm:async edit=>{
+                if(chosen==='Accept edits'&&io.acceptEdits?.()===true&&eligibleForAutomaticEdit(config.root,edit.path,edit.digest)){
+                  autoEdit=edit;return true;
+                }
+                const allow=await io.confirm(edit,turnSignal);
+                assertTurnRapport();return allow;
+              },allowWrite:canWrite,
               beforeWrite(fact){assertTurnRapport();step.state='writing';step.fact=fact;save();},
-              beforeCommit:assertTurnRapport,
+              beforeCommit:()=>{
+                assertTurnRapport();assertRoot();
+                if(autoEdit&&(io.acceptEdits?.()!==true||!eligibleForAutomaticEdit(config.root,autoEdit.path,autoEdit.digest)))
+                  throw new Error('Accept edits grant or clean preimage changed.');
+              },
             });
             if(reply.action==='read')readDigests.set(tool.fact.path,tool.fact.digest);
             if(reply.action==='edit'&&tool.fact.outcome==='applied')readDigests.delete(tool.fact.path);
@@ -719,12 +735,15 @@ function shippedVersion(){
     return typeof value==='string'&&/^[0-9A-Za-z][0-9A-Za-z.+-]{0,47}$/.test(value)?value:undefined;
   }catch{return undefined;}
 }
-const permissionModes=['Chat only','Read only','Controlled edits'];
+const permissionModes=['Manual','Accept edits','Plan'];
 function cycleAllowed(config,options) {
   return !!config&&Object.keys(options).every(key=>['project','config','resume','forkContext','slashResume','plain','write'].includes(key));
 }
 function chatHeaderPermissions(config,options,chosen){
   if(chosen==='Chat only')return {mode:chosen,permissions:'No file access'};
+  if(chosen==='Manual')return {mode:chosen,permissions:'Manual · Confirm each edit'};
+  if(chosen==='Accept edits')return {mode:chosen,permissions:'Accept edits · Scoped edits only'};
+  if(chosen==='Plan')return {mode:chosen,permissions:'Plan · Explore without edits'};
   if(chosen==='Read only'&&options.write)options={...options,write:false};
   const canRead=!config.cwdMode||!!config.cwdWorkspace;
   const flags=[options.write?'Controlled edits':canRead?'Git-tracked files':'No file access'];
@@ -742,7 +761,7 @@ function chatHeaderPermissions(config,options,chosen){
 async function interactiveChat(options,launch,startup,logger,setPhase,setWarning) {
   if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error('Darwin Agent 需在本机交互式终端运行。');
   const abort=new AbortController();
-  let transport,fallback,activeTurn,permission,permissionCeiling;
+  let transport,fallback,activeTurn,permission,policyAvailable,acceptGrant;
   let closing=false;
   const stop=(reason)=>{if(!abort.signal.aborted)abort.abort(reason);};
   const interrupt=reason=>{
@@ -753,10 +772,9 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
   let updatePermissions=()=>{};
   const ui=await createDarwinChatUi({plain:options?.plain??startup?.plain??false,commands:chatSlashCommands,
     onInterrupt:interrupt,onEof:eof,onCyclePermission:()=>{
-      if(activeTurn||!permissionCeiling)return;
-      const max=permissionModes.indexOf(permissionCeiling);
-      if(max<1)return;
-      permission=permissionModes[(permissionModes.indexOf(permission)+1)%(max+1)];
+      if(activeTurn||!policyAvailable)return;
+      const modes=acceptGrant?permissionModes:['Manual','Plan'];
+      permission=modes[(modes.indexOf(permission)+1)%modes.length];
       updatePermissions();
     }});
   process.on('SIGINT',interrupt);
@@ -772,7 +790,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     setWarning(progress);
     let initialGoal=null,draft='',config,initial,handoff;
     updatePermissions=()=>ui.setHeader({...chatHeaderPermissions(config,options,permission),
-      canCyclePermission:permissionModes.indexOf(permissionCeiling)>0});
+      canCyclePermission:policyAvailable===true});
     const requestedProject=options?.project;
     const cwd=fs.realpathSync(startup?.cwd??process.cwd());
     const cwdIdentity=startup?identity(safeStat(cwd)):null;
@@ -796,6 +814,10 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         const text=await question('Type a task',abort.signal,'composer',draft,false);
         if(text===null||['/exit','/quit'].includes(text.trim()))return null;
         if(!text.trim()||text.length>2500){display('Enter a task of at most 2,500 characters.');draft=text;continue;}
+        if(text.trim()==='/permissions'){
+          display('Manual is the Git default; Plan explores without edits. Once a session starts, use /permissions accept-edits to explicitly enable automatic clean-file edits. Non-Git folders are Chat only.');
+          draft='';continue;
+        }
         if(text.trim()==='/help'){
           display('Darwin starts in this directory. Enter a task to begin. Use /exit to quit or /help in a session for all commands.');
           draft='';continue;
@@ -886,14 +908,15 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     let restart;
     do {
       restart=null;
-      permission=chatHeaderPermissions(config,options).mode;
-      permissionCeiling=cycleAllowed(config,options)?permission:null;
+      policyAvailable=cycleAllowed(config,options)&&(!config.cwdMode||!!config.cwdWorkspace);
+      permission=policyAvailable?'Manual':chatHeaderPermissions(config,options).mode;
+      acceptGrant=null;
       try{await runDarwinChat({config,options,transport,logger,foreground:true,signal:abort.signal,io:{
       async sessionStarted(sessionId){
         let effort='provider-default';
         try{effort=(await transport.effort()).current;}catch{/* no network; keep the unknown default label */}
         ui.setHeader({project:projectLabel,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,sessionId,
-          effort:effort==='provider-default'?'Provider default':effort,...chatHeaderPermissions(config,options,permission),canCyclePermission:permissionModes.indexOf(permissionCeiling)>0,state:'Ready'});
+          effort:effort==='provider-default'?'Provider default':effort,...chatHeaderPermissions(config,options,permission),canCyclePermission:policyAvailable===true,state:'Ready'});
         if(!fallback)return ui.isTui===true;
         const previous=fallback.transport;
         fallback=null;
@@ -902,9 +925,30 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
       },
       async slash(cmd,args,inspect){
         const scoped=isScopedChat(options);
+        if(cmd==='/permissions'){
+          if(!args.length){
+            display('Current permissions: '+permission+'. '+(policyAvailable?
+              'Use /permissions manual, /permissions accept-edits, or /permissions plan. Shift+Tab cycles available modes. Provider data and other actions keep separate approvals.':
+              'This session does not offer additional file permissions.'));
+            return;
+          }
+          const next={manual:'Manual','accept-edits':'Accept edits',plan:'Plan'}[args[0]];
+          if(!policyAvailable||args.length!==1||!permissionModes.includes(next)){
+            display('Permission mode is unavailable. Use /permissions to see supported options.');return;
+          }
+          if(next==='Accept edits'){
+            const target=transport.binding, directory=config.root, rootId=identity(safeStat(directory));
+            const proof='Enable Accept edits for this session only? Existing Git-tracked ordinary files in '+safeQuote(directory)+
+              ' may be changed without individual confirmation only when the file and Git index are clean. Other edits still require confirmation. File reads sent to the model and other actions still use their normal approval rules.';
+            if((await question(proof+' [type yes] ',abort.signal,'approval'))?.trim()!=='yes')return;
+            if(transport.binding!==target||identity(safeStat(directory))!==rootId)return;
+            acceptGrant={binding:target,root:directory,identity:rootId};
+          }
+          permission=next;updatePermissions();return;
+        }
         if(cmd==='/help'&&!args.length){
           display('/help commands · /status last receipt · /exit or /quit\n'+
-            '/clear new session · /fork branch · /model [number] · /effort [level]\n'+
+            '/clear new session · /fork branch · /model [number] · /effort [level] · /permissions\n'+
             '/skills [show name] local skills · /mcp configured servers\n'+
             '/resume [ID] · /context outgoing context · /diff project changes · /agents subagents · /logs [lines]\n'+
             'To send plain text starting with /, type //, e.g. //src/main.mjs.');
@@ -1024,6 +1068,8 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         } else display('Unknown or invalid local command: '+safeQuote(cmd)+'. Use /help.');
       },
       permission:()=>permission,
+      acceptEdits:()=>!!acceptGrant&&acceptGrant.binding===transport.binding&&acceptGrant.root===config.root&&
+        acceptGrant.identity===identity(safeStat(config.root)),
       turnController:controller=>{activeTurn=controller;},
       activity:state=>ui.setHeader({state}),
       modelPending:value=>ui.setHeader({modelPending:value}),

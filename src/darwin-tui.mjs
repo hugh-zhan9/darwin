@@ -119,8 +119,8 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const mode=line(header.permissions??header.mode);
   const access=line(header.mode);
   const draftTone=showPlaceholder?'muted':'plain';
-  const elevated=/controlled edits|git worktree|confirm each write|subagents|peers|handoff|preferences|objection/i.test(mode);
-  const accessLabel=(elevated||kind==='approval')?mode:['Chat only','Read only','Controlled edits'].includes(access)?access:'';
+  const elevated=/controlled edits|git worktree|confirm each (?:write|edit)|accept edits|^plan|subagents|peers|handoff|preferences|objection/i.test(mode);
+  const accessLabel=(elevated||kind==='approval')?mode:['Chat only','Read only','Controlled edits','Manual','Accept edits','Plan'].includes(access)?access:'';
   const shortcut=header.canCyclePermission===true&&normal?'Shift+Tab to cycle':'';
   const status=clip([accessLabel,shortcut].filter(Boolean).join('  ·  '),contentWidth);
   const {attempt,maxRetries}=header.modelRetry??{};
