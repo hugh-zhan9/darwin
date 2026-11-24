@@ -1,21 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { runDarwinChat } from '../src/darwin-chat.mjs';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const python=['/usr/bin/python3','/usr/local/bin/python3'].find(existsSync);
 const cc=['/usr/bin/cc','/usr/bin/clang'].find(existsSync);
 const ptyCode=String.raw`
 import errno, os, pty, re, select, signal, sys, time
-steps = list(zip(sys.argv[1::2], sys.argv[2::2]))
+sep = sys.argv.index("--")
+steps = list(zip(sys.argv[1:sep:2], sys.argv[2:sep:2]))
 pid, fd = pty.fork()
 if pid == 0:
-    os.execvpe("darwin", ["darwin"], os.environ)
+    os.execvpe("darwin", ["darwin", *sys.argv[sep+1:]], os.environ)
 out = b""
+pos = 0
 deadline = time.monotonic() + 8
 try:
     while time.monotonic() < deadline:
@@ -27,8 +30,15 @@ try:
             raise
         if not block: break
         out += block
-        while steps and steps[0][0].encode() in out:
+        while steps and out.find(steps[0][0].encode(), pos) != -1:
             marker, reply = steps.pop(0)
+            pos = out.index(marker.encode(), pos) + len(marker.encode())
+            if reply.startswith("model:"):
+                label = reply.split(":", 1)[1]
+                reply = "/model " + re.search(rb'\n([0-9]+)\. "' + re.escape(label.encode()) + rb'"', out).group(1).decode()
+            if reply.startswith("session:"):
+                sid = reply.split(":", 1)[1]
+                reply = re.search(rb'\n([0-9]+)\. ' + re.escape(sid.encode()) + rb' ', out).group(1).decode()
             os.write(fd, reply.encode() + b"\n")
     else:
         raise RuntimeError("PTY fixture timed out")
@@ -59,10 +69,10 @@ function fixture(t) {
   function command(args=[],cwd=elsewhere) {
     return spawnSync('darwin',args,{cwd,env,encoding:'utf8',input:'yes\n',timeout:8000});
   }
-  function interactive(cwd,steps=[]) {
-    return spawnSync(python,['-I','-c',ptyCode,...steps.flat()],{cwd,env,encoding:'utf8',timeout:10000});
+  function interactive(cwd,steps=[],args=[]) {
+    return spawnSync(python,['-I','-c',ptyCode,...steps.flat(),'--',...args],{cwd,env,encoding:'utf8',timeout:10000});
   }
-  return {outer,inner,elsewhere,stateDir,profile,config,command,interactive};
+  return {outer,inner,elsewhere,stateDir,profile,config,command,interactive,configPath:join(runtime,'config.json')};
 }
 
 test('the actual darwin command keeps pipes and explicit gateway commands out of chat',t=>{
@@ -86,7 +96,7 @@ test('bare PATH command selects deepest configured cwd and asks before any provi
   const f=fixture(t);f.config();
   const actual=f.interactive(f.inner,[['继续？','no']]);
   assert.equal(actual.status,0,actual.stderr);
-  assert.match(actual.stdout,/Darwin · inner（只读；\/quit 退出）/);
+  assert.match(actual.stdout,/Darwin · inner（只读；\/help 查看命令，\/exit 退出）/);
   assert.doesNotMatch(actual.stdout,/选择 Darwin 项目|Darwin 会话|应用此修改/);
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
 });
@@ -105,6 +115,10 @@ test('bare PATH command gives setup guidance without claiming a model when setup
   const missing=f.interactive(f.inner);
   assert.equal(missing.status,1,missing.stderr);
   assert.match(missing.stdout,/projects.*Git 项目绝对路径.*stateDir/);
+  const logs=f.command(['agent','logs','--lines','4'],f.inner);
+  assert.equal(logs.status,0,logs.stderr);
+  assert.match(logs.stdout,/"event":"cli-error".*"phase":"config".*"errorCode":"config_error"/);
+  assert.doesNotMatch(logs.stdout,/config\.json|Git 项目绝对路径/);
   f.config({piProvider:null,piModel:null});
   const fallback=f.interactive(f.inner,[['继续？','no']]);
   assert.equal(fallback.status,0,fallback.stderr);
@@ -125,6 +139,87 @@ test('bare PATH command with isolated pi default reaches the actual prompt and q
   assert.match(run.stdout,/\/quit/);
   assert.doesNotMatch(run.stdout,/检查失败|Darwin \[answered\]/);
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),true);
+});
+
+
+function configureSlash(f){
+  f.config({piProvider:null,piModel:null,mcpServers:{'local-fixture':{url:'DO_NOT_SHOW_MCP_URL'}}});
+  const result=spawnSync('/usr/bin/git',['-C',f.inner,'init','-q'],{encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  writeFileSync(join(f.profile,'settings.json'),JSON.stringify({defaultProvider:'offline-a',defaultModel:'one'}));
+  const model=id=>({id,input:['text'],reasoning:false,contextWindow:64000,maxTokens:1024});
+  const provider=id=>({baseUrl:'http://127.0.0.1:1',api:'anthropic-messages',apiKey:'fixture-slash-key',models:[model(id)]});
+  writeFileSync(join(f.profile,'models.json'),JSON.stringify({providers:{'offline-a':provider('one'),'offline-b':provider('two')}}));
+  return join(f.stateDir,'agent-chat-v1');
+}
+test('real darwin handles local commands, rejects unsupported effort, and clears into a distinct empty session',requiresPty,t=>{
+  const f=fixture(t),journal=configureSlash(f);
+  const skills=join(f.profile,'skills','review');
+  mkdirSync(skills,{recursive:true});
+  writeFileSync(join(skills,'SKILL.md'),'Unique local preview.');
+  const output=f.interactive(f.inner,[['继续？','yes'],['你：','/help'],['你：','/skills'],
+    ['你：','/skills show review'],['你：','/mcp'],['你：','/context'],['你：','/agents'],['你：','/effort high'],['你：','/not-a-command'],
+    ['你：','/clear'],['你：','/status'],['你：','/logs 6'],['你：','/exit']]);
+  assert.equal(output.status,0,output.stderr||output.stdout);
+  assert.match(output.stdout,/普通文本/);
+  assert.match(output.stdout,/Unique local preview/);
+  assert.match(output.stdout,/声明 local-fixture/);
+  assert.match(output.stdout,/未连接 MCP/);
+  assert.match(output.stdout,/0 条近期对话和 0 条分支摘录/);
+  assert.match(output.stdout,/没有子代理回执/);
+  assert.match(output.stdout,/不支持请求的推理档位/);
+  assert.match(output.stdout,/未知或格式错误的本机命令/);
+  assert.match(output.stdout,/暂无目标回执/);
+  assert.match(output.stdout,/"event":"log-read"/);
+  assert.match(output.stdout,/"command":"\/logs"/);
+  assert.doesNotMatch(output.stdout,/DO_NOT_SHOW_MCP_URL|fixture-slash-key/);
+  const ids=readdirSync(journal);
+  assert.equal(ids.length,2);
+  for(const id of ids)assert.deepEqual(JSON.parse(readFileSync(join(journal,id,'session.json'))).turns,[]);
+});
+
+test('real darwin refuses model switch without consent, accepts explicitly, and fences mismatched resume',requiresPty,t=>{
+  const f=fixture(t),journal=configureSlash(f);
+  const output=f.interactive(f.inner,[['继续？','yes'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],
+    ['[输入 yes]','no'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],['[输入 yes]','yes'],['你：','/exit']]);
+  assert.equal(output.status,0,output.stderr||output.stdout);
+  assert.match(output.stdout,/未切换模型/);
+  assert.match(output.stdout,/已选择 "offline-b\/two"/);
+  const rows=readdirSync(journal).map(id=>JSON.parse(readFileSync(join(journal,id,'session.json'))));
+  assert.equal(rows.length,2);
+  const switched=rows.find(row=>row.modelSelection.provider==='offline-b');
+  assert.equal(switched.modelSelection.id,'two');
+  const resume=f.interactive(f.inner,[['继续？','yes']],['agent','chat','--project','inner','--resume',switched.id,'--config',f.configPath]);
+  assert.equal(resume.status,1,resume.stdout);
+  assert.match(resume.stdout,/未发送旧上下文/);
+  assert.equal(existsSync(join(journal,switched.id,'writer.lock')),false);
+});
+
+test('real darwin forks safe completed ordinary dialogue, with independent record and no approvals',requiresPty,async t=>{
+  const f=fixture(t),journal=configureSlash(f);
+  const inputs=['//src/main.mjs','/exit'];
+  const source=await runDarwinChat({config:{root:f.inner,stateDir:f.stateDir},options:{project:'inner'},
+    transport:{selection:{provider:'offline-a',id:'one'},decide:async payload=>{
+      assert.equal(payload.goal,'/src/main.mjs');
+      return JSON.stringify({action:'finish',args:{text:'Ordinary fixture answer'}});
+    }},signal:new AbortController().signal,io:{question:async()=>inputs.shift(),progress(){},answer(){}}});
+  const output=f.interactive(f.inner,[['继续？','yes'],['你：','/fork'],['你：','/exit']],
+    ['agent','chat','--project','inner','--resume',source.id,'--config',f.configPath]);
+  assert.equal(output.status,0,output.stderr||output.stdout);
+  assert.match(output.stdout,/原回执与权限不继承/);
+  const ids=readdirSync(journal);
+  assert.equal(ids.length,2);
+  const child=JSON.parse(readFileSync(join(journal,ids.find(id=>id!==source.id),'session.json')));
+  assert.deepEqual(child.forkContext,[{prompt:'/src/main.mjs',answer:'Ordinary fixture answer'}]);
+  assert.deepEqual(child.turns,[]);
+  assert.deepEqual(child.modelSelection,source.modelSelection);
+  assert.equal(JSON.parse(readFileSync(join(journal,source.id,'session.json'))).turns.length,1);
+  const resumed=f.interactive(f.inner,[['继续？','yes'],['你：','/resume'],['选择会话编号','session:'+child.id],
+    ['[输入 yes]','yes'],['你：','/context'],['你：','/exit']]);
+  assert.equal(resumed.status,0,resumed.stderr||resumed.stdout);
+  assert.match(resumed.stdout,new RegExp('Darwin 会话 '+child.id));
+  assert.match(resumed.stdout,/1 条分支摘录/);
+  assert.doesNotMatch(resumed.stdout,/Ordinary fixture answer/);
 });
 
 // Exercise the real launcher dispatch without asserting native Finder behavior on
@@ -154,7 +249,7 @@ test('bundle launcher keeps direct app startup separate from the PATH alias and 
     const piped=spawnSync('darwin',[],{env,encoding:'utf8',input:'yes\n',timeout:5000});
     assert.equal(piped.status,0,piped.stderr);
     assert.match(piped.stdout,/^CLI .*bin\/darwin\.mjs\n$/);
-    const terminal=spawnSync(python,['-I','-c',ptyCode],{env,encoding:'utf8',timeout:10000});
+    const terminal=spawnSync(python,['-I','-c',ptyCode,'--'],{env,encoding:'utf8',timeout:10000});
     assert.equal(terminal.status,0,terminal.stderr);
     assert.match(terminal.stdout,/^CLI .*bin\/darwin\.mjs/);
     const explicit=spawnSync(app,['status','--json'],{env,encoding:'utf8',timeout:5000});

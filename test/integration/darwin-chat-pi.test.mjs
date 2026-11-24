@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPiTransport } from '../../src/darwin-chat-pi.mjs';
 import { runDarwinChat } from '../../src/darwin-chat.mjs';
+import { createChatDiagnosticLog, readChatDiagnosticLogs } from '../../src/darwin-chat-log.mjs';
 
-async function fixture(t,respond) {
+async function fixture(t,respond,{reasoning=false}={}) {
   const home=realpathSync(mkdtempSync(join(tmpdir(),'darwin-pi-synthetic-')));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const profileDir=join(home,'pi'), root=join(home,'project'),stateDir=join(home,'state');
@@ -38,7 +39,7 @@ async function fixture(t,respond) {
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
   t.after(()=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));});
   writeFileSync(join(profileDir,'models.json'),JSON.stringify({providers:{fixture:{baseUrl:'http://127.0.0.1:'+server.address().port,api:'anthropic-messages',apiKey:'fixture-key',
-    models:[{id:'local',input:['text'],reasoning:false,contextWindow:64000,maxTokens:1024}]}}}));
+    models:[{id:'local',input:['text'],reasoning,contextWindow:64000,maxTokens:1024}]}}}));
   const model=await createPiTransport({profileDir});
   t.after(()=>model.close());
   return {root,stateDir,model,requests};
@@ -47,13 +48,23 @@ const proposal=(action,args)=>({action,args});
 test('pinned pi SDK supplies real model requests and observes Darwin tool results without native tools or context files', { timeout:30000 }, async t=>{
   const {root,stateDir,model,requests}=await fixture(t,(_,i)=>i===1?proposal('read',{path:'source.mjs'}):proposal('finish',{text:'Observed 42.'}));
   const inputs=['What is testedValue?','/quit'];
-  const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,signal:new AbortController().signal,
+  const directory=join(stateDir,'diagnostic');
+  const logger=createChatDiagnosticLog({directory});
+  t.after(()=>logger.close());
+  const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,logger,signal:new AbortController().signal,
     io:{question:async()=>inputs.shift(),progress:()=>{},answer:()=>{},confirm:async()=>false}});
   assert.equal(record.turns[0].state,'answered');
   assert.equal(requests.length,2);
   assert.match(JSON.stringify(requests[1].messages),/testedValue = 42/);
   assert.doesNotMatch(JSON.stringify(requests),/DO_NOT_SEND_AGENT_CONTEXT_FIXTURE/);
   assert.deepEqual(requests.flatMap(req=>req.tools??[]),[]);
+  const rows=readChatDiagnosticLogs({directory,sessionId:record.id});
+  assert.deepEqual(rows.map(row=>row.event),[
+    'session-start','turn-start','model-start','model-end','tool-start','tool-end',
+    'model-start','model-end','turn-end','command','session-end',
+  ]);
+  assert.ok(rows.some(row=>row.event==='tool-end'&&row.action==='read'&&Number.isFinite(row.durationMs)));
+  assert.doesNotMatch(JSON.stringify(rows),/testedValue|Observed 42|source\.mjs|fixture-key/);
 });
 
 test('pinned pi SDK sends concurrent isolated child contexts and returns their exact dispatch replies', {timeout:15000},async t=>{
@@ -85,4 +96,17 @@ test('pinned pi SDK sends concurrent isolated child contexts and returns their e
   assert.equal(waiters.length,2);
   assert.deepEqual([...requestsByRole.values()].map(value=>value.goal).sort(),['Check first sample','Check second sample']);
   assert.doesNotMatch(JSON.stringify([...requestsByRole.values()]),/Private parent-only sample/);
+});
+
+test('session-local effort is applied by the pinned Pi SDK on actual synthetic requests without global mutation', {timeout:12000},async t=>{
+  const {model,requests}=await fixture(t,()=>proposal('finish',{text:'fixture'}),{reasoning:true});
+  const effort=await model.effort('high');
+  assert.equal(effort.accepted,true);
+  const denied=await model.effort('not-a-level');
+  assert.equal(denied.accepted,false);
+  assert.equal(denied.current,'high');
+  await model.decide({goal:'fixture'},AbortSignal.timeout(5000));
+  assert.ok(requests[0].thinking,'provider wire request includes reasoning');
+  model.resetEffort();
+  assert.notEqual((await model.effort()).current,'high');
 });

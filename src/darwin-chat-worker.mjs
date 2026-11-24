@@ -26,7 +26,7 @@ export const historicalWorkers = record => record.workerDispatches ?? record.wor
 
 // Each local child is correlated to the parent's session and exact dispatch.
 // Only its active revision can add a fact. Provider output never reopens it.
-export function childManager({record,root,transport,save,parseReply,assertRoot,signal,visible=()=>true,guard=()=>{}}) {
+export function childManager({record,root,transport,save,parseReply,assertRoot,signal,diagnostic,visible=()=>true,guard=()=>{}}) {
   const active=new Map();
   const slots=new Set(); // retain a slot until a cancelled provider call actually settles
   function stop(job,state) {
@@ -67,7 +67,7 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
           const output=await transport.decide({
             role:'worker',workerRole:role,goal:text,previous:prior&&workerSummary(prior),
             observations:observations.slice(-4),capabilities:[...allowed],
-          },combined,()=>guard(child));
+          },combined,()=>guard(child),parentTurnId);
           if(!current())return;
           guard(child);
           const reply=parseReply(output);
@@ -85,6 +85,8 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
             child.state=reply.action==='ask'?'waiting':'answered';
             break;
           }
+          const toolStart=Date.now();
+          diagnostic?.('tool-start',{turnId:parentTurnId,phase:'worker',action:reply.action});
           try{
             assertRoot();
             const tool=await useProjectTool(root,reply.action,reply.args,{signal:combined,allowWrite:false});
@@ -95,6 +97,9 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
             if(!current())return;
             step.state='rejected';
             observations.push({action:reply.action,result:{outcome:'rejected',reason:'只读工具或路径未核实。'}});
+          }finally{
+            diagnostic?.('tool-end',{turnId:parentTurnId,phase:'worker',action:reply.action,
+              outcome:step.state,errorCode:step.state==='rejected'?'policy_denied':undefined,durationMs:Date.now()-toolStart});
           }
           save();
         }
