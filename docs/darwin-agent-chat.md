@@ -1,0 +1,123 @@
+# Darwin 本机交互 Agent
+
+Darwin 接受自然语言目标，保存自己的会话与步骤，向 pi 的现有模型请求一个结构化的下一步。模型不直接运行工具，Darwin 检查并执行允许的动作，把真实观察结果交还给模型，再决定下一步。旧的交付、渠道、会话和 `darwin agent verify-head` 不变。
+
+## 启动终端 Agent
+
+在交互式终端直接输入 `darwin`。它默认只读，不会启动网关；优先使用当前目录所处的最深层匹配项目。没有唯一匹配时可按编号选择（只有一个可用项目时直接使用）。`darwin --help` 和管道调用只显示帮助，不进入对话。Mac 应用仍可从 Finder 打开。
+
+若从源码运行而 `darwin` 不在 PATH，可创建一个指向仓库 `bin/darwin.mjs` 的命令链接。无需安装后台服务：
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s /仓库绝对路径/bin/darwin.mjs "$HOME/.local/bin/darwin"
+export PATH="$HOME/.local/bin:$PATH"
+darwin
+```
+
+首次使用，在源码仓库根目录或 Mac 应用的数据目录创建 `config.json`，其中 `stateDir` 必须已存在且不在项目里。开启本机对话无需飞书配置。最小配置示例：
+
+```json
+{
+  "projects": {"demo": "/项目绝对路径"},
+  "stateDir": "/私有状态目录绝对路径"
+}
+```
+
+使用 pi 已选的默认模型，或额外配置成对的 `piProvider` 和 `piModel`。终端会先取得发送确认，只有模型成功解析才会开启会话。
+
+## 显式命令（兼容）
+
+```sh
+node bin/darwin.mjs agent chat --project demo --config /绝对路径/config.json
+node bin/darwin.mjs agent chat --project demo --resume <会话ID> --config /绝对路径/config.json
+node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝对路径/config.json
+```
+
+`projects.demo` 指向 Git 工作树根，`stateDir` 需存在且不能位于该项目内。使用 pi 已选的默认模型，或在 Darwin 配置填写 `piProvider`、`piModel`。不需要飞书配置、运行中的 Darwin 服务或新增 SDK。现有已安装命令尚未更新时须从源码入口运行。
+
+每次新开或续接会话都会询问是否向选定模型服务发送问题、近期会话摘要和为完成目标而读取的项目内容。不希望发送的项目不要选用；这里只过滤隐私路径和明显密钥文件名，不是内容级秘密扫描。不会向模型加载 pi 扩展、技能、额外项目上下文或原生命令工具。模型如果选错格式或请求未开放动作，不能执行该动作。工具结果和模型报告不是授权。
+
+## 交互指令
+
+- `/help` 查看列表（Tab 可补全）；`/exit` 退出，`/quit` 仍可使用。未知斜杠命令不发给模型。若要发送以 `/` 开头的普通文本，多写一个 `/`，例如 `//src/main.mjs`。
+- `/model` 列本机注册模型和当前模型，不验证云端可用性。`/model 编号` 明确同意后切换到新会话，不发旧上下文、不改全局设置。会话绑定实际模型；显式续接配置不匹配时会拒绝。`/effort [档位]` 查看或设置模型支持的推理档位，仅影响当前会话。
+- `/clear` 新开空白会话；`/fork` 则用最近最多四轮未调用工具的普通对话摘录开启分支。两者都保留旧回执，不沿用旧操作、权限或特殊输入。`/resume [ID]` 查看同项目可续接的普通回执并在确认后用原模型恢复，不会接管锁、恢复未核实的操作或重放动作。
+- `/status` 看当前回执，`/context` 核对下一轮可能外发的上下文范围，`/agents` 看本机子代理状态，`/diff` 查看当前项目已跟踪改动的本机摘要和有限行级补丁（不执行外部 diff 或转换器）。
+- `/skills [show 名称]` 列出 Pi 配置目录 `skills/<名称>/SKILL.md` 或本机预览，不向模型发送。`/mcp` 仅列本机 Darwin `config.json` 的可选 `mcpServers` 映射中的名字，不输出连接细节；交互 Agent 不会连接它们或继承约定的 MCP 能力。
+
+- `/logs [行数]` 查看当前终端这次运行的最近事件；启动失败后可用 `darwin agent logs --lines 50`，支持 `--session ID`。诊断记录仅存本机私有目录 `~/.darwin/chat-diagnostics-v1`，滚动保留；不写提示词、模型正文、文件内容、凭据或错误原文。现有网关命令 `darwin logs` 不变。
+
+## 能力和边界
+
+- 默认只读。支持列出、字面搜索、分段读取已跟踪的普通文本文件。隐藏目录、符号链接、硬链接及典型密钥路径不开放。输入、单文件大小、搜索量、步数、会话长度、模型等待均有上限。
+- 在配置中明确选择一个独立的 Git linked worktree，并加 `--write-worktree`，才能编辑其中已有的已跟踪文本。每次显示原文、替换、行号和当前摘要，需要终端输入 `yes`；确认后旧字节有变化即拒绝。仅改所选工作树，不创建文件、不改索引、不提交、不推送、不发布。请使用自己准备的可丢弃工作树，不与其他进程同时修改。
+- 检查工具只会用固定的 Node 语法解析检查 `.mjs` 或 `.cjs` 的确切字节，不执行项目代码。这个证据只证明指定文件、摘要和验证方式，不证明功能、测试或整体目标成功。没有通用命令、项目测试运行、外部工具和网络访问动作；模型传输本身由已配置的提供方承担。
+- Ctrl-C 取消。正常关闭可按同一 ID 接着聊，复用有限的最近摘要，而不重做工具动作；不等于自动恢复停在半途中或启动后台任务。进程异常退出或未核实写入时不会抢锁、接管或重复写；先用命令行 `--status ID` 只读查看证据并人工核对，必要时另开新会话。会话私有记录不会存工具返回的完整源码，但会保存用户输入、模型答复和精简凭据，请勿把敏感内容写入会话。
+- 下方七项均有有边界的本机入口；通用自动验收、项目测试、无人值守的模型续作仍不在此版本；已确认的只读约定可由单独进程运行。
+
+本地验证：`node --test test/darwin-chat.test.mjs test/agent-goal.test.mjs`；`node --test test/integration/darwin-chat-pi.test.mjs` 使用真实锁版本 pi SDK 和只在本机的合成模型服务，不使用个人账户。
+
+对于配置修改，可以由操作者预先指定一个固定的 JSON 验收条件：
+
+```sh
+node bin/darwin.mjs agent chat --project demo --write-worktree --config /绝对路径/config.json \
+  --assert-json settings/feature.json --json-pointer /flags/enabled --json-equals true
+```
+
+仅检查当前项目已跟踪的普通 JSON 文件，在模型结束后由程序读取实际字节，回执记录预先指定的路径、标量和文件 SHA-256。条件不满足或无法核实时，本轮不能标为已答复；模型的文字不覆盖回执。该检查不执行应用或脚本，不验证其他行为，也不会自动回滚错误编辑。数字按 JavaScript 的 JSON 数值语义比较。条件将保存在本机会话里，也可能出现在终端历史；不要填写敏感数据。
+
+## Agent 管理：限定的只读子代理
+
+运行时加 `--allow-worker`，Darwin 可以为当前对话并发派多个独立的只读子任务，例如「分派格式和调用入口两个角色，各自调查，然后给我两份原始答复」。父 Agent 可以创建、列出、查看状态、停止、对已停止或结束的任务追问、收取准确派发版本的答复。状态查询不冒充结果；只有收取时返回对应版本的答复和步骤。子代理使用同配置模型的独立上下文，不继承父对话原文，只能查看当前项目允许的文件或执行同一个固定语法检查。不会写文件、接入终端或再生成代理。模型选择的任务和读取内容适用上面的发送确认。
+
+默认不开；每会话最多三个不同角色，最多两个任务并发运行。每个角色含初次最多三次派发，每次最多四步、30 秒。取消一个角色不会取消其他角色；尚未退出的模型请求仍占并发名额。旧版单子代理会话仍可读，下次派发再转为新版；新版记录不应交回旧二进制续接。父会话退出即请求取消，迟到答复不会更改已停止回执；若进程异常退出，只能查看已落盘记录，不接管或重派。此功能不是「茶话」的多视角讨论，也不接入 Herdr 或任意外部活动 Agent。设计参考 [Herdr 的 agents-run-agents](https://github.com/herdrdev/herdr-core/blob/master/README.md#agents-run-agents) 和 [Agent automation](https://herdr.dev/tui/docs/agent-automation/)，不引入依赖。
+
+## 七项候选能力的本机入口
+
+以下均为源码命令 `node bin/darwin.mjs` 的参数，项目与状态目录沿用上面的配置。这些是可试用的有边界功能，不等于已部署或通用目标已验收。
+
+| 能力 | 入口和边界 |
+| --- | --- |
+| 未发生的历史 | `agent records --project NAME add history --confirm` 写入 JSON；用 `reopen ID REV --confirm` 提交变化的前提、符合重开条件的理由和新证据。可用 `check-history ID` 只读比较这个备选的项目文件是否变化：将基线 `source` 写成 `git-worktree:<项目相对路径>#sha256:<原文件字节摘要>`（只接受无冲突的 Git 跟踪普通文本），`changed` 只表示文件字节不同，不表示重开条件已满足。不会自动监控或重启方案。 |
+| 默契 | `agent records --project NAME add rapport --confirm` 提议，`review ID REV --confirm` 审核；`agent chat --project NAME --rapport ID` 才会在本次会话向模型发送那一条已批准的偏好及适用边界。每次都另有终端发送确认。偏好不是权限；编辑后重新审核并重新选择。会话只使用选定版本，撤回或修改后停止使用该版本；后续模型不重放与该版本关联的旧答复及工具摘要，保留用户原话和本地审计。未标记来源的旧会话同样只保留用户原话进入模型。已经发送给提供方的请求不能收回，但迟到回复不会触发动作。与该版本关联的子 Agent 任务和答复也不能在撤回后进入模型或继续执行。 |
+| 离席 | `agent records --project NAME handoff-session SESSION --confirm` 从会话最后一轮的真实回执提取目标、已核实的单文件语法、工具事实和待人工核对的状态，标准输入只填 `{"next":"交接后下一步"}`；`export ID` 输出，不会自动发送。显式运行 `agent chat --project NAME --handoff ID`，终端会展示准确交接并要求确认发送；新会话只读一轮。验收：能按当前目标重新验证跟踪文件；不能继承写入、同侪和子 Agent 权限，不重放旧动作，后续恢复也不会自动把交接正文或模型复述发给提供方。 |
+| 且慢 | `agent records --project NAME add objection --confirm` 录入并由本人决定；`agent chat --project NAME --allow-objection` 才开放本轮证据绑定的暂停。只接受本轮读过且摘要未变的文件或失败语法检查，终端显示证据和风险，由人选继续或停止。引用本轮真实证据但该证据已失效时，本轮直接停止，不落盘为有效异议、也不转入普通编辑审批。继续不增加编辑或发信权限，也不是全局自动拦截。 |
+| 着落 | `agent continuity --help`：专用语法检查目标由程序核实指定文件和摘要；通用目标用 `chat-bind`、`chat-continue`、在原会话明确送出续接提示、`chat-capture`、`chat-accept`。已明确确认的续作也可用 `chat-run-read-only --allow-provider` 在同一会话执行一次只读模型轮次；由所有者审核接受，不会后台循环或无人值守修复。 |
+| 茶话 | `agent chat --project NAME --tea` 创建一个独立只读会话，需要终端接受模型发送。两个子 Agent 独立查看真实文件，再按条件互相追问；输出建议、反对意见、分歧、未解问题（空答标为不完整）和各自精确派发版本的会话回执。不强求共识，不自动采取行动。引用由工具回执核对是否实际读取，不当成结论得到证实。 |
+| 约定 | `agent continuity --help`：用 `schedule-preview` 和 `schedule-confirm` 确定时机与次数；`watch` 前台运行、`serve` 无终端运行，或显式 `tick` / `tick --check`；只会执行选定的只读语法检查。用 `notices` 看本机收据，不外发、不自动安装，也不执行模型续作。 |
+
+创建记录需传 `--confirm`；修改已有记录还需指定当前版本，不会因聊天模型建议而写入。执行前可用 `agent records --help`、`agent continuity --help` 查看具体操作。
+
+## 主 Agent 同侪通信
+
+`agent peer --help`：仅同一用户、同一项目中显式登记的本机主会话互通；送达回执和实际答复不同，使用准确收件人和请求 ID。默认聊天不读取同侪数据。用 `--allow-peer-read` 才可查看元数据；加 `--allow-peer-propose` 只允许模型提议发送，本人须就完整正文和接收者逐次确认。接收方先在 CLI 明确 `accept`，再选择用 `agent chat --resume ID --allow-peer-read --allow-peer-propose --peer-input REQUEST --project NAME` 仅对那条正文做隔离分析及提议回复；再次确认才提交。此模式无项目读取/写入、无子 Agent、无默契、无旧模型上下文，不能转移授权或自动处理/重发。
+
+发起方收到答复后，可显式在原会话运行 `agent chat --resume ID --allow-peer-read --peer-reply REQUEST --project NAME`，单独确认把准确答复作为不可信资料发给模型。仅导入原请求的正式答复，不导入拒绝理由、未签收或未回复的消息；不会启动其他会话、读取项目文件、发送消息或把答复带进后续普通对话。
+
+
+### 约定：无终端服务
+
+`node /path/to/darwin/bin/darwin.mjs agent continuity serve --project NAME --config /absolute/config.json`
+在当前用户下持续运行，不需要终端、模型凭据或飞书。只执行已明确确认的本项目语法约定，输出本机 JSON Lines 生命周期与通知。终止用 SIGTERM 或 SIGINT。重启只补跑仍在已确认补跑期限内、尚未认领的约定；已认领但无确切回执的不自动重跑，先人工核对。异常退出若留下写锁，服务会拒绝自动接管；请在确认原进程已结束之后检查状态，再人工处理。
+
+例如，用 Linux **用户** systemd 监管（仅示例，不会随 Darwin 自动安装）：
+
+```ini
+[Unit]
+Description=Darwin schedule runner for NAME
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+ExecStart=/absolute/node /absolute/darwin/bin/darwin.mjs agent continuity serve --project NAME --config /absolute/config.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=default.target
+```
+
+替换路径与项目名并使用拥有工作区和状态目录的用户。只运行一个监管实例；不要与同一状态目录的长期 `watch` 重复部署。服务不需要网络、不会代你安装或启用开机运行。在其他支持 Node 的主机上，可用对应进程监管器运行相同命令并发送 SIGTERM 停止。

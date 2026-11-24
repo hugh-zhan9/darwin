@@ -158,3 +158,38 @@ test('large unchanged files stay in the full identity without blocking small cha
 test('the 1 MiB text boundary remains reviewable and fingerprint identity is independent of text retention',t=>{
  const {project}=fixture(t);writeFileSync(join(project,'exact'),Buffer.alloc(1024*1024,65));const s=workspaceSnapshot(project);assert.equal(s.files[0].text.length,1024*1024);assert.equal(s.files[0].textOmitted,undefined);
 });
+
+test('an empty ancestor Git placeholder does not turn an ordinary project into a Git project', t => {
+  const { project } = fixture(t);
+  mkdirSync(join(project, '../.git'));
+  writeFileSync(join(project, 'local.txt'), 'synthetic content');
+  const snapshot = workspaceSnapshot(project);
+  assert.deepEqual(snapshot.files.map(file => file.path), ['local.txt']);
+  assert.equal(snapshot.files[0].text, 'synthetic content');
+});
+
+test('a damaged Git marker cannot silently fall back, even when another Git root is above it', t => {
+  const { project } = fixture(t);
+  execFileSync('git', ['init', '-q', project]);
+  const nested = join(project, 'child');
+  mkdirSync(join(nested, '.git'));
+  writeFileSync(join(nested, 'local.txt'), 'synthetic content');
+  assert.throws(() => workspaceSnapshot(nested), /Git 文件清单查询失败/);
+  writeFileSync(join(nested, '.git', 'HEAD'), 'invalid metadata\n');
+  mkdirSync(join(nested, 'nested'));
+  assert.throws(() => workspaceSnapshot(join(nested, 'nested')), /Git 文件清单查询失败/);
+});
+
+test('linked worktrees keep the real Git listing and ignored files stay out', t => {
+  const { project } = fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', project, ...args],{stdio:'pipe'});
+  git('init','-q');
+  writeFileSync(join(project,'.gitignore'),'ignored.txt\n');
+  git('add','.gitignore');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture');
+  const linked=join(project,'../linked');
+  git('worktree','add','--detach',linked);
+  writeFileSync(join(linked,'ignored.txt'),'unreviewed generated content');
+  writeFileSync(join(linked,'visible.txt'),'synthetic content');
+  assert.deepEqual(workspaceSnapshot(linked).files.map(file=>file.path),['.gitignore','visible.txt']);
+});
