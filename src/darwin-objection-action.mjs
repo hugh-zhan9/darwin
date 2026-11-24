@@ -49,8 +49,12 @@ export function createDarwinObjectionAction({records,sessionId,turnId,signal,con
       fail('invalid_objection','且慢须绑定证据和一项明确的待决事项。');
     }
     const fact=observed.get(input.evidenceId);
-    if (!fact || currentDigest(fact.path)!==fact.digest)
-      fail('objection_evidence_unavailable','证据未在本轮观察、已改变或已不再被跟踪。');
+    if (!fact) fail('objection_evidence_unavailable','证据未在本轮观察。');
+    // Once a real observation is cited, do not fall back to ordinary tool
+    // approval if that observation no longer holds.
+    gate='stopped';
+    if (currentDigest(fact.path)!==fact.digest)
+      fail('objection_evidence_stale','且慢证据已改变或不再被跟踪；本轮未继续。');
     const decisionId=randomUUID();
     const source=JSON.stringify({format:'turn-observation/v1', sessionId,turnId,evidenceId:input.evidenceId,type:fact.type});
     const finding=JSON.stringify({path:fact.path,digest:fact.digest,line:fact.line});

@@ -287,7 +287,10 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
               catch(error) {
                 try {objection.assertCanContinue();} catch {
                   step.state='rejected';step.fact={outcome:'objection-unresolved'};
-                  turn.state=signal.aborted?'cancelled':'waiting';save();break;
+                  turn.state=signal.aborted?'cancelled':'waiting';
+                  if(error?.code==='objection_evidence_stale')
+                    turn.answer='且慢所引用的证据已改变或不再被跟踪。本轮未继续；请核对新证据，再发起一轮。';
+                  save();break;
                 }
                 throw error;
               }

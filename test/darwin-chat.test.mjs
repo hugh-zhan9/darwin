@@ -471,3 +471,24 @@ test('live objection uses tracked evidence and an exact human decision, never cr
   }});
   assert.equal(dormant.record.turns[0].state,'answered');
 });
+
+test('stale cited objection ends the run before a fresh read or ordinary edit approval', async t=>{
+  const f=fixture(t), changed='export const value = 2;\n';
+  let objectionPrompts=0;
+  const result=await f.run({objection:true,confirmObjection:async()=>{objectionPrompts++;return null;},decide:(info,i)=>{
+    if(i===0||i===2)return act('read',{path:'demo.mjs'});
+    if(i===1){
+      writeFileSync(f.file,changed);
+      return act('objection',{evidenceId:info.observations.at(-1).result.evidenceId,proposedAction:'Edit value',
+        risk:'A consumer may depend on this value',whatWouldChange:'Confirm the new value'});
+    }
+    if(i===3)return act('edit',{path:'demo.mjs',digest:info.observations.at(-1).result.digest,find:'value = 2',replace:'value = 3'});
+    return answer('done');
+  }});
+  assert.equal(result.inputs.length,2);
+  assert.equal(objectionPrompts,0);
+  assert.equal(result.confirmations.length,0);
+  assert.equal(readFileSync(f.file,'utf8'),changed);
+  assert.equal(result.results[0].state,'waiting');
+  assert.match(result.results[0].text,/证据已改变/);
+});
