@@ -1,4 +1,4 @@
-import { nativeModelFields, readDarwinNativeConfig } from './darwin-native-config.mjs';
+import { nativeModelFields, readDarwinModelPreview, readDarwinNativeConfig } from './darwin-native-config.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -688,9 +688,17 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     const version=ui.isTui?shippedVersion():undefined;
     const startHeader=(configuredModel='')=>ui.setHeader({version,
       project:projectLabel,cwd:config?.root??cwd,model:configuredModel||'首次提交时确认',
-      effort:'未选择',mode:'本地输入',permissions:'尚未授权发送',state:'首次发送前确认'});
+      effort:'未选择',mode:'本地输入',permissions:'本地输入 · 首次发送前确认',state:'等待输入'});
     startHeader();
     const composerFirst=Boolean(ui.isTui&&(startup||!isScopedChat(options)));
+    let previewOpen=Boolean(composerFirst&&startup);
+    if(previewOpen){
+      // Keep input live while reading only a projection of the local default model.
+      // Consent always reloads/validates its own configuration independently.
+      void readDarwinModelPreview(startup.defaultConfig,cwd).then(meta=>{
+        if(previewOpen&&meta&&!abort.signal.aborted)ui.setHeader(meta);
+      }).catch(()=>{});
+    }
     async function composeBeforeConsent(){
       while(!abort.signal.aborted){
         const text=await question('输入任务',abort.signal,'composer',draft,false);
@@ -731,6 +739,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     while(true){
       if(composerFirst){
         initialGoal=await composeBeforeConsent();
+        previewOpen=false;
         if(initialGoal===null)return;
       }
       try {initialize();}

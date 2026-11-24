@@ -95,8 +95,8 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     normal?'Enter 发送 · Ctrl-J 换行 · / 命令 · PgUp 历史':
     kind==='approval'?'仅接受键入确认 · Esc 拒绝 · PgUp 审批详情':kind==='select'?'输入选项 · Esc 返回':'Esc / Ctrl-C 中断',contentWidth);
   const state=line(header.state)||active;
-  const mode=line(header.permissions??header.mode)||'尚未授权';
-  const model=line(header.model)||'未连接';
+  const mode=line(header.permissions??header.mode)||'本地输入';
+  const model=line(header.model)||'首次提交时确认';
   const effort=line(header.effort)||'默认';
   // Small dimensions during an active session keep the draft and policy gate
   // alive. Starting at these sizes is handled by canUseDarwinTui/plain mode.
