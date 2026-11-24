@@ -1,5 +1,5 @@
-import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { nativeModelFields, readDarwinNativeConfig } from './darwin-native-config.mjs';
+import { isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { ContinuityStore, watchContinuity } from './darwin-continuity.mjs';
 import { serveDarwinSchedules } from './darwin-schedule-service.mjs';
@@ -46,13 +46,7 @@ export function parseContinuityArgs(args) {
 }
 
 function configured(path,project) {
-  const fd=openSync(resolve(path),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-  let c;
-  try {
-    const info=fstatSync(fd);
-    if(!info.isFile()||info.uid!==process.getuid()||info.size>64*1024)throw new Error('计划配置无效。');
-    c=JSON.parse(readFileSync(fd,'utf8'));
-  } finally {closeSync(fd);}
+  const c=readDarwinNativeConfig(path,{requireOwner:true});
   if(!c.projects||!own(c.projects,project))throw new Error('未配置该项目。');
   const full=value=>{
     if(typeof value!=='string')throw new Error('项目或状态路径无效。');
@@ -60,7 +54,7 @@ function configured(path,project) {
     if(isAbsolute(value))return value;
     throw new Error('项目或状态路径须为绝对路径。');
   };
-  return {project,root:full(c.projects[project]),stateDir:full(c.stateDir??'~/.local/state/feishu-codex-gateway'),modelProviders:c.modelProviders,defaultModel:c.defaultModel};
+  return {project,root:full(c.projects[project]),stateDir:full(c.stateDir??'~/.local/state/feishu-codex-gateway'),...nativeModelFields(c)};
 }
 
 export async function runContinuityCli(args,defaultConfig,{emit=record=>console.log(JSON.stringify(record)),clock=Date.now,createTransport,announce=message=>console.error(message)}={}) {

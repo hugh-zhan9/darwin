@@ -1,3 +1,4 @@
+import { nativeModelFields, readDarwinNativeConfig } from './darwin-native-config.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
@@ -97,14 +98,6 @@ function chatExpectation(options) {
   return parseJsonExpectation(options.assertJson,options.jsonPointer,options.jsonEquals);
 }
 
-function readChatConfig(path) {
-  const item=fs.readFileSync(path,'utf8');
-  if(Buffer.byteLength(item)>64*1024)throw new Error('配置过大。');
-  let conf;
-  try { conf=JSON.parse(item); } catch { throw new Error('Darwin 本机配置无效。'); }
-  if (!conf || typeof conf!=='object' || Array.isArray(conf))throw new Error('Darwin 本机配置无效。');
-  return conf;
-}
 function expandChatPath(value) {
   if(typeof value!=='string')throw new Error('配置中的路径无效。');
   if(value.startsWith('~/'))return join(homedir(),value.slice(2));
@@ -118,10 +111,10 @@ function configForProject(conf,project) {
   if(!fs.statSync(root).isDirectory() || !fs.statSync(stateDir).isDirectory())throw new Error('配置中的项目和状态目录必须存在。');
   const rel=relative(root,stateDir);
   if(rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')))throw new Error('状态目录不能位于所选项目内。');
-  return { root,stateDir,modelProviders:conf.modelProviders,defaultModel:conf.defaultModel,mcpServers:conf.mcpServers };
+  return { root,stateDir,...nativeModelFields(conf),mcpServers:conf.mcpServers };
 }
 
-export function loadChatConfig(path,project) {return configForProject(readChatConfig(path),project);}
+export function loadChatConfig(path,project) {return configForProject(readDarwinNativeConfig(path),project);}
 
 function privateDir(path,create=false) {
   if(create)try { fs.mkdirSync(path,{mode:0o700}); } catch(e) { if(e.code!=='EEXIST')throw e; }
@@ -663,7 +656,7 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
   try {
     if(startup) {
       let conf;
-      try {conf=readChatConfig(startup.defaultConfig);}
+      try {conf=readDarwinNativeConfig(startup.defaultConfig);}
       catch(error) {
         if(error.code==='ENOENT')throw new Error('未找到 Darwin 配置：'+safeQuote(startup.defaultConfig)+
           '\n首次使用：在上述路径创建 config.json，设置 projects（名称 → Git 项目绝对路径）和已存在且在项目外的私有 stateDir。再运行 darwin agent setup 配置 Darwin 自己的模型。');
@@ -692,7 +685,7 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
     setPhase('transport');
     assertProjectRoot(config.root,{write:options.write===true});
     try {transport=await createDarwinTransport(config);}
-    catch {throw new Error('无法开启 Darwin 原生模型。请核对配置与凭据环境变量是否已设置；未发送请求。');}
+    catch {throw new Error('无法开启 Darwin 原生模型。请核对私有配置或凭据环境变量是否已设置；未发送请求。');}
     logger.event('cli-ready',{phase:'transport',outcome:'ready'});
     setPhase('session');
     let restart;
