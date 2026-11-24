@@ -279,3 +279,40 @@ test('a previously queued one-shot cannot run before its scheduled time or after
   assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
   assert.deepEqual(f.reopen().goal(queued.id).attempts,[]);
 });
+
+test('schedule cancellation fences a materialized unclaimed last slot for one-shot and recurrence',async t=>{
+  const f=fixture(t);
+  for(const when of ['1 分钟后','every 1 minute for 2 times']) {
+    const draft=await f.run('schedule-preview','--when',when,'--goal',goal,'--path',path);
+    await f.run('schedule-confirm','--id',draft.id,'--revision',String(draft.revision));
+    f.advance((when.startsWith('every')?2:1)*60_000);
+    const {due:[slot]}=await f.run('tick');
+    const schedule=f.reopen().schedules().find(row=>row.id===draft.id);
+    assert.equal(schedule.state,'ended');
+    await assert.rejects(f.run('schedule-cancel','--id',draft.id,'--revision',String(schedule.revision-1)),/版本已变化/);
+    assert.throws(()=>f.other().cancelSchedule(draft.id,schedule.revision),/不属于当前项目/);
+    const cancelled=await f.run('schedule-cancel','--id',draft.id,'--revision',String(schedule.revision));
+    assert.equal(cancelled.state,'cancelled');
+    assert.equal(f.reopen().goal(slot.id).state,'cancelled');
+    assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+    assert.throws(()=>f.reopen().claim(slot.id,1),/版本已变化/);
+    assert.deepEqual(f.reopen().goal(slot.id).attempts,[]);
+  }
+});
+
+test('a final claim wins over later schedule cancellation without losing its receipt',async t=>{
+  const f=fixture(t);
+  const draft=await f.run('schedule-preview','--when','1 分钟后','--goal',goal,'--path',path);
+  await f.run('schedule-confirm','--id',draft.id,'--revision','1');
+  f.advance(60_000);
+  const {due:[slot]}=await f.run('tick');
+  const claim=f.reopen().claim(slot.id,1);
+  const schedule=f.reopen().schedules().find(row=>row.id===draft.id);
+  await assert.rejects(f.run('schedule-cancel','--id',draft.id,'--revision',String(schedule.revision)),/已领取/);
+  assert.deepEqual(await f.run('tick','--check'),{due:[],checks:[]});
+  assert.equal(f.reopen().goal(slot.id).attempts[0].id,claim.attempt.id);
+  const settled=f.reopen().settle(claim,sameFact);
+  assert.equal(settled.state,'verified');
+  await assert.rejects(f.run('schedule-cancel','--id',draft.id,'--revision',String(schedule.revision)),/已处理/);
+  assert.equal(f.reopen().goal(slot.id).attempts.length,1);
+});

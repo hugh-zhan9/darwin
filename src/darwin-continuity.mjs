@@ -283,7 +283,16 @@ export class ContinuityStore {
   cancelSchedule(id,revision) {
     return this.write((s,t)=>{
       const row=entry(s.schedules,id,this.scope);expect(row,revision);
-      if(!['draft','active'].includes(row.state))fail('计划不是可取消状态。');
+      if(row.state==='ended'){
+        // 'ended' means no more occurrences to materialize, not that the last
+        // occurrence ran. Check its durable receipt inside the same writer lock as claim.
+        const g=entry(s.goals,hash(row.id+':'+row.timing.endAt),this.scope);
+        if(g.schedule?.id!==row.id||g.schedule.scheduledAt!==row.timing.endAt)fail('最后一次触发记录无效。');
+        if(g.state==='running')fail('最后一次触发已领取；不会停止或重放原检查。');
+        if(g.state!=='ready'||g.attempts.length)fail('最后一次触发已处理；不会覆盖原回执。');
+        if(t>=g.schedule.scheduledAt+(row.timing.everyMs??3600_000))fail('最后一次触发已过期；没有待取消的检查。');
+        g.state='cancelled';bump(g,t);
+      } else if(!['draft','active'].includes(row.state))fail('计划不是可取消状态。');
       row.state='cancelled';bump(row,t);return row;
     });
   }
