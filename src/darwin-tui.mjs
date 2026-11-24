@@ -2,6 +2,7 @@
 import { StringDecoder } from 'node:string_decoder';
 
 const CSI='\x1b[';
+const muted=CSI+'2;90m', resetStyle=CSI+'0m';
 const START=CSI+'?1049h'+CSI+'?7l'+CSI+'?2004h';
 const STOP=CSI+'?2004l'+CSI+'?7h'+CSI+'?1049l'+CSI+'?25h';
 const pasteStart=CSI+'200~',pasteEnd=CSI+'201~';
@@ -88,50 +89,70 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const index=beforeRows.length-1, col=cells(beforeRows.at(-1))+cells(dq)+1;
   const maxDraft=normal?Math.min(4,Math.max(1,h-8)):1;
   const first=Math.max(0,index-maxDraft+1);
-  const draftLines=all.slice(first,first+maxDraft).map((value,i)=>(first+i===0?dq:' '.repeat(cells(dq)))+value);
+  const showPlaceholder=normal&&h>=5&&draftUnits.length===0;
+  const draftLines=all.slice(first,first+maxDraft).map((value,i)=>
+    (first+i===0?dq:' '.repeat(cells(dq)))+(showPlaceholder&&i===0?'输入任务…':value));
   const suggestions=normal&&draftUnits[0]==='/'&&!after&&/^[\w/.-]+$/.test(before)?
     commands.filter(command=>command.startsWith(before)).slice(0,5):[];
-  const hint=clip(suggestions.length?'Tab '+suggestions.join('  '):
-    normal?'Enter 发送 · Ctrl-J 换行 · / 命令 · PgUp 历史':
-    kind==='approval'?'仅接受键入确认 · Esc 拒绝 · PgUp 审批详情':kind==='select'?'输入选项 · Esc 返回':'Esc / Ctrl-C 中断',contentWidth);
   const state=line(header.state)||active;
-  const mode=line(header.permissions??header.mode)||'本地输入';
-  const model=line(header.model)||'首次提交时确认';
-  const effort=line(header.effort)||'默认';
-  // Small dimensions during an active session keep the draft and policy gate
-  // alive. Starting at these sizes is handled by canUseDarwinTui/plain mode.
-  const shortModel=clip(model,Math.max(8,Math.floor(contentWidth/3)));
-  const shortMode=clip(mode,Math.max(8,Math.floor(contentWidth/3)));
-  const status=clip(shortMode+'  ·  '+shortModel+'  ·  推理 '+effort+'  ·  '+state,contentWidth);
+  const mode=line(header.permissions??header.mode);
+  const model=line(header.model);
+  const effort=line(header.effort);
+  const draftTone=showPlaceholder?'muted':'plain';
+  const elevated=/独立工作树|每次写入须确认|子 Agent|同侪|交接|默契|异议/.test(mode);
+  const idle=normal&&['等待输入','输入'].includes(state);
+  const status=clip([
+    (elevated||kind==='approval')?mode:null,
+    !idle?state:null,
+    !idle&&effort&&!['默认','未选择','提供方默认'].includes(effort)?'推理 '+effort:null,
+  ].filter(Boolean).join('  ·  '),contentWidth);
+  const modelName=clip(model,Math.max(8,Math.floor(contentWidth/2)));
+  const metaSeparator=modelName?'  ·  ':'';
+  const pathWidth=contentWidth-cells(modelName)-cells(metaSeparator);
+  const meta=clip(modelName+(header.cwd&&pathWidth>=6?metaSeparator+clipPath(header.cwd,pathWidth):''),contentWidth);
+  // Shrinking a live terminal never clears the draft or exits raw mode. The
+  // start-up gate chooses readline for already-small terminals.
   if(h<5) {
-    const lines=[clip('Darwin',contentWidth),...draftLines,status].slice(-h).map(text=>clip(text,contentWidth));
-    const row=Math.max(1,lines.length-1);
-    return {lines,row,column:Math.min(w,col),maxOffset:0,suggestions};
+    const details=status||meta;
+    const rows=[['Darwin','plain'],...draftLines.map(text=>[text,draftTone]),...(details?[[details,'muted']]:[])].slice(-h);
+    const row=Math.max(1,rows.length-(details?1:0));
+    return {lines:rows.map(([text])=>clip(text,contentWidth)),styles:rows.map(([,style])=>style),
+      row,column:Math.min(w,col),maxOffset:0,suggestions};
   }
-  const top=[clip(['Darwin',line(header.version),line(header.project)].filter(Boolean).join('  ·  '),contentWidth)];
-  if(h>=8)top.push(clipPath(header.cwd||'当前目录：未设置',contentWidth));
-  if(h>=10)top.push(clip('模型 '+model+'  ·  '+state,contentWidth));
-  const heading=clip(normal?(line(prompt)||'输入目标或 /命令'):active,contentWidth);
-  const footer=[...(h>=8?[heading]:[]),...draftLines,...(h>=6?[hint]:[]),status];
+  const top=[clip(['Darwin',line(header.version)].filter(Boolean).join('  ·  '),contentWidth)];
+  const approvalHint='仅接受键入确认 · Esc 拒绝 · PgUp 审批详情';
+  const contextual=h>=8&&(suggestions.length?'Tab '+suggestions.join('  '):
+    kind==='approval'?approvalHint:kind==='select'?'Esc 返回':kind==='busy'?'Esc / Ctrl-C 中断':/^(离席续接|茶话问题)/.test(prompt)?line(prompt):'');
+  const rule='─'.repeat(contentWidth);
+  const frameBox=h>=8;
+  const footer=[
+    ...(contextual?[[clip(contextual,contentWidth),'muted']]:[]),
+    ...(frameBox?[[rule,'muted']]:[]),
+    ...draftLines.map((text,i)=>[text,i===0?draftTone:'plain']),
+    ...(frameBox?[[rule,'muted']]:[]),
+    ...(h>=6&&meta?[[meta,'muted']]:[]),
+    ...(status?[[status,'muted']]:[]),
+  ];
   const bodyHeight=Math.max(0,h-top.length-footer.length);
   const history=entries.flatMap(entry=>rowsFor(entry,contentWidth));
   const maxOffset=Math.max(0,history.length-bodyHeight);
   const boundedOffset=Math.min(maxOffset,Math.max(0,offset));
   const end=history.length-boundedOffset;
   const recent=history.slice(Math.max(0,end-bodyHeight),end);
-  if(h>=8) {
-    const title=clip(boundedOffset?'历史 · PgDn 返回最新  |  '+heading:heading,Math.max(1,contentWidth-4));
-    const left='── '+title+' ';
-    footer[0]=left+'─'.repeat(Math.max(0,contentWidth-cells(left)));
-  }
+  // The idle footer never carries a shortcut billboard. Only when someone
+  // actually scrolls the transcript do we show the way back to its bottom.
+  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=clip('历史 · PgDn 返回最新',contentWidth);
+  const inputRow=top.length+bodyHeight+(contextual?1:0)+(frameBox?1:0)+1;
   // Keep the first transcript row under the header without shifting the
   // footer as output grows. Pad the middle, never the prompt.
-  const body=recent.concat(Array(bodyHeight-recent.length).fill(''));
-  return {lines:[...top,...body,...footer].map(text=>clip(text,contentWidth)),row:Math.min(h,top.length+bodyHeight+(h>=8?2:1)+(index-first)),
-    column:Math.min(w,col),maxOffset,suggestions};
+  const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??'');
+  const paintedRows=[...top.map(text=>[text,'plain']),...body.map((text,i)=>[text,boundedOffset&&i===bodyHeight-1?'muted':'plain']),...footer];
+  return {lines:paintedRows.map(([text])=>clip(text,contentWidth)),styles:paintedRows.map(([,style])=>style),
+    row:Math.min(h,inputRow+(index-first)),column:Math.min(w,col),maxOffset,suggestions};
 }
 
-export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[]}={}){
+export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[],env=process.env}={}){
+  const color=!env.NO_COLOR;
   let header={},entries=[],entryLength=0,draft=[],caret=0,offset=0,closed=false,pending=null;
   let buffered='',pasting=false,pasted='',discardPaste=false,frame,escapeTimer,geometry='';
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
@@ -146,7 +167,12 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       kind:pending?.kind??(entries.length?'busy':'compose'),prompt:pending?.prompt,draft,caret,commands:validCommands});
     offset=Math.min(offset,frame.maxOffset);
     const ansi=(row,col)=>CSI+row+';'+col+'H';
-    const plane=frame.lines.map((text,i)=>!resized&&previous?.lines[i]===text?'':ansi(i+1,1)+text+CSI+'K').join('');
+    const plane=frame.lines.map((text,i)=>{
+      const style=frame.styles[i];
+      if(!resized&&previous?.lines[i]===text&&previous?.styles[i]===style)return '';
+      const presented=color&&style==='muted'&&text?muted+text+resetStyle:text;
+      return ansi(i+1,1)+presented+CSI+'K';
+    }).join('');
     output.write(CSI+'?25l'+(resized?CSI+'2J':'')+plane+ansi(frame.row,frame.column)+CSI+'?25h');
   }
   function append(text,{tone='notice'}={}){

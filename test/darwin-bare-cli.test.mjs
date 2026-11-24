@@ -137,7 +137,7 @@ test('bare PATH command uses an unregistered cwd without choosing a configured p
   const chosen=f.interactive(f.elsewhere,[['继续？','no']]);
   assert.equal(chosen.status,0,chosen.stderr);
   assert.ok(chosen.stdout.includes('Darwin · '+f.elsewhere));
-  assert.match(chosen.stdout,/此目录仅聊天，不读取项目文件/);
+  assert.match(chosen.stdout,/不读取项目文件/);
   assert.doesNotMatch(chosen.stdout,/选择 Darwin 项目|请输入项目编号/);
 });
 

@@ -72,7 +72,7 @@ test('inline and env reference cannot be combined; env-only remains compatible',
 test('idle TUI projects only local model display fields, never endpoint, inline auth, or workspace config',async t=>{
   const f=fixture(t);f.write();
   const preview=await readDarwinModelPreview(f.path,f.repo);
-  assert.deepEqual(preview,{model:'fixture/model · 已配置',effort:'提供方默认'});
+  assert.deepEqual(preview,{model:'fixture/model',effort:'提供方默认'});
   assert.ok(!JSON.stringify(preview).includes(token));
   assert.ok(!JSON.stringify(preview).includes('example.invalid'));
   assert.equal(await readDarwinModelPreview(f.path,f.dir),null);
@@ -83,4 +83,19 @@ test('idle TUI projects only local model display fields, never endpoint, inline 
   assert.equal(await readDarwinModelPreview(alias,f.repo),null);
   f.config.defaultModel.id=token; f.config.modelProviders.fixture.models=[{id:token}]; f.write();
   assert.equal(await readDarwinModelPreview(f.path,f.repo),null);
+});
+
+test('only protected non-workspace config can opt into direct input trust',t=>{
+  const f=fixture(t);
+  delete f.config.modelProviders.fixture.apiKey;
+  f.config.modelProviders.fixture.apiKeyEnv='DARWIN_KEY';
+  const trust={provider:'fixture',id:'model',binding:'0'.repeat(64)};
+  f.config.trustedChatRecipient=trust;
+  f.write();
+  assert.deepEqual(nativeModelFields(readDarwinNativeConfig(f.path)).trustedChatRecipient,trust);
+  fs.chmodSync(f.path,0o644);
+  assert.equal(nativeModelFields(readDarwinNativeConfig(f.path)).trustedChatRecipient,undefined);
+  fs.chmodSync(f.path,0o600);
+  execFileSync('/usr/bin/git',['init','-q',f.privateDir]);
+  assert.equal(nativeModelFields(readDarwinNativeConfig(f.path)).trustedChatRecipient,undefined);
 });

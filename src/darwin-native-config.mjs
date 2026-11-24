@@ -32,7 +32,7 @@ function inlineAllowed(path,config,stat) {
   if(git.error||git.status!==128||!git.stderr.startsWith('fatal: not a git repository'))throw unsafe();
   if(stamp(parent)!==stamp(fs.lstatSync(dir,{bigint:true})))throw unsafe();
 }
-export function readDarwinNativeConfig(input,{requireOwner=false}={}) {
+export function readDarwinNativeConfig(input,{requireOwner=false,requirePrivate=false}={}) {
   const path=resolve(input);
   const fd=fs.openSync(path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
   try{
@@ -47,7 +47,13 @@ export function readDarwinNativeConfig(input,{requireOwner=false}={}) {
     catch{throw new Error('Darwin 本机配置无效。');}
     if(!record(config))throw new Error('Darwin 本机配置无效。');
     const inline=record(config.modelProviders)&&Object.values(config.modelProviders).some(provider=>record(provider)&&own(provider,'apiKey'));
-    if(inline)inlineAllowed(path,config,stat);
+    const hasTrust=own(config,'trustedChatRecipient');
+    let trustedFile=false;
+    if(inline||requirePrivate||hasTrust){
+      try{inlineAllowed(path,config,stat);trustedFile=true;}
+      catch(error){if(inline||requirePrivate)throw error;}
+    }
+    if(hasTrust&&!trustedFile)delete config.trustedChatRecipient;
     if(offset!==Number(stat.size)||stamp(stat)!==stamp(fs.fstatSync(fd,{bigint:true}))||stamp(stat)!==stamp(fs.lstatSync(path,{bigint:true})))
       throw new Error('Darwin 本机配置在读取期间已变化；未使用该配置。');
     if(inline)Object.defineProperty(config,PRIVATE_INLINE_AUTH,{value:true});
@@ -55,7 +61,7 @@ export function readDarwinNativeConfig(input,{requireOwner=false}={}) {
   } finally{fs.closeSync(fd);}
 }
 export function nativeModelFields(config){
-  return {modelProviders:config.modelProviders,defaultModel:config.defaultModel,[PRIVATE_INLINE_AUTH]:config[PRIVATE_INLINE_AUTH]===true};
+  return {modelProviders:config.modelProviders,defaultModel:config.defaultModel,trustedChatRecipient:config.trustedChatRecipient,[PRIVATE_INLINE_AUTH]:config[PRIVATE_INLINE_AUTH]===true};
 }
 
 // Optional first-paint metadata. It never grants credentials, opens a model,
@@ -89,7 +95,7 @@ export async function readDarwinModelPreview(input,cwd){
       !providers[model.provider].models.some(row=>row?.id===model.id))return null;
     const label=model.provider+'/'+model.id;
     if(Object.values(providers).some(row=>typeof row?.apiKey==='string'&&row.apiKey&&label.includes(row.apiKey)))return null;
-    return {model:label+' · 已配置',effort:'提供方默认'};
+    return {model:label,effort:'提供方默认'};
   }catch{return null;}
   finally{await fd?.close().catch(()=>{});}
 }

@@ -1,3 +1,4 @@
+import { formatChatDataApproval, isTrustedChatRecipient } from './darwin-chat-data-policy.mjs';
 import { nativeModelFields, readDarwinModelPreview, readDarwinNativeConfig } from './darwin-native-config.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -5,7 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createDarwinChatUi } from './darwin-chat-ui.mjs';
 import { assertPeerText, openPeerMailbox } from './darwin-peers.mjs';
-import { actionNames, assertProjectRoot, inspectCwdWorkspace, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
+import { actionNames, assertProjectRoot, inspectCwdWorkspace, isSafeProjectRelativePath, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
 
 import { runTea, teaPerspectiveTask, teaResponseFromWorker } from './darwin-tea.mjs';
 import { openDarwinRecords } from './darwin-records.mjs';
@@ -18,6 +19,7 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const peerProposals = ['peer_propose_send','peer_propose_reply'];
 const handoffActions=actionNames.filter(action=>action!=='edit');
 const conversationActions=['ask','finish'];
+const projectDataActions=['list','search','read','check'];
 const isScopedChat=options=>Object.keys(options).some(key=>!['project','config','resume','forkContext','slashResume','plain'].includes(key));
 const peerReadActions = ['peer_list','peer_inbox','peer_status'];
 const maxActions = 12;
@@ -283,6 +285,12 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
     throw new Error('启动目录已变化；未发出模型请求。');
   if(!config.cwdMode)assertProjectRoot(config.root,{write:options.write===true});
   const baseActions=config.cwdMode?(config.cwdWorkspace?handoffActions:conversationActions):actionNames;
+  // Keep the bare wire protocol identical in Git and non-Git folders. The
+  // host separately gates actual permissions, so tool proposals reveal no
+  // workspace status until a chosen, permitted result can be supplied.
+  const wireActions=config.cwdMode?handoffActions:baseActions;
+  const shareEarlierHistory=!config.cwdMode||options.slashResume;
+  const shareForkContext=!isScopedChat(options)&&(!config.cwdMode||options.forkContext||options.slashResume);
   if(options.tea&&(options.resume||options.write||options.worker||options.rapport||options.peerRead))throw new Error('茶话只在新的独立只读会话开始。');
   if(options.objection&&(peerImport||options.tea))throw new Error('且慢不接入同侪隔离输入或茶话子代理。');
   const objectionRecords=options.objection&&typeof io.confirmObjection==='function'?openDarwinRecords({...config,project:options.project}):null;
@@ -306,6 +314,10 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
     }
   }
   return withSession(config,options,async (record,save)=>{
+    // Conversation-only continuity is ephemeral and tied to this exact
+    // runtime invocation/transport. Never rebuild it from persisted turns.
+    const plainChat=[];
+    const rememberPlainChat=config.cwdMode&&!shareEarlierHistory&&!record.forkContext;
     if(transport.selection){
       assertDarwinModelBinding(record,transport,{resume:!!options.resume});
       const {provider,id}=transport.selection;
@@ -392,8 +404,8 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           id:record.id,forkContext,
           resume:id=>terminalReceipts(config,record,id),
           context:()=>({
-            recent:peerInput||handoff?0:modelHistory(record.turns,rapport).history.length,
-            fork:!isScopedChat(options)?record.forkContext?.length??0:0,
+            recent:shareEarlierHistory&&!peerInput&&!handoff?modelHistory(record.turns,rapport).history.length:plainChat.length,
+            fork:shareForkContext?record.forkContext?.length??0:0,
             rapport:!!rapport&&isRapportCurrent(rapport),peer:!!peerInput,handoff:!!handoff,tea:!!options.tea,
           }),
           agents:()=>currentWorkers(record).map(({id,revision,role,state})=>({id,revision,role,state})),
@@ -418,6 +430,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       event('turn-start',{phase:'turn',turnId:turn.id});
       record.turns.push(turn); record.state='running'; save();
       const observations=[];
+      let projectDataDenied=false;
       // Only a successful parent read in this exact turn can authorize a
       // matching edit proposal, never history, a known hash or worker output.
       const readDigests=new Map();
@@ -437,12 +450,16 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           objection?.assertCanContinue();
           assertTurnRapport();
           const output=await modelDecision({
-            role:'parent',...(selected?{approvedPreferenceContext:selected}:{}),...(peerInput||handoff?{history:[]}:modelHistory(record.turns.slice(0,-1),selected)),goal:turn.prompt,
-            ...(record.forkContext&&!isScopedChat(options)?{forkContext:{authority:'historical-data-only',summary:record.forkContext}}:{}),
+            role:'parent',goal:turn.prompt,
+            ...(shareEarlierHistory?
+              (peerInput||handoff?{history:[]}:modelHistory(record.turns.slice(0,-1),selected)):plainChat.length?{history:plainChat.slice()}:{}),
+            ...(selected?{approvedPreferenceContext:selected}:{}),
+            ...(record.forkContext&&shareForkContext?
+              {forkContext:{authority:'historical-data-only',summary:record.forkContext}}:{}),
             ...(peerInput?{peerInput:{authority:'peer-data-only',requestId:peerInput.requestId,from:peerInput.from,
               body:peerInput.body,...(options.peerReply?{kind:'reply',checkpointId:peerInput.checkpointId}:{})}}:{}),
             ...(handoff?{handoffInput:{authority:'handoff-data-only',recordId:options.handoff,checkpoint:handoff}}:{}),
-            observations:observations.slice(-6),capabilities:[...(peerInput?conversationActions:handoff?handoffActions:baseActions),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
+            ...(!config.cwdMode||observations.length?{observations:observations.slice(-6)}:{}),capabilities:[...(peerInput?conversationActions:handoff?handoffActions:wireActions),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
               ...(options.peerPropose&&mailbox?.isEnabled()?[peerInput?'peer_propose_reply':'peer_propose_send']:[])],
             ...(options.worker?{workers:currentWorkers(record).filter(safeWorker).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
           },turnSignal,assertTurnRapport,turn.id);
@@ -478,9 +495,18 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           const toolStart=Date.now();
           event('tool-start',{turnId:turn.id,phase:'tool',action:step.action});
           try {
-            assertRoot();
             if(config.cwdMode&&!baseActions.includes(reply.action))
               throw new Error('当前目录未开放此工具。');
+            if(config.cwdMode&&projectDataActions.includes(reply.action)){
+              if(projectDataDenied)throw new Error('当前回合未同意发送项目数据。');
+              const grant=await io.confirmProjectData?.({action:reply.action,args:reply.args},turnSignal);
+              if(grant!==true){
+                if(grant===false)projectDataDenied=true;
+                throw new Error('当前回合未同意发送项目数据。');
+              }
+              turnSignal.throwIfAborted();
+            }
+            assertRoot();
             const workerAction=workerActions.includes(reply.action);
             if(workerAction&&!options.worker)throw new Error('当前会话未启用子代理。');
             if(reply.action==='objection') {
@@ -572,6 +598,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         if(error?.code==='rapport_changed')turn.answer='默契已变更或撤回，本轮已停止；请重新明确目标。';
       }
       turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
+      if(rememberPlainChat&&['answered','waiting'].includes(turn.state)&&turn.steps.length===1&&
+        ['ask','finish'].includes(turn.steps[0].action)&&turn.answer){
+        plainChat.push({prompt:turn.prompt,answer:turn.answer});
+        if(plainChat.length>4)plainChat.shift();
+      }
       event('turn-end',{turnId:turn.id,phase:'turn',outcome:turn.state,durationMs:Date.now()-turnStart,
         errorCode:turn.state==='unknown'?'receipt_unknown':turnSignal.aborted&&!signal.aborted?'turn_timeout':undefined});
       const unknownPeer=turn.steps.find(s=>s.state==='unknown'&&peerProposals.includes(s.action));
@@ -687,8 +718,8 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     const projectLabel=startup?'当前目录':requestedProject;
     const version=ui.isTui?shippedVersion():undefined;
     const startHeader=(configuredModel='')=>ui.setHeader({version,
-      project:projectLabel,cwd:config?.root??cwd,model:configuredModel||'首次提交时确认',
-      effort:'未选择',mode:'本地输入',permissions:'本地输入 · 首次发送前确认',state:'等待输入'});
+      project:projectLabel,cwd:config?.root??cwd,model:configuredModel,
+      effort:'未选择',mode:'',permissions:'',state:'等待输入'});
     startHeader();
     const composerFirst=Boolean(ui.isTui&&(startup||!isScopedChat(options)));
     let previewOpen=Boolean(composerFirst&&startup);
@@ -748,19 +779,20 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         logger.event('cli-error',{phase:'config',outcome:'error',errorCode:'config_error'});
         progress('尚不能发送：请在另一个终端运行 darwin agent setup，或核对本机私有配置及状态目录。修正后可在这里重新提交草稿；没有发送数据。');
         draft=initialGoal;config=null;
-        startHeader('模型待配置');
+        startHeader('未配置');
         continue;
       }
       if(startup&&!composerFirst)display('Darwin · '+cwd+'（当前目录；/help 查看命令，/exit 退出）');
       if(handoff)progress('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
       setPhase('consent');
       const selected=initial.selection.provider+'/'+initial.selection.id;
+      const instant=Boolean(config.cwdMode&&isTrustedChatRecipient(config,initial));
       ui.setHeader({project:projectLabel,cwd:config.root,model:selected,effort:'提供方默认',
-        ...chatHeaderPermissions(config,options),state:'等待模型授权'});
-      const consent=await question('Darwin 将使用 '+modelLabel(initial)+'。'+
+        ...chatHeaderPermissions(config,options),state:instant?'处理中':'等待模型授权'});
+      const consent=instant?'yes':await question('Darwin 将使用 '+modelLabel(initial)+'。'+
         (startup?'当前目录：'+safeQuote(config.root)+'。'+(config.cwdWorkspace?
-          '仅可读取此目录内的 Git 跟踪文件；当前输入、近期对话以及读取结果可能发送给该模型。':
-          '此目录仅聊天，不读取项目文件；当前输入与近期对话可能发送给该模型。'):
+          '本次只发送主动输入；同一窗口仅延续纯聊天。项目读取或发送需另行确认。':
+          '此目录只发送主动输入并延续同窗口纯聊天，不读取项目文件。'):
           '项目范围：'+safeQuote(config.root)+'。当前输入、最近会话摘要与此项目 Git 跟踪文件的读取结果可能发送。'+
             (options.write?'仅独立工作树允许写入，且每次仍须确认。':''))+
         (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',abort.signal,'approval');
@@ -820,6 +852,13 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         } else if(cmd==='/fork'&&!args.length){
           if(scoped){display('当前受限模式不能分支，请退出后另开普通会话。');return;}
           if(!inspect.forkContext.length){display('没有可用于分支的已结束普通对话。');return;}
+          if(config.cwdMode){
+            const target=describe(transport.selection);
+            const prompt=formatChatDataApproval({description:target,cwd:config.root,action:'fork',data:['fork']});
+            if((await question(prompt+'\n允许在新会话发送这段历史摘录？[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
+              display('未分支。');return;
+            }
+          }
           display('已分支：仅带入有限的普通对话摘录；原回执与权限不继承。');
           restart={transport,forkContext:inspect.forkContext};
           return 'restart';
@@ -838,7 +877,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
           if(candidate.provider===selected.provider&&candidate.id===selected.id){display('仍使用 '+label(selected)+'。');return;}
           let target;
           try{target=describe(candidate);}catch{display('该模型配置无效，仍使用 '+label(selected)+'。');return;}
-          if((await question('切换到 '+modelLabel(target)+'，并将新会话输入及相关项目读取结果发给它？旧上下文不会发送。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
+          if((await question('切换到 '+modelLabel(target)+(config.cwdMode?'，新会话只发送主动输入并延续纯聊天，项目数据仍逐项确认？':'，并将新会话输入及相关项目读取结果发给它？')+'旧上下文不会发送。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
             display('未切换模型。');return;
           }
           try{
@@ -868,7 +907,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
             if(binding!==target.binding)throw new Error('changed endpoint');
           }catch{display('无法用原模型及地址恢复，未发送旧上下文。');return;}
           const label=modelLabel(target);
-          if((await question('恢复 '+id+'？接下来的问题可能将该会话的近期上下文发给 '+label+'。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
+          if((await question('恢复 '+id+'？接下来的问题可能将该会话的近期上下文（包括历史工具证据和路径）发给 '+label+'。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
             display('未恢复会话。');return;
           }
           const selected=transport.selection;
@@ -888,7 +927,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
           display('当前模型：'+safeQuote(provider+'/'+id)+'。'+(data.tea?
             '下一轮茶话把问题分别发给两位只读子代理。':
             '下一轮包含你的新输入、最多 '+data.recent+' 条近期对话和 '+data.fork+' 条分支摘录'+
-              (special.length?'，另含'+special.join('、'):'')+'；仅在任务使用允许的工具后增加相应回传观察。'));
+              (special.length?'，另含'+special.join('、'):'')+(config.cwdMode?'；项目工具结果需经你逐项同意后才发送。':'；仅在任务使用允许的工具后增加相应回传观察。')));
         } else if(cmd==='/agents'&&!args.length){
           const list=inspect.agents();
           display('当前主 Agent：'+(startup?'当前目录':options.project)+'；'+(list.length?
@@ -931,6 +970,27 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         if(acceptance)display('JSON 验收 ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+
           ' '+safeQuote(acceptance.pointer)+' = '+safeQuote(acceptance.expected)+(acceptance.digest?' SHA-256 '+acceptance.digest:''));
         for(const f of facts)display('已核实语法：'+clean(f.path)+' '+f.digest+'（不代表目标或功能已验证）');
+      },
+      confirmProjectData:async ({action,args},signal)=>{
+        const allowed={
+          list:['path'],search:['path','text'],read:['path','line'],check:['path'],
+        }[action];
+        if(!allowed||Object.keys(args).some(key=>!allowed.includes(key)))return null;
+        const path=args.path??(action==='search'||action==='list'?'.':null);
+        if(path==='.'?action!=='search'&&action!=='list':!isSafeProjectRelativePath(path))return null;
+        if(action==='search'&&(typeof args.text!=='string'||!args.text.length||args.text.length>160||args.text.includes('\u0000')))return null;
+        if(action==='read'&&args.line!==undefined&&(!Number.isSafeInteger(args.line)||args.line<1))return null;
+        const category=action==='read'?'file-content':action==='check'?'verification':'project-metadata';
+        const target=describe(transport.selection);
+        if(target.binding!==transport.binding)return null;
+        let prompt;
+        try{prompt=formatChatDataApproval({description:target,cwd:config.root,action,path:path==='.'?undefined:path,data:[category]});}
+        catch{return null;}
+        if(path==='.')prompt+='\n位置：当前目录。';
+        if(action==='search')prompt+='\n搜索：'+safeQuote(args.text)+'；结果可能含命中行片段及路径。';
+        if(action==='read')prompt+='\n起始行：'+(args.line??1)+'；发送本次返回的有限行片段。';
+        if(action==='check')prompt+='\n只做语法校验，不运行项目代码。';
+        return (await question(prompt+'\n允许本次工具操作，并把结果发给上述模型？[输入 yes] ',signal,'approval'))?.trim()==='yes';
       },
       confirmPeer:async ({action,to,requestId,body,checkpointId},signal)=>{
         display('同侪提案 '+(action==='peer_propose_reply'?'回复':'发送')+'：\n会话 '+to+'\n请求 '+requestId+

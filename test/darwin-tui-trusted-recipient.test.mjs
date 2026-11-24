@@ -1,0 +1,198 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describeDarwinModel } from '../src/darwin-chat-http.mjs';
+
+const python=['/usr/bin/python3','/usr/local/bin/python3'].find(existsSync);
+const defaultBin=fileURLToPath(new URL('../bin/darwin.mjs',import.meta.url));
+const ptyDriver=String.raw`
+import errno, fcntl, os, pty, select, signal, struct, sys, termios
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 115, 0, 0))
+    os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
+try:
+    for _ in range(1000):
+        if not select.select([fd, 0], [], [], .05)[0]: continue
+        if 0 in select.select([0],[],[],0)[0]:
+            incoming = os.read(0,65536)
+            if not incoming: break
+            os.write(fd,incoming)
+        if fd in select.select([fd],[],[],0)[0]:
+            try: out = os.read(fd,65536)
+            except OSError as e:
+                if e.errno == errno.EIO: break
+                raise
+            if not out: break
+            os.write(1,out)
+    _, status = os.waitpid(pid,0)
+    sys.exit(os.waitstatus_to_exitcode(status))
+finally:
+    try: os.kill(pid,signal.SIGTERM)
+    except ProcessLookupError: pass
+`;
+
+async function setup(t,{trust='matching',historyScenario=false}={}) {
+  // Keep exact-path assertions within the 115-column fixture on macOS, where
+  // the default TMPDIR's long /var/folders path legitimately wraps the header.
+  const temp=realpathSync(mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'darwin-tui-project-')));
+  const stateDir=join(temp,'state'), home=join(temp,'home'), config=join(temp,'config.json');
+  const projects={left:join(temp,'left'),right:join(temp,'right'),third:join(temp,'third')};
+  for(const dir of [stateDir,home,...Object.values(projects)])mkdirSync(dir,{mode:0o700});
+  for(const dir of Object.values(projects))execFileSync('/usr/bin/git',['-C',dir,'init','-q']);
+  const cwd=projects.right;
+  const sourcePath='fixture-private-source.mjs', privateText='unique-file-content-that-must-not-be-sent-before-exact-permission';
+  writeFileSync(join(cwd,sourcePath),`export const value = '${privateText}';\n`);
+  execFileSync('/usr/bin/git',['-C',cwd,'add',sourcePath]);
+  const requests=[];
+  const server=createServer(async(req,res)=>{
+    try {
+      let json='';
+      for await (const chunk of req)json+=chunk;
+      requests.push(JSON.parse(json));
+      const finish=text=>({action:'finish',args:{text}});
+      const fileRead={action:'read',args:{path:sourcePath}};
+      const action=historyScenario?
+        ([finish('fixture pure answer'),fileRead,finish('fixture file answer'),finish('fixture follow-up answer'),
+          finish('fixture fresh answer')][requests.length-1]??finish('unexpected')):
+        requests.length===1?fileRead:finish('fixture-project-reply');
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({
+        choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(action)}}],
+      }));
+    } catch {res.writeHead(400);res.end();}
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  let child;
+  t.after(async()=>{
+    if(child?.exitCode===null)child.kill();
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+    rmSync(temp,{force:true,recursive:true});
+  });
+  const settings={projects,stateDir,
+    modelProviders:{fixture:{baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',allowLocal:true,models:[{id:'local'}]}},
+    defaultModel:{provider:'fixture',id:'local'}};
+  const {binding}=describeDarwinModel(settings);
+  settings.trustedChatRecipient={provider:'fixture',id:'local',binding:trust==='matching'?binding:'0'.repeat(64)};
+  writeFileSync(config,JSON.stringify(settings),{mode:0o600});
+  // Use a copied entrypoint so the bare command really consults this test's
+  // default config, with the source packages symlinked read-only.
+  const runtime=join(temp,'runtime'), binDir=join(runtime,'bin'), entry=join(binDir,'darwin.mjs');
+  mkdirSync(binDir,{recursive:true,mode:0o700});
+  const target=process.env.DARWIN_TUI_TEST_BIN??defaultBin, {copyFileSync,symlinkSync}=await import('node:fs');
+  const {dirname,resolve}=await import('node:path');
+  const source=resolve(dirname(target),'..');
+  copyFileSync(target,entry);copyFileSync(config,join(runtime,'config.json'));
+  for (const name of ['src','packages','package.json'])symlinkSync(join(source,name),join(runtime,name));
+  child=spawn(python,['-I','-c',ptyDriver,process.execPath,entry],{
+    cwd,env:{...process.env,HOME:home,TERM:'xterm-256color'},stdio:['pipe','pipe','pipe'],
+  });
+  child.stdout.setEncoding('utf8');
+  let out='', consumed=0;
+  child.stdout.on('data',chunk=>{out+=chunk;});
+  const log=()=>out.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').replace(/\r/g,'');
+  function waitFor(regex) {
+    return new Promise((resolve,reject)=>{
+      const timeout=setTimeout(()=>{cleanup();reject(new Error('Missing '+regex+' in PTY output:\n'+log().slice(-4000)));},3000);
+      const check=()=>{
+        const text=log(), part=text.slice(consumed), match=regex.exec(part);
+        if(match){consumed+=match.index+match[0].length;cleanup();resolve(match);}
+      };
+      const stopped=()=>{cleanup();reject(new Error('PTY closed while waiting for '+regex+'\n'+log()));};
+      const cleanup=()=>{clearTimeout(timeout);child.stdout.off('data',check);child.off('exit',stopped);};
+      child.stdout.on('data',check);child.on('exit',stopped);check();
+    });
+  }
+  return {cwd,stateDir,child,requests,log,waitFor,sourcePath,privateText,send:text=>child.stdin.write(text)};
+}
+
+
+const requiresPty={skip:!python||process.platform==='win32',timeout:14_000};
+const oneGoal='hello from a fact-free synthetic draft';
+const payload=request=>JSON.parse(request.messages.at(-1).content);
+async function start(f){
+  await f.waitFor(/输入任务…/);
+  assert.equal(f.requests.length,0);
+  f.send(oneGoal+'\r');
+}
+async function stop(f){
+  const exited=once(f.child,'exit');
+  f.send('/quit\r');
+  assert.equal((await exited)[0],0);
+}
+function assertFirst(f){
+  assert.equal(f.requests.length,1);
+  const input=payload(f.requests[0]);
+  assert.equal(input.goal,oneGoal);
+  assert.ok(!JSON.stringify(f.requests[0]).includes(f.sourcePath));
+  assert.ok(!JSON.stringify(f.requests[0]).includes(f.privateText));
+  assert.ok(!JSON.stringify(f.requests[0]).includes(f.cwd));
+  assert.ok(!input.history?.length);
+  assert.ok(!input.observations?.length);
+}
+
+test('trusted exact recipient sends one typed goal; declining file sharing returns a redacted observation',requiresPty,async t=>{
+  const f=await setup(t);
+  await start(f);
+  await f.waitFor(/fixture-private-source\.mjs/);
+  await f.waitFor(/仅接受键入确认/);
+  assertFirst(f);
+  f.send('no\r');
+  await f.waitFor(/fixture-project-reply/);
+  assert.equal(f.requests.length,2);
+  const response=JSON.stringify(f.requests[1]);
+  assert.ok(!response.includes(f.privateText));
+  assert.ok(!response.includes(f.sourcePath));
+  assert.ok(!response.includes(f.cwd));
+  assert.ok(payload(f.requests[1]).observations?.length>0);
+  await stop(f);
+});
+
+test('stale trusted binding does not speak without exact destination consent and does not grant project read',requiresPty,async t=>{
+  const f=await setup(t,{trust:'stale'});
+  await start(f);
+  await f.waitFor(/127\.0\.0\.1:/);
+  await f.waitFor(/仅接受键入确认/);
+  assert.equal(f.requests.length,0);
+  f.send('yes\r');
+  await f.waitFor(/fixture-private-source\.mjs/);
+  await f.waitFor(/仅接受键入确认/);
+  assertFirst(f);
+  f.send('yes\r');
+  await f.waitFor(/fixture-project-reply/);
+  assert.equal(f.requests.length,2);
+  const observation=JSON.stringify(payload(f.requests[1]).observations);
+  assert.ok(observation.includes(f.sourcePath));
+  assert.ok(observation.includes(f.privateText));
+  await stop(f);
+});
+
+test('same window remembers only pure chat; file turn and cleared history never enter later requests',requiresPty,async t=>{
+  const f=await setup(t,{historyScenario:true});await start(f);
+  await f.waitFor(/fixture pure answer/);
+  assertFirst(f);
+  f.send('explicit fixture file request\r');
+  await f.waitFor(/仅接受键入确认/);
+  assert.deepEqual(payload(f.requests[1]).history,[{prompt:oneGoal,answer:'fixture pure answer'}]);
+  f.send('yes\r');
+  await f.waitFor(/fixture file answer/);
+  assert.ok(JSON.stringify(payload(f.requests[2]).observations).includes(f.privateText));
+  f.send('ordinary fixture follow-up\r');
+  await f.waitFor(/fixture follow-up answer/);
+  const next=payload(f.requests[3]);
+  assert.deepEqual(next.history,[{prompt:oneGoal,answer:'fixture pure answer'}]);
+  for(const privateValue of ['explicit fixture file request','fixture file answer',f.sourcePath,f.privateText,f.cwd])
+    assert.ok(!JSON.stringify(next).includes(privateValue));
+  f.send('/clear\r');
+  await f.waitFor(/已清空聊天上下文/);
+  f.send('new fixture question\r');
+  await f.waitFor(/fixture fresh answer/);
+  assert.deepEqual(Object.keys(payload(f.requests[4])).sort(),['capabilities','goal','role']);
+  await stop(f);
+});
