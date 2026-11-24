@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync,mkdtempSync,mkdirSync,realpathSync,rmSync,writeFileSync } from 'node:fs';
+import { existsSync,mkdtempSync,mkdirSync,readFileSync,realpathSync,rmSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -22,7 +22,12 @@ if pid == 0:
     os.execv(sys.argv[1], sys.argv[1:])
 os.close(slave)
 output = b""
-response = False
+style = os.environ.get("DARWIN_TEST_STYLE", "viewport")
+response = 0
+offset = 0
+initial = "输入任务".encode()
+draft = b"viewport fixture task"
+after_failure = "没有发送数据".encode()
 try:
     deadline = time.monotonic() + 7
     while time.monotonic() < deadline:
@@ -34,16 +39,27 @@ try:
             raise
         if not block: break
         output += block
-        if not response and (b"yes]" in output or b"yes ]" in output):
+        view = output[offset:]
+        if style != "plain" and response == 0 and initial in view:
+            os.write(master, draft + b"\r")
+            response = 1
+            offset = len(output)
+        if style == "missing" and response == 1 and after_failure in view:
+            response = 2
+        if style != "missing" and response == (0 if style == "plain" else 1) and (b"yes]" in view or b"yes ]" in view):
             if os.environ.get("DARWIN_TEST_PASTE") == "1":
                 os.write(master, b"\x1b[200~yes\x1b[201~\r")
                 time.sleep(0.10)
             os.write(master, b"no\r")
-            response = True
+            response = 3 if style == "plain" else 2
+            offset = len(output)
+        if style != "plain" and response == 2 and initial in view and draft in view:
+            os.write(master, b"\x03/exit\r")
+            response = 3
     else:
         raise RuntimeError("PTY fixture timed out")
     _, status = os.waitpid(pid, 0)
-    if not response: raise RuntimeError("approval was not exposed")
+    if response != 3: raise RuntimeError("expected terminal state not reached")
     sys.exit(os.waitstatus_to_exitcode(status))
 finally:
     sys.stdout.buffer.write(output)
@@ -59,30 +75,45 @@ function fixture(t) {
   writeFileSync(config,JSON.stringify({projects:{demo:repo},stateDir,
     defaultModel:{provider:'fixture',id:'local'},
     modelProviders:{fixture:{baseUrl:'http://127.0.0.1:1/v1',allowLocal:true,models:[{id:'local'}]}}}));
-  function run({term='xterm-256color',flags=[],paste=false}={}){
+  function run({term='xterm-256color',flags=[],paste=false,style='viewport'}={}){
     return spawnSync(python,['-I','-c',fixtureCode,process.execPath,bin,'agent','chat','--project','demo','--config',config,...flags],
-      {cwd:repo,env:{...process.env,HOME:home,TERM:term,DARWIN_TEST_PASTE:paste?'1':'0'},encoding:'utf8',timeout:9000});
+      {cwd:repo,env:{...process.env,HOME:home,TERM:term,DARWIN_TEST_PASTE:paste?'1':'0',DARWIN_TEST_STYLE:style},encoding:'utf8',timeout:9000});
   }
-  return {run,stateDir};
+  return {run,stateDir,config,repo};
 }
 const ptyOnly={skip:!python||process.platform==='win32'};
 test('modern terminal offers its composer before model consent; refusal starts no session',ptyOnly,t=>{
   const f=fixture(t),result=f.run({paste:true});
   assert.equal(result.status,0,result.stderr+JSON.stringify(result.stdout));
-  assert.match(result.stdout,/输入目标或 \/命令/);
-  assert.match(result.stdout,/等待模型授权/);
+  assert.match(result.stdout,/首次提交时确认/);
+  assert.match(result.stdout,/fixture\/local/);
+  assert.ok(result.stdout.includes(f.repo));
+  const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
+  assert.ok(result.stdout.split(/\r?\n/).some(line=>line.includes('Darwin')&&line.includes(version)));
+  assert.doesNotMatch(result.stdout,/你  viewport fixture task/); // Denied draft never becomes a transcript entry.
+  assert.match(result.stdout,/仅 Git 跟踪文件/);
   assert.match(result.stdout,/127\.0\.0\.1:1/);
-  assert.ok(result.stdout.indexOf('输入目标或 /命令')<result.stdout.indexOf('127.0.0.1:1'));
-  assert.doesNotMatch(result.stdout,/\x1b\[\?1049h/); // Claude-style transcript remains in normal scrollback.
+  assert.ok(result.stdout.indexOf('首次提交时确认')<result.stdout.indexOf('127.0.0.1:1'));
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
 });
 test('TERM=dumb and --plain use normal readline even on a large modern PTY',ptyOnly,t=>{
   const f=fixture(t);
   for(const options of [{term:'dumb'},{flags:['--plain']}]){
-    const result=f.run(options);
+    const result=f.run({...options,style:'plain'});
     assert.equal(result.status,0,result.stderr+JSON.stringify(result.stdout));
     assert.match(result.stdout,/Darwin 将使用.*输入 yes/s);
     assert.doesNotMatch(result.stdout,/等待模型授权|准备中 · 尚未授权/);
   }
+  assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
+});
+
+test('unconfigured viewport accepts an input draft and restores it locally for retry',ptyOnly,t=>{
+  const f=fixture(t);
+  rmSync(f.config);
+  const result=f.run({style:'missing'});
+  assert.equal(result.status,0,result.stderr+JSON.stringify(result.stdout));
+  assert.match(result.stdout,/尚不能发送/);
+  assert.match(result.stdout,/viewport fixture task/);
+  assert.doesNotMatch(result.stdout,/Darwin 将使用|Darwin 会话/);
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
 });

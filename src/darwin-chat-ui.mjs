@@ -13,11 +13,12 @@ export async function createDarwinChatUi({
       let closed=false;
       return {
         isTui:true,
-        setHeader({project,cwd,model,state}){screen.setHeader({project,cwd,model,mode:state});},
+        setHeader(fields){screen.setHeader(fields);},
         display(value){screen.append(value,{tone:'assistant'});},
         progress(value){screen.append(value,{tone:'tool'});},
-        question(prompt,{signal,kind='choice',draft}={}){
-          return screen.question(prompt,{signal,kind:kind==='composer'?'compose':kind==='approval'?'approval':'select',draft});
+        user(value){screen.append(value,{tone:'user'});},
+        question(prompt,{signal,kind='choice',draft,echo}={}){
+          return screen.question(prompt,{signal,kind:kind==='composer'?'compose':kind==='approval'?'approval':'select',draft,echo});
         },
         close(){if(closed)return;closed=true;offInterrupt();offEof();screen.close();},
       };
@@ -31,6 +32,7 @@ export async function createDarwinChatUi({
   const write=(destination,value)=>destination.write(String(value)+'\n');
   return {
     setHeader(){},
+    user(){},
     display(value){write(output,value);},
     progress(value){write(errorOutput,value);},
     async question(prompt,{signal}={}){
