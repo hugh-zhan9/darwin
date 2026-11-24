@@ -3,10 +3,12 @@ import {createHash} from 'node:crypto';
 import {request as httpRequest} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {Readable} from 'node:stream';
+import {setTimeout as wait} from 'node:timers/promises';
 import {PRIVATE_INLINE_AUTH} from './darwin-native-config.mjs';
 import {DARWIN_AGENT_INSTRUCTIONS} from './darwin-agent-instructions.mjs';
 
 const DIRECT='darwin-direct/v1';
+const transient=new Set(['ECONNRESET','ECONNREFUSED','EPIPE','ETIMEDOUT','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET']);
 const BODY_LIMIT=128*1024, INPUT_LIMIT=128*1024, OUTPUT_LIMIT=9000;
 const PROVIDER=/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
 const MODEL=/^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,159}$/;
@@ -89,7 +91,7 @@ function nativeRequest(url,{method,headers,body,signal}){
     const req=send(parsed,{method,headers,agent:false,signal},res=>{
       try {
         const accepted=new Headers();
-        for(const field of ['content-length','content-type','content-encoding']){
+        for(const field of ['content-length','content-type','content-encoding','retry-after']){
           if(typeof res.headers[field]==='string')accepted.set(field,res.headers[field]);
         }
         resolve({status:res.statusCode,headers:accepted,
@@ -164,9 +166,17 @@ function containsKey(value,key) {
   }
   return false;
 }
+function retryAfter(value){
+  if(typeof value!=='string'||value.length>64)return null;
+  if(/^\d{1,5}$/.test(value))return Number(value)*1000;
+  if(!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value))return null;
+  const date=Date.parse(value);
+  return Number.isFinite(date)&&new Date(date).toUTCString()===value?Math.max(0,date-Date.now()):null;
+}
+
 export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=60_000,env=process.env}={}){
   const {provider,target,selection,binding,models,levels}=resolveModel(config);
-  if(typeof fetchImpl!=='function'||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>120_000)reject('config_error');
+  if(typeof fetchImpl!=='function'||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>60_000)reject('config_error');
   const key=provider.apiKey??(provider.apiKeyEnv!==undefined&&object(env)&&own(env,provider.apiKeyEnv)?env[provider.apiKeyEnv]:undefined);
   if(provider.apiKeyEnv!==undefined&&(typeof key!=='string'||!KEY.test(key)))reject('config_error');
   const headers={'content-type':'application/json','accept':'application/json','accept-encoding':'identity',...(key?{authorization:'Bearer '+key}:{})};
@@ -181,7 +191,7 @@ export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=
       if(level!==undefined&&accepted)effort=level;
       return {levels:[...levels],current:effort??'provider-default',accepted};
     },
-    async decide(input,signal=new AbortController().signal,beforeDispatch){
+    async decide(input,signal=new AbortController().signal,beforeDispatch,{onRetry,deadlineMs}={}){
       if(signal.aborted||shutdown.signal.aborted)reject('cancelled');
       let content;
       try{content=JSON.stringify(input);}catch{reject('model_format');}
@@ -190,28 +200,61 @@ export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=
       const body=JSON.stringify({model:selection.id,stream:false,n:1,
         messages:[{role:'system',content:DARWIN_AGENT_INSTRUCTIONS},{role:'user',content}],
         ...(requestedEffort!==undefined?{reasoning_effort:requestedEffort}:{})});
-      const timer=new AbortController(), combined=AbortSignal.any([signal,shutdown.signal,timer.signal]);
-      const timeout=setTimeout(()=>timer.abort(),timeoutMs);
-      try {
-        try{beforeDispatch?.();}catch(e){reject(e?.code==='rapport_changed'?'rapport_changed':'provider_error');}
-        if(combined.aborted)reject('cancelled');
-        const res=await whenActive(fetchImpl(target.href,{method:'POST',headers:{...headers},body,signal:combined,redirect:'error'}),combined);
-        if(!res||!Number.isSafeInteger(res.status))reject('provider_error');
-        if(res.status!==200){
-          discard(res.body);
-          if(res.status===401||res.status===403)reject('provider_auth');
-          if(res.status===429)reject('provider_rate_limit');
-          reject('provider_status');
-        }
-        const output=await readBounded(res,combined);
-        if(containsKey(JSON.parse(output),key))reject('model_format');
-        return output;
-      }catch(e){
-        if(signal.aborted||shutdown.signal.aborted)reject('cancelled');
-        if(timer.signal.aborted)reject('model_timeout');
-        // Do not trust an adapter's exception message, cause, or stack as diagnostic text.
-        reject(e instanceof Error&&own(meanings,e.code)?e.code:'provider_error');
-      }finally{clearTimeout(timeout);}
+      const parent=AbortSignal.any([signal,shutdown.signal]);
+      const budget=Number.isSafeInteger(deadlineMs)?Math.min(timeoutMs,deadlineMs-Date.now()):timeoutMs;
+      if(budget<1)reject('model_timeout');
+      const deadline=performance.now()+budget;
+      const backoff=Math.min(250,Math.max(1,Math.floor(budget/20)));
+      let previousFailure;
+      for(let attempt=0;attempt<2;attempt++){
+        if(parent.aborted)reject('cancelled');
+        const remaining=Math.floor(deadline-performance.now());
+        if(remaining<1)reject(previousFailure??'model_timeout');
+        const timer=new AbortController(), combined=AbortSignal.any([parent,timer.signal]);
+        const slice=attempt===0&&budget>=10?Math.min(remaining,Math.ceil(budget*0.55)):remaining;
+        const attemptDeadline=performance.now()+slice;
+        const timeout=setTimeout(()=>timer.abort(),slice);
+        let failure,retryDelay=null,dispatching=false;
+        try {
+          try{beforeDispatch?.();}catch(e){reject(e?.code==='rapport_changed'?'rapport_changed':'provider_error');}
+          if(parent.aborted)reject('cancelled');
+          if(combined.aborted||performance.now()>=attemptDeadline)reject('model_timeout');
+          dispatching=true;
+          let dispatch;
+          try{dispatch=fetchImpl(target.href,{method:'POST',headers:{...headers},body,signal:combined,redirect:'error'});}
+          finally{
+            if(attempt===1)try{onRetry?.({attempt:1,maxRetries:1});}catch{/* presentation only */}
+          }
+          const res=await whenActive(dispatch,combined);
+          if(!res||!Number.isSafeInteger(res.status))reject('provider_error');
+          if(res.status!==200){
+            discard(res.body);
+            if(res.status===401||res.status===403)reject('provider_auth');
+            if(res.status===429){
+              const delay=retryAfter(res.headers?.get?.('retry-after'));
+              if(delay!==null&&delay<=5000)retryDelay=Math.max(backoff,delay);
+              reject('provider_rate_limit');
+            }
+            if(res.status>=502&&res.status<=504)retryDelay=backoff;
+            reject('provider_status');
+          }
+          const output=await readBounded(res,combined);
+          if(containsKey(JSON.parse(output),key))reject('model_format');
+          return output;
+        }catch(e){
+          if(parent.aborted)reject('cancelled');
+          if(timer.signal.aborted){failure='model_timeout';if(dispatching)retryDelay=backoff;}
+          else {
+            // Never retain raw exception text, status body, headers or cause in diagnostics.
+            failure=e instanceof Error&&own(meanings,e.code)?e.code:'provider_error';
+            if(dispatching&&failure==='provider_error'&&transient.has(e?.code??e?.cause?.code))retryDelay=backoff;
+          }
+        }finally{clearTimeout(timeout);}
+        previousFailure=failure;
+        if(attempt!==0||retryDelay===null||deadline-performance.now()-retryDelay<Math.min(1000,Math.max(2,budget/10)))reject(failure);
+        try{await wait(retryDelay,undefined,{signal:parent});}catch{reject('cancelled');}
+      }
+      reject(previousFailure??'provider_error');
     },
     async close(){shutdown.abort();},
   };
