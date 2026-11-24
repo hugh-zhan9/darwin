@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { eligibleForAutomaticEdit } from '../src/darwin-chat-tools.mjs';
 import { openDarwinRecords } from '../src/darwin-records.mjs';
 import { inspectChatReceipt, parseChatArgs, runDarwinChat } from '../src/darwin-chat.mjs';
 
@@ -800,4 +801,24 @@ test('Accept edits bypasses only individual confirmation for pristine ordinary f
   writeFileSync(file,f.code);
   assert.equal(await invoke(true),0);
   assert.match(readFileSync(file,'utf8'),/value = 2/);
+});
+
+test('automatic edits refuse mode changes and filesystem attributes hidden from ls',async t=>{
+  const f=fixture(t), root=join(f.tmp,'original'), file=join(root,'demo.mjs');
+  const digest=createHash('sha256').update(f.code).digest('hex');
+  const git=(...args)=>execFileSync('/usr/bin/git',['-C',root,...args]);
+  if(process.platform==='linux'&&existsSync('/usr/bin/python3')){
+    execFileSync('/usr/bin/python3',['-I','-c',
+      'import os,sys; os.setxattr(sys.argv[1], "user.darwin_fixture", b"unseen")',file]);
+    assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+    execFileSync('/usr/bin/python3',['-I','-c','import os,sys; os.removexattr(sys.argv[1], "user.darwin_fixture")',file]);
+  }else if(process.platform==='darwin'){
+    execFileSync('/usr/bin/xattr',['-w','com.darwin.fixture','unseen',file]);
+    assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+    execFileSync('/usr/bin/xattr',['-d','com.darwin.fixture',file]);
+  }
+  chmodSync(file,0o755);git('add','demo.mjs');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','executable');
+  chmodSync(file,0o644);
+  assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
 });

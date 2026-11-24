@@ -114,6 +114,7 @@ export function eligibleForAutomaticEdit(root,path,digest) {
   try {
     const index=requireTracked(root,path);
     const [mode,oid]=index.split(' ');
+    if(mode!=='100644')return false;
     const head=git(root,['ls-tree','-z','HEAD','--',path]);
     if(!head.startsWith(mode+' blob '+oid+'\t')||head.split('\0').filter(Boolean).length!==1)return false;
     if(hash(git(root,['cat-file','blob',oid]))!==digest)return false;
@@ -121,13 +122,26 @@ export function eligibleForAutomaticEdit(root,path,digest) {
     if(file.digest!==digest||file.stat.uid!==BigInt(process.getuid())||file.stat.gid!==BigInt(process.getgid())||
        ![0o600n,0o644n].includes(file.stat.mode&0o7777n)||directory.uid!==file.stat.uid||
        (directory.mode&0o022n)||requireTracked(root,path)!==index)return false;
-    // The default listing flags exceptional ACL/xattr metadata on macOS
-    // and ACL/security labels on Linux. Defer marked/unfamiliar files to
-    // explicit manual approval instead of assuming ownership survives rename.
-    const metadata=spawnSync('/bin/ls',['-ldn',file.target],{
-      env:{PATH:'/usr/bin:/bin',LC_ALL:'C'},encoding:'utf8',timeout:1000,maxBuffer:8192,
-    });
-    return metadata.status===0&&/^-rw-(?:r--|---)(?:r--|---) /.test(metadata.stdout);
+    const parent=dirname(file.target), environment={PATH:'/usr/bin:/bin',LC_ALL:'C'};
+    // Atomic replacement cannot safely preserve unfamiliar metadata. Use a
+    // platform xattr-name probe (never values) and fail closed if unavailable.
+    const attributes=process.platform==='darwin'?
+      [file.target,parent].every(target=>{
+        const probe=spawnSync('/usr/bin/xattr',[target],{env:environment,encoding:'utf8',timeout:1000,maxBuffer:8192});
+        return probe.status===0&&!probe.stdout&&!probe.stderr;
+      }):
+      process.platform==='linux'&&spawnSync('/usr/bin/python3',
+        ['-I','-S','-B','-c','import os,sys; sys.exit(any(os.listxattr(p, follow_symlinks=False) for p in sys.argv[1:]))',file.target,parent],
+        {env:environment,stdio:'ignore',timeout:1000}).status===0;
+    if(!attributes)return false;
+    const listing=(target,pattern)=>{
+      const metadata=spawnSync('/bin/ls',[process.platform==='darwin'?'-ldOn':'-ldn',target],{
+        env:environment,encoding:'utf8',timeout:1000,maxBuffer:8192,
+      });
+      return metadata.status===0&&pattern.test(metadata.stdout)&&
+        (process.platform!=='darwin'||metadata.stdout.split(/\s+/)[4]==='-');
+    };
+    return listing(file.target,/^-rw-(?:r--|---)(?:r--|---) /)&&listing(parent,/^drwx[rwx-]{6} /);
   }catch{return false;}
 }
 export function trackedProjectDigest(root,path) {
