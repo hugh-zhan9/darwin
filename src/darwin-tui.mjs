@@ -2,10 +2,10 @@
 import { StringDecoder } from 'node:string_decoder';
 
 const CSI='\x1b[';
-const START=CSI+'?7l'+CSI+'?2004h';
-const STOP=CSI+'?2004l'+CSI+'?7h'+CSI+'?25h';
+const START=CSI+'?1049h'+CSI+'?7l'+CSI+'?2004h';
+const STOP=CSI+'?2004l'+CSI+'?7h'+CSI+'?1049l'+CSI+'?25h';
 const pasteStart=CSI+'200~',pasteEnd=CSI+'201~';
-const unsafe=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu;
+const unsafe=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u200e-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu;
 const grapheme=new Intl.Segmenter(undefined,{granularity:'grapheme'});
 const clusters=text=>[...grapheme.segment(text)].map(x=>x.segment);
 const scrub=text=>String(text??'').replace(/\r\n?/g,'\n').replaceAll('\t','    ').replace(unsafe,'�');
@@ -42,19 +42,43 @@ function wrap(text,limit){
 
 export function canUseDarwinTui({input=process.stdin,output=process.stdout,env=process.env}={}){
   return input.isTTY===true&&output.isTTY===true&&typeof input.setRawMode==='function'&&
-    typeof env.TERM==='string'&&env.TERM.length>0&&env.TERM!=='dumb'&&output.columns>=48&&output.rows>=12;
+    typeof env.TERM==='string'&&env.TERM.length>0&&!['dumb','unknown'].includes(env.TERM.toLowerCase())&&output.columns>=48&&output.rows>=12;
 }
 
 // Returns the text plane and cursor only, with no terminal control sequences.
 // Treat everything belonging to the user/model/project as text, including ESC.
-export function renderDarwinFrame({columns=80,rows=24,prompt='',kind='compose',draft=[],caret=draft.length,commands=[]}={}){
-  const w=Math.min(280,Math.max(8,columns||80)),h=Math.min(120,Math.max(4,rows||24));
+const toneLabel={user:'你  ',assistant:'Darwin  ',tool:'工具  ',notice:'',approval:'审批  '};
+const wrappedCache=new WeakMap();
+function rowsFor(entry,width){
+  let cached=wrappedCache.get(entry);
+  if(cached?.width===width&&cached.text===entry.text&&cached.tone===entry.tone)return cached.rows;
+  const rows=wrap((Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'')+scrub(entry.text),width);
+  wrappedCache.set(entry,{width,text:entry.text,tone:entry.tone,rows});
+  return rows;
+}
+function clipPath(value,max){
+  const text=line(value);
+  if(cells(text)<=max)return text;
+  if(max<3)return clip(text,max);
+  // Show both the path root and deepest directories as space permits.
+  const tail=[];let used=0;
+  for(const unit of clusters(text).reverse()){
+    const size=width(unit);
+    if(used+size>max-2)break;
+    tail.unshift(unit);used+=size;
+  }
+  return clip(text,1)+'…'+tail.join('');
+}
+
+export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offset=0,
+  prompt='',kind='compose',draft=[],caret=draft.length,commands=[]}={}){
+  const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
   const contentWidth=w-1;
   const active=kind==='approval'?'需确认':kind==='select'?'本机选择':kind==='busy'?'处理中':'输入';
   const normal=kind==='compose', dq=normal?'› ':kind==='busy'?'  ':'? ';
   const draftUnits=typeof draft==='string'?clusters(scrub(draft)):draft.map(scrub);
   const before=draftUnits.slice(0,caret).join(''), after=draftUnits.slice(caret).join('');
-  const renderRange=contentWidth-cells(dq);
+  const renderRange=Math.max(1,contentWidth-cells(dq));
   const beforeRows=wrap(before,renderRange), all=wrap(before+after,renderRange);
   const atEnd=cells(beforeRows.at(-1))>=renderRange;
   if(atEnd) {
@@ -62,61 +86,94 @@ export function renderDarwinFrame({columns=80,rows=24,prompt='',kind='compose',d
     if(!all[beforeRows.length-1])all[beforeRows.length-1]='';
   }
   const index=beforeRows.length-1, col=cells(beforeRows.at(-1))+cells(dq)+1;
-  const maxDraft=normal?Math.min(4,Math.max(1,h-3)):1;
+  const maxDraft=normal?Math.min(4,Math.max(1,h-8)):1;
   const first=Math.max(0,index-maxDraft+1);
   const draftLines=all.slice(first,first+maxDraft).map((value,i)=>(first+i===0?dq:' '.repeat(cells(dq)))+value);
   const suggestions=normal&&draftUnits[0]==='/'&&!after&&/^[\w/.-]+$/.test(before)?
     commands.filter(command=>command.startsWith(before)).slice(0,5):[];
   const hint=clip(suggestions.length?'Tab '+suggestions.join('  '):
-    normal?'Enter 发送 · Ctrl-J 换行 · / 命令 · Ctrl-C 清空/退出':
-    kind==='approval'?'仅接受键入确认 · Esc 拒绝':kind==='select'?'输入选项 · Esc 返回':'Esc / Ctrl-C 中断',contentWidth);
+    normal?'Enter 发送 · Ctrl-J 换行 · / 命令 · PgUp 历史':
+    kind==='approval'?'仅接受键入确认 · Esc 拒绝 · PgUp 审批详情':kind==='select'?'输入选项 · Esc 返回':'Esc / Ctrl-C 中断',contentWidth);
+  const state=line(header.state)||active;
+  const mode=line(header.permissions??header.mode)||'尚未授权';
+  const model=line(header.model)||'未连接';
+  const effort=line(header.effort)||'默认';
+  // Small dimensions during an active session keep the draft and policy gate
+  // alive. Starting at these sizes is handled by canUseDarwinTui/plain mode.
+  const shortModel=clip(model,Math.max(8,Math.floor(contentWidth/3)));
+  const shortMode=clip(mode,Math.max(8,Math.floor(contentWidth/3)));
+  const status=clip(shortMode+'  ·  '+shortModel+'  ·  推理 '+effort+'  ·  '+state,contentWidth);
+  if(h<5) {
+    const lines=[clip('Darwin',contentWidth),...draftLines,status].slice(-h).map(text=>clip(text,contentWidth));
+    const row=Math.max(1,lines.length-1);
+    return {lines,row,column:Math.min(w,col),maxOffset:0,suggestions};
+  }
+  const top=[clip(['Darwin',line(header.version),line(header.project)].filter(Boolean).join('  ·  '),contentWidth)];
+  if(h>=8)top.push(clipPath(header.cwd||'当前目录：未设置',contentWidth));
+  if(h>=10)top.push(clip('模型 '+model+'  ·  '+state,contentWidth));
   const heading=clip(normal?(line(prompt)||'输入目标或 /命令'):active,contentWidth);
-  const footer=[heading,...draftLines,hint];
-  return {lines:footer,row:2+(index-first),column:Math.min(w,col),suggestions};
+  const footer=[...(h>=8?[heading]:[]),...draftLines,...(h>=6?[hint]:[]),status];
+  const bodyHeight=Math.max(0,h-top.length-footer.length);
+  const history=entries.flatMap(entry=>rowsFor(entry,contentWidth));
+  const maxOffset=Math.max(0,history.length-bodyHeight);
+  const boundedOffset=Math.min(maxOffset,Math.max(0,offset));
+  const end=history.length-boundedOffset;
+  const recent=history.slice(Math.max(0,end-bodyHeight),end);
+  if(h>=8) {
+    const title=clip(boundedOffset?'历史 · PgDn 返回最新  |  '+heading:heading,Math.max(1,contentWidth-4));
+    const left='── '+title+' ';
+    footer[0]=left+'─'.repeat(Math.max(0,contentWidth-cells(left)));
+  }
+  // Keep the first transcript row under the header without shifting the
+  // footer as output grows. Pad the middle, never the prompt.
+  const body=recent.concat(Array(bodyHeight-recent.length).fill(''));
+  return {lines:[...top,...body,...footer].map(text=>clip(text,contentWidth)),row:Math.min(h,top.length+bodyHeight+(h>=8?2:1)+(index-first)),
+    column:Math.min(w,col),maxOffset,suggestions};
 }
 
 export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[]}={}){
-  let header={},lastHeader='',draft=[],caret=0,closed=false,pending=null;
-  let buffered='',pasting=false,pasted='',discardPaste=false,frame,previousRow=0,escapeTimer;
+  let header={},entries=[],entryLength=0,draft=[],caret=0,offset=0,closed=false,pending=null;
+  let buffered='',pasting=false,pasted='',discardPaste=false,frame,escapeTimer,geometry='';
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
   const interrupts=new Set(),eofs=new Set();
   const validCommands=commands.filter(cmd=>typeof cmd==='string'&&/^\/[\w.-]{1,40}$/.test(cmd));
-  function clearFooter(){
-    if(!previousRow)return '';
-    const seq='\r'+(previousRow>1?CSI+(previousRow-1)+'A':'')+CSI+'0J';
-    previousRow=0;
-    return seq;
-  }
-  function paint(prefix=''){
+  function paint(){
     if(closed)return;
-    frame=renderDarwinFrame({columns:output.columns,rows:output.rows,
-      kind:pending?.kind??(lastHeader?'busy':'compose'),prompt:pending?.prompt,draft,caret,commands:validCommands});
-    const plane=frame.lines.map(text=>text+CSI+'K').join('\r\n');
-    const tail=frame.lines.length-frame.row;
-    const cursor='\r'+(tail>0?CSI+tail+'A':'')+(frame.column>1?CSI+(frame.column-1)+'C':'');
-    output.write(CSI+'?25l'+clearFooter()+prefix+plane+cursor+CSI+'?25h');
-    previousRow=frame.row;
+    const previous=frame, currentGeometry=output.columns+'x'+output.rows;
+    const resized=geometry!==currentGeometry;
+    geometry=currentGeometry;
+    frame=renderDarwinFrame({columns:output.columns,rows:output.rows,header,entries,offset,
+      kind:pending?.kind??(entries.length?'busy':'compose'),prompt:pending?.prompt,draft,caret,commands:validCommands});
+    offset=Math.min(offset,frame.maxOffset);
+    const ansi=(row,col)=>CSI+row+';'+col+'H';
+    const plane=frame.lines.map((text,i)=>!resized&&previous?.lines[i]===text?'':ansi(i+1,1)+text+CSI+'K').join('');
+    output.write(CSI+'?25l'+(resized?CSI+'2J':'')+plane+ansi(frame.row,frame.column)+CSI+'?25h');
   }
   function append(text,{tone='notice'}={}){
     const body=scrub(text);
-    const display=body.length>12000?body.slice(0,12000)+'\n[显示已截断]':body;
-    const icon=tone==='user'?'你  ':tone==='assistant'?'Darwin  ':tone==='tool'?'步骤  ':'';
-    const width=Math.min(280,Math.max(8,output.columns||80))-1;
-    const transcript=wrap(icon+display,width).join('\r\n')+'\r\n';
-    paint(transcript);
+    const display=body.length>65536?body.slice(0,65536)+'\n[显示已截断]':body;
+    const entry={text:display,tone};
+    entries.push(entry);
+    entryLength+=display.length;
+    if(offset>0)offset+=rowsFor(entry,Math.min(360,Math.max(2,output.columns||80))-1).length;
+    while(entries.length>200||entryLength>240_000)entryLength-=entries.shift().text.length;
+    paint();
   }
   function settle(value){
     if(!pending)return;
     const {resolve,signal,abort}=pending;
     signal?.removeEventListener('abort',abort);
-    pending=null;draft=[];caret=0;paint();
+    pending=null;draft=[];caret=0;offset=0;paint();
     resolve(value);
   }
   function insert(text){
     const usable=clusters(scrub(text).slice(0,10000));
     const capacity=Math.max(0,10000-draft.length);
-    draft.splice(caret,0,...usable.slice(0,capacity));
-    caret+=Math.min(usable.length,capacity);
+    const added=usable.slice(0,capacity).join('');
+    const prefix=draft.slice(0,caret).join('')+added;
+    const suffix=draft.slice(caret).join('');
+    caret=clusters(prefix).length;
+    draft=clusters(prefix+suffix);
   }
   function key(token){
     if(token==='\x03'){
@@ -136,6 +193,8 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       settle(null);
       return;
     }
+    if(token===CSI+'5~'){offset=Math.min(frame.maxOffset,offset+Math.max(1,(output.rows||24)-9));return;}
+    if(token===CSI+'6~'){offset=Math.max(0,offset-Math.max(1,(output.rows||24)-9));return;}
     if(!pending)return;
     if(token==='\r'){
       const text=draft.join('');
@@ -203,7 +262,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     input.off('data',onData);input.off('end',onEnd);output.off('resize',onResize);
     try{input.setRawMode(wasRaw);}finally{
       if(!wasFlowing)input.pause();
-      output.write(clearFooter()+STOP);
+      output.write(STOP);
     }
   }
   try {
@@ -213,12 +272,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     input.resume();paint();
   } catch(error){try{close();}catch{/* preserve initialization error */}throw error;}
   return {
-    setHeader(next){
-      header={...header,...next};
-      const current=['Darwin',header.project,header.cwd,header.model,header.mode].filter(Boolean).map(line).join('  ·  ');
-      if(current!==lastHeader){lastHeader=current;append(current);}
-      else paint();
-    },
+    setHeader(next){header={...header,...next};paint();},
     append,
     question(prompt,{signal,kind='compose',draft:initialDraft}={}){
       if(closed||signal?.aborted)return Promise.resolve(null);
@@ -230,7 +284,8 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
         // A restored draft is display/edit state only. Never pre-fill approval or selection.
         if(kind==='compose'&&typeof initialDraft==='string')insert(initialDraft.slice(0,10000));
         signal?.addEventListener('abort',abort,{once:true});
-        if(kind!=='compose'&&prompt)append(prompt);
+        offset=0;
+        if(kind!=='compose'&&prompt)append(prompt,{tone:kind});
         else paint();
       });
     },
