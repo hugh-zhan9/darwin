@@ -655,3 +655,31 @@ test('a child launched with rapport cannot replay or produce a new action after 
   assert.equal(result.record.workers[0].steps.length,0); // late action did not run
   assert.ok(result.inputs.filter(p=>p.goal==='new goal').every(p=>!JSON.stringify(p).includes(marker)));
 });
+
+
+test('objection stops if cited bytes remain but Git tracking is removed, before or during approval',async t=>{
+  for(const beforeApproval of [true,false]){
+    const f=fixture(t);
+    const untrack=()=>execFileSync('/usr/bin/git',['-C',f.root,'rm','--cached','--','demo.mjs']);
+    let confirmed=0;
+    const result=await f.run({objection:true,confirmObjection:async ({recordId,revision,decisionId})=>{
+      confirmed++;
+      untrack();
+      return {recordId,revision,decisionId,choice:'continue',reason:'Continue if evidence remains valid'};
+    },decide:(info,i)=>{
+      if(i===0)return act('read',{path:'demo.mjs'});
+      if(i===1){
+        if(beforeApproval)untrack();
+        return act('objection',{evidenceId:info.observations[0].result.evidenceId,
+          proposedAction:'Continue checking',risk:'Observed config may be temporary',whatWouldChange:'Verify tracked evidence'});
+      }
+      return answer('Must not run');
+    }});
+    assert.equal(result.inputs.length,2);
+    assert.equal(confirmed,beforeApproval?0:1);
+    assert.equal(result.confirmations.length,0);
+    assert.equal(readFileSync(f.file,'utf8'),f.code);
+    assert.equal(result.results[0].state,'waiting');
+    assert.equal(result.record.turns[0].steps.at(-1).fact.outcome,'objection-unresolved');
+  }
+});

@@ -92,6 +92,14 @@ function bounded(value, max) {
   return typeof value === 'string' && value.length > 0 && value.length <= max && !value.includes('\u0000');
 }
 export function projectDigest(root,path){try{return sample(root,path).digest;}catch{return null;}}
+export function trackedProjectDigest(root,path) {
+  try {
+    requireTracked(root,path);
+    const {digest}=sample(root,path);
+    requireTracked(root,path);
+    return digest;
+  } catch {return null;}
+}
 
 // Fixed host verifier. No project code, schema hooks, models, or shell run.
 export function parseJsonExpectation(path,pointer,expectedJson) {

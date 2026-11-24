@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
 import { assertPeerText, openPeerMailbox } from './darwin-peers.mjs';
-import { actionNames, assertProjectRoot, parseJsonExpectation, projectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
+import { actionNames, assertProjectRoot, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
 
 import { runTea, teaPerspectiveTask, teaResponseFromWorker } from './darwin-tea.mjs';
 import { openDarwinRecords } from './darwin-records.mjs';
@@ -297,7 +297,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       const turnSignal=AbortSignal.any([signal,AbortSignal.timeout(90000)]);
       const objection=objectionRecords?createDarwinObjectionAction({
         records:objectionRecords,sessionId:record.id,turnId:turn.id,signal:turnSignal,
-        confirm:item=>io.confirmObjection(item,turnSignal),currentDigest:path=>{try {assertRoot();return projectDigest(config.root,path);} catch {return null;}},
+        confirm:item=>io.confirmObjection(item,turnSignal),currentDigest:path=>{try {assertRoot();return trackedProjectDigest(config.root,path);} catch {return null;}},
       }):null;
       try {
         if(options.tea){
