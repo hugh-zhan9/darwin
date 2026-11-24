@@ -22,12 +22,12 @@ function fixture(t) {
   git(original,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','baseline');
   git(original,'worktree','add','--detach',root);
   const config={root,stateDir};
-  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,tea=false,rapport,objection=false,confirmObjection,signal=new AbortController().signal}) {
+  async function run({prompts=['fix it','/quit'],decide,confirm=async()=>true,resume,write=true,worker=false,tea=false,rapport,beforePrompt,objection=false,confirmObjection,signal=new AbortController().signal}) {
     const results=[], inputs=[], confirmations=[];
-    let modelCalls=0;
+    let modelCalls=0,promptCalls=0;
     const record=await runDarwinChat({config,options:{project:'demo',resume,write,worker,tea,rapport,objection},signal,
       transport:{async decide(info,abortSignal){inputs.push(info);return JSON.stringify(await decide(info,modelCalls++,abortSignal));}},
-      io:{confirmObjection,question:async()=>prompts.shift()??null,progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
+      io:{confirmObjection,question:async()=>{beforePrompt?.(promptCalls++);return prompts.shift()??null;},progress:()=>{},answer:(text,state,verifiedArtifacts)=>results.push({text,state,verifiedArtifacts}),
         confirm:async edit=>{confirmations.push(edit);return confirm(edit);}}
     });
     return {record,results,inputs,confirmations};
@@ -510,4 +510,84 @@ test('edit requires the exact tracked parent read in this turn, not a supplied o
   assert.equal(result.confirmations.length,1);
   assert.equal(readFileSync(f.file,'utf8'),'export const value = 2;\n');
   assert.equal(result.record.turns.at(-1).verifiedArtifacts[0].profile,'node-syntax/v1');
+});
+
+test('retired rapport leaves neither explicit preference nor derived answer in live/resumed provider payloads',async t=>{
+  const f=fixture(t);
+  const records=openDarwinRecords({root:f.root,stateDir:f.stateDir,project:'demo'});
+  const marker='synthetic-private-rapport-marker-XQ8';
+  const row=records.add('rapport',{topic:'QA',preference:marker,appliesWhen:'Test',doesNotApplyWhen:'Deploy',source:'Fixture'});
+  records.reviewRapport(row.id,1,{decision:'approve',reason:'test'});
+  let retired=false;
+  const result=await f.run({rapport:row.id,write:false,prompts:['original user intent','new intent','/quit'],
+    decide:(payload,i)=>{
+      if(i===0)return answer('Echo of preference: '+marker);
+      assert.doesNotMatch(JSON.stringify(payload),new RegExp(marker));
+      assert.equal(payload.history[0].prompt,'original user intent');
+      return answer('new answer');
+    },beforePrompt:i=>{if(i===1){retired=true;records.reviewRapport(row.id,2,{decision:'retire',reason:'withdraw'});}}});
+  assert.ok(retired);
+  assert.equal(inspectChatReceipt({root:f.root,stateDir:f.stateDir},'demo',result.record.id).lastTurn.answer,'new answer');
+  assert.equal(result.record.turns[0].answer,'Echo of preference: '+marker);
+  const resumed=await f.run({resume:result.record.id,write:false,decide:payload=>{
+    assert.doesNotMatch(JSON.stringify(payload),new RegExp(marker));
+    assert.equal(payload.history[0].prompt,'original user intent');
+    return answer('new issue');
+  }});
+  assert.equal(resumed.inputs.length,1);
+});
+
+test('revised rapport is not adopted mid-session, even after approval; old answers stay out of freshly selected payload',async t=>{
+  const f=fixture(t);
+  const records=openDarwinRecords({root:f.root,stateDir:f.stateDir,project:'demo'});
+  const old='old-marker-QB8', updated='new-marker-WQ2';
+  const pref={topic:'QA',preference:old,appliesWhen:'Test',doesNotApplyWhen:'Deploy',source:'Fixture'};
+  const row=records.add('rapport',pref);
+  records.reviewRapport(row.id,1,{decision:'approve',reason:'test'});
+  const prior=await f.run({rapport:row.id,write:false,prompts:['first','second','/quit'],decide:(payload,i)=>
+    answer(i===0?old:'known'),beforePrompt(i){
+      if(i===1){
+        records.editRapport(row.id,2,{...pref,preference:updated});
+        records.reviewRapport(row.id,3,{decision:'approve',reason:'changed'});
+      }
+    }});
+  assert.doesNotMatch(JSON.stringify(prior.inputs[1]),new RegExp(old+'|'+updated));
+  const resumed=await f.run({resume:prior.record.id,rapport:row.id,write:false,decide:()=>answer('fresh')});
+  assert.equal(resumed.inputs[0].approvedPreferenceContext.preference,updated);
+  assert.equal(resumed.inputs[0].approvedPreferenceContext.revision,4);
+  assert.doesNotMatch(JSON.stringify(resumed.inputs[0]),new RegExp(old));
+});
+
+test('late model reply or edit confirmation cannot cause a write after rapport withdrawal',async t=>{
+  for(const when of ['provider','confirmation']){
+    const f=fixture(t);
+    const records=openDarwinRecords({root:f.root,stateDir:f.stateDir,project:'demo'});
+    const row=records.add('rapport',{topic:'QA',preference:'Synthetic marker',appliesWhen:'Test',doesNotApplyWhen:'Deploy',source:'Fixture'});
+    records.reviewRapport(row.id,1,{decision:'approve',reason:'test'});
+    const withdraw=()=>records.reviewRapport(row.id,2,{decision:'retire',reason:'withdraw'});
+    const result=await f.run({rapport:row.id,
+      async decide(payload,i){
+        if(i===1&&when==='provider'){await Promise.resolve();withdraw();}
+        return editScript('2')(payload,i);
+      },
+      async confirm(){if(when==='confirmation')withdraw();return true;}});
+    assert.equal(result.record.turns[0].state,'waiting',when);
+    assert.equal(result.confirmations.length,when==='provider'?0:1);
+    assert.equal(readFileSync(f.file,'utf8'),f.code);
+    assert.equal(result.record.turns[0].steps.some(s=>s.fact?.outcome==='applied'),false);
+  }
+});
+
+test('untagged legacy history retains only user-authored prompts, not potentially derived model data',async t=>{
+  const f=fixture(t);
+  const marker='legacy-untracked-echo-12';
+  const first=await f.run({write:false,decide:()=>answer(marker)});
+  const path=join(f.stateDir,'agent-chat-v1',first.record.id,'session.json');
+  const journal=JSON.parse(readFileSync(path,'utf8'));
+  delete journal.turns[0].modelContextVersion;
+  delete journal.turns[0].rapportContext;
+  writeFileSync(path,JSON.stringify(journal));
+  const resumed=await f.run({resume:first.record.id,write:false,decide:()=>answer('ok')});
+  assert.deepEqual(resumed.inputs[0].history,[{prompt:'fix it',context:'user-prompt-only'}]);
+  assert.doesNotMatch(JSON.stringify(resumed.inputs[0]),new RegExp(marker));
 });

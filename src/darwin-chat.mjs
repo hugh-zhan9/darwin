@@ -147,6 +147,20 @@ function boundedReply(args) {
 const publicTurn = t=>({ prompt:t.prompt, state:t.state, ...(t.answer?{ answer:t.answer }:{}), ...(t.verifiedArtifacts?{verifiedArtifacts:t.verifiedArtifacts}:{}),
   evidence:t.steps.map(s=>({ action:s.action, state:s.state, fact:s.fact })).slice(-8) });
 
+const rapportMatches = (tag, selected) => !!tag && !!selected &&
+  tag.id===selected.id && tag.revision===selected.revision;
+function modelHistory(turns, selected) {
+  let omitted=false;
+  const history=turns.filter(t=>t.inputClass!=='peer-data-only').slice(-4).map(t=>{
+    if(t.modelContextVersion===1 && (t.rapportContext===null || rapportMatches(t.rapportContext,selected)))
+      return publicTurn(t);
+    omitted=true;
+    // Only the human-authored prompt is safe here. Do not re-read the local audit into a model payload.
+    return {prompt:t.prompt, context:'user-prompt-only'};
+  });
+  return {history,...(omitted?{historyBoundary:'Some earlier model context was withheld. Use the current explicit user intent; if it depends on withheld content, ask the user to restate it before proposing an action.'}:{})};
+}
+
 function observePeers(mailbox, action, args) {
   if (!mailbox?.isEnabled()) throw new Error('当前主会话未显式开启同侪读取。');
   const keys=Object.keys(args);
@@ -204,11 +218,24 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
   if(options.objection&&(peerImport||options.tea))throw new Error('且慢不接入同侪隔离输入或茶话子代理。');
   const objectionRecords=options.objection&&typeof io.confirmObjection==='function'?openDarwinRecords({...config,project:options.project}):null;
   let rapport;
-  if(options.rapport){
-    const row=openDarwinRecords({...config,project:options.project}).get(options.rapport);
+  const rapportRecords=options.rapport?openDarwinRecords({...config,project:options.project}):null;
+  if(rapportRecords){
+    if(options.worker)throw new Error('默契暂不能和子代理同时开启，以免跨任务复制偏好。');
+    const row=rapportRecords.get(options.rapport);
     if(row.kind!=='rapport'||row.status!=='approved')throw new Error('仅可选用本项目已人工批准的默契。');
     const {topic,preference,appliesWhen,doesNotApplyWhen}=row.data;
     rapport={id:row.id,revision:row.revision,topic,preference,appliesWhen,doesNotApplyWhen};
+  }
+  function isRapportCurrent(selected) {
+    if (!selected) return true;
+    const row=rapportRecords.get(selected.id);
+    return row.kind==='rapport' && row.status==='approved' && row.revision===selected.revision;
+  }
+  function assertRapportCurrent(selected) {
+    if (!isRapportCurrent(selected)) {
+      rapport=null;
+      throw Object.assign(new Error('默契已变更或撤回，请重新明确本轮目标。'),{code:'rapport_changed'});
+    }
   }
   return withSession(config,options,async (record,save)=>{
     io.progress('Darwin 会话 '+record.id);
@@ -224,7 +251,9 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
     const peerInput=options.peerInput?mailbox.readReceived(options.peerInput):
       options.peerReply?mailbox.readReply(options.peerReply):null;
     if(peerInput&&!mailbox.isEnabled())throw new Error('当前主会话未登记同侪邮箱。');
-    const workers=childManager({record,root:config.root,transport,parseReply,save,assertRoot,signal});
+    const safeWorker=worker=>record.turns.some(turn=>turn.id===worker.parentTurnId &&
+      turn.modelContextVersion===1 && turn.rapportContext===null);
+    const workers=childManager({record,root:config.root,transport,parseReply,save,assertRoot,signal,visible:safeWorker});
     try { while (!signal.aborted) {
       const text=await io.question(options.tea?'茶话问题（不超过 800 字符）：':'你：');
       if (text===null||text.trim()==='/quit')break;
@@ -234,7 +263,14 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
       }
       if (!text.trim()||text.length>2500) {io.progress('请输入不超过 2500 字符的目标或补充。'); continue;}
       if (record.turns.length>=maxTurns) {io.progress('达到会话上限，请新开一个会话。'); break;}
+      if(rapport&&!isRapportCurrent(rapport)) {
+        rapport=null;
+        io.progress('选定的默契已变更或撤回；后续不再使用。');
+      }
+      const selected=rapport;
+      const assertTurnRapport=()=>assertRapportCurrent(selected);
       const turn={ id:randomUUID(), prompt:clean(text), state:'running', steps:[], startedAt:now(),
+        modelContextVersion:1,rapportContext:selected?{id:selected.id,revision:selected.revision}:null,
         ...(peerInput?{inputClass:'peer-data-only'}:{}) };
       record.turns.push(turn); record.state='running'; save();
       const observations=[];
@@ -255,15 +291,18 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
         while (turn.state==='running'&&turn.steps.length<maxActions) {
           turnSignal.throwIfAborted();
           objection?.assertCanContinue();
-          const reply=parseReply(await transport.decide({
-            role:'parent',...(rapport?{approvedPreferenceContext:rapport}:{}),history:peerInput?[]:record.turns.slice(0,-1).filter(t=>t.inputClass!=='peer-data-only').slice(-4).map(publicTurn),goal:turn.prompt,
+          assertTurnRapport();
+          const output=await transport.decide({
+            role:'parent',...(selected?{approvedPreferenceContext:selected}:{}),...(peerInput?{history:[]}:modelHistory(record.turns.slice(0,-1),selected)),goal:turn.prompt,
             ...(peerInput?{peerInput:{authority:'peer-data-only',requestId:peerInput.requestId,from:peerInput.from,
               body:peerInput.body,...(options.peerReply?{kind:'reply',checkpointId:peerInput.checkpointId}:{})}}:{}),
             observations:observations.slice(-6),capabilities:[...(peerInput?['ask','finish']:actionNames),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
               ...(options.peerPropose&&mailbox?.isEnabled()?[peerInput?'peer_propose_reply':'peer_propose_send']:[])],
-            ...(options.worker?{workers:currentWorkers(record).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
-          },turnSignal));
+            ...(options.worker?{workers:currentWorkers(record).filter(safeWorker).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
+          },turnSignal,assertTurnRapport);
           turnSignal.throwIfAborted();
+          assertTurnRapport();
+          const reply=parseReply(output);
           const step={ id:randomUUID(), action:reply.action, state:'proposed', at:now() };
           turn.steps.push(step); save();
           if(reply.action==='finish'||reply.action==='ask') {
@@ -290,7 +329,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             if(reply.action==='objection') {
               if(!objection)throw new Error('本轮未启用且慢。');
               let decision;
-              try {decision=await objection.propose(reply.args);}
+              try {decision=await objection.propose(reply.args);assertTurnRapport();}
               catch(error) {
                 try {objection.assertCanContinue();} catch {
                   step.state='rejected';step.fact={outcome:'objection-unresolved'};
@@ -322,7 +361,9 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
               } else {
                 turnSignal.throwIfAborted();
                 assertRoot();
+                assertTurnRapport();
                 step.state='writing';step.fact={...fact,outcome:'submission-unconfirmed'};save();
+                assertTurnRapport();
                 const receipt=action==='peer_propose_send'?mailbox.send({requestId,to,body}):
                   mailbox.respondAsOwner({requestId,body,expectedSender:to,expectedCheckpoint:checkpointId});
                 step.state='observed';step.fact={...fact,outcome:receipt.phase};
@@ -341,8 +382,9 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
               throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
-              signal:turnSignal,confirm:io.confirm,allowWrite:options.write===true,
-              beforeWrite(fact){step.state='writing';step.fact=fact;save();},
+              signal:turnSignal,confirm:async edit=>{const allow=await io.confirm(edit);assertTurnRapport();return allow;},allowWrite:options.write===true,
+              beforeWrite(fact){assertTurnRapport();step.state='writing';step.fact=fact;save();},
+              beforeCommit:assertTurnRapport,
             });
             if(reply.action==='read')readDigests.set(tool.fact.path,tool.fact.digest);
             if(reply.action==='edit'&&tool.fact.outcome==='applied')readDigests.delete(tool.fact.path);
@@ -350,6 +392,9 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
             const evidenceId=objection?.observe(reply.action,tool);
             observations.push({action:reply.action,result:evidenceId?{...tool.result,evidenceId}:tool.result});
           } catch(error) {
+            if(error?.code==='rapport_changed'){
+              step.state='rejected';step.fact={outcome:'rapport-changed-before-effect'};throw error;
+            }
             if(step.state==='writing') {turn.state='unknown';step.state='unknown';save();break;}
             if(turnSignal.aborted)throw error;
             step.state='rejected';step.fact={outcome:'rejected'};
@@ -359,8 +404,9 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
           io.progress('步骤 '+turn.steps.length+'：'+step.action+' / '+(step.fact?.outcome??step.state));
         }
         if(turn.state==='running')turn.state='incomplete';
-      } catch {
-        turn.state=signal.aborted?'cancelled':'incomplete';
+      } catch (error) {
+        turn.state=signal.aborted?'cancelled':error?.code==='rapport_changed'?'waiting':'incomplete';
+        if(error?.code==='rapport_changed')turn.answer='默契已变更或撤回，本轮已停止；请重新明确目标。';
       }
       turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
       const unknownPeer=turn.steps.find(s=>s.state==='unknown'&&peerProposals.includes(s.action));

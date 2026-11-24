@@ -156,6 +156,7 @@ export async function useProjectTool(root, action, args, control) {
       finally { fs.closeSync(fd); }
       const latest = sample(root,args.path);
       if (latest.identity !== before.identity || latest.digest !== before.digest || controls.aborted) throw new Error('文件发生变化，未完成提交。');
+      control.beforeCommit?.();
       fs.renameSync(pending,current.target); staged = false;
       if (sample(root,args.path).digest !== hash(after)) throw new Error('写入后无法确认文件内容。');
     } finally { if (staged) try { fs.unlinkSync(pending); } catch { /* do not mask original result */ } }

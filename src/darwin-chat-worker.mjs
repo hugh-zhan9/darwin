@@ -26,7 +26,7 @@ export const historicalWorkers = record => record.workerDispatches ?? record.wor
 
 // Each local child is correlated to the parent's session and exact dispatch.
 // Only its active revision can add a fact. Provider output never reopens it.
-export function childManager({record,root,transport,save,parseReply,assertRoot,signal}) {
+export function childManager({record,root,transport,save,parseReply,assertRoot,signal,visible=()=>true}) {
   const active=new Map();
   const slots=new Set(); // retain a slot until a cancelled provider call actually settles
   function stop(job,state) {
@@ -117,7 +117,7 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
       actionSignal.throwIfAborted();
       if(action==='worker_list'){
         fields(args,[]);
-        const workers=currentWorkers(record).filter(w=>w.parentSessionId===record.id);
+        const workers=currentWorkers(record).filter(w=>w.parentSessionId===record.id&&visible(w));
         return {fact:{outcome:'listed',count:workers.length},result:{workers:workers.map(w=>status(w).result)}};
       }
       if(action==='worker_create'){
@@ -131,7 +131,7 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
         return status(launch(task(args.task),parentTurnId,undefined,role));
       }
       fields(args,action==='worker_follow_up'?['id','revision','task']:['id','revision']);
-      const child=currentWorkers(record).find(w=>w.id===args.id);
+      const child=currentWorkers(record).find(w=>w.id===args.id&&visible(w));
       if(!child||child.parentSessionId!==record.id||child.id!==args.id||child.revision!==args.revision)
         throw new Error('子代理会话或派发版本不匹配。');
       if(action==='worker_status')return status(child);
