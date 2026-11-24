@@ -191,7 +191,7 @@ export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=
       if(level!==undefined&&accepted)effort=level;
       return {levels:[...levels],current:effort??'provider-default',accepted};
     },
-    async decide(input,signal=new AbortController().signal,beforeDispatch,{onRetry,deadlineMs}={}){
+    async decide(input,signal=new AbortController().signal,beforeDispatch,{onRetry,deadlineMs,maxRetries=0,budgetMs=timeoutMs}={}){
       if(signal.aborted||shutdown.signal.aborted)reject('cancelled');
       let content;
       try{content=JSON.stringify(input);}catch{reject('model_format');}
@@ -201,17 +201,24 @@ export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=
         messages:[{role:'system',content:DARWIN_AGENT_INSTRUCTIONS},{role:'user',content}],
         ...(requestedEffort!==undefined?{reasoning_effort:requestedEffort}:{})});
       const parent=AbortSignal.any([signal,shutdown.signal]);
-      const budget=Number.isSafeInteger(deadlineMs)?Math.min(timeoutMs,deadlineMs-Date.now()):timeoutMs;
+      if(!Number.isSafeInteger(maxRetries)||maxRetries<0||maxRetries>10||!Number.isSafeInteger(budgetMs)||
+         budgetMs<1||budgetMs>120_000||deadlineMs!==undefined&&!Number.isSafeInteger(deadlineMs))reject('config_error');
+      const budget=deadlineMs===undefined?budgetMs:Math.min(budgetMs,deadlineMs-Date.now());
       if(budget<1)reject('model_timeout');
       const deadline=performance.now()+budget;
       const backoff=Math.min(250,Math.max(1,Math.floor(budget/20)));
+      const retryFloor=budgetMs>=10_000?8_000:Math.max(2,Math.floor(budget/10));
+      const attemptWeights=maxRetries>2?[0.375,1/3]:maxRetries===2?[0.40,0.34]:maxRetries===1?[0.55]:[];
       let previousFailure;
-      for(let attempt=0;attempt<2;attempt++){
+      for(let attempt=0;attempt<=maxRetries;attempt++){
         if(parent.aborted)reject('cancelled');
         const remaining=Math.floor(deadline-performance.now());
         if(remaining<1)reject(previousFailure??'model_timeout');
         const timer=new AbortController(), combined=AbortSignal.any([parent,timer.signal]);
-        const slice=attempt===0&&budget>=10?Math.min(remaining,Math.ceil(budget*0.55)):remaining;
+        const weight=attemptWeights[attempt];
+        const candidate=weight===undefined?Math.max(retryFloor,Math.ceil(remaining/2)):Math.ceil(budget*weight);
+        const roomForRetry=attempt<maxRetries&&remaining-candidate>=retryFloor+backoff;
+        const slice=budget>=10&&roomForRetry?candidate:remaining;
         const attemptDeadline=performance.now()+slice;
         const timeout=setTimeout(()=>timer.abort(),slice);
         let failure,retryDelay=null,dispatching=false;
@@ -223,7 +230,7 @@ export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=
           let dispatch;
           try{dispatch=fetchImpl(target.href,{method:'POST',headers:{...headers},body,signal:combined,redirect:'error'});}
           finally{
-            if(attempt===1)try{onRetry?.({attempt:1,maxRetries:1});}catch{/* presentation only */}
+            if(attempt>0)try{onRetry?.({attempt,maxRetries});}catch{/* presentation only */}
           }
           const res=await whenActive(dispatch,combined);
           if(!res||!Number.isSafeInteger(res.status))reject('provider_error');
@@ -251,7 +258,7 @@ export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=
           }
         }finally{clearTimeout(timeout);}
         previousFailure=failure;
-        if(attempt!==0||retryDelay===null||deadline-performance.now()-retryDelay<Math.min(1000,Math.max(2,budget/10)))reject(failure);
+        if(attempt>=maxRetries||retryDelay===null||deadline-performance.now()-retryDelay<retryFloor)reject(failure);
         try{await wait(retryDelay,undefined,{signal:parent});}catch{reject('cancelled');}
       }
       reject(previousFailure??'provider_error');
