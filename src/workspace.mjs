@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants, existsSync, lstatSync, openSync, closeSync, fstatSync, readSync, readlinkSync, readdirSync, realpathSync } from 'node:fs';
+import { constants, lstatSync, opendirSync, openSync, closeSync, fstatSync, readSync, readlinkSync, readdirSync, realpathSync } from 'node:fs';
 import { join, relative, isAbsolute, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -47,10 +47,36 @@ function git(cwd, args) {
   if (result.error) throw new Error('无法查询项目版本文件。');
   return { ...result, stdout: new TextDecoder('utf-8', { fatal: true }).decode(result.stdout) };
 }
+function gitAncestor(root) {
+  for (let parent = root;; parent = dirname(parent)) {
+    const marker = join(parent, '.git');
+    let stat;
+    try { stat = lstatSync(marker); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw new Error('Git 项目标志无法检查，不能确认审查范围。');
+    }
+    if (stat) {
+      // A selected root's marker, gitfile, symlink or nonempty metadata directory
+      // may be a real or damaged repository. Never silently broaden to a raw scan.
+      if (parent === root || !stat.isDirectory()) return parent;
+      try {
+        const dir = opendirSync(marker);
+        try { if (dir.readSync()) return parent; }
+        finally { dir.closeSync(); }
+      } catch {
+        throw new Error('Git 项目标志无法检查，不能确认审查范围。');
+      }
+      // A readable, empty ancestor placeholder has no repository metadata.
+    }
+    if (dirname(parent) === parent) return null;
+  }
+}
 function listing(root) {
-  let parent = root, inGit = false;
-  while (true) { if (existsSync(join(parent, '.git'))) { inGit = true; break; } const next = dirname(parent); if (next === parent) break; parent = next; }
-  if (inGit) {
+  const expectedRoot = gitAncestor(root);
+  if (expectedRoot) {
+    const detected = git(root, ['rev-parse', '--show-toplevel']);
+    if (detected.status !== 0 || detected.stdout.replace(/\n$/, '') !== expectedRoot)
+      throw new Error('Git 文件清单查询失败，不能确认审查范围。');
     const result = git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']);
     if (result.status !== 0) throw new Error('Git 文件清单查询失败，不能确认审查范围。');
     return { scope: 'Git 项目：所有受跟踪及未忽略文件（忽略产物不在版本结论内）', paths: [...new Set(result.stdout.split('\0').filter(Boolean))].sort() };
