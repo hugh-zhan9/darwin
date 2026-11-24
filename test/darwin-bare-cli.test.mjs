@@ -225,8 +225,8 @@ test('real darwin handles local commands, rejects unsupported effort, and clears
   assert.equal(output.status,0,output.stderr||output.stdout);
   assert.match(output.stdout,/plain text/);
   assert.match(output.stdout,/Unique local preview/);
-  assert.match(output.stdout,/声明 local-fixture/);
-  assert.match(output.stdout,/未连接 MCP/);
+  assert.match(output.stdout,/Declared: local-fixture/);
+  assert.match(output.stdout,/MCP is not connected/);
   assert.match(output.stdout,/0 recent exchanges and 0 fork excerpts/);
   assert.match(output.stdout,/No subagent receipts/);
   assert.match(output.stdout,/does not support that effort level/);

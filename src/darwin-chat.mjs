@@ -827,7 +827,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         (startup?'Current directory: '+safeQuote(config.root)+'. '+(config.cwdWorkspace?
           'Only your typed input and recent plain chat in this window will be sent. Project reads and sharing require separate approval. ':
           'Only your typed input and recent plain chat in this window will be sent. No project files will be read. '):
-          'Project scope: '+safeQuote(config.root)+'。Your input, recent conversation summaries, and reads of tracked files may be sent. '+
+          'Project scope: '+safeQuote(config.root)+'. Your input, recent conversation summaries, and reads of tracked files may be sent. '+
             (options.write?'Only separate worktrees allow edits, and each edit requires confirmation. ':''))+
         (options.peerReply?'The selected peer reply will be sent as untrusted data. ':options.peerInput?'The selected and accepted peer request will be sent as untrusted data. ':options.peerRead?'Approved peer IDs and states may be sent, but no message bodies. ':'')+(handoff?'The handoff will be sent as untrusted data for one read-only turn. ':'')+(options.rapport?'The selected approved preferences will also be sent. ':'')+(options.tea?'Both read-only subagents will receive the question. ':'')+'Continue? [type yes] ',abort.signal,'approval');
       if(consent?.trim()!=='yes'){
