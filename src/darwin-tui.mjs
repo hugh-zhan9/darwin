@@ -78,7 +78,7 @@ export function renderDarwinFrame({columns=80,rows=24,prompt='',kind='compose',d
 export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[]}={}){
   let header={},lastHeader='',draft=[],caret=0,closed=false,pending=null;
   let buffered='',pasting=false,pasted='',discardPaste=false,frame,previousRow=0,escapeTimer;
-  const wasRaw=Boolean(input.isRaw), wasPaused=input.isPaused?.(), decoder=new StringDecoder('utf8');
+  const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
   const interrupts=new Set(),eofs=new Set();
   const validCommands=commands.filter(cmd=>typeof cmd==='string'&&/^\/[\w.-]{1,40}$/.test(cmd));
   function clearFooter(){
@@ -202,7 +202,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     closed=true;clearTimeout(escapeTimer);settle(null);
     input.off('data',onData);input.off('end',onEnd);output.off('resize',onResize);
     try{input.setRawMode(wasRaw);}finally{
-      if(wasPaused)input.pause();
+      if(!wasFlowing)input.pause();
       output.write(clearFooter()+STOP);
     }
   }

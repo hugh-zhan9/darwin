@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { setTimeout as wait } from 'node:timers/promises';
 import { canUseDarwinTui, createDarwinTui, renderDarwinFrame } from '../src/darwin-tui.mjs';
@@ -117,4 +119,54 @@ test('Esc declines approval, Ctrl+C clears draft before exiting, and close abort
   assert.equal(await closed,null);
   assert.equal(input.listenerCount('data'),0);
   assert.equal(output.listenerCount('resize'),0);
+});
+
+
+const python=['/usr/bin/python3','/usr/local/bin/python3'].find(existsSync);
+const ptyExit=String.raw`
+import os, pty, subprocess, sys, select, termios, fcntl, struct, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+initial = termios.tcgetattr(slave)
+node = subprocess.Popen(sys.argv[1:3] + [sys.argv[3]], stdin=slave, stdout=slave, stderr=slave)
+payload = bytes.fromhex(sys.argv[4])
+observed = b''
+wrote = False
+deadline = time.monotonic() + 4
+try:
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], .05)[0]:
+            observed += os.read(master, 65536)
+            if not wrote and b'darwin-pty-marker' in observed:
+                assert not termios.tcgetattr(slave)[3] & termios.ICANON, 'not raw while waiting'
+                os.write(master, payload)
+                wrote = True
+        if node.poll() is not None:
+            while select.select([master], [], [], 0)[0]:
+                observed += os.read(master, 65536)
+            break
+    assert wrote, 'terminal never showed active composer'
+    assert node.poll() == 0, 'terminal did not exit after close'
+    assert termios.tcgetattr(slave) == initial, 'tty mode not restored'
+    assert b'\x1b[?2004h' in observed and b'\x1b[?2004l' in observed, 'bracketed paste not restored'
+    assert observed.endswith(b'\x1b[?25h'), 'cursor not visible after exit'
+    assert b'\x1b[?1049h' not in observed, 'classic transcript must stay on native scrollback'
+finally:
+    if node.poll() is None: node.kill()
+    node.wait()
+    os.close(slave)
+    os.close(master)
+`;
+test('real PTY ordinary and Ctrl-D exits restore terminal modes and release the process',{skip:!python||process.platform==='win32'},()=>{
+  const module=new URL('../src/darwin-tui.mjs',import.meta.url).href;
+  const child=`import {createDarwinTui} from ${JSON.stringify(module)};
+    const tui=createDarwinTui();
+    try {
+      const answer=await tui.question('darwin-pty-marker');
+      if(answer!==null && answer!=='/quit') process.exitCode=2;
+    } finally {tui.close();}`;
+  for(const payload of ['2f717569740d','04']){
+    const result=spawnSync(python,['-I','-c',ptyExit,process.execPath,'-e',child,payload],{encoding:'utf8',timeout:6500});
+    assert.equal(result.status,0,result.stderr||result.error?.message);
+  }
 });
