@@ -46,7 +46,7 @@ export const localChatAssets={
       Object.keys(config).filter(name=>validName.test(name)&&config[name]&&
         typeof config[name]==='object'&&!Array.isArray(config[name])).sort():[];
     return 'Local Darwin config.json: '+(names.length?'Declared: '+names.slice(0,100).join(', ')+
-      (names.length>100?' (first 100 only)':'')+'.':'未Declared: MCP 服务.')+
+      (names.length>100?' (first 100 only)':'')+'.':'No MCP servers declared.')+
       '\nMCP is not connected. No servers are started and no scheduled-task or other agent configuration is read.';
   },
 };
