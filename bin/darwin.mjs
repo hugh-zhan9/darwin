@@ -12,7 +12,8 @@ const bundled = typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED;
 const root = bundled ? resolve(process.env.GOD_DATA_DIR ?? join(homedir(), 'Library/Application Support/darwin')) : codeRoot;
 const executable = bundled ? resolve(codeRoot, '../../MacOS/darwin') : undefined;
 const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .darwin）
-用法：darwin <命令> [选项]
+用法：darwin [命令] [选项]
+  darwin       在交互式终端直接打开本机只读 Agent（不启动网关）
   install      安装到 ~/.local/bin，启用 macOS 登录自启并立即启动
   start        启动已安装的网关；复用或启动 Codex 后端
   stop         停止网关，保留下次登录自启和 Codex 后端
@@ -60,6 +61,10 @@ export function parse(args) {
 }
 
 export async function main(args = process.argv.slice(2), service) {
+  if(!args.length&&process.stdin.isTTY&&process.stdout.isTTY) {
+    const {runBareChatCli}=await import('../src/darwin-chat.mjs');
+    return runBareChatCli(join(root,'config.json'));
+  }
   if (bundled && args[0] === '--run-service') {
     if (args.length !== 3 || realpathSync(args[1]) !== realpathSync(root)) throw new Error('内部启动参数无效。');
     process.loadEnvFile(join(root, '.env'));

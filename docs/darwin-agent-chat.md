@@ -2,7 +2,31 @@
 
 Darwin 接受自然语言目标，保存自己的会话与步骤，向 pi 的现有模型请求一个结构化的下一步。模型不直接运行工具，Darwin 检查并执行允许的动作，把真实观察结果交还给模型，再决定下一步。旧的交付、渠道、会话和 `darwin agent verify-head` 不变。
 
-## 从源码运行
+## 启动终端 Agent
+
+在交互式终端直接输入 `darwin`。它默认只读，不会启动网关；优先使用当前目录所处的最深层匹配项目。没有唯一匹配时可按编号选择（只有一个可用项目时直接使用）。`darwin --help` 和管道调用只显示帮助，不进入对话。Mac 应用仍可从 Finder 打开。
+
+若从源码运行而 `darwin` 不在 PATH，可创建一个指向仓库 `bin/darwin.mjs` 的命令链接。无需安装后台服务：
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s /仓库绝对路径/bin/darwin.mjs "$HOME/.local/bin/darwin"
+export PATH="$HOME/.local/bin:$PATH"
+darwin
+```
+
+首次使用，在源码仓库根目录或 Mac 应用的数据目录创建 `config.json`，其中 `stateDir` 必须已存在且不在项目里。开启本机对话无需飞书配置。最小配置示例：
+
+```json
+{
+  "projects": {"demo": "/项目绝对路径"},
+  "stateDir": "/私有状态目录绝对路径"
+}
+```
+
+使用 pi 已选的默认模型，或额外配置成对的 `piProvider` 和 `piModel`。终端会先取得发送确认，只有模型成功解析才会开启会话。
+
+## 显式命令（兼容）
 
 ```sh
 node bin/darwin.mjs agent chat --project demo --config /绝对路径/config.json

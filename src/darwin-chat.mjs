@@ -66,25 +66,31 @@ function chatExpectation(options) {
   return parseJsonExpectation(options.assertJson,options.jsonPointer,options.jsonEquals);
 }
 
-export function loadChatConfig(path, project) {
+function readChatConfig(path) {
   const item=fs.readFileSync(path,'utf8');
   if(Buffer.byteLength(item)>64*1024)throw new Error('配置过大。');
   let conf;
   try { conf=JSON.parse(item); } catch { throw new Error('Darwin 本机配置无效。'); }
+  if (!conf || typeof conf!=='object' || Array.isArray(conf))throw new Error('Darwin 本机配置无效。');
+  return conf;
+}
+function expandChatPath(value) {
+  if(typeof value!=='string')throw new Error('配置中的路径无效。');
+  if(value.startsWith('~/'))return join(homedir(),value.slice(2));
+  if(!isAbsolute(value))throw new Error('配置需使用绝对路径。');
+  return value;
+}
+function configForProject(conf,project) {
   if (!conf.projects || !Object.hasOwn(conf.projects,project)) throw new Error('未配置该项目。');
-  function expand(value) {
-    if(typeof value!=='string')throw new Error('配置中的路径无效。');
-    if(value.startsWith('~/'))return join(homedir(),value.slice(2));
-    if(!isAbsolute(value))throw new Error('配置需使用绝对路径。');
-    return value;
-  }
-  const root = fs.realpathSync(expand(conf.projects[project]));
-  const stateDir = fs.realpathSync(expand(conf.stateDir ?? '~/.local/state/feishu-codex-gateway'));
+  const root = fs.realpathSync(expandChatPath(conf.projects[project]));
+  const stateDir = fs.realpathSync(expandChatPath(conf.stateDir ?? '~/.local/state/feishu-codex-gateway'));
   if(!fs.statSync(root).isDirectory() || !fs.statSync(stateDir).isDirectory())throw new Error('配置中的项目和状态目录必须存在。');
   const rel=relative(root,stateDir);
   if(rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')))throw new Error('状态目录不能位于所选项目内。');
   return { root,stateDir,provider:conf.piProvider,model:conf.piModel };
 }
+
+export function loadChatConfig(path,project) {return configForProject(readChatConfig(path),project);}
 
 function privateDir(path,create=false) {
   if(create)try { fs.mkdirSync(path,{mode:0o700}); } catch(e) { if(e.code!=='EEXIST')throw e; }
@@ -456,27 +462,80 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
   });
 }
 
+async function chooseStartupProject(conf,question,cwd) {
+  const projects=conf.projects;
+  if(!projects||typeof projects!=='object'||Array.isArray(projects))
+    throw new Error('未配置项目；请在 config.json 的 projects 中添加项目名称和绝对路径。');
+  const names=Object.keys(projects).filter(name=>/^[\w-]{1,128}$/.test(name)).sort();
+  const entries=[];
+  for(const name of names) {
+    try {
+      const root=fs.realpathSync(expandChatPath(projects[name]));
+      if(fs.statSync(root).isDirectory())entries.push({name,root});
+    } catch { /* Let the explicit command surface errors for an individual project. */ }
+  }
+  if(!entries.length)throw new Error('没有可用项目；请检查 config.json 的 projects 是否指向现有目录。');
+  if(entries.length===1)return entries[0].name;
+  const current=fs.realpathSync(cwd);
+  const matches=entries.filter(({root})=>{
+    const rel=relative(root,current);
+    return rel===''||!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../');
+  }).sort((a,b)=>b.root.length-a.root.length);
+  if(matches.length&&(matches.length===1||matches[0].root!==matches[1].root))return matches[0].name;
+  const choices=matches.length?matches.filter(e=>e.root===matches[0].root):entries;
+  console.log('选择 Darwin 项目：\n'+choices.map(({name},index)=>`  ${index+1}. ${name}`).join('\n'));
+  for(;;) {
+    const selection=(await question('请输入项目编号（q 退出）：'))?.trim();
+    if(!selection||selection==='q'||selection==='/quit')return null;
+    if(/^[1-9]\d*$/.test(selection)&&Number(selection)<=choices.length)return choices[Number(selection)-1].name;
+    console.error('项目编号无效。');
+  }
+}
+
+export async function runBareChatCli(defaultConfig,cwd=process.cwd()) {
+  return interactiveChat(null,null,{defaultConfig:resolve(defaultConfig),cwd});
+}
+
 export async function runChatCli(args,defaultConfig) {
   const options=parseChatArgs(args);
   const config=loadChatConfig(resolve(options.config??defaultConfig),options.project);
   if(options.status){console.log(JSON.stringify(inspectChatReceipt(config,options.project,options.status)));return;}
+  return interactiveChat(options,config);
+}
+
+async function interactiveChat(options,config,startup) {
   if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error('Darwin Agent 需在本机交互式终端运行。');
   const rl=createInterface({input:process.stdin,output:process.stdout});
   const abort=new AbortController();
   let transport;
   const stop=()=>abort.abort();
   rl.on('SIGINT',stop);rl.once('close',stop);process.on('SIGINT',stop);
+  const question=async (prompt,signal=abort.signal)=>{try{return await rl.question(prompt,{signal});}catch(e){if(signal.aborted||e.code==='ERR_USE_AFTER_CLOSE')return null;throw e;}};
   try {
+    if(startup) {
+      let conf;
+      try {conf=readChatConfig(startup.defaultConfig);}
+      catch(error) {
+        if(error.code==='ENOENT')throw new Error('未找到 Darwin 配置：'+safeQuote(startup.defaultConfig)+
+          '\n首次使用：在上述路径创建 config.json，设置 projects（名称 → Git 项目绝对路径）和已存在且在项目外的私有 stateDir。模型使用 pi 默认模型，或设置 piProvider / piModel。');
+        throw error;
+      }
+      const project=await chooseStartupProject(conf,question,startup.cwd);
+      if(!project)return;
+      options={project};
+      config=configForProject(conf,project);
+      console.log('Darwin · '+project+'（只读；/quit 退出）');
+    }
     const handoff=loadHandoff(config,options);
     if(handoff)console.error('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
-    const consent=await rl.question('使用已配置的 pi 模型；当前输入、最近会话摘要与项目内读取结果会发给该模型服务。'+
+    const consent=await rl.question((startup?'继续前会检查 Darwin 配置或 pi 默认模型；':'使用已配置的 pi 模型；')+
+      '当前输入、最近会话摘要与项目内读取结果会发给该模型服务。'+
       (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',{signal:abort.signal})
       .catch(error=>{if(abort.signal.aborted)return '';throw error;});
     if(consent.trim()!=='yes')return;
     assertProjectRoot(config.root,{write:options.write===true});
     const {createPiTransport}=await import('./darwin-chat-pi.mjs');
     transport=await createPiTransport(config);
-    const question=async (prompt,signal=abort.signal)=>{try{return await rl.question(prompt,{signal});}catch(e){if(signal.aborted||e.code==='ERR_USE_AFTER_CLOSE')return null;throw e;}};
     await runDarwinChat({config,options,transport,signal:abort.signal,io:{
       question,progress:text=>console.error(clean(text)),
       answer:(text,state,facts,acceptance)=>{
