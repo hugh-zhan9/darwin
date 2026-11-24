@@ -25,7 +25,7 @@ const identity = stat => [stat.dev,stat.ino].join(':');
 
 export function parseChatArgs(args) {
   const options = {};
-  const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config', '--peer-input':'peerInput', '--rapport':'rapport' };
+  const keys = { '--project':'project', '--resume':'resume', '--status':'status', '--config':'config', '--peer-input':'peerInput', '--peer-reply':'peerReply', '--rapport':'rapport' };
   for (let i=0;i<args.length;i+=2) {
     if(args[i]==='--write-worktree'&&!options.write){options.write=true;i--;continue;}
     if(args[i]==='--allow-peer-propose'&&!options.peerPropose){options.peerPropose=true;i--;continue;}
@@ -35,15 +35,16 @@ export function parseChatArgs(args) {
     if(args[i]==='--allow-worker'&&!options.worker){options.worker=true;i--;continue;}
     const key = keys[args[i]], value = args[i+1];
     if (!Object.hasOwn(keys,args[i]) || Object.hasOwn(options,key) || typeof value !== 'string' || !value || value.startsWith('--'))
-      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-objection] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST]] [--rapport ID] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
+      throw new Error('用法：darwin agent chat --project NAME [--resume ID | --status ID] [--write-worktree] [--allow-worker] [--allow-objection] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--rapport ID] [--config PATH] 或 chat --project NAME --tea [--config PATH]');
     options[key]=value;
   }
+  const peerImport=options.peerInput??options.peerReply;
   if (!/^[\w-]{1,128}$/.test(options.project??'') || options.resume && !uuid.test(options.resume) ||
     options.rapport && !uuid.test(options.rapport) ||
-    options.objection&&options.peerInput ||
+    options.objection&&peerImport ||
     options.tea && (options.objection||options.resume||options.write||options.worker||options.rapport||options.peerRead) ||
     options.status && (options.objection||!uuid.test(options.status)||options.resume||options.write||options.worker||options.tea||options.rapport||options.peerRead) ||
-    options.peerPropose&&!options.peerRead || options.peerInput&&(!uuid.test(options.peerInput)||!options.peerRead||!options.resume||options.write||options.worker||options.rapport)) throw new Error('项目或会话 ID 无效。');
+    options.peerInput&&options.peerReply || options.peerPropose&&(!options.peerRead||options.peerReply) || peerImport&&(!uuid.test(peerImport)||!options.peerRead||!options.resume||options.write||options.worker||options.rapport)) throw new Error('项目或会话 ID 无效。');
   return options;
 }
 
@@ -194,11 +195,13 @@ function proposePeer(mailbox, action, args, peerInput) {
 }
 
 export async function runDarwinChat({ config, options, transport, io, signal }) {
-  if(options.peerPropose&&!options.peerRead || options.peerInput&&(!options.peerRead||!options.resume||options.write||options.worker||options.rapport))
+  const peerImport=options.peerInput??options.peerReply;
+  if(options.peerInput&&options.peerReply || options.peerPropose&&(!options.peerRead||options.peerReply) ||
+    peerImport&&(!uuid.test(peerImport)||!options.peerRead||!options.resume||options.write||options.worker||options.rapport))
     throw new Error('分析已知同侪输入时，只开放读取和独立确认的原请求回复。');
   assertProjectRoot(config.root,{write:options.write===true});
   if(options.tea&&(options.resume||options.write||options.worker||options.rapport||options.peerRead))throw new Error('茶话只在新的独立只读会话开始。');
-  if(options.objection&&(options.peerInput||options.tea))throw new Error('且慢不接入同侪隔离输入或茶话子代理。');
+  if(options.objection&&(peerImport||options.tea))throw new Error('且慢不接入同侪隔离输入或茶话子代理。');
   const objectionRecords=options.objection&&typeof io.confirmObjection==='function'?openDarwinRecords({...config,project:options.project}):null;
   let rapport;
   if(options.rapport){
@@ -218,7 +221,8 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
         throw new Error('项目目录身份发生变化。');
     };
     const mailbox=options.peerRead?openPeerMailbox({stateDir:config.stateDir,projectRoot:config.root,project:options.project,sessionId:record.id}):null;
-    const peerInput=options.peerInput?mailbox.readReceived(options.peerInput):null;
+    const peerInput=options.peerInput?mailbox.readReceived(options.peerInput):
+      options.peerReply?mailbox.readReply(options.peerReply):null;
     if(peerInput&&!mailbox.isEnabled())throw new Error('当前主会话未登记同侪邮箱。');
     const workers=childManager({record,root:config.root,transport,parseReply,save,assertRoot,signal});
     try { while (!signal.aborted) {
@@ -251,7 +255,7 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
           const reply=parseReply(await transport.decide({
             role:'parent',...(rapport?{approvedPreferenceContext:rapport}:{}),history:peerInput?[]:record.turns.slice(0,-1).filter(t=>t.inputClass!=='peer-data-only').slice(-4).map(publicTurn),goal:turn.prompt,
             ...(peerInput?{peerInput:{authority:'peer-data-only',requestId:peerInput.requestId,from:peerInput.from,
-              body:peerInput.body}}:{}),
+              body:peerInput.body,...(options.peerReply?{kind:'reply',checkpointId:peerInput.checkpointId}:{})}}:{}),
             observations:observations.slice(-6),capabilities:[...(peerInput?['ask','finish']:actionNames),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
               ...(options.peerPropose&&mailbox?.isEnabled()?[peerInput?'peer_propose_reply':'peer_propose_send']:[])],
             ...(options.worker?{workers:currentWorkers(record).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
@@ -374,7 +378,7 @@ export async function runChatCli(args,defaultConfig) {
   rl.on('SIGINT',stop);rl.once('close',stop);process.on('SIGINT',stop);
   try {
     const consent=await rl.question('使用已配置的 pi 模型；当前输入、最近会话摘要与项目内读取结果会发给该模型服务。'+
-      (options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',{signal:abort.signal})
+      (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',{signal:abort.signal})
       .catch(error=>{if(abort.signal.aborted)return '';throw error;});
     if(consent.trim()!=='yes')return;
     assertProjectRoot(config.root,{write:options.write===true});

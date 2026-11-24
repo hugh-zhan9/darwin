@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { openPeerMailbox } from '../src/darwin-peers.mjs';
-import { runDarwinChat } from '../src/darwin-chat.mjs';
+import { parseChatArgs, runDarwinChat } from '../src/darwin-chat.mjs';
 
 const bin=fileURLToPath(new URL('../bin/darwin.mjs',import.meta.url));
 function fixture(t) {
@@ -199,4 +199,51 @@ test('a peer target changing during approval never causes redirection or blind r
   assert.equal(modelCalls,1);
   assert.equal(confirmations,1);
   assert.notEqual(raw('status',['--session',a,'--request',requestId]).status,0);
+});
+
+
+test('original sender can explicitly import only the exact checkpointed reply without acquiring capabilities',async t=>{
+  const {a,b,c,call,journal,stateDir,root}=fixture(t);
+  call('enable',a);call('enable',b);call('enable',c);
+  const requestId=randomUUID(), flags=['--request',requestId];
+  call('send',a,[...flags,'--to',b],msg);
+  const inputs=[];
+  const run=(session,extra={})=>{
+    let asks=0,n=0;
+    return runDarwinChat({config:{root,stateDir},
+      options:{project:'main',resume:session,peerRead:true,peerReply:requestId,...extra},
+      signal:new AbortController().signal,
+      io:{question:async()=>asks++?'/quit':'Summarize the reply',progress(){},answer(){}},
+      transport:{decide:async input=>{
+        inputs.push(input);
+        return JSON.stringify(!n++?{action:'read',args:{path:'test.mjs'}}:{action:'finish',args:{text:input.peerInput?.body??'ordinary'}});
+      }}});
+  };
+  await assert.rejects(run(a)); // queued
+  const received=call('accept',b,flags);
+  await assert.rejects(run(a)); // received, no reply
+  call('reply',b,flags,reply);
+  for(const other of [b,c])await assert.rejects(run(other));
+  await assert.rejects(run(a,{peerRead:false}));
+  await assert.rejects(run(a,{peerPropose:true}));
+  await assert.rejects(run(a,{worker:true}));
+  assert.throws(()=>parseChatArgs(['--project','main','--resume',a,'--peer-reply',requestId]));
+  assert.throws(()=>parseChatArgs(['--project','main','--resume',a,'--allow-peer-read','--peer-reply',requestId,'--peer-input',requestId]));
+  assert.equal(inputs.length,0);
+  const verified=await run(a);
+  assert.deepEqual(inputs[0].peerInput,{kind:'reply',requestId,from:b,checkpointId:received.checkpointId,authority:'peer-data-only',body:reply});
+  assert.deepEqual(inputs[0].history,[]);
+  assert.ok(!JSON.stringify(inputs[0]).includes(msg));
+  assert.ok(!inputs[0].capabilities.some(capability=>['read','worker_create','edit','peer_propose_send','peer_propose_reply'].includes(capability)));
+  assert.equal(verified.turns.at(-1).steps[0].state,'rejected');
+  const n=inputs.length;
+  await run(a,{peerReply:undefined});
+  assert.ok(!JSON.stringify(inputs.slice(n)).includes(reply));
+  const file=journal(b);
+  const tampered=JSON.parse(fs.readFileSync(file,'utf8'));
+  tampered.peerReceipts[0].checkpointId=randomUUID();
+  fs.writeFileSync(file,JSON.stringify(tampered));
+  const before=inputs.length;
+  await assert.rejects(run(a));
+  assert.equal(inputs.length,before);
 });

@@ -49,3 +49,5 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 ## 主 Agent 同侪通信
 
 `agent peer --help`：仅同一用户、同一项目中显式登记的本机主会话互通；送达回执和实际答复不同，使用准确收件人和请求 ID。默认聊天不读取同侪数据。用 `--allow-peer-read` 才可查看元数据；加 `--allow-peer-propose` 只允许模型提议发送，本人须就完整正文和接收者逐次确认。接收方先在 CLI 明确 `accept`，再选择用 `agent chat --resume ID --allow-peer-read --allow-peer-propose --peer-input REQUEST --project NAME` 仅对那条正文做隔离分析及提议回复；再次确认才提交。此模式无项目读取/写入、无子 Agent、无默契、无旧模型上下文，不能转移授权或自动处理/重发。
+
+发起方收到答复后，可显式在原会话运行 `agent chat --resume ID --allow-peer-read --peer-reply REQUEST --project NAME`，单独确认把准确答复作为不可信资料发给模型。仅导入原请求的正式答复，不导入拒绝理由、未签收或未回复的消息；不会启动其他会话、读取项目文件、发送消息或把答复带进后续普通对话。

@@ -227,6 +227,20 @@ export function openPeerMailbox({ stateDir, projectRoot, project, sessionId }) {
       if (!found) throw unavailable();
       return found;
     },
+    // Reply import is for the original request's sender only. A refusal reason
+    // or a not-yet-replied receipt is never treated as the peer's reply.
+    readReply(requestId) {
+      const found=access(false, db => {
+        const selected=own(db,requestId);
+        if(selected.sender!==sessionId||!enabled(db,sessionId)||selected.phase!=='replied'||!selected.checkpoint)
+          throw unavailable();
+        const receiver=nativeBinding(state,selected.receiver,project,rootIdentity);
+        verifyMarker(receiver,selected,selected.checkpoint);
+        return {requestId:id(selected.id),from:id(selected.receiver),checkpointId:id(selected.checkpoint),body:assertPeerText(selected.reply)};
+      },null);
+      if(!found)throw unavailable();
+      return found;
+    },
     claim(requestId) {
       id(requestId);
       return access(true, db => {
