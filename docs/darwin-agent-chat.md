@@ -38,7 +38,7 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 | --- | --- |
 | 未发生的历史 | `agent records --project NAME add history --confirm` 写入 JSON；用 `reopen ID REV --confirm` 提交变化的前提、符合重开条件的理由和新证据。不会自动监控或重启方案。 |
 | 默契 | `agent records --project NAME add rapport --confirm` 提议，`review ID REV --confirm` 审核；`agent chat --project NAME --rapport ID` 才会在本次会话向模型发送那一条已批准的偏好及适用边界。每次都另有终端发送确认。偏好不是权限；编辑后重新审核并重新选择。会话只使用选定版本，撤回或修改后停止使用该版本；后续模型不重放与该版本关联的旧答复及工具摘要，保留用户原话和本地审计。未标记来源的旧会话同样只保留用户原话进入模型。已经发送给提供方的请求不能收回，但迟到回复不会触发动作。默契目前不能与子 Agent 同时开启。 |
-| 离席 | `agent records --project NAME handoff-session SESSION --confirm` 从会话最后一轮的真实回执提取目标、工具事实和未确认状态，标准输入只填 `{"next":"交接后下一步"}`；`export ID` 输出，不会自动发送。 |
+| 离席 | `agent records --project NAME handoff-session SESSION --confirm` 从会话最后一轮的真实回执提取目标、已核实的单文件语法、工具事实和待人工核对的状态，标准输入只填 `{"next":"交接后下一步"}`；`export ID` 输出，不会自动发送。 |
 | 且慢 | `agent records --project NAME add objection --confirm` 录入并由本人决定；`agent chat --project NAME --allow-objection` 才开放本轮证据绑定的暂停。只接受本轮读过且摘要未变的文件或失败语法检查，终端显示证据和风险，由人选继续或停止。引用本轮真实证据但该证据已失效时，本轮直接停止，不落盘为有效异议、也不转入普通编辑审批。继续不增加编辑或发信权限，也不是全局自动拦截。 |
 | 着落 | `agent continuity --help`：专用语法检查目标由程序核实指定文件和摘要；通用目标用 `chat-bind`、`chat-continue`、在原会话明确送出续接提示、`chat-capture`、`chat-accept`。已明确确认的续作也可用 `chat-run-read-only --allow-provider` 在同一会话执行一次只读模型轮次；由所有者审核接受，不会后台循环或无人值守修复。 |
 | 茶话 | `agent chat --project NAME --tea` 创建一个独立只读会话，需要终端接受模型发送。两个子 Agent 独立查看真实文件，再按条件互相追问；输出建议、反对意见、分歧、未解问题（空答标为不完整）和各自精确派发版本的会话回执。不强求共识，不自动采取行动。引用由工具回执核对是否实际读取，不当成结论得到证实。 |

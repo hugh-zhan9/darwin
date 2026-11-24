@@ -120,3 +120,25 @@ test('CLI can list/inspect/export without mutation and requires explicit confirm
     {...options,input:Readable.from([Buffer.alloc(17*1024)])}),/超过/);
   assert.equal(records.list().length,1);
 });
+
+test('离席 preserves exact artifact evidence and actionable unknowns when the latest actual receipt uses long Chinese text',async t=>{
+  const {config,records}=fixture(t);
+  const id=randomUUID(),turn=randomUUID();
+  const evidence=[
+    {action:'edit',state:'unknown',fact:{path:'uncertain.mjs',outcome:'unconfirmed'}},
+    {action:'check',state:'observed',fact:{path:'ok.mjs',outcome:'pass'}},
+  ];
+  const args=['--project',config.project,'handoff-session',id,'--confirm'];
+  const options={loadConfig:()=>config,inspectSession:(_loaded,_project,session)=>{
+    assert.equal(session,id);
+    return {id,writerPresent:false,lastTurn:{id:turn,state:'unknown',prompt:'甲'.repeat(900),evidence,
+      verifiedArtifacts:[{path:'ok.mjs',digest:'c'.repeat(64),profile:'node-syntax/v1'}]}};
+  },output:()=>{},input:Readable.from([JSON.stringify({next:'核对未确认的写入'})])};
+  const row=await runDarwinRecordsCli(args,options);
+  const exported=records.exportHandoff(row.id);
+  assert.ok(Buffer.byteLength(exported.goal)<=600);
+  assert.match(exported.observed[0].source,new RegExp(turn));
+  assert.match(exported.observed[0].finding,/ok.mjs.*c{64}/);
+  assert.ok(exported.unknown.some(v=>v.includes('uncertain.mjs')));
+  assert.equal(exported.next,'核对未确认的写入');
+});

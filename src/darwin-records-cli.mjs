@@ -59,13 +59,31 @@ export async function runDarwinRecordsCli(args, {
       const receipt=inspectSession(loaded,project,target);
       const turn=receipt.lastTurn;
       if(!turn)throw new Error('此会话没有可交接的目标回执。');
-      const bounded=v=>String(v).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu,' ').slice(0,600);
-      const observed=(turn.evidence??[]).filter(step=>step.fact).slice(-8).map((step,i)=>({
-        source:'Darwin '+receipt.id+' / '+turn.id+' / '+(i+1),
-        finding:bounded(step.action+' '+step.state+': '+JSON.stringify(step.fact)),
+      const bounded=(value,limit=600)=>{
+        const safe=String(value).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu,' ');
+        let kept='',bytes=0;
+        for(const ch of safe) {
+          bytes+=Buffer.byteLength(ch);
+          if(bytes>limit-3)return kept+'…';
+          kept+=ch;
+        }
+        return kept;
+      };
+      const prefix='Darwin '+receipt.id+' / '+turn.id;
+      const evidence=(turn.evidence??[]).filter(step=>step.fact);
+      const verified=(turn.verifiedArtifacts??[]).slice(0,4).map((fact,i)=>({
+        source:prefix+' / verification '+(i+1),
+        finding:bounded('已核实单个文件的语法（不等于目标验收）：'+JSON.stringify(fact)),
       }));
-      const unknown=[receipt.writerPresent?'会话写入者仍存在；不接管或重放。':null,
-        '最近一轮状态为 '+turn.state+'；不等于已验收整个目标。'].filter(Boolean);
+      const observed=[...verified,...evidence.slice(-(8-verified.length)).map((step,i)=>({
+        source:prefix+' / observation '+(i+1),
+        finding:bounded(step.action+' '+step.state+': '+JSON.stringify(step.fact)),
+      }))];
+      const unknown=[prefix+' / 最近一轮状态为 '+turn.state+'；不等于已验收整个目标。',
+        receipt.writerPresent?'会话写入者仍存在；不接管或重放。':null,
+        ...evidence.filter(step=>step.state==='unknown'||step.fact.outcome==='unknown').slice(-6).map(step=>
+          bounded('待人工核对、不重放：'+step.action+' '+JSON.stringify(step.fact))),
+      ].filter(Boolean);
       return records.add('handoff',{goal:bounded(turn.prompt),observed,unknown,next:data.next});
     }, reopen:()=>records.reopenHistory(target,revision,data),
     review:()=>records.reviewRapport(target,revision,data), edit:()=>records.editRapport(target,revision,data),
