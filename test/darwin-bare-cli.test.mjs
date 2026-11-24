@@ -77,20 +77,28 @@ function fixture(t) {
   return {outer,inner,elsewhere,stateDir,profile,config,command,interactive,configPath:join(runtime,'config.json')};
 }
 
-test('the actual darwin command keeps pipes and explicit gateway commands out of chat',t=>{
+test('the actual darwin command keeps pipes and explicit options out of chat',t=>{
   const f=fixture(t);
-  const bare=f.command(), help=f.command(['--help']), status=f.command(['status','--json']);
+  const bare=f.command(), help=f.command(['--help']), version=f.command(['--version']);
   assert.equal(bare.status,0,bare.stderr);
   assert.equal(bare.stdout,help.stdout);
   assert.match(bare.stdout,/用法：darwin/);
   assert.doesNotMatch(bare.stdout,/继续？/);
-  if(process.platform==='darwin'){
-    assert.equal(status.status,0,status.stderr);
-    assert.equal(JSON.parse(status.stdout).installed,false);
-  } else {
-    assert.equal(status.status,1);
-    assert.match(status.stderr,/服务管理目前支持 macOS/);
-  }
+  assert.equal(version.status,0,version.stderr);
+  assert.equal(version.stdout.trim(),JSON.parse(readFileSync(join(root,'package.json'),'utf8')).version);
+});
+
+test('explicit gateway status still dispatches without consulting a live LaunchAgent',()=>{
+  const entry=new URL('../bin/darwin.mjs',import.meta.url).href;
+  const status={installed:false,state:'not-loaded'};
+  const actual=spawnSync(process.execPath,['--input-type=module','-e',`
+    import { main } from ${JSON.stringify(entry)};
+    let calls=0;
+    await main(['status','--json'],{status:()=>{calls++;return ${JSON.stringify(status)};}});
+    if(calls!==1) process.exitCode=2;
+  `],{encoding:'utf8',timeout:8000});
+  assert.equal(actual.status,0,actual.stderr);
+  assert.deepEqual(JSON.parse(actual.stdout),status);
 });
 
 const requiresPty={skip:!python||process.platform==='win32'};
