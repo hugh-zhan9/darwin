@@ -41,6 +41,7 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
   doctor       检查依赖、目录、飞书认证和实时连接；支持 --json，不调用模型
   uninstall    取消自启并移除命令；保留配置、会话、日志及 Codex 后端
   agent logs   查看本机终端 Agent 诊断（--session ID / --lines N）
+               Observe a local run: --run UUID [--after CURSOR] [--lines N] [--follow]
   --help       显示帮助
   --version    显示版本
 配置：应用版位于 ~/Library/Application Support/darwin；开发版位于项目目录。可在任意目录执行。
@@ -94,6 +95,10 @@ export async function main(args = process.argv.slice(2), service) {
     return runPeerCli(args.slice(2), join(root, 'config.json'));
   }
   if (args[0] === 'agent' && args[1] === 'logs') {
+    if(args.slice(2).some(arg=>['--run','--after','--follow'].includes(arg))){
+      const {runChatObserveCli}=await import('../src/darwin-chat-log.mjs');
+      return runChatObserveCli(args.slice(2));
+    }
     const {runChatLogsCli}=await import('../src/darwin-chat.mjs');
     return runChatLogsCli(args.slice(2));
   }

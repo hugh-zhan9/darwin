@@ -1,8 +1,9 @@
 import { openDarwinRecords } from './darwin-records.mjs';
+import { readDecisionInbox, readTaskIndex } from './darwin-decision-inbox.mjs';
 import { checkHistoryEvidence } from './darwin-history-evidence.mjs';
 
 const MAX_INPUT=16*1024;
-const USAGE='用法：darwin agent records --project NAME [--config PATH] list [KIND] | show ID | check-history ID | export ID | add KIND --confirm | handoff-session SESSION --confirm | reopen ID REV --confirm | review ID REV --confirm | edit ID REV --confirm | resolve ID REV --confirm。修改内容从标准输入读取 JSON。';
+const USAGE='用法：darwin agent records --project NAME [--config PATH] list [KIND] | inbox | tasks | show ID | check-history ID | export ID | add KIND --confirm | handoff-session SESSION --confirm | reopen ID REV --confirm | review ID REV --confirm | edit ID REV --confirm | resolve ID REV --confirm。修改内容从标准输入读取 JSON。';
 const MUTATION=new Set(['add','handoff-session','reopen','review','edit','resolve']);
 
 function parse(args) {
@@ -22,7 +23,9 @@ function parse(args) {
   const [command,target,rev,extra]=positional;
   const writes=MUTATION.has(command);
   if(!opts.project||writes!==!!opts.confirm||extra)throw new Error(USAGE);
-  if(command==='list') {
+  if(command==='inbox'||command==='tasks') {
+    if(target||rev)throw new Error(USAGE);
+  } else if(command==='list') {
     if(rev)throw new Error(USAGE);
   } else if(['show','export','check-history','add','handoff-session'].includes(command)) {
     if(!target||rev)throw new Error(USAGE);
@@ -43,7 +46,7 @@ async function readInput(input) {
 }
 
 export async function runDarwinRecordsCli(args, {
-  loadConfig, inspectSession, input=process.stdin, output=console.log, openRecords=openDarwinRecords,
+  loadConfig, inspectSession, input=process.stdin, output=console.log, openRecords=openDarwinRecords, clock=Date.now,
 }={}) {
   if(args.length===1&&args[0]==='--help') { output(USAGE); return; }
   const {command,target,revision,writes,project,config}=parse(args);
@@ -52,6 +55,8 @@ export async function runDarwinRecordsCli(args, {
   const records=openRecords({...loaded,project});
   const data=writes?await readInput(input):undefined;
   const invoke={
+    inbox:()=>readDecisionInbox({records,config:loaded,project,inspectSession,clock}),
+    tasks:()=>readTaskIndex({config:loaded,project,clock}),
     list:()=>records.list(target), show:()=>records.get(target), export:()=>records.exportHandoff(target),
     add:()=>records.add(target,data),
     'check-history':()=>checkHistoryEvidence(loaded.root,records.get(target)),
