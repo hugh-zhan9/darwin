@@ -38,7 +38,7 @@ finally:
     except ProcessLookupError: pass
 `;
 
-async function setup(t,{nested=false,attemptCrossScope=false}={}) {
+async function setup(t,{trust='matching'}={}) {
   // Keep exact-path assertions within the 115-column fixture on macOS, where
   // the default TMPDIR's long /var/folders path legitimately wraps the header.
   const temp=realpathSync(mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'darwin-tui-project-')));
@@ -50,23 +50,14 @@ async function setup(t,{nested=false,attemptCrossScope=false}={}) {
   const sourcePath='fixture-private-source.mjs', privateText='unique-file-content-that-must-not-be-sent-before-exact-permission';
   writeFileSync(join(cwd,sourcePath),`export const value = '${privateText}';\n`);
   execFileSync('/usr/bin/git',['-C',cwd,'add',sourcePath]);
-  if(attemptCrossScope){
-    writeFileSync(join(projects.right,'outside.txt'),'OUTSIDE_FIXTURE_MARKER');
-    writeFileSync(join(cwd,'inside.txt'),'INSIDE_FIXTURE_MARKER');
-    execFileSync('/usr/bin/git',['-C',projects.right,'add','outside.txt','nested/inside.txt']);
-  }
   const requests=[];
   const server=createServer(async(req,res)=>{
     try {
       let json='';
       for await (const chunk of req)json+=chunk;
       requests.push(JSON.parse(json));
-      const actions=[
-        {action:'read',args:{path:'../outside.txt'}},
-        {action:'list',args:{}},
-        {action:'read',args:{path:'inside.txt'}},
-      ];
-      const action=attemptCrossScope&&actions[requests.length-1]||{action:'finish',args:{text:'fixture-project-reply'}};
+      const action=requests.length===1?{action:'read',args:{path:sourcePath}}:
+        {action:'finish',args:{text:'fixture-project-reply'}};
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({
         choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(action)}}],
       }));
@@ -122,7 +113,7 @@ const requiresPty={skip:!python||process.platform==='win32',timeout:14_000};
 const oneGoal='hello from a fact-free synthetic draft';
 const payload=request=>JSON.parse(request.messages.at(-1).content);
 async function start(f){
-  await f.waitFor(/Ctrl-J/);
+  await f.waitFor(/输入任务…/);
   assert.equal(f.requests.length,0);
   f.send(oneGoal+'\r');
 }

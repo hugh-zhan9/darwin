@@ -63,7 +63,8 @@ async function setup(t,{nested=false,attemptCrossScope=false}={}) {
         {action:'list',args:{}},
         {action:'read',args:{path:'inside.txt'}},
       ];
-      const action=attemptCrossScope&&actions[requests.length-1]||{action:'finish',args:{text:'fixture-project-reply'}};
+      const action=attemptCrossScope&&actions[requests.length-1]||(!nested&&requests.length===1?
+        {action:'list',args:{}}:{action:'finish',args:{text:'fixture-project-reply'}});
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({
         choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(action)}}],
       }));
@@ -136,11 +137,15 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
     assert.equal(f.requests.length,0);
     f.send('yes\r');
     await f.waitFor(/fixture-project-reply/);
-    assert.equal(f.requests.length,1);
+    assert.equal(f.requests.length,nested?1:2);
     const request=JSON.parse(f.requests[0].messages.at(-1).content);
     assert.equal(request.goal,marker+' recovered');
-    if(!nested) {
-      assert.ok(request.capabilities.every(action=>['ask','finish'].includes(action)),JSON.stringify(request.capabilities));
+    assert.deepEqual(request.capabilities,['list','search','read','check','finish','ask']);
+    if(!nested){
+      const fallback=JSON.parse(f.requests[1].messages.at(-1).content);
+      assert.equal(fallback.observations.at(-1).result.outcome,'rejected');
+      assert.ok(!JSON.stringify(fallback).includes(f.cwd));
+      assert.doesNotMatch(f.log(),/动作："list"/);
     }
     assert.doesNotMatch(f.log(),/请输入项目编号|\d+\. (?:left|right|third)|选择 Darwin 项目/);
     const exited=once(f.child,'exit');
@@ -154,6 +159,12 @@ test('nested Git cwd cannot read ancestor files and lists only tracked paths rel
     await f.waitFor(/输入任务/);
     await f.waitFor(exact(f.cwd));
     f.send('inspect this directory\r');
+    await f.waitFor(/仅接受键入确认/);
+    f.send('yes\r'); // Text only.
+    await f.waitFor(/动作："list"/);
+    await f.waitFor(/仅接受键入确认/);
+    f.send('yes\r');
+    await f.waitFor(/动作："read"/);
     await f.waitFor(/仅接受键入确认/);
     f.send('yes\r');
     await f.waitFor(/fixture-project-reply/);

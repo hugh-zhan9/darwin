@@ -3,9 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { readDarwinNativeConfig } from './darwin-native-config.mjs';
 import { describeDarwinModel } from './darwin-chat-http.mjs';
 
-const usage='darwin agent setup [--config PATH] [--allow-local]';
+const usage='darwin agent setup [--config PATH] [--allow-local | --trust-default]';
 const providerPattern=/^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const maxBytes=64*1024;
 const stamp=s=>[s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join(':');
@@ -134,12 +135,14 @@ function save(path,initial,config){
 export async function runAgentSetup(args,defaultConfig,{input=process.stdin,output=process.stdout,
   print=message=>console.log(message),ask:injected}={}){
   if(args.length===1&&['--help','help'].includes(args[0])){print(usage);return;}
-  let allowLocal=false, configArg;
+  let allowLocal=false,trustDefault=false,configArg;
   for(let i=0;i<args.length;i++){
+    if(args[i]==='--trust-default'&&!trustDefault){trustDefault=true;continue;}
     if(args[i]==='--allow-local'&&!allowLocal){allowLocal=true;continue;}
     if(args[i]==='--config'&&configArg===undefined&&args[i+1]&&!args[i+1].startsWith('--')){configArg=args[++i];continue;}
     die(usage);
   }
+  if(trustDefault&&allowLocal)die(usage);
   if(!injected&&(!input.isTTY||!output.isTTY))die('模型设置需要在本机交互式终端运行。');
   const path=resolve(configArg??defaultConfig);
   const initial=snapshot(path);
@@ -152,6 +155,18 @@ export async function runAgentSetup(args,defaultConfig,{input=process.stdin,outp
     catch(error){if(controller.signal.aborted)return null;throw error;}
   });
   try{
+    if(trustDefault){
+      let description;
+      try{description=describeDarwinModel(readDarwinNativeConfig(path,{requirePrivate:true}));}
+      catch{die('默认模型或私有配置无法确认；未授予直接发送权限。');}
+      const {selection:{provider,id},destination,binding}=description;
+      print('仅信任此默认模型：'+JSON.stringify({provider,id,destination}));
+      const text='允许裸 darwin 按 Enter 直接把主动键入的文字发给上述地址？项目文件、历史工具结果及新地址仍另行确认。不测试连接。[输入 yes] ';
+      if((await ask(text))?.trim()!=='yes'||controller.signal.aborted){print('未保存。');return;}
+      save(path,initial,{...initial.config,trustedChatRecipient:{provider,id,binding}});
+      print('已保存此模型和地址的直接输入确认。未发送请求。');
+      return {provider,id};
+    }
     const fields=['供应商简称（例如 openai）：','模型 ID：','OpenAI 兼容 Base URL（例如 https://api.openai.com/v1，不含密钥）：','密钥所在环境变量名（例如 OPENAI_API_KEY，勿输入值；无密钥的本机回环可留空）：'];
     const answers=[];
     for(const field of fields){

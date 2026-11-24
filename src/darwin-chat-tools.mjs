@@ -11,9 +11,12 @@ const keyLike = /\.(?:env|pem|key|p12|pfx|sqlite|db)$/i;
 function visible(part) {
   return /^[\p{L}\p{N}_][\p{L}\p{N} _.-]{0,99}$/u.test(part) && !blocked.test(part) && !keyLike.test(part);
 }
+export function isSafeProjectRelativePath(path){
+  return typeof path==='string'&&path.length>0&&path.length<=240&&path.split('/').every(visible);
+}
 function pathAt(root, path, directory = false) {
   if (path === '.' && directory) return root;
-  if (typeof path !== 'string' || !path || path.length > 240 || path.split('/').some(part => !visible(part)))
+  if (!isSafeProjectRelativePath(path))
     throw new Error('只允许项目内的普通相对路径。');
   let current = root;
   const parts = path.split('/');

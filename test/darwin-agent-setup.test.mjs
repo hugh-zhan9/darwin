@@ -5,6 +5,8 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { describeDarwinModel } from '../src/darwin-chat-http.mjs';
+import { readDarwinNativeConfig } from '../src/darwin-native-config.mjs';
 import { runAgentSetup } from '../src/darwin-agent-setup.mjs';
 
 const bin=fileURLToPath(new URL('../bin/darwin.mjs',import.meta.url));
@@ -87,4 +89,20 @@ test('existing model metadata survives re-selection and credentialless loopback 
   assert.equal(Object.hasOwn(f.read().modelProviders.main,'apiKeyEnv'),false);
   assert.equal(f.read().modelProviders.main.allowLocal,true);
   assert.match(f.messages.join('\n'),/其他已登记模型也使用新端点/);
+});
+
+test('trust-default saves exact model and destination only after explicit confirmation and never exposes auth',async t=>{
+  const f=make(t), inline='synthetic-setup-secret-not-output';
+  const before={...original,defaultModel:{provider:'other',id:'model-a'},modelProviders:{
+    other:{baseUrl:'https://api.example.test/v1',apiKey:inline,models:[{id:'model-a'}]}}};
+  f.write(f.config,before);
+  assert.equal(await f.run(['no'],['--trust-default']),undefined);
+  assert.deepEqual(f.read(),before);
+  const expected=describeDarwinModel(readDarwinNativeConfig(f.config,{requirePrivate:true}));
+  assert.deepEqual(await f.run(['yes'],['--trust-default']),expected.selection);
+  assert.deepEqual(f.read().trustedChatRecipient,{...expected.selection,binding:expected.binding});
+  assert.match(f.messages.join(' '),/https:\/\/api.example.test\/v1\/chat\/completions/);
+  assert.ok(!f.messages.join(' ').includes(inline));
+  assert.equal(statSync(f.config).mode&0o777,0o600);
+  await assert.rejects(f.run(['yes'],['--trust-default','--allow-local']),/darwin agent setup/);
 });

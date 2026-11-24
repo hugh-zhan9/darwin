@@ -84,3 +84,18 @@ test('idle TUI projects only local model display fields, never endpoint, inline 
   f.config.defaultModel.id=token; f.config.modelProviders.fixture.models=[{id:token}]; f.write();
   assert.equal(await readDarwinModelPreview(f.path,f.repo),null);
 });
+
+test('only protected non-workspace config can opt into direct input trust',t=>{
+  const f=fixture(t);
+  delete f.config.modelProviders.fixture.apiKey;
+  f.config.modelProviders.fixture.apiKeyEnv='DARWIN_KEY';
+  const trust={provider:'fixture',id:'model',binding:'0'.repeat(64)};
+  f.config.trustedChatRecipient=trust;
+  f.write();
+  assert.deepEqual(nativeModelFields(readDarwinNativeConfig(f.path)).trustedChatRecipient,trust);
+  fs.chmodSync(f.path,0o644);
+  assert.equal(nativeModelFields(readDarwinNativeConfig(f.path)).trustedChatRecipient,undefined);
+  fs.chmodSync(f.path,0o600);
+  execFileSync('/usr/bin/git',['init','-q',f.privateDir]);
+  assert.equal(nativeModelFields(readDarwinNativeConfig(f.path)).trustedChatRecipient,undefined);
+});
