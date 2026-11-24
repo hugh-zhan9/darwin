@@ -85,7 +85,8 @@ const ptyOnly={skip:!python||process.platform==='win32'};
 test('modern terminal offers its composer before model consent; refusal starts no session',ptyOnly,t=>{
   const f=fixture(t),result=f.run({paste:true});
   assert.equal(result.status,0,result.stderr+JSON.stringify(result.stdout));
-  assert.match(result.stdout,/首次提交时确认/);
+  assert.match(result.stdout,/输入任务…/);
+  assert.doesNotMatch(result.stdout,/首次提交时确认|首次发送前确认|本地输入|已配置/);
   assert.match(result.stdout,/fixture\/local/);
   assert.ok(result.stdout.includes(f.repo));
   const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
@@ -93,7 +94,7 @@ test('modern terminal offers its composer before model consent; refusal starts n
   assert.doesNotMatch(result.stdout,/你  viewport fixture task/); // Denied draft never becomes a transcript entry.
   assert.match(result.stdout,/仅 Git 跟踪文件/);
   assert.match(result.stdout,/127\.0\.0\.1:1/);
-  assert.ok(result.stdout.indexOf('首次提交时确认')<result.stdout.indexOf('127.0.0.1:1'));
+  assert.ok(result.stdout.indexOf('输入任务…')<result.stdout.indexOf('127.0.0.1:1'));
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
 });
 test('TERM=dumb and --plain use normal readline even on a large modern PTY',ptyOnly,t=>{

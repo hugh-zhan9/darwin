@@ -89,7 +89,7 @@ export async function readDarwinModelPreview(input,cwd){
       !providers[model.provider].models.some(row=>row?.id===model.id))return null;
     const label=model.provider+'/'+model.id;
     if(Object.values(providers).some(row=>typeof row?.apiKey==='string'&&row.apiKey&&label.includes(row.apiKey)))return null;
-    return {model:label+' · 已配置',effort:'提供方默认'};
+    return {model:label,effort:'提供方默认'};
   }catch{return null;}
   finally{await fd?.close().catch(()=>{});}
 }

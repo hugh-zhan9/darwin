@@ -95,25 +95,31 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const suggestions=normal&&draftUnits[0]==='/'&&!after&&/^[\w/.-]+$/.test(before)?
     commands.filter(command=>command.startsWith(before)).slice(0,5):[];
   const state=line(header.state)||active;
-  const mode=line(header.permissions??header.mode)||'本地输入';
-  const model=line(header.model)||'首次提交时确认';
+  const mode=line(header.permissions??header.mode);
+  const model=line(header.model);
   const effort=line(header.effort);
   const draftTone=showPlaceholder?'muted':'plain';
-  const status=clip([mode,!['等待输入','输入'].includes(state)?state:null,
-    effort&&!['默认','未选择','提供方默认'].includes(effort)?'推理 '+effort:null].filter(Boolean).join('  ·  '),contentWidth);
+  const elevated=/独立工作树|每次写入须确认|子 Agent|同侪|交接|默契|异议/.test(mode);
+  const idle=normal&&['等待输入','输入'].includes(state);
+  const status=clip([
+    (elevated||kind==='approval')?mode:null,
+    !idle?state:null,
+    !idle&&effort&&!['默认','未选择','提供方默认'].includes(effort)?'推理 '+effort:null,
+  ].filter(Boolean).join('  ·  '),contentWidth);
+  const modelName=clip(model,Math.max(8,Math.floor(contentWidth/2)));
+  const metaSeparator=modelName?'  ·  ':'';
+  const pathWidth=contentWidth-cells(modelName)-cells(metaSeparator);
+  const meta=clip(modelName+(header.cwd&&pathWidth>=6?metaSeparator+clipPath(header.cwd,pathWidth):''),contentWidth);
   // Shrinking a live terminal never clears the draft or exits raw mode. The
   // start-up gate chooses readline for already-small terminals.
   if(h<5) {
-    const rows=[['Darwin','plain'],...draftLines.map(text=>[text,draftTone]),[status,'muted']].slice(-h);
-    const row=Math.max(1,rows.length-1);
+    const details=status||meta;
+    const rows=[['Darwin','plain'],...draftLines.map(text=>[text,draftTone]),...(details?[[details,'muted']]:[])].slice(-h);
+    const row=Math.max(1,rows.length-(details?1:0));
     return {lines:rows.map(([text])=>clip(text,contentWidth)),styles:rows.map(([,style])=>style),
       row,column:Math.min(w,col),maxOffset:0,suggestions};
   }
-  const top=[clip(['Darwin',line(header.version),line(header.project)].filter(Boolean).join('  ·  '),contentWidth)];
-  const modelName='模型 '+clip(model,Math.max(8,Math.floor(contentWidth/2)));
-  const metaSeparator='  ·  ';
-  const pathWidth=contentWidth-cells(modelName)-cells(metaSeparator);
-  const meta=clip(modelName+(header.cwd&&pathWidth>=6?metaSeparator+clipPath(header.cwd,pathWidth):''),contentWidth);
+  const top=[clip(['Darwin',line(header.version)].filter(Boolean).join('  ·  '),contentWidth)];
   const approvalHint='仅接受键入确认 · Esc 拒绝 · PgUp 审批详情';
   const contextual=h>=8&&(suggestions.length?'Tab '+suggestions.join('  '):
     kind==='approval'?approvalHint:kind==='select'?'Esc 返回':kind==='busy'?'Esc / Ctrl-C 中断':/^(离席续接|茶话问题)/.test(prompt)?line(prompt):'');
@@ -124,8 +130,8 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     ...(frameBox?[[rule,'muted']]:[]),
     ...draftLines.map((text,i)=>[text,i===0?draftTone:'plain']),
     ...(frameBox?[[rule,'muted']]:[]),
-    ...(h>=6?[[meta,'muted']]:[]),
-    [status,'muted'],
+    ...(h>=6&&meta?[[meta,'muted']]:[]),
+    ...(status?[[status,'muted']]:[]),
   ];
   const bodyHeight=Math.max(0,h-top.length-footer.length);
   const history=entries.flatMap(entry=>rowsFor(entry,contentWidth));

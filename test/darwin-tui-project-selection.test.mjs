@@ -118,9 +118,8 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
     const f=await setup(t,{nested});
     await f.waitFor(/输入任务/);
     await f.waitFor(exact(f.cwd));
-    assert.match(f.log(),/本地输入.*首次发送前确认/);
-    if(nested)await f.waitFor(/模型 fixture\/local · 已配置/);
-    assert.doesNotMatch(f.log(),/模型未连接|尚未授权|127\.0\.0\.1/);
+    if(nested)await f.waitFor(/fixture\/local/);
+    assert.doesNotMatch(f.log(),/模型未连接|尚未授权|已配置|本地输入|首次发送前确认|127\.0\.0\.1/);
     assert.doesNotMatch(f.log(),/请输入项目编号|\d+\. (?:left|right|third)|选择 Darwin 项目|Darwin 将使用/);
     assert.equal(f.requests.length,0);
     assert.ok(!existsSync(join(f.stateDir,'agent-chat-v1')));

@@ -687,8 +687,8 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     const projectLabel=startup?'当前目录':requestedProject;
     const version=ui.isTui?shippedVersion():undefined;
     const startHeader=(configuredModel='')=>ui.setHeader({version,
-      project:projectLabel,cwd:config?.root??cwd,model:configuredModel||'首次提交时确认',
-      effort:'未选择',mode:'本地输入',permissions:'本地输入 · 首次发送前确认',state:'等待输入'});
+      project:projectLabel,cwd:config?.root??cwd,model:configuredModel,
+      effort:'未选择',mode:'',permissions:'',state:'等待输入'});
     startHeader();
     const composerFirst=Boolean(ui.isTui&&(startup||!isScopedChat(options)));
     let previewOpen=Boolean(composerFirst&&startup);
@@ -748,7 +748,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         logger.event('cli-error',{phase:'config',outcome:'error',errorCode:'config_error'});
         progress('尚不能发送：请在另一个终端运行 darwin agent setup，或核对本机私有配置及状态目录。修正后可在这里重新提交草稿；没有发送数据。');
         draft=initialGoal;config=null;
-        startHeader('模型待配置');
+        startHeader('未配置');
         continue;
       }
       if(startup&&!composerFirst)display('Darwin · '+cwd+'（当前目录；/help 查看命令，/exit 退出）');
