@@ -160,7 +160,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const showPending=!boundedOffset&&bodyHeight>0&&header.modelPending===true;
   const room=bodyHeight-(showPending?1:0);
   const recent=history.slice(Math.max(0,end-room),end);
-  if(showPending)recent.push(['… 等待模型','muted']);
+  if(showPending)recent.push([header.modelRetry?'… 正在重试 1/1':'… 等待模型','muted']);
   if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip('历史 · PgDn 返回最新',contentWidth),'muted'];
   const inputRow=top.length+bodyHeight+(contextual?1:0)+(frameBox?1:0)+1;
   // Keep the transcript under the header and pad the middle, never the prompt.

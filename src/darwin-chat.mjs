@@ -373,13 +373,20 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       if(!safeWorker(worker))throw new Error('子代理上下文不属于当前默契版本。');
       if(!isRapportCurrent(workerContext(worker).rapportContext))throw new Error('子代理的默契上下文已撤回。');
     };
-    let pendingModels=0;
-    async function modelDecision(input,turnSignal,beforeDispatch,turnId){
+    let pendingModels=0,retryingModels=0;
+    async function modelDecision(input,turnSignal,beforeDispatch,turnId,deadlineMs){
+      let retrying=false;
       if(pendingModels++===0)io.modelPending?.(true);
       const begin=Date.now();
       event('model-start',{turnId,phase:input.role==='worker'?'worker':'model'});
       try{
-        const output=await transport.decide(input,turnSignal,beforeDispatch);
+        const output=await transport.decide(input,turnSignal,beforeDispatch,{deadlineMs,onRetry:()=>{
+          if(!retrying){
+            retrying=true;
+            if(retryingModels++===0)io.modelRetry?.(true);
+            event('model-retry',{turnId,phase:input.role==='worker'?'worker':'model'});
+          }
+        }});
         try{parseReply(output);}
         catch{throw Object.assign(new Error('无法解析模型动作。'),{code:'model_format'});}
         event('model-end',{turnId,phase:input.role==='worker'?'worker':'model',outcome:'ok',durationMs:Date.now()-begin});
@@ -390,8 +397,12 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             (error.code==='rapport_changed'?'stale_revision':error.code):'provider_unclassified';
         event('model-end',{turnId,phase:input.role==='worker'?'worker':'model',
           outcome:signal.aborted?'cancelled':'error',errorCode:reason,durationMs:Date.now()-begin});
+        if(retrying)throw Object.assign(new Error('模型重试未成功。'),{code:reason,retryUsed:true});
         throw error;
-      }finally{if(--pendingModels===0)io.modelPending?.(false);}
+      }finally{
+        if(retrying&&--retryingModels===0)io.modelRetry?.(false);
+        if(--pendingModels===0)io.modelPending?.(false);
+      }
     }
     const workers=childManager({record,root:config.root,transport:{decide:modelDecision},
       diagnostic:event,parseReply,save,assertRoot,signal,visible:safeWorker,guard:guardWorker});
@@ -442,10 +453,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       event('turn-start',{phase:'turn',turnId:turn.id});
       record.turns.push(turn); record.state='running'; save();
       const observations=[];
-      let projectDataDenied=false,modelReply=false,modelFailure;
+      let projectDataDenied=false,modelReply=false,modelFailure,retryUsed=false;
       // Only a successful parent read in this exact turn can authorize a
       // matching edit proposal, never history, a known hash or worker output.
       const readDigests=new Map();
+      const turnDeadline=Date.now()+90000;
       const turnSignal=AbortSignal.any([signal,AbortSignal.timeout(90000)]);
       const objection=objectionRecords?createDarwinObjectionAction({
         records:objectionRecords,sessionId:record.id,turnId:turn.id,signal:turnSignal,
@@ -475,7 +487,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             ...(!config.cwdMode||observations.length?{observations:observations.slice(-6)}:{}),capabilities:[...(peerInput?conversationActions:handoff?handoffActions:wireActions),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
               ...(options.peerPropose&&mailbox?.isEnabled()?[peerInput?'peer_propose_reply':'peer_propose_send']:[])],
             ...(options.worker?{workers:currentWorkers(record).filter(safeWorker).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
-          },turnSignal,assertTurnRapport,turn.id);
+          },turnSignal,assertTurnRapport,turn.id,turnDeadline);
           turnSignal.throwIfAborted();
           assertTurnRapport();
           const reply=parseReply(output);
@@ -613,6 +625,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         if(turn.state==='incomplete'){
           const code=turnSignal.aborted?'turn_timeout':error?.code;
           if(Object.hasOwn(safeModelFailure,code))modelFailure=code;
+          retryUsed=error?.retryUsed===true;
         }
       }
       turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
@@ -627,7 +640,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       io.answer(turn.answer??(turn.state==='cancelled'?'已取消。':unknownPeer?
         '同侪提交结果未确认；请使用 peer status 核对请求 '+unknownPeer.fact.requestId+'，不要自动重发。':
         turn.state==='unknown'?'写入结果未确认；请人工核对文件。':
-          modelFailure?safeModelFailure[modelFailure]:'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[],turn.acceptance,{modelReply,modelFailure});
+          modelFailure?(retryUsed?'已自动重试 1 次。':'')+safeModelFailure[modelFailure]:'没有足够证据完成目标。'),turn.state,turn.verifiedArtifacts??[],turn.acceptance,{modelReply,modelFailure,retryUsed});
       if(handoff||options.tea||record.state==='unknown')break;
     } } finally {
       try{workers.close();}finally{event('session-end',{phase:'session',outcome:signal.aborted?'cancelled':record.state});}
@@ -981,6 +994,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
       },
       activity:state=>ui.setHeader({state}),
       modelPending:value=>ui.setHeader({modelPending:value}),
+      modelRetry:value=>ui.setHeader({modelRetry:value}),
       question:prompt=>{
         if(initialGoal!==null){const goal=initialGoal;initialGoal=null;ui.user(clean(goal));ui.setHeader({state:'处理中'});return goal;}
         return question(prompt,abort.signal,'composer');
