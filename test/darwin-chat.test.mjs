@@ -683,3 +683,43 @@ test('objection stops if cited bytes remain but Git tracking is removed, before 
     assert.equal(result.record.turns[0].steps.at(-1).fact.outcome,'objection-unresolved');
   }
 });
+
+test('exact handoff continues with live read-only evidence; its model echo stays out of a later resume',async t=>{
+  const f=fixture(t);
+  const config={root:f.root,stateDir:f.stateDir};
+  const records=openDarwinRecords({...config,project:'demo'});
+  const marker='handoff-audit-marker-125';
+  const item=records.add('handoff',{goal:'Original completed goal',observed:[{source:'old receipt',finding:marker}],
+    unknown:['Condition may have changed'],next:'Check current file'});
+  const args=['--project','demo','--handoff',item.id];
+  const options=parseChatArgs(args);
+  assert.throws(()=>parseChatArgs([...args,'--write-worktree']));
+  assert.throws(()=>parseChatArgs([...args,'--allow-worker']));
+  let calls=0;const prompts=['Check tracked file now','This second goal must not be consumed'];
+  const signal=new AbortController().signal;
+  const record=await runDarwinChat({config,options,signal,
+    io:{progress(){},answer(){},question:async()=>prompts.shift(),confirm:()=>assert.fail('No write approval in handoff')},
+    transport:{async decide(payload){
+      assert.equal(payload.handoffInput.authority,'handoff-data-only');
+      assert.equal(payload.handoffInput.recordId,item.id);
+      assert.equal(payload.handoffInput.checkpoint.observed[0].finding,marker);
+      assert.deepEqual(payload.history,[]);
+      assert.ok(!payload.capabilities.includes('edit'));
+      assert.equal(payload.goal,'Check tracked file now');
+      const step=[
+        act('read',{path:'demo.mjs'}),
+        act('edit',{path:'demo.mjs',digest:payload.observations.at(-1)?.result.digest,find:'1',replace:'2'}),
+        answer('Declined an edit; '+marker),
+      ][calls++];
+      return JSON.stringify(step);
+    }}});
+  assert.equal(calls,3);
+  assert.equal(record.turns.length,1);
+  assert.equal(record.turns[0].handoffRecordId,item.id);
+  assert.equal(record.turns[0].steps[1].state,'rejected');
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  const resumed=await f.run({resume:record.id,write:false,decide:()=>answer('New answer')});
+  assert.doesNotMatch(JSON.stringify(resumed.inputs[0]),new RegExp(marker));
+  assert.equal(resumed.inputs[0].history[0].prompt,'Check tracked file now');
+  await assert.rejects(runDarwinChat({config,options:{...options,project:'other'},signal,io:{},transport:{}}),/未找到记录/);
+});
