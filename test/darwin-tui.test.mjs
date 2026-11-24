@@ -1,0 +1,120 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
+import { canUseDarwinTui, createDarwinTui, renderDarwinFrame } from '../src/darwin-tui.mjs';
+
+class Input extends EventEmitter {
+  isTTY=true; isRaw=false; paused=true; transitions=[];
+  setRawMode(value){this.isRaw=value;this.transitions.push(value);}
+  isPaused(){return this.paused;}
+  resume(){this.paused=false;}
+  pause(){this.paused=true;}
+  send(data){this.emit('data',Buffer.from(data));}
+}
+class Output extends EventEmitter {
+  isTTY=true; columns=88; rows=24; writes=[];
+  write(data){this.writes.push(data);}
+}
+function fixture(t){
+  const input=new Input(),output=new Output();
+  const tui=createDarwinTui({input,output,commands:['/help','/model','/mcp']});
+  t.after(()=>tui.close());
+  return {input,output,tui};
+}
+
+test('TTY capability uses existing terminal geometry and explicitly rejects dumb and streams',()=>{
+  const input=new Input(),output=new Output();
+  const supported=TERM=>canUseDarwinTui({input,output,env:{TERM}});
+  assert.ok(supported('xterm-256color'));
+  assert.ok(!supported('dumb'));
+  assert.ok(!supported(undefined));
+  output.columns=20;
+  assert.ok(!supported('xterm-256color'));
+  output.columns=80;input.isTTY=false;
+  assert.ok(!supported('xterm-256color'));
+});
+
+test('native transcript is appended once; only the active composer redraws and survives resize',async t=>{
+  const {input,output,tui}=fixture(t);
+  tui.setHeader({project:'demo',cwd:'/project/demo',model:'grok/fixture',mode:'只读'});
+  tui.append('role-body\x1b[2J', {tone:'assistant'});
+  const answer=tui.question('Your goal',{kind:'compose'});
+  input.send('你好');
+  input.send('\n');
+  input.send('保留第二行');
+  output.columns=19;output.rows=8;output.emit('resize');
+  input.send('\r');
+  assert.equal(await answer,'你好\n保留第二行');
+  tui.close();
+  const all=output.writes.join('');
+  assert.equal(all.split('role-body').length,2);
+  assert.match(all,/Darwin  ·  demo  ·  \/project\/demo  ·  grok\/fixture  ·  只读/);
+  assert.match(all,/role-body�\[2J/);
+  assert.doesNotMatch(all,/\x1b\[(?:2J|\?1049[hl])/);
+  assert.match(all,/\x1b\[\?2004h/);
+  assert.match(all,/\x1b\[\?2004l/);
+  assert.equal(input.isRaw,false);
+  assert.equal(input.paused,true);
+  assert.deepEqual(input.transitions,[true,false]);
+});
+
+test('command menu and grapheme-width-aware cursor share the active footer',async t=>{
+  const commands=['/model','/mcp'];
+  assert.deepEqual(renderDarwinFrame({draft:['/','m'],commands}).suggestions,commands);
+  const unicode=renderDarwinFrame({columns:20,draft:['你','e\u0301','🐦'],caret:3});
+  assert.equal(unicode.column,8);
+  const {input,output,tui}=fixture(t);
+  const answer=tui.question('');
+  input.send('/mo');
+  assert.match(output.writes.at(-1),/Tab \/model/);
+  input.send('\t');
+  input.send('\r');
+  assert.equal(await answer,'/model ');
+});
+
+test('bracketed multiline paste cannot send a goal or approve even when split across chunks',async t=>{
+  const {input,tui}=fixture(t);
+  let sent=false;
+  const text=tui.question('').then(value=>{sent=true;return value;});
+  for(const chunk of ['\x1b[20','0~起始\r\n','末尾\x1b[20','1~'])input.send(chunk);
+  await Promise.resolve();
+  assert.equal(sent,false);
+  input.send('\r');
+  assert.equal(await text,'起始\n末尾');
+
+  let approved=false;
+  const yes=tui.question('是否允许发送？',{kind:'approval'}).then(value=>{approved=true;return value;});
+  input.send('\x1b[200~yes\r\x1b[201~\r');
+  await Promise.resolve();
+  assert.equal(approved,false);
+  input.send('yes\r');
+  assert.equal(await yes,'yes');
+});
+
+test('Esc declines approval, Ctrl+C clears draft before exiting, and close aborts wait',async t=>{
+  const {input,output,tui}=fixture(t);
+  let interruptions=0;
+  tui.onInterrupt(()=>interruptions++);
+  const approval=tui.question('写入前检查完整差异',{kind:'approval'});
+  input.send('yes');input.send('\x1b');
+  await wait(60);
+  assert.equal(await approval,null);
+  assert.equal(interruptions,0);
+  const next=tui.question('目标');
+  input.send('draft');input.send('\x03');
+  assert.equal(interruptions,0);
+  assert.ok(!output.writes.at(-1).includes('draft'));
+  input.send('\x03');
+  assert.equal(await next,null);
+  assert.equal(interruptions,1);
+  const controller=new AbortController();
+  const aborted=tui.question('完全独立的等待',{signal:controller.signal});
+  controller.abort();
+  assert.equal(await aborted,null);
+  const closed=tui.question('关闭');
+  tui.close();
+  assert.equal(await closed,null);
+  assert.equal(input.listenerCount('data'),0);
+  assert.equal(output.listenerCount('resize'),0);
+});
