@@ -447,8 +447,10 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       const selected=rapport;
       const chosen=cycleAllowed(config,options)?io.permission?.():null;
       const chatOnly=chosen==='Chat only';
+      const bypassEdit=()=>chosen==='Bypass permissions'&&foreground&&config.cwdMode===true&&
+        !!config.cwdWorkspace&&io.bypassEdits?.()===true;
       const canWrite=(!config.cwdMode||!!config.cwdWorkspace)&&(
-        chosen==='Manual'||chosen==='Accept edits'&&io.acceptEdits?.()===true||
+        chosen==='Manual'||chosen==='Accept edits'&&io.acceptEdits?.()===true||bypassEdit()||
         options.write===true&&(!chosen||chosen==='Controlled edits'));
       const allowedActions=chatOnly?conversationActions:(canWrite?baseActions:baseActions.filter(action=>action!=='edit'));
       // The bare protocol does not disclose whether cwd belongs to Git.
@@ -606,7 +608,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
               throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
             let autoEdit=null;
-            const interactiveEdit=chosen==='Manual'||chosen==='Accept edits';
+            const interactiveEdit=chosen==='Manual'||chosen==='Accept edits'||chosen==='Bypass permissions';
             const checkEditMetadata=(path,digest)=>{
               if(interactiveEdit&&!hasOrdinaryEditMetadata(config.root,path,digest))
                 throw new Error('File metadata is special or cannot be checked; no edit was authorized.');
@@ -614,6 +616,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
               signal:turnSignal,confirm:async edit=>{
                 checkEditMetadata(edit.path,edit.digest);
+                if(bypassEdit())return true;
                 if(chosen==='Accept edits'&&io.acceptEdits?.()===true&&eligibleForAutomaticEdit(config.root,edit.path,edit.digest)){
                   autoEdit=edit;return true;
                 }
@@ -624,6 +627,8 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
               beforeCommit:()=>{
                 assertTurnRapport();assertRoot();
                 if(interactiveEdit)checkEditMetadata(reply.args.path,reply.args.digest);
+                if(chosen==='Bypass permissions'&&!bypassEdit())
+                  throw new Error('The permission bypass grant ended.');
                 if(autoEdit&&(io.acceptEdits?.()!==true||!eligibleForAutomaticEdit(config.root,autoEdit.path,autoEdit.digest)))
                   throw new Error('Accept edits grant or clean preimage changed.');
               },
@@ -706,8 +711,8 @@ async function withChatDiagnostic(run){
     throw error;
   }finally{logger.event('cli-exit',{phase:'shutdown'});logger.close();}
 }
-export async function runBareChatCli(defaultConfig,cwd=process.cwd(),{plain=false}={}) {
-  return withChatDiagnostic((logger,setPhase,setWarning)=>interactiveChat(null,null,{defaultConfig:resolve(defaultConfig),cwd,plain},logger,setPhase,setWarning));
+export async function runBareChatCli(defaultConfig,cwd=process.cwd(),{plain=false,bypass=false}={}) {
+  return withChatDiagnostic((logger,setPhase,setWarning)=>interactiveChat(null,null,{defaultConfig:resolve(defaultConfig),cwd,plain,bypass},logger,setPhase,setWarning));
 }
 
 export async function runChatCli(args,defaultConfig) {
@@ -751,6 +756,7 @@ function chatHeaderPermissions(config,options,chosen){
   if(chosen==='Manual')return {mode:chosen,permissions:'Manual · Confirm each edit'};
   if(chosen==='Accept edits')return {mode:chosen,permissions:'Accept edits · Scoped edits only'};
   if(chosen==='Plan')return {mode:chosen,permissions:'Plan · Explore without edits'};
+  if(chosen==='Bypass permissions')return {mode:chosen,permissions:'bypass permissions on'};
   if(chosen==='Read only'&&options.write)options={...options,write:false};
   const canRead=!config.cwdMode||!!config.cwdWorkspace;
   const flags=[options.write?'Controlled edits':canRead?'Git-tracked files':'No file access'];
@@ -768,7 +774,7 @@ function chatHeaderPermissions(config,options,chosen){
 async function interactiveChat(options,launch,startup,logger,setPhase,setWarning) {
   if(!process.stdin.isTTY||!process.stdout.isTTY)throw new Error('Darwin Agent 需在本机交互式终端运行。');
   const abort=new AbortController();
-  let transport,fallback,activeTurn,permission,policyAvailable,acceptGrant;
+  let transport,fallback,activeTurn,permission,policyAvailable,acceptGrant,bypassGrant,config;
   let closing=false;
   const stop=(reason)=>{if(!abort.signal.aborted)abort.abort(reason);};
   const interrupt=reason=>{
@@ -777,11 +783,16 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
   };
   const eof=()=>{if(!closing)stop('eof');};
   let updatePermissions=()=>{};
+  const grantMatches=(grant,config)=>{
+    if(!grant||grant.binding!==transport?.binding||grant.root!==config.root)return false;
+    try{return grant.identity===identity(safeStat(config.root));}catch{return false;}
+  };
   const ui=await createDarwinChatUi({plain:options?.plain??startup?.plain??false,commands:chatSlashCommands,
     onInterrupt:interrupt,onEof:eof,onCyclePermission:()=>{
       if(activeTurn||!policyAvailable)return;
       const modes=acceptGrant?permissionModes:['Manual','Plan'];
-      permission=modes[(modes.indexOf(permission)+1)%modes.length];
+      const choices=grantMatches(bypassGrant,config)?[...modes,'Bypass permissions']:modes;
+      permission=choices[(choices.indexOf(permission)+1)%choices.length];
       updatePermissions();
     }});
   process.on('SIGINT',interrupt);
@@ -795,7 +806,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
   const progress=value=>ui.progress(clean(value));
   try {
     setWarning(progress);
-    let initialGoal=null,draft='',config,initial,handoff;
+    let initialGoal=null,draft='',initial,handoff,launchBypass=null;
     updatePermissions=()=>ui.setHeader({...chatHeaderPermissions(config,options,permission),
       canCyclePermission:policyAvailable===true});
     const requestedProject=options?.project;
@@ -876,6 +887,18 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
       if(handoff)progress('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
       setPhase('consent');
       const selected=initial.selection.provider+'/'+initial.selection.id;
+      if(startup?.bypass){
+        if(!config.cwdWorkspace||typeof process.getuid!=='function'||process.getuid()===0){
+          throw new Error('Permission bypass requires an eligible Git directory and an unprivileged user.');
+        }
+        const directory=config.root, rootId=identity(safeStat(directory));
+        const answer=await question('Enable permission bypass for this session in '+safeQuote(directory)+'? '+
+          'Existing supported Git-tracked files, including files with uncommitted changes, can be edited without per-edit confirmation. '+
+          'Protected paths, shell execution and model data approvals stay unchanged. [type yes] ',
+          abort.signal,'approval');
+        if(answer?.trim()!=='yes'||identity(safeStat(directory))!==rootId)return;
+        launchBypass={binding:initial.binding,root:directory,identity:rootId};
+      }
       const instant=Boolean(config.cwdMode&&isTrustedChatRecipient(config,initial));
       ui.setHeader({project:projectLabel,cwd:config.root,model:selected,effort:'Provider default',
         ...chatHeaderPermissions(config,options),state:instant?'Running':'Confirm recipient'});
@@ -916,7 +939,9 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
     do {
       restart=null;
       policyAvailable=cycleAllowed(config,options)&&(!config.cwdMode||!!config.cwdWorkspace);
-      permission=policyAvailable?'Manual':chatHeaderPermissions(config,options).mode;
+      bypassGrant=policyAvailable&&grantMatches(launchBypass,config)?launchBypass:null;
+      launchBypass=null;
+      permission=policyAvailable?(bypassGrant?'Bypass permissions':'Manual'):chatHeaderPermissions(config,options).mode;
       acceptGrant=null;
       try{await runDarwinChat({config,options,transport,logger,foreground:true,signal:abort.signal,io:{
       async sessionStarted(sessionId){
@@ -936,11 +961,12 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
           if(!args.length){
             display('Current permissions: '+permission+'. '+(policyAvailable?
               'Use /permissions manual, /permissions accept-edits, or /permissions plan. Shift+Tab cycles available modes. Provider data and other actions keep separate approvals.':
-              'This session does not offer additional file permissions.'));
+              'This session does not offer additional file permissions.')+(bypassGrant?' /permissions bypass also works in this session.':''));
             return;
           }
-          const next={manual:'Manual','accept-edits':'Accept edits',plan:'Plan'}[args[0]];
-          if(!policyAvailable||args.length!==1||!permissionModes.includes(next)){
+          const next={manual:'Manual','accept-edits':'Accept edits',plan:'Plan',bypass:'Bypass permissions'}[args[0]];
+          if(!policyAvailable||args.length!==1||!(permissionModes.includes(next)||
+            next==='Bypass permissions'&&grantMatches(bypassGrant,config))){
             display('Permission mode is unavailable. Use /permissions to see supported options.');return;
           }
           if(next==='Accept edits'){
@@ -1075,8 +1101,8 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         } else display('Unknown or invalid local command: '+safeQuote(cmd)+'. Use /help.');
       },
       permission:()=>permission,
-      acceptEdits:()=>!!acceptGrant&&acceptGrant.binding===transport.binding&&acceptGrant.root===config.root&&
-        acceptGrant.identity===identity(safeStat(config.root)),
+      acceptEdits:()=>grantMatches(acceptGrant,config),
+      bypassEdits:()=>grantMatches(bypassGrant,config),
       turnController:controller=>{activeTurn=controller;},
       activity:state=>ui.setHeader({state}),
       modelPending:value=>ui.setHeader({modelPending:value}),

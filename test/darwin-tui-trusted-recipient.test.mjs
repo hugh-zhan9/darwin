@@ -38,7 +38,7 @@ finally:
     except ProcessLookupError: pass
 `;
 
-async function setup(t,{trust='matching',historyScenario=false,permissionScenario=false}={}) {
+async function setup(t,{trust='matching',historyScenario=false,permissionScenario=false,bypassScenario=false,args=[]}={}) {
   // Keep exact-path assertions within the 115-column fixture on macOS, where
   // the default TMPDIR's long /var/folders path legitimately wraps the header.
   const temp=realpathSync(mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'darwin-tui-project-')));
@@ -50,7 +50,7 @@ async function setup(t,{trust='matching',historyScenario=false,permissionScenari
   const sourcePath='fixture-private-source.mjs', privateText='unique-file-content-that-must-not-be-sent-before-exact-permission';
   writeFileSync(join(cwd,sourcePath),`export const value = '${privateText}';\n`);
   execFileSync('/usr/bin/git',['-C',cwd,'add',sourcePath]);
-  if(permissionScenario)execFileSync('/usr/bin/git',['-C',cwd,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture']);
+  if(permissionScenario||bypassScenario)execFileSync('/usr/bin/git',['-C',cwd,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture']);
   const requests=[];
   const server=createServer(async(req,res)=>{
     try {
@@ -61,7 +61,8 @@ async function setup(t,{trust='matching',historyScenario=false,permissionScenari
       const fileRead={action:'read',args:{path:sourcePath}};
       const last=payload(requests.at(-1)).observations?.at(-1);
       const edit={action:'edit',args:{path:sourcePath,digest:last?.result?.digest??'0'.repeat(64),find:privateText,replace:'fixture clean value'}};
-      const action=permissionScenario?([finish('permission test ready'),edit,finish('plan rejected the edit'),
+      const action=bypassScenario?([fileRead,edit,finish('bypass edit completed')][requests.length-1]??finish('bypass ended')):
+        permissionScenario?([finish('permission test ready'),edit,finish('plan rejected the edit'),
         fileRead,edit,finish('clean edit completed')][requests.length-1]??finish('unexpected')):historyScenario?
         ([finish('fixture pure answer'),fileRead,finish('fixture file answer'),finish('fixture follow-up answer'),
           finish('fixture fresh answer')][requests.length-1]??finish('unexpected')):
@@ -94,9 +95,10 @@ async function setup(t,{trust='matching',historyScenario=false,permissionScenari
   const source=resolve(dirname(target),'..');
   copyFileSync(target,entry);copyFileSync(config,join(runtime,'config.json'));
   for (const name of ['src','packages','package.json'])symlinkSync(join(source,name),join(runtime,name));
-  child=spawn(python,['-I','-c',ptyDriver,process.execPath,entry],{
+  child=spawn(python,['-I','-c',ptyDriver,process.execPath,entry,...args],{
     cwd,env:{...process.env,HOME:home,TERM:'xterm-256color'},stdio:['pipe','pipe','pipe'],
   });
+
   child.stdout.setEncoding('utf8');
   let out='', consumed=0;
   child.stdout.on('data',chunk=>{out+=chunk;});
@@ -271,4 +273,43 @@ test('actual terminal defaults to Manual, Shift+Tab enters Plan, and Accept edit
     assert.equal(f.requests.length,6);
     assert.match(readFileSync(join(f.cwd,f.sourcePath),'utf8'),/fixture clean value/);
     await stop(f);
+  });
+
+test('bypass requires launch consent, edits the approved tracked preimage without asking again, and does not persist',
+  {...requiresPty,skip:requiresPty.skip||process.getuid?.()===0},async t=>{
+    const f=await setup(t,{bypassScenario:true,args:['--dangerously-skip-permissions']});
+    const target=join(f.cwd,f.sourcePath), dirty='// existing uncommitted fixture content';
+    writeFileSync(target,readFileSync(target,'utf8')+dirty+'\n');
+    await start(f);
+    await f.waitFor(/Enable permission bypass for this session/);
+    await f.waitFor(/Type to confirm/);
+    assert.equal(f.requests.length,0);
+    f.send('yes\r');
+    await f.waitFor(/Type to confirm/);
+    assert.equal(f.requests.length,1);
+    assertFirst(f);
+    assert.match(f.log(),/bypass permissions on/);
+    f.send('yes\r');
+    await f.waitFor(/bypass edit completed/);
+    assert.equal(f.requests.length,3);
+    assert.match(readFileSync(target,'utf8'),/fixture clean value/);
+    assert.ok(readFileSync(target,'utf8').includes(dirty));
+    f.send('/clear\r');
+    await f.waitFor(/Chat context cleared/);
+    await f.waitFor(/Manual.*Confirm each edit/);
+    f.send('/permissions bypass\r');
+    await f.waitFor(/Permission mode is unavailable/);
+    await stop(f);
+  });
+
+test('declining the launch bypass sends no model request and leaves the worktree untouched',
+  {...requiresPty,skip:requiresPty.skip||process.getuid?.()===0},async t=>{
+    const f=await setup(t,{bypassScenario:true,args:['--dangerously-skip-permissions']});
+    await start(f);
+    await f.waitFor(/Type to confirm/);
+    const exited=once(f.child,'exit');
+    f.send('no\r');
+    assert.equal((await exited)[0],0);
+    assert.equal(f.requests.length,0);
+    assert.match(readFileSync(join(f.cwd,f.sourcePath),'utf8'),/unique-file-content/);
   });
