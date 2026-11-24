@@ -119,10 +119,11 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const mode=line(header.permissions??header.mode);
   const access=line(header.mode);
   const draftTone=showPlaceholder?'muted':'plain';
-  const elevated=/controlled edits|git worktree|confirm each (?:write|edit)|accept edits|^plan|subagents|peers|handoff|preferences|objection/i.test(mode);
+  const elevated=/^bypass permissions on$|controlled edits|git worktree|confirm each (?:write|edit)|accept edits|^plan|subagents|peers|handoff|preferences|objection/i.test(mode);
   const accessLabel=(elevated||kind==='approval')?mode:['Chat only','Read only','Controlled edits','Manual','Accept edits','Plan'].includes(access)?access:'';
   const shortcut=header.canCyclePermission===true&&normal?'Shift+Tab to cycle':'';
   const status=clip([accessLabel,shortcut].filter(Boolean).join('  ·  '),contentWidth);
+  const statusTone=access==='Bypass permissions'?'danger':'muted';
   const {attempt,maxRetries}=header.modelRetry??{};
   const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
   const pendingLabel=header.modelPending===true?(retry?'… Retrying '+attempt+'/'+maxRetries:'Pondering…'):'';
@@ -132,7 +133,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   // start-up gate chooses readline for already-small terminals.
   if(h<5) {
     const details=status||meta;
-    const rows=[['Darwin','plain'],...draftLines.map(text=>[text,draftTone]),...(details?[[details,'muted']]:[])].slice(-h);
+    const rows=[['Darwin','plain'],...draftLines.map(text=>[text,draftTone]),...(details?[[details,status?statusTone:'muted']]:[])].slice(-h);
     const row=Math.max(1,rows.length-(details?1:0));
     return {lines:rows.map(([text])=>clip(text,contentWidth)),styles:rows.map(([,style])=>style),
       row,column:Math.min(w,col),maxOffset:0,suggestions};
@@ -149,7 +150,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     ...draftLines.map((text,i)=>[text,i===0?draftTone:'plain']),
     ...(frameBox?[[rule,'muted']]:[]),
     ...(h>=6&&meta?[[meta,'muted']]:[]),
-    ...(status?[[status,'muted']]:[]),
+    ...(status?[[status,statusTone]]:[]),
   ];
   const bodyHeight=Math.max(0,h-top.length-footer.length);
   const history=entries.flatMap(entry=>rowsFor(entry,contentWidth).map(text=>[text,
@@ -190,7 +191,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const plane=frame.lines.map((text,i)=>{
       const style=frame.styles[i];
       if(!resized&&previous?.lines[i]===text&&previous?.styles[i]===style)return '';
-      const presented=!color||!text?text:style==='muted'?muted+text+resetStyle:style==='user'?
+      const presented=!color||!text?text:style==='danger'?CSI+'31m'+text+resetStyle:style==='muted'?muted+text+resetStyle:style==='user'?
         userShade+text+' '.repeat(Math.max(0,Math.min(360,output.columns||80)-1-cells(text)))+resetStyle:text;
       return ansi(i+1,1)+presented+CSI+'K';
     }).join('');
