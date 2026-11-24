@@ -1,7 +1,8 @@
 import { openDarwinRecords } from './darwin-records.mjs';
+import { checkHistoryEvidence } from './darwin-history-evidence.mjs';
 
 const MAX_INPUT=16*1024;
-const USAGE='用法：darwin agent records --project NAME [--config PATH] list [KIND] | show ID | export ID | add KIND --confirm | handoff-session SESSION --confirm | reopen ID REV --confirm | review ID REV --confirm | edit ID REV --confirm | resolve ID REV --confirm。修改内容从标准输入读取 JSON。';
+const USAGE='用法：darwin agent records --project NAME [--config PATH] list [KIND] | show ID | check-history ID | export ID | add KIND --confirm | handoff-session SESSION --confirm | reopen ID REV --confirm | review ID REV --confirm | edit ID REV --confirm | resolve ID REV --confirm。修改内容从标准输入读取 JSON。';
 const MUTATION=new Set(['add','handoff-session','reopen','review','edit','resolve']);
 
 function parse(args) {
@@ -23,7 +24,7 @@ function parse(args) {
   if(!opts.project||writes!==!!opts.confirm||extra)throw new Error(USAGE);
   if(command==='list') {
     if(rev)throw new Error(USAGE);
-  } else if(['show','export','add','handoff-session'].includes(command)) {
+  } else if(['show','export','check-history','add','handoff-session'].includes(command)) {
     if(!target||rev)throw new Error(USAGE);
   } else if(!writes||!target||!/^[1-9][0-9]{0,6}$/.test(rev??''))throw new Error(USAGE);
   return {...opts,command,target,revision:rev&&Number(rev),writes};
@@ -53,6 +54,7 @@ export async function runDarwinRecordsCli(args, {
   const invoke={
     list:()=>records.list(target), show:()=>records.get(target), export:()=>records.exportHandoff(target),
     add:()=>records.add(target,data),
+    'check-history':()=>checkHistoryEvidence(loaded.root,records.get(target)),
     'handoff-session':()=>{
       if(!data||Object.keys(data).length!==1||typeof data.next!=='string'||typeof inspectSession!=='function')
         throw new Error('请用 JSON {"next":"下一步"}，并指定准确会话 ID。');
@@ -89,7 +91,7 @@ export async function runDarwinRecordsCli(args, {
     review:()=>records.reviewRapport(target,revision,data), edit:()=>records.editRapport(target,revision,data),
     resolve:()=>records.resolveObjection(target,revision,data),
   };
-  const result=invoke[command]();
+  const result=await invoke[command]();
   output(JSON.stringify(result,null,2));
   return result;
 }

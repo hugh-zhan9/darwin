@@ -45,7 +45,7 @@ node bin/darwin.mjs agent chat --project demo --write-worktree --config /绝对�
 
 | 能力 | 入口和边界 |
 | --- | --- |
-| 未发生的历史 | `agent records --project NAME add history --confirm` 写入 JSON；用 `reopen ID REV --confirm` 提交变化的前提、符合重开条件的理由和新证据。不会自动监控或重启方案。 |
+| 未发生的历史 | `agent records --project NAME add history --confirm` 写入 JSON；用 `reopen ID REV --confirm` 提交变化的前提、符合重开条件的理由和新证据。可用 `check-history ID` 只读比较这个备选的项目文件是否变化：将基线 `source` 写成 `git-worktree:<项目相对路径>#sha256:<原文件字节摘要>`（只接受无冲突的 Git 跟踪普通文本），`changed` 只表示文件字节不同，不表示重开条件已满足。不会自动监控或重启方案。 |
 | 默契 | `agent records --project NAME add rapport --confirm` 提议，`review ID REV --confirm` 审核；`agent chat --project NAME --rapport ID` 才会在本次会话向模型发送那一条已批准的偏好及适用边界。每次都另有终端发送确认。偏好不是权限；编辑后重新审核并重新选择。会话只使用选定版本，撤回或修改后停止使用该版本；后续模型不重放与该版本关联的旧答复及工具摘要，保留用户原话和本地审计。未标记来源的旧会话同样只保留用户原话进入模型。已经发送给提供方的请求不能收回，但迟到回复不会触发动作。与该版本关联的子 Agent 任务和答复也不能在撤回后进入模型或继续执行。 |
 | 离席 | `agent records --project NAME handoff-session SESSION --confirm` 从会话最后一轮的真实回执提取目标、已核实的单文件语法、工具事实和待人工核对的状态，标准输入只填 `{"next":"交接后下一步"}`；`export ID` 输出，不会自动发送。 |
 | 且慢 | `agent records --project NAME add objection --confirm` 录入并由本人决定；`agent chat --project NAME --allow-objection` 才开放本轮证据绑定的暂停。只接受本轮读过且摘要未变的文件或失败语法检查，终端显示证据和风险，由人选继续或停止。引用本轮真实证据但该证据已失效时，本轮直接停止，不落盘为有效异议、也不转入普通编辑审批。继续不增加编辑或发信权限，也不是全局自动拦截。 |
