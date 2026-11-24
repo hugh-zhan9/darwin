@@ -18,6 +18,7 @@ async function gatewayService(){
 const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .darwin）
 用法：darwin [命令] [选项]
   darwin        在交互式终端打开 Agent；--plain 使用纯文本模式（不启动网关）
+                --dangerously-skip-permissions 在 Git 目录显式启用本次会话的工作区编辑 bypass
   install      安装到 ~/.local/bin，启用 macOS 登录自启并立即启动
   start        启动已安装的网关；复用或启动 Codex 后端
   stop         停止网关，保留下次登录自启和 Codex 后端
@@ -68,10 +69,16 @@ export function parse(args) {
 }
 
 export async function main(args = process.argv.slice(2), service) {
-  if((!args.length||args.length===1&&args[0]==='--plain')&&process.stdin.isTTY&&process.stdout.isTTY) {
+  const chatFlags=['--plain','--dangerously-skip-permissions'];
+  const bareChat=args.every(arg=>chatFlags.includes(arg))&&new Set(args).size===args.length;
+  if(bareChat&&process.stdin.isTTY&&process.stdout.isTTY) {
     const {runBareChatCli}=await import('../src/darwin-chat.mjs');
-    return runBareChatCli(join(root,'config.json'),process.cwd(),{plain:args[0]==='--plain'});
+    return runBareChatCli(join(root,'config.json'),process.cwd(),{
+      plain:args.includes('--plain'),bypass:args.includes('--dangerously-skip-permissions'),
+    });
   }
+  if(args.includes('--dangerously-skip-permissions'))
+    throw new Error('Permission bypass is only available in a bare interactive Darwin session.');
   if (bundled && args[0] === '--run-service') {
     if (args.length !== 3 || realpathSync(args[1]) !== realpathSync(root)) throw new Error('内部启动参数无效。');
     process.loadEnvFile(join(root, '.env'));
