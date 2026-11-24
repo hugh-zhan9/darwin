@@ -50,7 +50,7 @@ function sample(root, path) {
   } finally { fs.closeSync(fd); }
 }
 function git(root,args) {
-  const r=spawnSync('/usr/bin/git',['--no-optional-locks','--literal-pathspecs','-C',root,...args],{
+  const r=spawnSync('/usr/bin/git',['--no-optional-locks','--literal-pathspecs','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-C',root,...args],{
     shell:false,encoding:'utf8',timeout:2000,maxBuffer:256*1024,
     env:{PATH:'/usr/bin:/bin',LANG:'C',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
       GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:'',GIT_TERMINAL_PROMPT:'0'},
@@ -108,6 +108,66 @@ function bounded(value, max) {
   return typeof value === 'string' && value.length > 0 && value.length <= max && !value.includes('\u0000');
 }
 export function projectDigest(root,path){try{return sample(root,path).digest;}catch{return null;}}
+// Never let Git stat-cache flags or filters turn a dirty preimage into an
+// automatic approval. Compare exact sampled bytes to the current HEAD blob.
+export function eligibleForAutomaticEdit(root,path,digest) {
+  try {
+    const index=requireTracked(root,path);
+    const [mode,oid]=index.split(' ');
+    if(mode!=='100644')return false;
+    const head=git(root,['ls-tree','-z','HEAD','--',path]);
+    if(!head.startsWith(mode+' blob '+oid+'\t')||head.split('\0').filter(Boolean).length!==1)return false;
+    if(hash(git(root,['cat-file','blob',oid]))!==digest)return false;
+    return hasOrdinaryEditMetadata(root,path,digest)&&requireTracked(root,path)===index;
+  }catch{return false;}
+}
+const metadataEnv={PATH:'/usr/bin:/bin',LC_ALL:'C'};
+const provenanceName='com.apple.provenance';
+function ordinaryAttributes(target) {
+  const probe=spawnSync('/usr/bin/xattr',[target],{env:metadataEnv,encoding:'utf8',timeout:1000,maxBuffer:8192});
+  if(probe.status!==0||probe.stderr)return null;
+  if(probe.stdout==='')return [];
+  return probe.stdout===provenanceName+'\n'?[provenanceName]:null;
+}
+function ordinaryListing(target,pattern){
+  const metadata=spawnSync('/bin/ls',[process.platform==='darwin'?'-ldeOn':'-ldn',target],{
+    env:metadataEnv,encoding:'utf8',timeout:1000,maxBuffer:8192,
+  });
+  return metadata.status===0&&!metadata.stderr&&pattern.test(metadata.stdout)&&
+    (process.platform!=='darwin'||metadata.stdout.split(/\s+/)[4]==='-'&&metadata.stdout.trimEnd().split('\n').length===1);
+}
+const linuxNoAttributes=(...paths)=>process.platform==='linux'&&spawnSync('/usr/bin/python3',
+  ['-I','-S','-B','-c','import os,sys; sys.exit(any(os.listxattr(p, follow_symlinks=False) for p in sys.argv[1:]))',...paths],
+  {env:metadataEnv,stdio:'ignore',timeout:1000}).status===0;
+export function hasOrdinaryEditMetadata(root,path,digest) {
+  try {
+    const file=sample(root,path), parent=dirname(file.target), directory=fs.lstatSync(parent,{bigint:true});
+    if(file.digest!==digest||file.stat.uid!==BigInt(process.getuid())||
+       file.stat.gid!==(process.platform==='darwin'?directory.gid:BigInt(process.getgid()))||
+       ![0o600n,0o644n].includes(file.stat.mode&0o7777n)||directory.uid!==file.stat.uid||
+       (directory.mode&0o022n))return false;
+    // No arbitrary attribute values are read. macOS automatically attaches a
+    // provenance marker; it is supported only if the staged inode matches.
+    const attributes=process.platform==='darwin'?
+      ordinaryAttributes(file.target)!==null&&ordinaryAttributes(parent)!==null:
+      linuxNoAttributes(file.target,parent);
+    if(!attributes)return false;
+    return ordinaryListing(file.target,/^-rw-(?:r--|---)(?:r--|---)@? /)&&ordinaryListing(parent,/^drwx[rwx-]{6}@? /);
+  }catch{return false;}
+}
+function matchesStagedEditMetadata(staged,target,original) {
+  const stage=fs.lstatSync(staged,{bigint:true});
+  if(!stage.isFile()||stage.nlink!==1n||stage.uid!==original.uid||stage.gid!==original.gid||
+    (stage.mode&0o7777n)!==(original.mode&0o7777n))return false;
+  if(process.platform!=='darwin')return linuxNoAttributes(target,staged);
+  const oldAttrs=ordinaryAttributes(target), newAttrs=ordinaryAttributes(staged);
+  if(!oldAttrs||!newAttrs||oldAttrs.length!==newAttrs.length||
+    !ordinaryListing(staged,/^-rw-(?:r--|---)(?:r--|---)@? /))return false;
+  if(!oldAttrs.length)return true;
+  const values=[target,staged].map(path=>spawnSync('/usr/bin/xattr',['-px',provenanceName,path],
+    {env:metadataEnv,timeout:1000,maxBuffer:8192}));
+  return values.every(r=>r.status===0&&r.stderr.length===0&&r.stdout.length>0)&&values[0].stdout.equals(values[1].stdout);
+}
 export function trackedProjectDigest(root,path) {
   try {
     requireTracked(root,path);
@@ -207,11 +267,11 @@ export async function useProjectTool(root, action, args, control) {
     if (current.identity !== before.identity || current.digest !== before.digest) throw new Error('文件在确认后发生变化，未修改。');
     control.beforeWrite({ path: args.path, before: before.digest, intended: hash(after) });
     const pending = join(dirname(current.target), '.darwin-edit-' + randomUUID());
-    let staged = false;
+    let staged = false, stagedIdentity;
     try {
       const fd = fs.openSync(pending,'wx',0o600);
       staged = true;
-      try { fs.writeFileSync(fd,after); fs.fchmodSync(fd,Number(before.stat.mode & 0o777n)); fs.fsyncSync(fd); }
+      try { fs.writeFileSync(fd,after); fs.fchmodSync(fd,Number(before.stat.mode & 0o777n)); fs.fsyncSync(fd); stagedIdentity=stamp(fs.fstatSync(fd,{bigint:true})); }
       finally { fs.closeSync(fd); }
       control.beforeCommit?.();
       const directory=fs.openSync(dirname(current.target),fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
@@ -222,6 +282,9 @@ export async function useProjectTool(root, action, args, control) {
         const latest=sample(root,args.path);
         if(latest.identity!==before.identity||latest.digest!==before.digest||controls.aborted)
           throw new Error('文件发生变化，未完成提交。');
+        if(control.preserveOrdinaryMetadata&&(!matchesStagedEditMetadata(pending,current.target,latest.stat)||
+          stamp(fs.lstatSync(pending,{bigint:true}))!==stagedIdentity||sample(root,args.path).identity!==latest.identity||controls.aborted))
+          throw new Error('Staged file does not preserve the original metadata. No edit was applied.');
         fs.renameSync(pending,current.target);staged=false;
         // If this fails, the caller keeps its pending intent and never
         // reports a durable write or retries the rename automatically.

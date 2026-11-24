@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { eligibleForAutomaticEdit, useProjectTool } from '../src/darwin-chat-tools.mjs';
 import { openDarwinRecords } from '../src/darwin-records.mjs';
 import { inspectChatReceipt, parseChatArgs, runDarwinChat } from '../src/darwin-chat.mjs';
 
@@ -764,4 +765,87 @@ test('lowered Chat only does not send earlier project data or execute a proposed
   assert.deepEqual(payloads[2].capabilities,['ask','finish']);
   assert.doesNotMatch(JSON.stringify(payloads.slice(2)),/export const|demo\.mjs/);
   assert.equal(record.turns[1].steps[0].state,'rejected');
+});
+
+test('Manual and Plan enforce exact project edit permission on an ordinary Git checkout',async t=>{
+  const f=fixture(t), root=join(f.tmp,'original'), file=join(root,'demo.mjs');
+  const invoke=async(mode,approve)=>{
+    let i=0,prompts=['set value safely','/quit'], confirmations=0;
+    const result=await runDarwinChat({config:{root,stateDir:f.stateDir},options:{project:'ordinary'},
+      signal:new AbortController().signal,transport:{decide:async input=>JSON.stringify(editScript('2')(input,i++))},
+      io:{permission:()=>mode,question:async()=>prompts.shift(),progress(){},answer(){},confirm:async()=>{confirmations++;return approve;}}});
+    return {result,confirmations};
+  };
+  assert.equal((await invoke('Plan',true)).confirmations,0);
+  assert.equal(readFileSync(file,'utf8'),f.code);
+  assert.equal((await invoke('Manual',false)).confirmations,1);
+  assert.equal(readFileSync(file,'utf8'),f.code);
+  assert.equal((await invoke('Manual',true)).confirmations,1);
+  assert.match(readFileSync(file,'utf8'),/value = 2/);
+});
+
+test('Accept edits bypasses only individual confirmation for pristine ordinary files and falls back for dirty bytes',async t=>{
+  const f=fixture(t), root=join(f.tmp,'original'), file=join(root,'demo.mjs');
+  async function invoke(granted) {
+    let i=0, prompts=['set value safely','/quit'], confirmations=0;
+    await runDarwinChat({config:{root,stateDir:f.stateDir},options:{project:'ordinary'},
+      signal:new AbortController().signal,transport:{decide:async input=>JSON.stringify(editScript('2')(input,i++))},
+      io:{permission:()=> 'Accept edits',acceptEdits:()=>granted,question:async()=>prompts.shift(),progress(){},answer(){},confirm:async()=>{confirmations++;return false;}}});
+    return confirmations;
+  }
+  assert.equal(await invoke(false),0);
+  assert.equal(readFileSync(file,'utf8'),f.code);
+  writeFileSync(file,'// local edit\n'+f.code);
+  assert.equal(await invoke(true),1);
+  assert.match(readFileSync(file,'utf8'),/local edit[\s\S]*value = 1/);
+  writeFileSync(file,f.code);
+  assert.equal(await invoke(true),0);
+  assert.match(readFileSync(file,'utf8'),/value = 2/);
+});
+
+test('automatic edits refuse mode changes and filesystem attributes hidden from ls',async t=>{
+  const f=fixture(t), root=join(f.tmp,'original'), file=join(root,'demo.mjs');
+  const digest=createHash('sha256').update(f.code).digest('hex');
+  const git=(...args)=>execFileSync('/usr/bin/git',['-C',root,...args]);
+  async function verifyManualRefuses() {
+    let asks=0,i=0,prompts=['set value','/quit'];
+    const record=await runDarwinChat({config:{root,stateDir:f.stateDir},options:{project:'ordinary'},
+      signal:new AbortController().signal,transport:{decide:async input=>JSON.stringify(editScript('2')(input,i++))},
+      io:{permission:()=> 'Manual',question:async()=>prompts.shift(),progress(){},answer(){},confirm:async()=>{asks++;return true;}}});
+    assert.equal(asks,0);
+    assert.equal(record.turns[0].steps[1].state,'rejected');
+    assert.equal(readFileSync(file,'utf8'),f.code);
+  }
+  if(process.platform==='linux'&&existsSync('/usr/bin/python3')){
+    execFileSync('/usr/bin/python3',['-I','-c',
+      'import os,sys; os.setxattr(sys.argv[1], "user.darwin_fixture", b"unseen")',file]);
+    assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+    await verifyManualRefuses();
+    execFileSync('/usr/bin/python3',['-I','-c','import os,sys; os.removexattr(sys.argv[1], "user.darwin_fixture")',file]);
+  }else if(process.platform==='darwin'){
+    execFileSync('/usr/bin/xattr',['-w','com.darwin.fixture','unseen',file]);
+    assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+    await verifyManualRefuses();
+    execFileSync('/usr/bin/xattr',['-d','com.darwin.fixture',file]);
+  }
+  chmodSync(file,0o755);git('add','demo.mjs');
+  git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','executable');
+  chmodSync(file,0o644);
+  assert.equal(eligibleForAutomaticEdit(root,'demo.mjs',digest),false);
+});
+
+
+test('interactive atomic edit refuses a staged attribute mismatch before replacing existing bytes',async t=>{
+  const f=fixture(t);
+  if(process.platform!=='darwin'&&(process.platform!=='linux'||!existsSync('/usr/bin/python3')))return t.skip('attribute probe unavailable');
+  const digest=createHash('sha256').update(f.code).digest('hex');
+  await assert.rejects(useProjectTool(f.root,'edit',{path:'demo.mjs',digest,find:'value = 1',replace:'value = 2'},
+    {signal:new AbortController().signal,allowWrite:true,preserveOrdinaryMetadata:true,confirm:async()=>true,beforeWrite(){},
+      beforeCommit(){
+        const staged=join(f.root,readdirSync(f.root).find(path=>path.startsWith('.darwin-edit-')));
+        if(process.platform==='darwin')execFileSync('/usr/bin/xattr',['-w','com.darwin.fixture','mismatch',staged]);
+        else execFileSync('/usr/bin/python3',['-I','-c','import os,sys; os.setxattr(sys.argv[1], "user.darwin_fixture", b"mismatch")',staged]);
+      }}),/Staged file does not preserve/);
+  assert.equal(readFileSync(f.file,'utf8'),f.code);
+  assert.ok(!readdirSync(f.root).some(path=>path.startsWith('.darwin-edit-')));
 });
