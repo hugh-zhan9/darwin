@@ -12,41 +12,41 @@ function preview(path){
     if(!stat.isFile()||stat.nlink!==1)throw new Error('Not a skill file');
     const bytes=Buffer.alloc(maxPreviewBytes);
     const size=readSync(fd,bytes);
-    return bytes.subarray(0,size).toString('utf8')+(stat.size>size?'\n（预览到此截断。）':'');
+    return bytes.subarray(0,size).toString('utf8')+(stat.size>size?'\n(Preview truncated.)':'');
   } finally {closeSync(fd);}
 }
 export const localChatAssets={
   skills(name,home=homedir()){
     let dir;
-    const intro='Darwin 本机技能（只供预览，未加载到 Agent 或发给模型）：';
+    const intro='Local Darwin skills (preview only; not loaded or sent to the model): ';
     let entries;
     try {
       dir=join(realpathSync(resolve(home)),'.darwin','skills');
-      if(realpathSync(dir)!==dir)return intro+'目录不是普通目录。';
-      if(!lstatSync(dir).isDirectory())return intro+'目录不是普通目录。';
+      if(realpathSync(dir)!==dir)return intro+'Not a regular directory.';
+      if(!lstatSync(dir).isDirectory())return intro+'Not a regular directory.';
       entries=readdirSync(dir,{withFileTypes:true})
         .filter(entry=>entry.isDirectory()&&validName.test(entry.name))
         .map(entry=>entry.name).sort().filter(item=>{
           try{return lstatSync(join(dir,item,'SKILL.md')).isFile();}catch{return false;}
         });
-    } catch(error){return intro+(error.code==='ENOENT'?'无。':'无法读取。');}
+    } catch(error){return intro+(error.code==='ENOENT'?'None.':'Unable to read.');}
     if(name!==undefined){
-      if(!entries.includes(name))return '没有找到可预览的本机技能。';
+      if(!entries.includes(name))return 'No matching local skill.';
       try{
         const base=join(dir,name);
         if(!lstatSync(base).isDirectory()||realpathSync(base)!==base)throw new Error('Not a skill directory');
         return intro+' '+name+'\n'+preview(join(base,'SKILL.md'));
-      }catch{return '无法读取此技能预览。';}
+      }catch{return 'Unable to preview this skill.';}
     }
     return intro+'\n'+(entries.length?entries.slice(0,100).join('\n')+
-      (entries.length>100?'\n（只显示前 100 项，可用 /skills show 名称直接预览。）':''):'无。');
+      (entries.length>100?'\n(First 100 only; use /skills show name to preview.)':''):'None.');
   },
   mcp(config){
     const names=config&&typeof config==='object'&&!Array.isArray(config)?
       Object.keys(config).filter(name=>validName.test(name)&&config[name]&&
         typeof config[name]==='object'&&!Array.isArray(config[name])).sort():[];
-    return 'Darwin 本机 config.json：'+(names.length?'声明 '+names.slice(0,100).join('、')+
-      (names.length>100?'（只显示前 100 项）':'')+'。':'未声明 MCP 服务。')+
-      '\n当前 Agent 未连接 MCP；不会启用服务，也不会读取约定或其他 Agent 的配置。';
+    return 'Local Darwin config.json: '+(names.length?'Declared: '+names.slice(0,100).join(', ')+
+      (names.length>100?' (first 100 only)':'')+'.':'No MCP servers declared.')+
+      '\nMCP is not connected. No servers are started and no scheduled-task or other agent configuration is read.';
   },
 };

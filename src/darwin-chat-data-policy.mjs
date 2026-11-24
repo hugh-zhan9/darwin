@@ -19,11 +19,11 @@ export function isTrustedChatRecipient(config,description){
 }
 
 const categories=Object.freeze({
-  input:'当前手动输入的文字',history:'近期对话摘录',fork:'历史分支摘录',
-  'file-content':'指定文件的读取结果', 'project-metadata':'项目路径、搜索匹配或文件清单',
-  'verification':'本地验证回执','peer-metadata':'获准读取的同侪状态或 ID',
-  'peer-message':'已选定的同侪消息正文',rapport:'选定并仍有效的默契',
-  handoff:'本次指定的交接内容',worker:'交给只读子 Agent 的任务或回执',
+  input:'your current typed input',history:'recent conversation excerpts',fork:'forked conversation excerpts',
+  'file-content':'an excerpt from the specified file', 'project-metadata':'project paths, matching line excerpts, or a file list',
+  'verification':'a local verification receipt','peer-metadata':'approved peer states or IDs',
+  'peer-message':'the selected peer message',rapport:'the selected active preferences',
+  handoff:'the selected handoff',worker:'read-only subagent task or receipt',
 });
 const actions=new Set(['chat','read','list','search','check','edit','objection','worker_create','worker_follow_up','worker_collect',
   'peer_list','peer_inbox','peer_status','peer_propose_send','peer_propose_reply','resume','fork','handoff','tea']);
@@ -47,10 +47,10 @@ export function formatChatDataApproval({description,cwd,action,path,data}={}){
      !exactText(description.selection.id,modelId)||!validDestination(description.destination)||!whole(cwd,1,4096)||
      !isAbsolute(cwd)||!actions.has(action)||!Array.isArray(data)||data.length<1||data.length>8||
      new Set(data).size!==data.length||!data.every(category=>typeof category==='string'&&Object.hasOwn(categories,category))||!validPath)
-    throw new Error('无法确定此轮要发送的数据、范围或模型接收方。');
-  return '接收模型：'+quote(description.selection.provider+'/'+description.selection.id)+
-    '\n接收地址：'+quote(description.destination)+
-    '\n本机范围：'+quote(cwd)+
-    '\n动作：'+quote(action)+(path===undefined?'':'；文件：'+quote(path))+
-    '\n仅本次拟发送：'+data.map(category=>categories[category]).join('、');
+    throw new Error('Could not verify the data, scope, or model recipient.');
+  return 'Recipient: '+quote(description.selection.provider+'/'+description.selection.id)+
+    '\nEndpoint: '+quote(description.destination)+
+    '\nScope: '+quote(cwd)+
+    '\nAction: '+quote(action)+(path===undefined?'':'; file: '+quote(path))+
+    '\nOnly this action may send: '+data.map(category=>categories[category]).join(', ');
 }

@@ -14,7 +14,8 @@ export async function createDarwinChatUi({
       return {
         isTui:true,
         setHeader(fields){screen.setHeader(fields);},
-        display(value){screen.append(value,{tone:'assistant'});},
+        display(value){screen.append(value);},
+        answer(value){screen.append(value,{tone:'assistant'});},
         progress(value){screen.append(value,{tone:'tool'});},
         user(value){screen.append(value,{tone:'user'});},
         question(prompt,{signal,kind='choice',draft,echo}={}){
@@ -34,6 +35,7 @@ export async function createDarwinChatUi({
     setHeader(){},
     user(){},
     display(value){write(output,value);},
+    answer(value){write(output,value);},
     progress(value){write(errorOutput,value);},
     async question(prompt,{signal}={}){
       try{return await rl.question(prompt,{signal});}

@@ -125,3 +125,136 @@ test('real literal loopback posts directly and never follows a redirect with an 
   assert.equal(directCalls,2);
   assert.equal(leaked,0);
 });
+
+test('transient HTTP and network failure retries the exact same guarded POST only once',async()=>{
+  for(const failure of [
+    ()=>new Response('fixture-raw',{status:502}),
+    ()=>new Response('fixture-raw',{status:503}),
+    ()=>new Response('fixture-raw',{status:504}),
+    ()=>new Response('fixture-raw',{status:429,headers:{'retry-after':'0'}}),
+    ()=>{throw Object.assign(new Error('fixture-raw'),{code:'ECONNRESET'});},
+    ()=>{throw new TypeError('fixture-raw',{cause:Object.assign(new Error('fixture-raw'),{code:'EAI_AGAIN'})});},
+  ]){
+    const calls=[],notices=[];
+    let guards=0;
+    const native=use(config(),{timeoutMs:250,fetchImpl:async(url,opts)=>{
+      calls.push({url,method:opts.method,body:opts.body,auth:opts.headers.authorization,redirect:opts.redirect});
+      return calls.length===1?failure():json();
+    }});
+    assert.equal(await native.decide(input,undefined,()=>guards++,{maxRetries:1,onRetry:event=>notices.push(event)}),result);
+    assert.equal(guards,2);
+    assert.deepEqual(notices,[{attempt:1,maxRetries:1}]);
+    assert.deepEqual(calls,[calls[0],calls[0]]);
+  }
+});
+
+test('non-transient failures and an unaffordable Retry-After do not retry or notify',async()=>{
+  for(const [response,code] of [
+    [()=>new Response('fixture-raw',{status:302}),'provider_status'],
+    [()=>new Response('fixture-raw',{status:401}),'provider_auth'],
+    [()=>new Response('fixture-raw',{status:400}),'provider_status'],
+    [()=>new Response('fixture-raw',{status:429}),'provider_rate_limit'],
+    [()=>new Response('fixture-raw',{status:429,headers:{'retry-after':'junk'}}),'provider_rate_limit'],
+    [()=>new Response('fixture-raw',{status:429,headers:{'retry-after':'4'}}),'provider_rate_limit'],
+    [()=>json('not JSON'),'model_format'],
+    [()=>{throw Object.assign(new Error('fixture-raw'),{code:'ENOTFOUND'});},'provider_error'],
+  ]){
+    let calls=0;
+    const native=use(config(),{timeoutMs:300,fetchImpl:async()=>{calls++;return response();}});
+    await assert.rejects(native.decide(input,undefined,undefined,{deadlineMs:Date.now()+100,maxRetries:2,onRetry:()=>assert.fail('unexpected retry')}),safeError(code));
+    assert.equal(calls,1);
+  }
+});
+
+test('attempt slice leaves a real second chance, but cancellation and revoked dispatch block retry',async()=>{
+  let calls=0;
+  const native=use(config(),{timeoutMs:55,fetchImpl:()=>++calls===1?new Promise(()=>{}):Promise.resolve(json())});
+  assert.equal(await native.decide(input,undefined,undefined,{maxRetries:1}),result);
+  assert.equal(calls,2);
+
+  calls=0;
+  const denied=use(config(),{timeoutMs:250,fetchImpl:async()=>{calls++;return new Response('fixture-raw',{status:503});}});
+  let guards=0,retries=0;
+  await assert.rejects(denied.decide(input,undefined,()=>{
+    if(++guards===2)throw Object.assign(new Error('fixture-raw'),{code:'rapport_changed'});
+  },{maxRetries:1,onRetry:()=>retries++}),safeError('rapport_changed'));
+  assert.deepEqual([calls,guards,retries],[1,2,0]);
+
+  calls=0;
+  const controller=new AbortController();
+  const cancelled=use(config(),{timeoutMs:500,fetchImpl:async()=>{
+    calls++;
+    setTimeout(()=>controller.abort(new Error('fixture-raw')),5);
+    return new Response('fixture-raw',{status:503});
+  }});
+  await assert.rejects(cancelled.decide(input,controller.signal,undefined,{maxRetries:1,onRetry:()=>retries++}),safeError('cancelled'));
+  assert.deepEqual([calls,retries],[1,0]);
+});
+
+test('a failed retry never dispatches a third attempt and an expired turn never dispatches',async()=>{
+  let calls=0,notices=0;
+  const native=use(config(),{timeoutMs:300,fetchImpl:async()=>{calls++;return new Response('fixture-raw',{status:504});}});
+  await assert.rejects(native.decide(input,undefined,undefined,{deadlineMs:Date.now()-1}),safeError('model_timeout'));
+  assert.equal(calls,0);
+  await assert.rejects(native.decide(input,undefined,undefined,{maxRetries:1,onRetry:()=>notices++}),safeError('provider_status'));
+  assert.deepEqual([calls,notices],[2,1]);
+});
+
+test('foreground explicit two-retry budget dispatches three equal attempts; default dispatches only once',async()=>{
+  const calls=[],notices=[];
+  let succeeds=false,guards=0;
+  const native=use(config(),{fetchImpl:async(url,opts)=>{
+    calls.push([url,opts.body,opts.headers.authorization]);
+    return succeeds&&calls.length===3?json():new Response('fixture-raw',{status:502});
+  }});
+  await assert.rejects(native.decide(input,undefined,()=>guards++,{onRetry:()=>assert.fail()}),safeError('provider_status'));
+  assert.equal(calls.length,1);
+  assert.equal(guards,1);
+
+  calls.length=0;
+  succeeds=true;guards=0;
+  assert.equal(await native.decide(input,undefined,()=>guards++,{
+    budgetMs:300,maxRetries:2,onRetry:retry=>notices.push(retry),
+  }),result);
+  assert.equal(guards,3);
+  assert.deepEqual(notices,[{attempt:1,maxRetries:2},{attempt:2,maxRetries:2}]);
+  assert.deepEqual(calls,[calls[0],calls[0],calls[0]]);
+
+  // A tiny remainder on a production-sized step cannot support a fresh provider attempt.
+  calls.length=0;
+  await assert.rejects(native.decide(input,undefined,undefined,{
+    budgetMs:120_000,maxRetries:2,deadlineMs:Date.now()+2000,onRetry:()=>assert.fail(),
+  }),safeError('provider_status'));
+  assert.equal(calls.length,1);
+});
+
+test('second foreground retry skips when rate-limit interval cannot fit the turn',async()=>{
+  let dispatched=0;
+  const notices=[];
+  const native=use(config(),{fetchImpl:async()=>{
+    dispatched++;
+    return dispatched===1?new Response('fixture-raw',{status:504}):
+      new Response('fixture-raw',{status:429,headers:{'retry-after':'2'}});
+  }});
+  await assert.rejects(native.decide(input,undefined,undefined,{
+    budgetMs:250,maxRetries:2,onRetry:event=>notices.push(event),
+  }),safeError('provider_rate_limit'));
+  assert.equal(dispatched,2);
+  assert.deepEqual(notices,[{attempt:1,maxRetries:2}]);
+});
+
+test('foreground ten-retry cap reports only real attempts and never dispatches attempt twelve',async()=>{
+  const calls=[],notices=[];
+  const native=use(config(),{fetchImpl:async(url,opts)=>{
+    calls.push([url,opts.method,opts.body,opts.headers.authorization]);
+    return new Response('fixture-raw',{status:502});
+  }});
+  await assert.rejects(native.decide(input,undefined,undefined,{
+    budgetMs:600,maxRetries:10,onRetry:value=>notices.push(value),
+  }),safeError('provider_status'));
+  assert.equal(calls.length,11);
+  assert.ok(calls.every(call=>JSON.stringify(call)===JSON.stringify(calls[0])));
+  assert.deepEqual(notices,Array.from({length:10},(_,i)=>({attempt:i+1,maxRetries:10})));
+  await assert.rejects(native.decide(input,undefined,undefined,{maxRetries:11}),safeError('config_error'));
+  assert.equal(calls.length,11);
+});

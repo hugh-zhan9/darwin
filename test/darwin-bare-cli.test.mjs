@@ -104,7 +104,7 @@ test('the actual darwin command keeps pipes and explicit options out of chat',t=
   assert.equal(bare.status,0,bare.stderr);
   assert.equal(bare.stdout,help.stdout);
   assert.match(bare.stdout,/用法：darwin/);
-  assert.doesNotMatch(bare.stdout,/继续？/);
+  assert.doesNotMatch(bare.stdout,/Continue\?/);
   assert.equal(version.status,0,version.stderr);
   assert.equal(version.stdout.trim(),JSON.parse(readFileSync(join(root,'package.json'),'utf8')).version);
 });
@@ -125,7 +125,7 @@ test('explicit gateway status still dispatches without consulting a live LaunchA
 const requiresPty={skip:!python||process.platform==='win32'};
 test('bare PATH command uses its exact working directory and asks before any provider or write',requiresPty,t=>{
   const f=fixture(t);f.config();
-  const actual=f.interactive(f.inner,[['继续？','no']]);
+  const actual=f.interactive(f.inner,[['Continue?','no']]);
   assert.equal(actual.status,0,actual.stderr);
   assert.ok(actual.stdout.includes('Darwin · '+f.inner+'（当前目录；'));
   assert.doesNotMatch(actual.stdout,/选择 Darwin 项目|Darwin 会话|应用此修改/);
@@ -134,10 +134,10 @@ test('bare PATH command uses its exact working directory and asks before any pro
 
 test('bare PATH command uses an unregistered cwd without choosing a configured project',requiresPty,t=>{
   const f=fixture(t);f.config();
-  const chosen=f.interactive(f.elsewhere,[['继续？','no']]);
+  const chosen=f.interactive(f.elsewhere,[['Continue?','no']]);
   assert.equal(chosen.status,0,chosen.stderr);
   assert.ok(chosen.stdout.includes('Darwin · '+f.elsewhere));
-  assert.match(chosen.stdout,/不读取项目文件/);
+  assert.match(chosen.stdout,/No project files will be read/);
   assert.doesNotMatch(chosen.stdout,/选择 Darwin 项目|请输入项目编号/);
 });
 
@@ -154,7 +154,7 @@ test('bare PATH command gives setup guidance without claiming a model when setup
   const fallback=f.interactive(f.inner);
   assert.equal(fallback.status,1,fallback.stdout);
   assert.match(fallback.stdout,/darwin agent setup|modelProviders/);
-  assert.doesNotMatch(fallback.stdout,/legacy-only|INVALID_PI_PROFILE_SENTINEL|继续？/);
+  assert.doesNotMatch(fallback.stdout,/legacy-only|INVALID_PI_PROFILE_SENTINEL|Continue\?/);
 });
 
 test('bare PATH command reaches chat with no Pi package or valid Pi profile',requiresPty,t=>{
@@ -162,7 +162,7 @@ test('bare PATH command reaches chat with no Pi package or valid Pi profile',req
   f.config();
   const init=spawnSync('/usr/bin/git',['-C',f.inner,'init','-q'],{encoding:'utf8'});
   assert.equal(init.status,0,init.stderr);
-  const run=f.interactive(f.inner,[['继续？','yes'],['你：','/quit']]);
+  const run=f.interactive(f.inner,[['Continue?','yes'],['你：','/quit']]);
   assert.equal(run.status,0,run.stderr);
   assert.match(run.stdout,/Darwin 会话 .*你：/s);
   assert.match(run.stdout,/\/quit/);
@@ -187,10 +187,10 @@ test('real PATH PTY dispatches a model turn over native HTTP using isolated inli
   f.config({modelProviders:{'offline-a':{...localProvider('one',port),apiKey:key}}});
   const git=spawnSync('/usr/bin/git',['-C',f.inner,'init','-q'],{encoding:'utf8'});
   assert.equal(git.status,0,git.stderr);
-  const declined=await f.interactiveAsync(f.inner,[['继续？','no']]);
+  const declined=await f.interactiveAsync(f.inner,[['Continue?','no']]);
   assert.match(declined.stdout,new RegExp('127\\.0\\.0\\.1:'+port));
   assert.equal(requests.length,0);
-  const run=await f.interactiveAsync(f.inner,[['继续？','yes'],['你：','Native PTY fixture goal'],['Native PTY fixture reply.','Ask for another fixture response'],['Darwin [incomplete]','/exit']]);
+  const run=await f.interactiveAsync(f.inner,[['Continue?','yes'],['你：','Native PTY fixture goal'],['Native PTY fixture reply.','Ask for another fixture response'],['Darwin [incomplete]','/exit']]);
   assert.match(run.stdout,/Darwin \[answered\]：Native PTY fixture reply/);
   assert.equal(requests.length,2);
   assert.equal(requests[0].auth,'Bearer '+key);
@@ -219,19 +219,19 @@ test('real darwin handles local commands, rejects unsupported effort, and clears
   const skills=join(f.home,'.darwin','skills','review');
   mkdirSync(skills,{recursive:true});
   writeFileSync(join(skills,'SKILL.md'),'Unique local preview.');
-  const output=f.interactive(f.inner,[['继续？','yes'],['你：','/help'],['你：','/skills'],
+  const output=f.interactive(f.inner,[['Continue?','yes'],['你：','/help'],['你：','/skills'],
     ['你：','/skills show review'],['你：','/mcp'],['你：','/context'],['你：','/agents'],['你：','/effort high'],['你：','/not-a-command'],
     ['你：','/clear'],['你：','/status'],['你：','/logs 6'],['你：','/exit']]);
   assert.equal(output.status,0,output.stderr||output.stdout);
-  assert.match(output.stdout,/普通文本/);
+  assert.match(output.stdout,/plain text/);
   assert.match(output.stdout,/Unique local preview/);
-  assert.match(output.stdout,/声明 local-fixture/);
-  assert.match(output.stdout,/未连接 MCP/);
-  assert.match(output.stdout,/0 条近期对话和 0 条分支摘录/);
-  assert.match(output.stdout,/没有子代理回执/);
-  assert.match(output.stdout,/不支持请求的推理档位/);
-  assert.match(output.stdout,/未知或格式错误的本机命令/);
-  assert.match(output.stdout,/暂无目标回执/);
+  assert.match(output.stdout,/Declared: local-fixture/);
+  assert.match(output.stdout,/MCP is not connected/);
+  assert.match(output.stdout,/0 recent exchanges and 0 fork excerpts/);
+  assert.match(output.stdout,/No subagent receipts/);
+  assert.match(output.stdout,/does not support that effort level/);
+  assert.match(output.stdout,/Unknown or invalid local command/);
+  assert.match(output.stdout,/No task receipt yet/);
   assert.match(output.stdout,/"event":"log-read"/);
   assert.match(output.stdout,/"command":"\/logs"/);
   assert.doesNotMatch(output.stdout,/DO_NOT_SHOW_MCP_URL|fixture-slash-key/);
@@ -242,23 +242,23 @@ test('real darwin handles local commands, rejects unsupported effort, and clears
 
 test('real darwin refuses model switch without consent, accepts explicitly, and fences mismatched resume',requiresPty,t=>{
   const f=fixture(t),journal=configureSlash(f);
-  const output=f.interactive(f.inner,[['继续？','yes'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],
-    ['[输入 yes]','no'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],['[输入 yes]','yes'],['你：','/exit']],
+  const output=f.interactive(f.inner,[['Continue?','yes'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],
+    ['[type yes]','no'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],['[type yes]','yes'],['你：','/exit']],
     ['agent','chat','--project','inner','--config',f.configPath]);
   assert.equal(output.status,0,output.stderr||output.stdout);
-  assert.match(output.stdout,/未切换模型/);
-  assert.match(output.stdout,/已选择 "offline-b\/two"/);
+  assert.match(output.stdout,/Model unchanged/);
+  assert.match(output.stdout,/Selected "offline-b\/two"/);
   const rows=readdirSync(journal).map(id=>JSON.parse(readFileSync(join(journal,id,'session.json'))));
   assert.equal(rows.length,2);
   const switched=rows.find(row=>row.modelSelection.provider==='offline-b');
   assert.equal(switched.modelSelection.id,'two');
-  const resume=f.interactive(f.inner,[['继续？','yes']],['agent','chat','--project','inner','--resume',switched.id,'--config',f.configPath]);
+  const resume=f.interactive(f.inner,[['Continue?','yes']],['agent','chat','--project','inner','--resume',switched.id,'--config',f.configPath]);
   assert.equal(resume.status,1,resume.stdout);
   assert.match(resume.stdout,/未发送旧上下文/);
   assert.equal(existsSync(join(journal,switched.id,'writer.lock')),false);
   const original=rows.find(row=>row.modelSelection.provider==='offline-a');
   f.config({modelProviders:{...nativeModels.modelProviders,'offline-a':localProvider('one',2)}});
-  const reroute=f.interactive(f.inner,[['继续？','yes']],['agent','chat','--project','inner','--resume',original.id,'--config',f.configPath]);
+  const reroute=f.interactive(f.inner,[['Continue?','yes']],['agent','chat','--project','inner','--resume',original.id,'--config',f.configPath]);
   assert.equal(reroute.status,1,reroute.stdout);
   assert.match(reroute.stdout,/提供方地址与当前配置不一致.*未发送旧上下文/);
   assert.match(reroute.stdout,/127\.0\.0\.1:2/);
@@ -273,10 +273,10 @@ test('real darwin forks safe completed ordinary dialogue, with independent recor
       assert.equal(payload.goal,'/src/main.mjs');
       return JSON.stringify({action:'finish',args:{text:'Ordinary fixture answer'}});
     }},signal:new AbortController().signal,io:{question:async()=>inputs.shift(),progress(){},answer(){}}});
-  const output=f.interactive(f.inner,[['继续？','yes'],['你：','/fork'],['你：','/exit']],
+  const output=f.interactive(f.inner,[['Continue?','yes'],['你：','/fork'],['你：','/exit']],
     ['agent','chat','--project','inner','--resume',source.id,'--config',f.configPath]);
   assert.equal(output.status,0,output.stderr||output.stdout);
-  assert.match(output.stdout,/原回执与权限不继承/);
+  assert.match(output.stdout,/without prior receipts or permissions/);
   const ids=readdirSync(journal);
   assert.equal(ids.length,2);
   const child=JSON.parse(readFileSync(join(journal,ids.find(id=>id!==source.id),'session.json')));
@@ -284,12 +284,12 @@ test('real darwin forks safe completed ordinary dialogue, with independent recor
   assert.deepEqual(child.turns,[]);
   assert.deepEqual(child.modelSelection,source.modelSelection);
   assert.equal(JSON.parse(readFileSync(join(journal,source.id,'session.json'))).turns.length,1);
-  const resumed=f.interactive(f.inner,[['继续？','yes'],['你：','/resume'],['选择会话编号','session:'+child.id],
-    ['[输入 yes]','yes'],['你：','/context'],['你：','/exit']],
+  const resumed=f.interactive(f.inner,[['Continue?','yes'],['你：','/resume'],['Choose a session number','session:'+child.id],
+    ['[type yes]','yes'],['你：','/context'],['你：','/exit']],
     ['agent','chat','--project','inner','--config',f.configPath]);
   assert.equal(resumed.status,0,resumed.stderr||resumed.stdout);
   assert.match(resumed.stdout,new RegExp('Darwin 会话 '+child.id));
-  assert.match(resumed.stdout,/1 条分支摘录/);
+  assert.match(resumed.stdout,/1 fork excerpts/);
   assert.doesNotMatch(resumed.stdout,/Ordinary fixture answer/);
 });
 

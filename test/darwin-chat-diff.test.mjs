@@ -24,7 +24,7 @@ test('shows staged and unstaged tracked names, with bounded text patches, hiding
   for(const path of ['first.js','deleted.js','bare.js','private.key'])write(path,'initial bytes');
   git('add','.');
   git('commit','-qm','initial');
-  assert.equal(inspectDarwinDiff(root).match(/无变更/g).length,1); // private path is explicitly hidden
+  assert.equal(inspectDarwinDiff(root).match(/No changes/g).length,1); // private path is explicitly hidden
   write('first.js','staged bytes');
   write('private.key','private SECRET inside');
   git('add','first.js','private.key');
@@ -33,14 +33,14 @@ test('shows staged and unstaged tracked names, with bounded text patches, hiding
   write('untracked.js','should not appear');
   rmSync(join(root,'deleted.js'));
   const result=inspectDarwinDiff(root);
-  assert.match(result,/已暂存[^\n]*\nM first\.js/);
-  assert.match(result,/未暂存[^\n]*\nM bare\.js\nD deleted\.js\nM first\.js/);
+  assert.match(result,/Staged[^\n]*\nM first\.js/);
+  assert.match(result,/Unstaged[^\n]*\nM bare\.js\nD deleted\.js\nM first\.js/);
   assert.doesNotMatch(result,/private\.key|SECRET|untracked\.js/);
   assert.match(result,/-1 initial bytes.*\n\+1 staged bytes/);
   assert.match(result,/-1 staged bytes.*\n\+1 more local bytes/);
   const sub=join(root,'sub');
   mkdirSync(sub);
-  assert.throws(()=>inspectDarwinDiff(sub),/工作树根/);
+  assert.throws(()=>inspectDarwinDiff(sub),/worktree root/);
 });
 
 test('ignores repository filters, external diff and fsmonitor for both comparisons',t=>{
@@ -62,7 +62,7 @@ test('ignores repository filters, external diff and fsmonitor for both compariso
 
 test('unborn empty index displays both clean sections',t=>{
   const {root}=fixture(t);
-  assert.equal(inspectDarwinDiff(root).match(/无变更/g).length,2);
+  assert.equal(inspectDarwinDiff(root).match(/No changes/g).length,2);
 });
 
 test('keeps binary and over-limit changes in summary without exposing contents',t=>{
@@ -77,5 +77,5 @@ test('keeps binary and over-limit changes in summary without exposing contents',
   assert.match(result,/M blob\.bin/);
   assert.match(result,/M overlong\.txt/);
   assert.doesNotMatch(result,/BINARY-PRIVATE|older|newer/);
-  assert.match(result,/不预览/);
+  assert.match(result,/no preview/);
 });

@@ -8,7 +8,7 @@ const FILE_BYTES=128*1024, MAX_RUNS=32;
 const UUID=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const NAME=/^(\d{13})-(\d{1,10})-([a-f0-9-]{36})-(\d{6})\.(open|done)\.jsonl$/;
 const WORDS=value=>new Set(value.split(' '));
-const events=WORDS('cli-start cli-ready cli-exit cli-error session-start session-end turn-start turn-end command model-start model-end tool-start tool-end recovery log-read');
+const events=WORDS('cli-start cli-ready cli-exit cli-error session-start session-end turn-start turn-end command model-start model-retry model-end tool-start tool-end recovery log-read');
 const phases=WORDS('config consent transport session turn model tool input output shutdown read write startup cleanup rapport peer worker');
 const outcomes=WORDS('ok error denied cancelled waiting answered incomplete unknown ready running blocked verified discarded accepted unsupported stopped observed rejected proposed pass fail returned writing');
 const codes=WORDS('invalid_input config_error transport_error provider_error provider_auth provider_rate_limit provider_status timeout cancelled session_error tool_error policy_denied receipt_unknown not_found io_error unexpected unsupported stale_revision interrupt eof turn_timeout model_timeout model_incomplete model_format provider_unclassified');

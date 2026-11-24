@@ -117,23 +117,23 @@ function exact(text){return new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'
 for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'nested Git':'non-Git shared parent'} cwd without choosing a project`,
   {skip:!python||process.platform==='win32',timeout:14_000},async t=>{
     const f=await setup(t,{nested});
-    await f.waitFor(/输入任务/);
+    await f.waitFor(/Type a task/);
     await f.waitFor(exact(f.cwd));
     if(nested)await f.waitFor(/fixture\/local/);
     assert.doesNotMatch(f.log(),/模型未连接|尚未授权|已配置|本地输入|首次发送前确认|127\.0\.0\.1/);
-    assert.doesNotMatch(f.log(),/请输入项目编号|\d+\. (?:left|right|third)|选择 Darwin 项目|Darwin 将使用/);
+    assert.doesNotMatch(f.log(),/请输入项目编号|\d+\. (?:left|right|third)|选择 Darwin 项目|Darwin will use/);
     assert.equal(f.requests.length,0);
     assert.ok(!existsSync(join(f.stateDir,'agent-chat-v1')));
     const marker='unique fixture draft';
     f.send(marker+'\r');
-    await f.waitFor(/仅接受键入确认/);
+    await f.waitFor(/Type to confirm/);
     assert.equal(f.requests.length,0);
     f.send('no\r');
     await f.waitFor(/unique fixture draft/);
     assert.equal(f.requests.length,0);
 
     f.send(' recovered\r');
-    await f.waitFor(/仅接受键入确认/);
+    await f.waitFor(/Type to confirm/);
     assert.equal(f.requests.length,0);
     f.send('yes\r');
     await f.waitFor(/fixture-project-reply/);
@@ -145,7 +145,7 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
       const fallback=JSON.parse(f.requests[1].messages.at(-1).content);
       assert.equal(fallback.observations.at(-1).result.outcome,'rejected');
       assert.ok(!JSON.stringify(fallback).includes(f.cwd));
-      assert.doesNotMatch(f.log(),/动作："list"/);
+      assert.doesNotMatch(f.log(),/Action: "list"/);
     }
     assert.doesNotMatch(f.log(),/请输入项目编号|\d+\. (?:left|right|third)|选择 Darwin 项目/);
     const exited=once(f.child,'exit');
@@ -156,16 +156,16 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
 test('nested Git cwd cannot read ancestor files and lists only tracked paths relative to cwd',
   {skip:!python||process.platform==='win32',timeout:14_000},async t=>{
     const f=await setup(t,{nested:true,attemptCrossScope:true});
-    await f.waitFor(/输入任务/);
+    await f.waitFor(/Type a task/);
     await f.waitFor(exact(f.cwd));
     f.send('inspect this directory\r');
-    await f.waitFor(/仅接受键入确认/);
+    await f.waitFor(/Type to confirm/);
     f.send('yes\r'); // Text only.
-    await f.waitFor(/动作："list"/);
-    await f.waitFor(/仅接受键入确认/);
+    await f.waitFor(/Action: "list"/);
+    await f.waitFor(/Type to confirm/);
     f.send('yes\r');
-    await f.waitFor(/动作："read"/);
-    await f.waitFor(/仅接受键入确认/);
+    await f.waitFor(/Action: "read"/);
+    await f.waitFor(/Type to confirm/);
     f.send('yes\r');
     await f.waitFor(/fixture-project-reply/);
     const payloads=f.requests.map(row=>JSON.parse(row.messages.at(-1).content));

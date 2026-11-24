@@ -16,7 +16,7 @@ function gitBytes(root,args,limit=maxBytes){
     env:{PATH:'/usr/bin:/bin',LANG:'C',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
       GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:'',GIT_TERMINAL_PROMPT:'0'},
   });
-  if(r.status!==0||r.error)throw new Error('无法安全读取 Git 变更摘要。');
+  if(r.status!==0||r.error)throw new Error('Could not safely read Git changes.');
   return r.stdout;
 }
 function git(root,args){
@@ -84,7 +84,7 @@ function patchLines(before,after){
   const add=(op,line,n)=>{
     const terminated=line.endsWith('\n');
     const visible=line.slice(0,terminated?-1:undefined).replace(/[\r\p{Cf}]/gu,c=>'\\u{'+c.codePointAt(0).toString(16)+'}');
-    changes.push(op+n+' '+visible+(!terminated?' ⟪文件末尾无换行⟫':''));
+    changes.push(op+n+' '+visible+(!terminated?' ⟪No newline at end of file⟫':''));
   };
   for(let i=0,j=0;i<before.length||j<after.length;){
     if(i<before.length&&j<after.length&&before[i]===after[j]){i++;j++;continue;}
@@ -96,18 +96,18 @@ function patchLines(before,after){
 function preview(root,rows,budget){
   const output=[];
   for(const [status,path,before,after] of rows){
-    if(budget.files>=maxPatchFiles||budget.chars<=0){output.push('… 文本预览达到上限；其余请见文件摘要。');break;}
+    if(budget.files>=maxPatchFiles||budget.chars<=0){output.push('… Text preview limit reached; see the file summary for the rest.');break;}
     budget.files++;
     const original=textLines(blob(root,before));
     const next=textLines(typeof after==='string'?blob(root,after):after);
     const lines=patchLines(original,next);
-    if(lines===null){output.push(status+' '+path+'（二进制、非普通文本或超过读取限制；不预览）');continue;}
+    if(lines===null){output.push(status+' '+path+' (binary, non-text, or over size limit; no preview)');continue;}
     if(!lines.length)continue;
-    const heading='--- '+path+'（- 旧行号 / + 新行号）';
+    const heading='--- '+path+' (- old line / + new line)';
     budget.chars-=heading.length+1;
     output.push(heading);
     for(const line of lines){
-      if(line.length+1>budget.chars){output.push('… 文本预览达到上限。');budget.chars=0;break;}
+      if(line.length+1>budget.chars){output.push('… Text preview limit reached.');budget.chars=0;break;}
       budget.chars-=line.length+1;output.push(line);
     }
   }
@@ -115,16 +115,16 @@ function preview(root,rows,budget){
 }
 function section(title,rows,hiddenCount,limited){
   const summary=rows.slice(0,maxShown).map(([status,path])=>status+' '+path);
-  if(rows.length>maxShown)summary.push('…另有 '+(rows.length-maxShown)+' 项未展示');
-  if(hiddenCount)summary.push('… '+hiddenCount+' 项因路径、类型或读取限制未检查或未展示');
-  if(limited)summary.push('… 仅检查有限条目，结果不完整');
-  if(!summary.length)summary.push('无变更');
+  if(rows.length>maxShown)summary.push('… '+(rows.length-maxShown)+' more entries not shown');
+  if(hiddenCount)summary.push('… '+hiddenCount+' entries omitted for path, type, or read limits');
+  if(limited)summary.push('… Only a limited number of entries were checked.');
+  if(!summary.length)summary.push('No changes');
   return title+'：\n'+summary.join('\n');
 }
 
 export function inspectDarwinDiff(root){
   if(git(root,['rev-parse','--show-toplevel'])[0]?.trimEnd()!==root)
-    throw new Error('项目必须是 Git 工作树根。');
+    throw new Error('Project must be the Git worktree root.');
   // Index vs HEAD never needs to read or transform worktree contents.
   const stagedRaw=git(root,['diff','--cached','--raw','--no-abbrev','-z','--no-renames','--no-ext-diff','--no-textconv',
     '--ignore-submodules=all','--']);
@@ -145,7 +145,7 @@ export function inspectDarwinDiff(root){
     if(status)unstaged.push([status,match[3],match[2],data]);
   }
   const patchBudget={files:0,chars:maxPatchChars};
-  return '当前项目整体 Git 变更（不只包含 Darwin；文本仅在本机显示，不含未跟踪文件）。\n'+
-    section('已暂存（相对 HEAD）',staged,hiddenStaged,stagedRaw.length>maxEntries*2)+preview(root,staged,patchBudget)+'\n'+
-    section('未暂存（原始文件与索引比较；不运行 Git 转换规则）',unstaged,hiddenIndex+unknown,index.length>maxEntries)+preview(root,unstaged,patchBudget);
+  return 'Git changes for this project (not only Darwin changes). Text stays local; untracked files are excluded.\n'+
+    section('Staged (against HEAD)',staged,hiddenStaged,stagedRaw.length>maxEntries*2)+preview(root,staged,patchBudget)+'\n'+
+    section('Unstaged (raw files against the index; no Git filters)',unstaged,hiddenIndex+unknown,index.length>maxEntries)+preview(root,unstaged,patchBudget);
 }

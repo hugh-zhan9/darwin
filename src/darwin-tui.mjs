@@ -48,12 +48,15 @@ export function canUseDarwinTui({input=process.stdin,output=process.stdout,env=p
 
 // Returns the text plane and cursor only, with no terminal control sequences.
 // Treat everything belonging to the user/model/project as text, including ESC.
-const toneLabel={user:'你  ',assistant:'Darwin  ',tool:'工具  ',notice:'',approval:'审批  '};
+const toneLabel={user:'› ',assistant:'● ',tool:'  ',notice:'',approval:'Approval  '};
 const wrappedCache=new WeakMap();
 function rowsFor(entry,width){
   let cached=wrappedCache.get(entry);
   if(cached?.width===width&&cached.text===entry.text&&cached.tone===entry.tone)return cached.rows;
-  const rows=wrap((Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'')+scrub(entry.text),width);
+  const prefix=Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'';
+  const columns=cells(prefix);
+  const rows=wrap(scrub(entry.text),Math.max(1,width-columns))
+    .map((text,i)=>(i?' '.repeat(columns):prefix)+text);
   wrappedCache.set(entry,{width,text:entry.text,tone:entry.tone,rows});
   return rows;
 }
@@ -71,11 +74,29 @@ function clipPath(value,max){
   return clip(text,1)+'…'+tail.join('');
 }
 
+const sessionUuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+function footerIdentity(header,contentWidth){
+  const sep='  ·  ', sepWidth=cells(sep), model=line(header.model), cwd=line(header.cwd);
+  const id=typeof header.sessionId==='string'&&sessionUuid.test(header.sessionId)&&header.sessionId.length<=contentWidth?
+    header.sessionId:'';
+  // The UUID is never elided. If there is no room beside it, compact the
+  // other fields (directory first among them), or omit them entirely.
+  const budget=contentWidth-(id?id.length+sepWidth:0);
+  if(budget<1)return id;
+  const textFields=[model,cwd].filter(Boolean);
+  if(cells(textFields.join(sep))<=budget)return [...textFields,id].filter(Boolean).join(sep);
+  let modelName=clip(model,cwd?Math.floor(budget/2):budget);
+  let pathWidth=budget-cells(modelName)-(modelName&&cwd?sepWidth:0);
+  if(cwd&&pathWidth<6){modelName='';pathWidth=budget;}
+  const path=clipPath(cwd,Math.max(0,pathWidth));
+  return [modelName,path,id].filter(Boolean).join(sep);
+}
+
 export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offset=0,
   prompt='',kind='compose',draft=[],caret=draft.length,commands=[]}={}){
   const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
   const contentWidth=w-1;
-  const active=kind==='approval'?'需确认':kind==='select'?'本机选择':kind==='busy'?'处理中':'输入';
+  const active=kind==='approval'?'Confirmation required':kind==='select'?'Select locally':kind==='busy'?'Working':'Input';
   const normal=kind==='compose', dq=normal?'› ':kind==='busy'?'  ':'? ';
   const draftUnits=typeof draft==='string'?clusters(scrub(draft)):draft.map(scrub);
   const before=draftUnits.slice(0,caret).join(''), after=draftUnits.slice(caret).join('');
@@ -91,25 +112,22 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const first=Math.max(0,index-maxDraft+1);
   const showPlaceholder=normal&&h>=5&&draftUnits.length===0;
   const draftLines=all.slice(first,first+maxDraft).map((value,i)=>
-    (first+i===0?dq:' '.repeat(cells(dq)))+(showPlaceholder&&i===0?'输入任务…':value));
+    (first+i===0?dq:' '.repeat(cells(dq)))+(showPlaceholder&&i===0?'Type a task…':value));
   const suggestions=normal&&draftUnits[0]==='/'&&!after&&/^[\w/.-]+$/.test(before)?
     commands.filter(command=>command.startsWith(before)).slice(0,5):[];
   const state=line(header.state)||active;
   const mode=line(header.permissions??header.mode);
-  const model=line(header.model);
+  const access=line(header.mode);
   const effort=line(header.effort);
   const draftTone=showPlaceholder?'muted':'plain';
-  const elevated=/独立工作树|每次写入须确认|子 Agent|同侪|交接|默契|异议/.test(mode);
-  const idle=normal&&['等待输入','输入'].includes(state);
+  const elevated=/controlled edits|git worktree|confirm each write|subagents|peers|handoff|preferences|objection/i.test(mode);
+  const idle=normal&&['Waiting for input','Input'].includes(state);
   const status=clip([
-    (elevated||kind==='approval')?mode:null,
-    !idle?state:null,
-    !idle&&effort&&!['默认','未选择','提供方默认'].includes(effort)?'推理 '+effort:null,
+    (elevated||kind==='approval')?mode:['Chat only','Read only','Controlled edits'].includes(access)?access:null,
+    !idle&&!header.modelPending?state:null,
+    !idle&&effort&&!['Default','Not selected','Provider default'].includes(effort)?'Effort '+effort:null,
   ].filter(Boolean).join('  ·  '),contentWidth);
-  const modelName=clip(model,Math.max(8,Math.floor(contentWidth/2)));
-  const metaSeparator=modelName?'  ·  ':'';
-  const pathWidth=contentWidth-cells(modelName)-cells(metaSeparator);
-  const meta=clip(modelName+(header.cwd&&pathWidth>=6?metaSeparator+clipPath(header.cwd,pathWidth):''),contentWidth);
+  const meta=footerIdentity(header,contentWidth);
   // Shrinking a live terminal never clears the draft or exits raw mode. The
   // start-up gate chooses readline for already-small terminals.
   if(h<5) {
@@ -120,9 +138,9 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
       row,column:Math.min(w,col),maxOffset:0,suggestions};
   }
   const top=[clip(['Darwin',line(header.version)].filter(Boolean).join('  ·  '),contentWidth)];
-  const approvalHint='仅接受键入确认 · Esc 拒绝 · PgUp 审批详情';
+  const approvalHint='Type to confirm · Esc decline · PgUp details';
   const contextual=h>=8&&(suggestions.length?'Tab '+suggestions.join('  '):
-    kind==='approval'?approvalHint:kind==='select'?'Esc 返回':kind==='busy'?'Esc / Ctrl-C 中断':/^(离席续接|茶话问题)/.test(prompt)?line(prompt):'');
+    kind==='approval'?approvalHint:kind==='select'?'Esc back':kind==='busy'?'Esc / Ctrl-C interrupt':/^(Handoff|Tea)/.test(prompt)?line(prompt):'');
   const rule='─'.repeat(contentWidth);
   const frameBox=h>=8;
   const footer=[
@@ -130,29 +148,37 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     ...(frameBox?[[rule,'muted']]:[]),
     ...draftLines.map((text,i)=>[text,i===0?draftTone:'plain']),
     ...(frameBox?[[rule,'muted']]:[]),
-    ...(h>=6&&meta?[[meta,'muted']]:[]),
     ...(status?[[status,'muted']]:[]),
+    ...(h>=6&&meta?[[meta,'muted']]:[]),
   ];
   const bodyHeight=Math.max(0,h-top.length-footer.length);
-  const history=entries.flatMap(entry=>rowsFor(entry,contentWidth));
+  const history=entries.flatMap(entry=>rowsFor(entry,contentWidth).map(text=>[text,
+    entry.tone==='user'?'user':entry.tone==='tool'?'muted':'plain']));
   const maxOffset=Math.max(0,history.length-bodyHeight);
   const boundedOffset=Math.min(maxOffset,Math.max(0,offset));
   const end=history.length-boundedOffset;
-  const recent=history.slice(Math.max(0,end-bodyHeight),end);
-  // The idle footer never carries a shortcut billboard. Only when someone
-  // actually scrolls the transcript do we show the way back to its bottom.
-  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=clip('历史 · PgDn 返回最新',contentWidth);
+  const showPending=!boundedOffset&&bodyHeight>0&&header.modelPending===true;
+  const room=bodyHeight-(showPending?1:0);
+  const recent=history.slice(Math.max(0,end-room),end);
+  if(showPending) {
+    const {attempt,maxRetries}=header.modelRetry??{};
+    const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
+    recent.push([retry?`… Retrying ${attempt}/${maxRetries}`:'… Waiting for model','muted']);
+  }
+  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip('History · PgDn to latest',contentWidth),'muted'];
   const inputRow=top.length+bodyHeight+(contextual?1:0)+(frameBox?1:0)+1;
-  // Keep the first transcript row under the header without shifting the
-  // footer as output grows. Pad the middle, never the prompt.
-  const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??'');
-  const paintedRows=[...top.map(text=>[text,'plain']),...body.map((text,i)=>[text,boundedOffset&&i===bodyHeight-1?'muted':'plain']),...footer];
+  // Keep the transcript under the header and pad the middle, never the prompt.
+  const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??['','plain']);
+  const paintedRows=[...top.map(text=>[text,'plain']),...body,...footer];
   return {lines:paintedRows.map(([text])=>clip(text,contentWidth)),styles:paintedRows.map(([,style])=>style),
     row:Math.min(h,inputRow+(index-first)),column:Math.min(w,col),maxOffset,suggestions};
 }
 
 export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[],env=process.env}={}){
   const color=!env.NO_COLOR;
+  const background=Number(String(env.COLORFGBG??'').split(';').at(-1));
+  const light=background===7||background===15||background>=244&&background<=255;
+  const userShade=CSI+(light?'48;5;254;38;5;235m':'48;5;238;38;5;255m');
   let header={},entries=[],entryLength=0,draft=[],caret=0,offset=0,closed=false,pending=null;
   let buffered='',pasting=false,pasted='',discardPaste=false,frame,escapeTimer,geometry='';
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
@@ -170,14 +196,15 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const plane=frame.lines.map((text,i)=>{
       const style=frame.styles[i];
       if(!resized&&previous?.lines[i]===text&&previous?.styles[i]===style)return '';
-      const presented=color&&style==='muted'&&text?muted+text+resetStyle:text;
+      const presented=!color||!text?text:style==='muted'?muted+text+resetStyle:style==='user'?
+        userShade+text+' '.repeat(Math.max(0,Math.min(360,output.columns||80)-1-cells(text)))+resetStyle:text;
       return ansi(i+1,1)+presented+CSI+'K';
     }).join('');
     output.write(CSI+'?25l'+(resized?CSI+'2J':'')+plane+ansi(frame.row,frame.column)+CSI+'?25h');
   }
   function append(text,{tone='notice'}={}){
     const body=scrub(text);
-    const display=body.length>65536?body.slice(0,65536)+'\n[显示已截断]':body;
+    const display=body.length>65536?body.slice(0,65536)+'\n[Display truncated]':body;
     const entry={text:display,tone};
     entries.push(entry);
     entryLength+=display.length;
@@ -302,8 +329,8 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     append,
     question(prompt,{signal,kind='compose',draft:initialDraft,echo=true}={}){
       if(closed||signal?.aborted)return Promise.resolve(null);
-      if(pending)throw new Error('Darwin TUI 已有一项待输入操作。');
-      if(!['compose','approval','select'].includes(kind))throw new Error('Darwin TUI 输入模式无效。');
+      if(pending)throw new Error('Darwin TUI is already waiting for input.');
+      if(!['compose','approval','select'].includes(kind))throw new Error('Invalid Darwin TUI input mode.');
       return new Promise(resolve=>{
         const abort=()=>settle(null);
         pending={prompt,kind,signal,resolve,abort,echo:echo!==false};

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -109,7 +109,7 @@ async function setup(t,{trust='matching',historyScenario=false}={}) {
       child.stdout.on('data',check);child.on('exit',stopped);check();
     });
   }
-  return {cwd,stateDir,child,requests,log,waitFor,sourcePath,privateText,send:text=>child.stdin.write(text)};
+  return {cwd,stateDir,child,requests,log,raw:()=>out,waitFor,sourcePath,privateText,send:text=>child.stdin.write(text)};
 }
 
 
@@ -117,7 +117,7 @@ const requiresPty={skip:!python||process.platform==='win32',timeout:14_000};
 const oneGoal='hello from a fact-free synthetic draft';
 const payload=request=>JSON.parse(request.messages.at(-1).content);
 async function start(f){
-  await f.waitFor(/输入任务…/);
+  await f.waitFor(/Type a task…/);
   assert.equal(f.requests.length,0);
   f.send(oneGoal+'\r');
 }
@@ -141,7 +141,7 @@ test('trusted exact recipient sends one typed goal; declining file sharing retur
   const f=await setup(t);
   await start(f);
   await f.waitFor(/fixture-private-source\.mjs/);
-  await f.waitFor(/仅接受键入确认/);
+  await f.waitFor(/Type to confirm/);
   assertFirst(f);
   f.send('no\r');
   await f.waitFor(/fixture-project-reply/);
@@ -158,11 +158,11 @@ test('stale trusted binding does not speak without exact destination consent and
   const f=await setup(t,{trust:'stale'});
   await start(f);
   await f.waitFor(/127\.0\.0\.1:/);
-  await f.waitFor(/仅接受键入确认/);
+  await f.waitFor(/Type to confirm/);
   assert.equal(f.requests.length,0);
   f.send('yes\r');
   await f.waitFor(/fixture-private-source\.mjs/);
-  await f.waitFor(/仅接受键入确认/);
+  await f.waitFor(/Type to confirm/);
   assertFirst(f);
   f.send('yes\r');
   await f.waitFor(/fixture-project-reply/);
@@ -178,7 +178,7 @@ test('same window remembers only pure chat; file turn and cleared history never 
   await f.waitFor(/fixture pure answer/);
   assertFirst(f);
   f.send('explicit fixture file request\r');
-  await f.waitFor(/仅接受键入确认/);
+  await f.waitFor(/Type to confirm/);
   assert.deepEqual(payload(f.requests[1]).history,[{prompt:oneGoal,answer:'fixture pure answer'}]);
   f.send('yes\r');
   await f.waitFor(/fixture file answer/);
@@ -190,9 +190,49 @@ test('same window remembers only pure chat; file turn and cleared history never 
   for(const privateValue of ['explicit fixture file request','fixture file answer',f.sourcePath,f.privateText,f.cwd])
     assert.ok(!JSON.stringify(next).includes(privateValue));
   f.send('/clear\r');
-  await f.waitFor(/已清空聊天上下文/);
+  await f.waitFor(/Chat context cleared/);
   f.send('new fixture question\r');
   await f.waitFor(/fixture fresh answer/);
   assert.deepEqual(Object.keys(payload(f.requests[4])).sort(),['capabilities','goal','role']);
+  await stop(f);
+});
+
+test('footer has no pre-created id and tracks the persisted session through clear, resume, and fork',requiresPty,async t=>{
+  const f=await setup(t,{historyScenario:true});
+  await f.waitFor(/Type a task…/);
+  await f.waitFor(/fixture\/local/);
+  const uuid=/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/;
+  const footerIds=()=>[...f.raw().matchAll(/\x1b\[30;1H(?:\x1b\[[0-9;]+m)?([^\x1b]*)/g)]
+    .map(match=>match[1].match(uuid)?.[0]).filter(Boolean);
+  const journal=join(f.stateDir,'agent-chat-v1');
+  assert.deepEqual(footerIds(),[]);
+  assert.equal(existsSync(journal),false);
+  f.send(oneGoal+'\r');
+  await f.waitFor(/fixture pure answer/);
+  await f.waitFor(/Type a task…/);
+  const first=footerIds().at(-1);
+  assert.match(first??'',uuid);
+  assert.equal(JSON.parse(readFileSync(join(journal,first,'session.json'),'utf8')).id,first);
+  f.send('/clear\r');
+  await f.waitFor(/Chat context cleared/);
+  await f.waitFor(/Type a task…/);
+  const second=footerIds().at(-1);
+  assert.match(second??'',uuid);assert.notEqual(second,first);
+  assert.equal(JSON.parse(readFileSync(join(journal,second,'session.json'),'utf8')).id,second);
+  f.send('/resume '+first+'\r');
+  await f.waitFor(/Type to confirm/);
+  f.send('yes\r');
+  await f.waitFor(/Type a task…/);
+  assert.equal(footerIds().at(-1),first);
+  f.send('/fork\r');
+  await f.waitFor(/Type to confirm/);
+  f.send('yes\r');
+  await f.waitFor(/Chat forked/);
+  await f.waitFor(/Type a task…/);
+  const third=footerIds().at(-1);
+  assert.match(third??'',uuid);assert.notEqual(third,first);assert.notEqual(third,second);
+  assert.deepEqual(readdirSync(journal).sort(),[first,second,third].sort());
+  assert.equal(JSON.parse(readFileSync(join(journal,third,'session.json'),'utf8')).id,third);
+  assert.doesNotMatch(JSON.stringify(f.requests),uuid);
   await stop(f);
 });
