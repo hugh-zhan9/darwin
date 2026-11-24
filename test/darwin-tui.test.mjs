@@ -56,18 +56,18 @@ function screen(output){
 
 test('absolute viewport paints a tight header, middle transcript and physical footer through resize',async t=>{
   const {input,output,tui}=fixture(t);
-  tui.setHeader({project:'demo',cwd:'/project/demo',model:'grok/fixture',mode:'只读',effort:'high',version:'0.1'});
+  tui.setHeader({project:'demo',cwd:'/project/demo',model:'grok/fixture',mode:'Read only',effort:'high',version:'0.1'});
   const answer=tui.question('Your goal',{kind:'compose'});
   const initial=screen(output);
   assert.match(initial[0],/^Darwin ·|^Darwin {2}·/);
   assert.match(initial[19],/^─+$/);
-  assert.equal(initial[20],'› 输入任务…');
+  assert.equal(initial[20],'› Type a task…');
   assert.match(initial[21],/^─+$/);
-  assert.equal(initial[22],'只读');
+  assert.equal(initial[22],'Read only');
   assert.equal(initial[23],'grok/fixture  ·  /project/demo');
   assert.ok(initial.slice(1,19).every(row=>!row));
   assert.doesNotMatch(initial.join('\n'),/Your goal|Ctrl-J|PgUp/);
-  assert.match(output.writes.join(''),/\x1b\[2;90m› 输入任务…\x1b\[0m/);
+  assert.match(output.writes.join(''),/\x1b\[2;90m› Type a task…\x1b\[0m/);
   tui.append('one-role-body\x1b[2J',{tone:'assistant'});
   tui.append('two-tool-body',{tone:'tool'});
   const active=screen(output);
@@ -78,13 +78,13 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
   input.send('你好');
   assert.match(output.writes.at(-1),/› 你好/);
   assert.doesNotMatch(output.writes.at(-1),/\x1b\[2;90m› 你好/);
-  assert.doesNotMatch(screen(output).join('\n'),/输入任务…/);
+  assert.doesNotMatch(screen(output).join('\n'),/Type a task…/);
   input.send('\n');input.send('保留第二行');
   for (const [columns,rows] of [[48,12],[32,8],[110,30]]) {
     output.columns=columns;output.rows=rows;output.emit('resize');
     const frame=screen(output);
     assert.match(frame.at(-1),/grok\/fixture/);
-    assert.doesNotMatch(frame.at(-1),/只读|推理/);
+    assert.doesNotMatch(frame.at(-1),/Read only|Effort/);
     assert.match(frame.join('\n'),/保留第二行/);
   }
   input.send('\r');
@@ -193,7 +193,7 @@ try:
     while time.monotonic() < deadline:
         if select.select([master], [], [], .05)[0]:
             observed += os.read(master, 65536)
-            if not wrote and '› 输入任务…'.encode() in observed:
+            if not wrote and '› Type a task…'.encode() in observed:
                 assert not termios.tcgetattr(slave)[3] & termios.ICANON, 'not raw while waiting'
                 os.write(master, payload)
                 wrote = True
@@ -260,23 +260,23 @@ test('NO_COLOR disables composer ANSI tones without changing geometry or edit be
   const {input,output,tui}=fixture(t,{NO_COLOR:'1'});
   const result=tui.question('Ignored heading');
   assert.doesNotMatch(output.writes.join(''),/\x1b\[2;90m/);
-  assert.equal(screen(output).at(-2),'› 输入任务…');
+  assert.equal(screen(output).at(-2),'› Type a task…');
   input.send('内容\r');
   assert.equal(await result,'内容');
 });
 
 test('elevated scope and active confirmation still have a contextual permission row',async t=>{
   const {tui,output,input}=fixture(t);
-  tui.setHeader({cwd:'/repo/worktree',model:'fixture/local',mode:'独立工作树',permissions:'仅 Git 跟踪文件 · 每次写入须确认'});
+  tui.setHeader({cwd:'/repo/worktree',model:'fixture/local',mode:'Git worktree',permissions:'Tracked Git files only · Confirm each write'});
   const draft=tui.question('输入任务');
-  assert.match(screen(output).at(-2),/每次写入须确认/);
+  assert.match(screen(output).at(-2),/Confirm each write/);
   input.send('review\r');
   assert.equal(await draft,'review');
   const approval=tui.question('精确文件范围',{kind:'approval'});
   const active=screen(output).join('\n');
   assert.match(active,/精确文件范围/);
-  assert.match(active,/仅接受键入确认/);
-  assert.match(active,/每次写入须确认.*需确认/);
+  assert.match(active,/Type to confirm/);
+  assert.match(active,/Confirm each write.*Confirmation required/);
   input.send('no\r');
   assert.equal(await approval,'no');
 });
@@ -294,21 +294,32 @@ test('footer keeps a genuine complete session UUID before compacting directory a
 
 test('transcript visually separates user, model, tools and non-persistent pending state',t=>{
   const {tui,output}=fixture(t,{COLORFGBG:'0;15'});
-  tui.setHeader({cwd:'/repo/demo',model:'fixture/local',mode:'仅聊天',state:'处理中'});
+  tui.setHeader({cwd:'/repo/demo',model:'fixture/local',mode:'Chat only',state:'Working'});
   tui.append('用户提问',{tone:'user'});
   tui.setHeader({modelPending:true});
   let visible=screen(output).join('\n');
   assert.match(visible,/^› 用户提问/m);
-  assert.match(visible,/… 等待模型/);
+  assert.match(visible,/… Waiting for model/);
   assert.doesNotMatch(visible,/^● /m);
   assert.match(output.writes.join(''),/\x1b\[48;5;254;38;5;235m› /);
   tui.setHeader({modelPending:false});
   tui.append('读取返回摘要',{tone:'tool'});
   tui.append('模型答复',{tone:'assistant'});
   visible=screen(output).join('\n');
-  assert.doesNotMatch(visible,/… 等待模型|工具  |你  |Darwin Darwin/);
+  assert.doesNotMatch(visible,/… Waiting for model|工具  |你  |Darwin Darwin/);
   assert.match(visible,/^  读取返回摘要/m);
   assert.match(visible,/^● 模型答复/m);
   assert.equal(screen(output).at(-1),'fixture/local  ·  /repo/demo');
-  assert.match(screen(output).at(-2),/仅聊天/);
+  assert.match(screen(output).at(-2),/Chat only/);
+});
+
+
+test('shows the exact English retry ordinal only while an actual request is pending',t=>{
+  const {tui,output}=fixture(t);
+  tui.setHeader({modelPending:true,modelRetry:{attempt:7,maxRetries:10}});
+  assert.match(screen(output).join('\n'),/… Retrying 7\/10/);
+  tui.setHeader({modelPending:true,modelRetry:{attempt:11,maxRetries:10}});
+  assert.match(screen(output).join('\n'),/… Waiting for model/);
+  tui.setHeader({modelPending:false,modelRetry:null});
+  assert.doesNotMatch(screen(output).join('\n'),/Waiting for model|Retrying/);
 });

@@ -48,7 +48,7 @@ export function canUseDarwinTui({input=process.stdin,output=process.stdout,env=p
 
 // Returns the text plane and cursor only, with no terminal control sequences.
 // Treat everything belonging to the user/model/project as text, including ESC.
-const toneLabel={user:'› ',assistant:'● ',tool:'  ',notice:'',approval:'审批  '};
+const toneLabel={user:'› ',assistant:'● ',tool:'  ',notice:'',approval:'Approval  '};
 const wrappedCache=new WeakMap();
 function rowsFor(entry,width){
   let cached=wrappedCache.get(entry);
@@ -96,7 +96,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   prompt='',kind='compose',draft=[],caret=draft.length,commands=[]}={}){
   const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
   const contentWidth=w-1;
-  const active=kind==='approval'?'需确认':kind==='select'?'本机选择':kind==='busy'?'处理中':'输入';
+  const active=kind==='approval'?'Confirmation required':kind==='select'?'Select locally':kind==='busy'?'Working':'Input';
   const normal=kind==='compose', dq=normal?'› ':kind==='busy'?'  ':'? ';
   const draftUnits=typeof draft==='string'?clusters(scrub(draft)):draft.map(scrub);
   const before=draftUnits.slice(0,caret).join(''), after=draftUnits.slice(caret).join('');
@@ -112,7 +112,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const first=Math.max(0,index-maxDraft+1);
   const showPlaceholder=normal&&h>=5&&draftUnits.length===0;
   const draftLines=all.slice(first,first+maxDraft).map((value,i)=>
-    (first+i===0?dq:' '.repeat(cells(dq)))+(showPlaceholder&&i===0?'输入任务…':value));
+    (first+i===0?dq:' '.repeat(cells(dq)))+(showPlaceholder&&i===0?'Type a task…':value));
   const suggestions=normal&&draftUnits[0]==='/'&&!after&&/^[\w/.-]+$/.test(before)?
     commands.filter(command=>command.startsWith(before)).slice(0,5):[];
   const state=line(header.state)||active;
@@ -120,12 +120,12 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const access=line(header.mode);
   const effort=line(header.effort);
   const draftTone=showPlaceholder?'muted':'plain';
-  const elevated=/独立工作树|每次写入须确认|子 Agent|同侪|交接|默契|异议/.test(mode);
-  const idle=normal&&['等待输入','输入'].includes(state);
+  const elevated=/controlled edits|git worktree|confirm each write|subagents|peers|handoff|preferences|objection/i.test(mode);
+  const idle=normal&&['Waiting for input','Input'].includes(state);
   const status=clip([
-    (elevated||kind==='approval')?mode:['仅聊天','只读','受控写入'].includes(access)?access:null,
+    (elevated||kind==='approval')?mode:['Chat only','Read only','Controlled edits'].includes(access)?access:null,
     !idle&&!header.modelPending?state:null,
-    !idle&&effort&&!['默认','未选择','提供方默认'].includes(effort)?'推理 '+effort:null,
+    !idle&&effort&&!['Default','Not selected','Provider default'].includes(effort)?'Effort '+effort:null,
   ].filter(Boolean).join('  ·  '),contentWidth);
   const meta=footerIdentity(header,contentWidth);
   // Shrinking a live terminal never clears the draft or exits raw mode. The
@@ -138,9 +138,9 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
       row,column:Math.min(w,col),maxOffset:0,suggestions};
   }
   const top=[clip(['Darwin',line(header.version)].filter(Boolean).join('  ·  '),contentWidth)];
-  const approvalHint='仅接受键入确认 · Esc 拒绝 · PgUp 审批详情';
+  const approvalHint='Type to confirm · Esc decline · PgUp details';
   const contextual=h>=8&&(suggestions.length?'Tab '+suggestions.join('  '):
-    kind==='approval'?approvalHint:kind==='select'?'Esc 返回':kind==='busy'?'Esc / Ctrl-C 中断':/^(离席续接|茶话问题)/.test(prompt)?line(prompt):'');
+    kind==='approval'?approvalHint:kind==='select'?'Esc back':kind==='busy'?'Esc / Ctrl-C interrupt':/^(Handoff|Tea)/.test(prompt)?line(prompt):'');
   const rule='─'.repeat(contentWidth);
   const frameBox=h>=8;
   const footer=[
@@ -160,8 +160,12 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const showPending=!boundedOffset&&bodyHeight>0&&header.modelPending===true;
   const room=bodyHeight-(showPending?1:0);
   const recent=history.slice(Math.max(0,end-room),end);
-  if(showPending)recent.push([header.modelRetry?'… 正在重试 1/1':'… 等待模型','muted']);
-  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip('历史 · PgDn 返回最新',contentWidth),'muted'];
+  if(showPending) {
+    const {attempt,maxRetries}=header.modelRetry??{};
+    const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
+    recent.push([retry?`… Retrying ${attempt}/${maxRetries}`:'… Waiting for model','muted']);
+  }
+  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip('History · PgDn to latest',contentWidth),'muted'];
   const inputRow=top.length+bodyHeight+(contextual?1:0)+(frameBox?1:0)+1;
   // Keep the transcript under the header and pad the middle, never the prompt.
   const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??['','plain']);
@@ -200,7 +204,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   }
   function append(text,{tone='notice'}={}){
     const body=scrub(text);
-    const display=body.length>65536?body.slice(0,65536)+'\n[显示已截断]':body;
+    const display=body.length>65536?body.slice(0,65536)+'\n[Display truncated]':body;
     const entry={text:display,tone};
     entries.push(entry);
     entryLength+=display.length;
@@ -325,8 +329,8 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     append,
     question(prompt,{signal,kind='compose',draft:initialDraft,echo=true}={}){
       if(closed||signal?.aborted)return Promise.resolve(null);
-      if(pending)throw new Error('Darwin TUI 已有一项待输入操作。');
-      if(!['compose','approval','select'].includes(kind))throw new Error('Darwin TUI 输入模式无效。');
+      if(pending)throw new Error('Darwin TUI is already waiting for input.');
+      if(!['compose','approval','select'].includes(kind))throw new Error('Invalid Darwin TUI input mode.');
       return new Promise(resolve=>{
         const abort=()=>settle(null);
         pending={prompt,kind,signal,resolve,abort,echo:echo!==false};
