@@ -50,6 +50,26 @@ export class ChatGoalBridge {
         startingTurn:start?.id??null, steps:[]};
     });
   }
+  handoff(id,revision) {
+    const row=this.get(id);expect(row,revision);
+    const last=row.steps.at(-1);
+    let needsReconciliation=row.state==='unknown'||row.state==='awaiting_user_turn';
+    if(row.state==='awaiting_review') {
+      const head=this.receipt(row.session);
+      needsReconciliation=head.writerPresent||head.state!=='ready'||head.lastTurn?.id!==last?.turnId;
+    }
+    // This is a transportable audit snapshot, not a dispatch or source of authorization.
+    // Do not export prompts, model answers, private history or owner evidence prose.
+    return {
+      format:'darwin-goal-handoff/v1',
+      goal:{id:row.id,revision:row.revision,project:row.scope.project,session:row.session,
+        intent:row.contract.goal,acceptance:row.contract.acceptance,state:row.state},
+      lastCaptured:last?{turnId:last.turnId,state:last.receiptState,observedAt:last.at,artifacts:last.artifacts}:null,
+      acceptedByOwner:row.ownerAcceptance?{at:row.ownerAcceptance.at,turnId:row.ownerAcceptance.turnId}:null,
+      next:needsReconciliation?'reconcile-only':row.state==='accepted_by_user'?'complete':row.state==='awaiting_review'?'owner-review':'fresh-scoped-follow-up',
+      permissions:'none',
+    };
+  }
   prepare(id,revision,note,{readOnly=false}={}) {
     if(!safe(note,430))fail('续接必须是简短的新情况、证据或下一步，不能自动重放原请求。');
     const current=this.get(id);

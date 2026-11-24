@@ -125,3 +125,48 @@ test('read-only driver rejects model-proposed writes and does not replay an uncl
   await assert.rejects(continueReadOnly(reopened,{id:item.id,revision:pending.revision,note:'Replay',transport:{async decide(){assert.fail('no replay');}}}),/不可发起续接/);
   assert.equal(reopened.get(item.id).pending.mode,'read-only/v1');
 });
+
+test('explicit handoff exports the exact existing goal and captured artifact, no prompt or extra authority',async t=>{
+  const f=fixture(t), start=await f.chat('ORIGINAL_PRIVATE_PROMPT');
+  const bridge=new ChatGoalBridge(f.store());
+  const item=bridge.bind({session:start.rec.id,goal:'Review implementation',acceptance:'Explain the actual file'});
+  const config=join(f.dir,'config.json');
+  writeFileSync(config,JSON.stringify({projects:{fixture:f.root,alias:f.root},stateDir:f.stateDir}));
+  const handoff=(revision,project='fixture')=>runContinuityCli(['chat-handoff','--project',project,'--id',item.id,'--revision',String(revision)],config,{emit(){}});
+  const pending=bridge.prepare(item.id,1,'PRIVATE_PENDING_NOTE');
+  assert.equal((await handoff(2)).next,'reconcile-only');
+  assert.doesNotMatch(JSON.stringify(await handoff(2)),/PRIVATE_PENDING_NOTE|ORIGINAL_PRIVATE_PROMPT/);
+  await assert.rejects(()=>handoff(1),/版本已变化/);
+  await assert.rejects(()=>handoff(2,'alias'),/不属于当前项目/);
+  const chat=await f.chat(pending.prompt,pending.session,{check:true});
+  const captured=bridge.capture(item.id,2);
+  const report=await handoff(captured.revision);
+  assert.equal(report.format,'darwin-goal-handoff/v1');
+  assert.equal(report.goal.id,item.id);
+  assert.equal(report.goal.session,start.rec.id);
+  assert.deepEqual(report.lastCaptured.artifacts,captured.steps[0].artifacts);
+  assert.equal(report.lastCaptured.turnId,chat.rec.turns.at(-1).id);
+  assert.equal(report.next,'owner-review');
+  assert.equal(report.acceptedByOwner,null);
+  assert.equal(report.permissions,'none');
+  assert.doesNotMatch(JSON.stringify(report),/model prose|PRIVATE_PENDING_NOTE|ORIGINAL_PRIVATE_PROMPT/);
+  assert.equal(bridge.get(item.id).revision,captured.revision);
+  const accepted=bridge.accept(item.id,captured.revision,'PRIVATE_ACCEPTANCE_PROSE');
+  const done=await handoff(accepted.revision);
+  assert.equal(done.next,'complete');
+  assert.equal(done.acceptedByOwner.turnId,report.lastCaptured.turnId);
+  assert.doesNotMatch(JSON.stringify(done),/PRIVATE_ACCEPTANCE_PROSE/);
+});
+
+test('handoff does not offer acceptance of a captured turn superseded in the attached session',async t=>{
+  const f=fixture(t),{rec}=await f.chat('Start'),bridge=new ChatGoalBridge(f.store());
+  const goal=bridge.bind({session:rec.id,goal:'Review one implementation',acceptance:'Explain the result'});
+  const step=bridge.prepare(goal.id,1,'Look at the tracked fixture');
+  await f.chat(step.prompt,rec.id,{check:true});
+  const captured=bridge.capture(goal.id,2);
+  await f.chat('UNRELATED_NEW_TASK_PROMPT',rec.id);
+  const handoff=bridge.handoff(goal.id,captured.revision);
+  assert.equal(handoff.next,'reconcile-only');
+  assert.equal(handoff.lastCaptured.turnId,captured.steps[0].turnId);
+  assert.doesNotMatch(JSON.stringify(handoff),/UNRELATED_NEW_TASK_PROMPT/);
+});

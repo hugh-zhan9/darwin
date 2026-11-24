@@ -4,9 +4,9 @@ import { homedir } from 'node:os';
 import { ContinuityStore, watchContinuity } from './darwin-continuity.mjs';
 import { ChatGoalBridge, continueReadOnly } from './darwin-continuity-chat.mjs';
 
-const usage='darwin agent continuity <chat-bind|chat-goals|chat-status|chat-continue|chat-run-read-only|chat-capture|chat-accept|chat-abandon|goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|notices|ack> --project NAME [--config PATH]';
+const usage='darwin agent continuity <chat-bind|chat-goals|chat-status|chat-handoff|chat-continue|chat-run-read-only|chat-capture|chat-accept|chat-abandon|goal-create|goals|status|run|pause|resume|defer|resolve|cancel|unknown|schedule-preview|schedule-confirm|schedule-cancel|schedules|tick|watch|notices|ack> --project NAME [--config PATH]';
 const operationFlags={
-  'chat-bind':['session','goal','acceptance'], 'chat-goals':[], 'chat-status':['id'],
+  'chat-bind':['session','goal','acceptance'], 'chat-goals':[], 'chat-status':['id'], 'chat-handoff':['id','revision'],
   'chat-continue':['id','revision','note'], 'chat-run-read-only':['id','revision','note'], 'chat-capture':['id','revision'],
   'chat-accept':['id','revision','evidence'], 'chat-abandon':['id','revision'],
   'goal-create':['goal','path'], goals:[], status:['id'], run:['id','revision'], pause:['id','revision'],
@@ -71,6 +71,7 @@ export async function runContinuityCli(args,defaultConfig,{emit=record=>console.
     case 'chat-bind':result=bridge.bind(o);break;
     case 'chat-goals':result=bridge.list();break;
     case 'chat-status':result=bridge.get(id);break;
+    case 'chat-handoff':result=bridge.handoff(id,revision);break;
     case 'chat-continue':result=bridge.prepare(id,revision,o.note);break;
     case 'chat-run-read-only': {
       const controller=new AbortController(), stop=()=>controller.abort();
