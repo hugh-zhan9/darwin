@@ -10,6 +10,20 @@ import { parse } from '../bin/darwin.mjs';
 import { socketAvailable } from '../src/service-runner.mjs';
 import { createServer } from 'node:net';
 
+// These lifecycle fixtures intercept launchctl; still parse the actual plist,
+// using the native tool on macOS and Python's standard parser on Linux.
+const nativePlist = existsSync('/usr/bin/plutil');
+const fixturePlist = nativePlist || (process.platform === 'linux' && existsSync('/usr/bin/python3'));
+const plistFixtureOptions = { skip: fixturePlist ? false : 'no supported plist parser for the service fixture' };
+function parseFixturePlist(args, options) {
+  if (nativePlist) return spawnSync('/usr/bin/plutil', args, options);
+  assert.deepEqual(args.slice(0, 4), ['-convert', 'json', '-o', '-']);
+  assert.equal(args.length, 5);
+  return spawnSync('/usr/bin/python3', ['-I', '-c',
+    'import json, plistlib, sys; f = open(sys.argv[1], "rb"); json.dump(plistlib.load(f), sys.stdout)',
+    args[4]], options);
+}
+
 function fixture(t) {
   const dir = realpathSync(mkdtempSync('/tmp/god-service-'));
   const root = join(dir, 'project & space'), home = join(dir, 'home');
@@ -23,7 +37,7 @@ function fixture(t) {
   let loaded = false, failing = false, ready = true, owner = root;
   const calls = [];
   const run = (bin, args, options) => {
-    if (bin === '/usr/bin/plutil') return spawnSync(bin, args, options);
+    if (bin === '/usr/bin/plutil') return parseFixturePlist(args, options);
     if (bin !== '/bin/launchctl') throw new Error('Unexpected process command');
     calls.push(args);
     if (args[0] === 'print') return loaded ? { status: 0, stdout: `state = running\npid = ${process.pid}\nGOD_PROJECT_ROOT => ${owner}\n`, stderr: '' } : { status: 113, stdout: '', stderr: 'Could not find service' };
@@ -240,14 +254,14 @@ test('stale instance cleanup refuses symlinked directories or marker files and k
   assert.equal(readFileSync(join(outside, 'pid'), 'utf8'), '2147483647');
 });
 
-test('source absolute CLI paths and profiles survive reinstall independently of shell PATH',async t=>{
+test('source absolute CLI paths and profiles survive reinstall independently of shell PATH',plistFixtureOptions,async t=>{
  const f=fixture(t);const path=join(f.root,'config.json'),raw=JSON.parse(readFileSync(path,'utf8'));
  raw.sources=[{id:'external',provider:'github',enabled:true,host:'github.com',account:'U_fixture',profile:'fixture-login',cliPath:'/opt/tools/gh',container:'org/repo',types:['issue'],project:'test',agent:'codex',mode:'inspect',initialSync:'baseline',trustedActors:['U_fixture'],filters:{states:['open']},pollIntervalSeconds:60,maxPages:1,maxItems:1}];writeFileSync(path,JSON.stringify(raw));
  await f.service.mutate('install');f.service.env.PATH='/new/tools:/usr/bin';await f.service.mutate('install');
  assert.equal(f.service.config().sources[0].cliPath,'/opt/tools/gh');assert.equal(f.service.config().sources[0].profile,'fixture-login');assert.deepEqual(JSON.parse(readFileSync(path,'utf8')),raw);assert.doesNotMatch(f.service.descriptor().EnvironmentVariables.PATH,/\/tmp\/|\/private\/tmp\//);
 });
 
-test('source installation accepts its exact legacy entry and creates Darwin commands without adopting foreign scripts',async t=>{
+test('source installation accepts its exact legacy entry and creates Darwin commands without adopting foreign scripts',plistFixtureOptions,async t=>{
  const f=fixture(t);mkdirSync(join(f.home,'.local/bin'),{recursive:true});
  writeFileSync(join(f.root,'bin/god.mjs'),'// historical entry');
  for(const name of ['god','.god'])symlinkSync(join(f.root,'bin/god.mjs'),join(f.home,'.local/bin',name));
