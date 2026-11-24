@@ -21,12 +21,13 @@ async function fixture(t,respond,{reasoning=false}={}) {
   writeFileSync(join(root,'source.mjs'),'export const testedValue = 42;\n');
   const git=(...args)=>execFileSync('/usr/bin/git',['-C',root,...args],{stdio:'ignore'});
   git('init','-q');git('add','source.mjs');
-  const requests=[];
+  const requests=[],requestAuth=[];
   const server=createServer(async(req,res)=>{
     let raw='';
     for await(const chunk of req)raw+=chunk;
     const body=JSON.parse(raw);
     requests.push(body);
+    requestAuth.push(req.headers.authorization);
     const number=requests.length;
     const result=await respond(body,number);
     res.writeHead(200,{'content-type':'application/json'});
@@ -41,7 +42,7 @@ async function fixture(t,respond,{reasoning=false}={}) {
   };
   const model=await createDarwinTransport(config);
   t.after(()=>model.close());
-  return {root,stateDir,model,requests,config,home};
+  return {root,stateDir,model,requests,requestAuth,config,home};
 }
 const proposal=(action,args)=>({action,args});
 test('Darwin native transport sends real model requests and observes Darwin tool results without native tools or context files', { timeout:30000 }, async t=>{
@@ -112,7 +113,7 @@ test('session-local effort is applied by Darwin on actual synthetic requests wit
 });
 
 test('native read-only goal continuation uses its bound endpoint and refuses rerouted or legacy history',async t=>{
-  const {root,stateDir,model,requests,config,home}=await fixture(t,()=>proposal('finish',{text:'Done for review.'}));
+  const {root,stateDir,model,requests,requestAuth,config,home}=await fixture(t,()=>proposal('finish',{text:'Done for review.'}));
   async function start(transport){
     const input=['Original fixture prompt','/exit'];
     return runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport,signal:AbortSignal.timeout(5000),
@@ -126,16 +127,20 @@ test('native read-only goal continuation uses its bound endpoint and refuses rer
   const path=join(home,'config.json'),base={projects:{demo:root},stateDir,...config};
   const args=goal=>['chat-run-read-only','--project','demo','--id',goal.id,'--revision','1','--note','Inspect current revision','--allow-provider'];
   const announced=[],opts={emit(){},announce:text=>announced.push(text)};
-  writeFileSync(path,JSON.stringify({...base,modelProviders:{fixture:{...config.modelProviders.fixture,baseUrl:'http://127.0.0.1:1/v1'}}}));
+  const secret='synthetic-continuity-inline-5e7b';
+  const withSecret={...base,modelProviders:{fixture:{...config.modelProviders.fixture,apiKey:secret}}};
+  writeFileSync(path,JSON.stringify({...base,modelProviders:{fixture:{...config.modelProviders.fixture,baseUrl:'http://127.0.0.1:1/v1'}}}),{mode:0o600});
   await assert.rejects(runContinuityCli(args(goal),path,opts),/提供方地址与当前配置不一致/);
   assert.equal(bridge.get(goal.id).revision,1);
-  writeFileSync(path,JSON.stringify(base));
+  writeFileSync(path,JSON.stringify(withSecret));
   await assert.rejects(runContinuityCli(args(legacy),path,opts),/旧会话没有 Darwin 原生模型绑定/);
   assert.equal(bridge.get(legacy.id).revision,1);
   assert.equal(requests.length,1);
   const result=await runContinuityCli(args(goal),path,opts);
   assert.equal(result.goal.state,'awaiting_review');
   assert.equal(requests.length,2);
+  assert.equal(requestAuth[1],'Bearer '+secret);
+  assert.ok(!JSON.stringify([requests,announced,result]).includes(secret));
   assert.match(announced.at(-1),/fixture\/local.*chat\/completions/);
   const payload=JSON.parse(requests[1].messages.at(-1).content);
   assert.equal(payload.history.at(-1).prompt,'Original fixture prompt');

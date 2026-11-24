@@ -20,6 +20,11 @@ function run(bin, args, options = {}) {
   if (result.error || result.status !== 0) throw new Error(`${bin}: ${result.error?.message ?? result.stderr?.trim() ?? result.status}`);
   return result.stdout;
 }
+function readInstallationConfig(path) {
+  const text=readFileSync(path,'utf8');
+  try{return JSON.parse(text);}
+  catch{throw new Error('Darwin 本机配置不是有效的 JSON。');}
+}
 const copy = (source, destination) => cpSync(source, destination, { recursive: true, dereference: false, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE,
   filter: path => !lstatSync(path).isSocket() });
 
@@ -210,6 +215,7 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
       assertInstallationCompatible(config.stateDir, manifest.runtimeCompatibility, previousCapability);
       if (existsSync(config.stateDir)) { copy(config.stateDir, join(backup, 'state')); }
       copy(join(configRoot, 'config.json'), join(backup, 'config.json'));
+      chmodSync(join(backup, 'config.json'), 0o600);
       copy(join(configRoot, '.env'), join(backup, '.env'));
       chmodSync(join(backup, '.env'), 0o600);
       if (existsSync(config.tasksDir)) copy(config.tasksDir, join(backup, 'tasks'));
@@ -226,12 +232,12 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
       }
       if(renaming){
         mkdirSync(root,{mode:0o700});createdData=true;copy(oldDataRoot,root);
-        const raw=JSON.parse(readFileSync(join(root,'config.json'),'utf8'));
+        const raw=readInstallationConfig(join(root,'config.json'));
         writeFileSync(join(root,'config.json'),JSON.stringify({...relocatedConfig(raw,oldDataRoot,root),projects:config.projects},null,2)+'\n',{mode:0o600});
       }
       if (migrating) {
         mkdirSync(root, { recursive: true, mode: 0o700 }); createdData = true;
-        const raw = JSON.parse(readFileSync(join(configRoot, 'config.json'), 'utf8'));
+        const raw = readInstallationConfig(join(configRoot,'config.json'));
         writeFileSync(join(root, 'config.json'), JSON.stringify(migratedConfig(raw, config, root), null, 2) + '\n', { mode: 0o600 });
         copy(join(configRoot, '.env'), join(root, '.env')); chmodSync(join(root, '.env'), 0o600);
         if (existsSync(config.tasksDir)) copy(config.tasksDir, join(root, 'tasks'));

@@ -3,12 +3,14 @@ import {createHash} from 'node:crypto';
 import {request as httpRequest} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {Readable} from 'node:stream';
+import {PRIVATE_INLINE_AUTH} from './darwin-native-config.mjs';
 import {DARWIN_AGENT_INSTRUCTIONS} from './darwin-agent-instructions.mjs';
 
 const DIRECT='darwin-direct/v1';
 const BODY_LIMIT=128*1024, INPUT_LIMIT=128*1024, OUTPUT_LIMIT=9000;
 const PROVIDER=/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
 const MODEL=/^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,159}$/;
+const KEY=/^[\x21-\x7e]{1,8192}$/;
 const ENV=/^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const EFFORT=/^[a-z][a-z0-9_-]{0,23}$/;
 const own=(x,k)=>Object.hasOwn(x,k);
@@ -64,7 +66,10 @@ function resolveModel(config){
   if(!chosen)reject('config_error');
   const provider=providers[chosen.provider], target=endpoint(provider.baseUrl,provider.allowLocal);
   const remote=target.protocol==='https:';
-  if((remote||provider.apiKeyEnv!==undefined)&&(typeof provider.apiKeyEnv!=='string'||!ENV.test(provider.apiKeyEnv)))
+  const inline=own(provider,'apiKey'), envRef=own(provider,'apiKeyEnv');
+  if(inline&&(envRef||config[PRIVATE_INLINE_AUTH]!==true||typeof provider.apiKey!=='string'||!KEY.test(provider.apiKey)||
+    target.href.includes(provider.apiKey)||selectionContains(chosen,provider.apiKey))||
+    !inline&&(remote||envRef)&&(typeof provider.apiKeyEnv!=='string'||!ENV.test(provider.apiKeyEnv)))
     reject('config_error');
   const selection=Object.freeze({provider:chosen.provider,id:chosen.id});
   const binding=createHash('sha256').update(JSON.stringify([DIRECT,target.href,selection.provider,selection.id])).digest('hex');
@@ -143,11 +148,27 @@ async function readBounded(res,signal){
   catch{reject('model_format');}
   return message.content;
 }
+const selectionContains=(model,key)=>model.provider.includes(key)||model.id.includes(key);
+function containsKey(value,key) {
+  if(!key)return false;
+  const work=[value];
+  while(work.length){
+    const item=work.pop();
+    if(typeof item==='string'){if(item.includes(key))return true;}
+    else if(item&&typeof item==='object'){
+      for(const [name,child] of Object.entries(item)){
+        if(name.includes(key))return true;
+        work.push(child);
+      }
+    }
+  }
+  return false;
+}
 export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=60_000,env=process.env}={}){
   const {provider,target,selection,binding,models,levels}=resolveModel(config);
   if(typeof fetchImpl!=='function'||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>120_000)reject('config_error');
-  const key=provider.apiKeyEnv!==undefined&&object(env)&&own(env,provider.apiKeyEnv)?env[provider.apiKeyEnv]:undefined;
-  if(provider.apiKeyEnv!==undefined&&(typeof key!=='string'||!/^[\x21-\x7e]{1,8192}$/.test(key)))reject('config_error');
+  const key=provider.apiKey??(provider.apiKeyEnv!==undefined&&object(env)&&own(env,provider.apiKeyEnv)?env[provider.apiKeyEnv]:undefined);
+  if(provider.apiKeyEnv!==undefined&&(typeof key!=='string'||!KEY.test(key)))reject('config_error');
   const headers={'content-type':'application/json','accept':'application/json','accept-encoding':'identity',...(key?{authorization:'Bearer '+key}:{})};
   const shutdown=new AbortController();
   let effort;
@@ -182,7 +203,9 @@ export function createDarwinTransport(config,{fetchImpl=nativeRequest,timeoutMs=
           if(res.status===429)reject('provider_rate_limit');
           reject('provider_status');
         }
-        return await readBounded(res,combined);
+        const output=await readBounded(res,combined);
+        if(containsKey(JSON.parse(output),key))reject('model_format');
+        return output;
       }catch(e){
         if(signal.aborted||shutdown.signal.aborted)reject('cancelled');
         if(timer.signal.aborted)reject('model_timeout');

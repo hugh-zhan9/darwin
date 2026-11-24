@@ -83,7 +83,7 @@ function fixture(t) {
   writeFileSync(join(profile,'settings.json'),'INVALID_PI_PROFILE_SENTINEL');
   const env={...process.env,HOME:home,PI_CODING_AGENT_DIR:profile,NODE_OPTIONS:'--import='+forbidPi,PATH:path+':'+process.env.PATH};
   function config(overrides={}) {
-    writeFileSync(join(runtime,'config.json'),JSON.stringify({projects:{outer,inner},stateDir,...nativeModels,...overrides}));
+    writeFileSync(join(runtime,'config.json'),JSON.stringify({projects:{outer,inner},stateDir,...nativeModels,...overrides}),{mode:0o600});
   }
   function command(args=[],cwd=elsewhere) {
     return spawnSync('darwin',args,{cwd,env,encoding:'utf8',input:'yes\n',timeout:8000});
@@ -171,28 +171,39 @@ test('bare PATH command reaches chat with no Pi package or valid Pi profile',req
 });
 
 
-test('real PATH PTY dispatches a model turn over native HTTP when Pi imports are blocked',requiresPty,async t=>{
-  const f=fixture(t), requests=[];
+test('real PATH PTY dispatches a model turn over native HTTP using isolated inline auth with Pi imports blocked',requiresPty,async t=>{
+  const f=fixture(t), requests=[], key='synthetic-inline-pty-only-7b3d8c';
   const fixtureServer=createServer(async(req,res)=>{
     let raw='';
     for await(const chunk of req)raw+=chunk;
-    requests.push({path:req.url,body:JSON.parse(raw)});
+    requests.push({path:req.url,body:JSON.parse(raw),auth:req.headers.authorization});
     res.writeHead(200,{'content-type':'application/json'});
     res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',
-      content:JSON.stringify({action:'finish',args:{text:'Native PTY fixture reply.'}})}}]}));
+      content:JSON.stringify({action:'finish',args:{text:requests.length===1?'Native PTY fixture reply.':'model attempted to echo '+key}})}}]}));
   });
   await new Promise((resolve,reject)=>{fixtureServer.once('error',reject);fixtureServer.listen(0,'127.0.0.1',resolve);});
   t.after(()=>{fixtureServer.closeAllConnections();return new Promise(resolve=>fixtureServer.close(resolve));});
   const port=fixtureServer.address().port;
-  f.config({modelProviders:{'offline-a':localProvider('one',port)}});
+  f.config({modelProviders:{'offline-a':{...localProvider('one',port),apiKey:key}}});
   const git=spawnSync('/usr/bin/git',['-C',f.inner,'init','-q'],{encoding:'utf8'});
   assert.equal(git.status,0,git.stderr);
   const declined=await f.interactiveAsync(f.inner,[['继续？','no']]);
   assert.match(declined.stdout,new RegExp('127\\.0\\.0\\.1:'+port));
   assert.equal(requests.length,0);
-  const run=await f.interactiveAsync(f.inner,[['继续？','yes'],['你：','Native PTY fixture goal'],['Native PTY fixture reply.','/exit']]);
+  const run=await f.interactiveAsync(f.inner,[['继续？','yes'],['你：','Native PTY fixture goal'],['Native PTY fixture reply.','Ask for another fixture response'],['Darwin [incomplete]','/exit']]);
   assert.match(run.stdout,/Darwin \[answered\]：Native PTY fixture reply/);
-  assert.equal(requests.length,1);
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].auth,'Bearer '+key);
+  assert.equal(requests[1].auth,'Bearer '+key);
+  assert.ok(!JSON.stringify(requests.map(request=>request.body)).includes(key));
+  assert.ok(!run.stdout.includes(key));
+  const journal=join(f.stateDir,'agent-chat-v1');
+  for(const id of readdirSync(journal))
+    assert.ok(!readFileSync(join(journal,id,'session.json'),'utf8').includes(key));
+  const logs=f.command(['agent','logs','--lines','40'],f.inner);
+  assert.equal(logs.status,0,logs.stderr);
+  assert.ok(!logs.stdout.includes(key));
+  assert.match(logs.stdout,/model_format/);
   assert.equal(requests[0].path,'/v1/chat/completions');
   assert.equal(JSON.parse(requests[0].body.messages[1].content).goal,'Native PTY fixture goal');
 });

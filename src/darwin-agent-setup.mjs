@@ -77,6 +77,8 @@ function validate({provider,id,baseUrl,apiKeyEnv,allowLocal,config}){
     die('供应商简称无效。');
   const previous=config.modelProviders?.[provider];
   if(previous!==undefined&&!plain(previous))die('此供应商原配置无法保留，未覆盖。');
+  if(previous&&Object.hasOwn(previous,'apiKey'))
+    die('此供应商使用私有文件内联凭据；请在原私有配置中修改，不要把密钥输入设置向导。');
   const existing=previous?.models??[];
   if(!Array.isArray(existing))die('此供应商原模型列表无法保留，未覆盖。');
   const isLocal=baseUrl.startsWith('http://')&&allowLocal===true;
