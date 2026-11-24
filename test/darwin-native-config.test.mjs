@@ -72,7 +72,7 @@ test('inline and env reference cannot be combined; env-only remains compatible',
 test('idle TUI projects only local model display fields, never endpoint, inline auth, or workspace config',async t=>{
   const f=fixture(t);f.write();
   const preview=await readDarwinModelPreview(f.path,f.repo);
-  assert.deepEqual(preview,{model:'fixture/model',effort:'提供方默认'});
+  assert.deepEqual(preview,{model:'fixture/model',effort:'Provider default'});
   assert.ok(!JSON.stringify(preview).includes(token));
   assert.ok(!JSON.stringify(preview).includes('example.invalid'));
   assert.equal(await readDarwinModelPreview(f.path,f.dir),null);

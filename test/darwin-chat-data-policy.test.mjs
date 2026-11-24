@@ -34,10 +34,10 @@ test('approval quotes the actual recipient, scope and file without accepting raw
   assert.match(text,/https:\/\/model\.example\.test\/v1\/chat\/completions/);
   assert.ok(text.includes('/tmp/project\\u202e'));
   assert.ok(text.includes('src/a.mjs'));
-  assert.match(text,/指定文件的读取结果.*本地验证回执/);
+  assert.match(text,/an excerpt from the specified file.*a local verification receipt/);
   assert.doesNotMatch(text,/DO_NOT_EMIT|\u202e/u);
   for(const patch of [{action:'run a shell command'},{path:'../escape'},{data:['file-content','RAW_DATA']},
     {description:{...description,destination:'https://user:danger@model.example.test/v1/chat/completions'}},
     {description:{...description,destination:description.destination+'?key=not-for-display'}}])
-    assert.throws(()=>formatChatDataApproval({description,cwd:'/tmp/project',action:'read',path:'src/a.mjs',data:['file-content'],...patch}),/无法确定/);
+    assert.throws(()=>formatChatDataApproval({description,cwd:'/tmp/project',action:'read',path:'src/a.mjs',data:['file-content'],...patch}),/Could not verify/);
 });

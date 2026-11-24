@@ -161,14 +161,13 @@ test('native late model response has true pending lifecycle and renders a specif
   const prompts=['fixture question','/quit'],pending=[],answers=[];
   const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,signal:AbortSignal.timeout(3500),
     io:{question:async()=>prompts.shift(),progress(){},modelPending:value=>pending.push(value),answer:(...args)=>answers.push(args)}});
-  assert.equal(requests.length,2);
-  assert.deepEqual(requests[0],requests[1]);
+  assert.equal(requests.length,1);
   assert.deepEqual(pending,[true,false]);
   assert.equal(record.turns[0].state,'incomplete');
-  assert.match(answers[0][0],/等待模型超时/);
+  assert.match(answers[0][0],/Model request timed out/);
   assert.equal(answers[0][4].modelFailure,'model_timeout');
   assert.equal(answers[0][4].modelReply,false);
-  assert.equal(answers[0][4].retryUsed,true);
+  assert.equal(answers[0][4].retryUsed,0);
   assert.doesNotMatch(JSON.stringify(answers),new RegExp(marker));
 });
 
@@ -181,9 +180,9 @@ test('retry reuses one model request and its approved observation without replay
   const prompts=['Read the tracked fixture','/quit'],retry=[],answers=[],progress=[];
   const logger=createChatDiagnosticLog({directory:join(stateDir,'diagnostic')});
   try{
-    const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,logger,signal:AbortSignal.timeout(6000),
+    const record=await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,logger,foreground:true,modelStepBudgetMs:3500,signal:AbortSignal.timeout(6000),
       io:{question:async()=>prompts.shift(),progress:value=>progress.push(value),modelRetry:value=>retry.push(value),answer:(...args)=>answers.push(args)}});
-    assert.deepEqual(retry,[true,false]);
+    assert.deepEqual(retry,[{attempt:1,maxRetries:10},null]);
     assert.equal(requests.length,3);
     assert.deepEqual(requests[1],requests[2]);
     assert.match(JSON.stringify(requests[2]),/testedValue = 42/);
@@ -200,13 +199,13 @@ test('retry reuses one model request and its approved observation without replay
 test('an exhausted retry reports it once without representing a provider response as a model answer',async t=>{
   const {root,stateDir,model,requests}=await fixture(t,()=>({fixtureStatus:503}),{timeoutMs:3500});
   const prompts=['Hello','/quit'],retry=[],answers=[];
-  await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,signal:AbortSignal.timeout(6000),
+  await runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport:model,foreground:true,modelStepBudgetMs:5000,signal:AbortSignal.timeout(8000),
     io:{question:async()=>prompts.shift(),progress(){},modelRetry:value=>retry.push(value),answer:(...args)=>answers.push(args)}});
-  assert.deepEqual(retry,[true,false]);
-  assert.equal(requests.length,2);
-  assert.deepEqual(requests[0],requests[1]);
-  assert.match(answers[0][0],/已自动重试 1 次/);
+  assert.deepEqual(retry,[...Array.from({length:10},(_,i)=>({attempt:i+1,maxRetries:10})),null]);
+  assert.equal(requests.length,11);
+  for(const request of requests.slice(1))assert.deepEqual(request,requests[0]);
+  assert.match(answers[0][0],/Retried 10 times/);
   assert.equal(answers[0][1],'incomplete');
-  assert.equal(answers[0][4].retryUsed,true);
+  assert.equal(answers[0][4].retryUsed,10);
   assert.equal(answers[0][4].modelReply,false);
 });

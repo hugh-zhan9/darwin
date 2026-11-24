@@ -25,9 +25,9 @@ output = b""
 style = os.environ.get("DARWIN_TEST_STYLE", "viewport")
 response = 0
 offset = 0
-initial = "输入任务".encode()
+initial = "Type a task".encode()
 draft = b"viewport fixture task"
-after_failure = "没有发送数据".encode()
+after_failure = "No data was sent".encode()
 try:
     deadline = time.monotonic() + 7
     while time.monotonic() < deadline:
@@ -85,16 +85,16 @@ const ptyOnly={skip:!python||process.platform==='win32'};
 test('modern terminal offers its composer before model consent; refusal starts no session',ptyOnly,t=>{
   const f=fixture(t),result=f.run({paste:true});
   assert.equal(result.status,0,result.stderr+JSON.stringify(result.stdout));
-  assert.match(result.stdout,/输入任务…/);
+  assert.match(result.stdout,/Type a task…/);
   assert.doesNotMatch(result.stdout,/首次提交时确认|首次发送前确认|本地输入|已配置/);
   assert.match(result.stdout,/fixture\/local/);
   assert.ok(result.stdout.includes(f.repo));
   const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
   assert.ok(result.stdout.split(/\r?\n/).some(line=>line.includes('Darwin')&&line.includes(version)));
   assert.doesNotMatch(result.stdout,/\x1b\[48;5;\d+;38;5;\d+m› viewport fixture task/); // Denied draft never becomes a transcript entry.
-  assert.match(result.stdout,/仅 Git 跟踪文件/);
+  assert.match(result.stdout,/Git-tracked files/);
   assert.match(result.stdout,/127\.0\.0\.1:1/);
-  assert.ok(result.stdout.indexOf('输入任务…')<result.stdout.indexOf('127.0.0.1:1'));
+  assert.ok(result.stdout.indexOf('Type a task…')<result.stdout.indexOf('127.0.0.1:1'));
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
 });
 test('TERM=dumb and --plain use normal readline even on a large modern PTY',ptyOnly,t=>{
@@ -102,7 +102,7 @@ test('TERM=dumb and --plain use normal readline even on a large modern PTY',ptyO
   for(const options of [{term:'dumb'},{flags:['--plain']}]){
     const result=f.run({...options,style:'plain'});
     assert.equal(result.status,0,result.stderr+JSON.stringify(result.stdout));
-    assert.match(result.stdout,/Darwin 将使用.*输入 yes/s);
+    assert.match(result.stdout,/Darwin will use.*type yes/s);
     assert.doesNotMatch(result.stdout,/等待模型授权|准备中 · 尚未授权/);
   }
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
@@ -113,8 +113,8 @@ test('unconfigured viewport accepts an input draft and restores it locally for r
   rmSync(f.config);
   const result=f.run({style:'missing'});
   assert.equal(result.status,0,result.stderr+JSON.stringify(result.stdout));
-  assert.match(result.stdout,/尚不能发送/);
+  assert.match(result.stdout,/Unable to send/);
   assert.match(result.stdout,/viewport fixture task/);
-  assert.doesNotMatch(result.stdout,/Darwin 将使用|Darwin 会话/);
+  assert.doesNotMatch(result.stdout,/Darwin will use|Darwin 会话/);
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
 });
