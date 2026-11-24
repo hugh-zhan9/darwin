@@ -626,3 +626,32 @@ test('explicit owner JSON assertion verifies actual tracked edited bytes rather 
   assert.equal(untracked.record.turns[0].acceptance.outcome,'unknown');
   await assert.rejects(f.run({decide:()=>answer('done'),expectation:{...expectation,jsonEquals:'{}'}}));
 });
+
+test('a child launched with rapport cannot replay or produce a new action after withdrawal',async t=>{
+  const f=fixture(t);
+  const records=openDarwinRecords({root:f.root,stateDir:f.stateDir,project:'demo'});
+  const marker='private-child-task-L6';
+  const row=records.add('rapport',{topic:'QA',preference:marker,appliesWhen:'Test',doesNotApplyWhen:'Deploy',source:'Fixture'});
+  records.reviewRapport(row.id,1,{decision:'approve',reason:'test'});
+  let inflight;
+  const result=await f.run({rapport:row.id,worker:true,write:false,prompts:['first','new goal','/quit'],
+    async decide(payload){
+      if(payload.role==='worker'){
+        assert.equal(payload.goal,marker);
+        return await new Promise(resolve=>{inflight=resolve;});
+      }
+      if(payload.goal==='first'&&!payload.observations.length)
+        return act('worker_create',{task:marker,role:'derived-child'});
+      if(payload.goal==='first'){
+        records.reviewRapport(row.id,2,{decision:'retire',reason:'withdraw'});
+        inflight(act('read',{path:'demo.mjs'}));
+        return answer(marker);
+      }
+      assert.doesNotMatch(JSON.stringify(payload),new RegExp(marker+'|derived-child'));
+      return act('worker_list',{});
+    }});
+  assert.equal(result.record.turns[0].state,'waiting');
+  assert.equal(result.record.workers[0].task,marker); // local audit only
+  assert.equal(result.record.workers[0].steps.length,0); // late action did not run
+  assert.ok(result.inputs.filter(p=>p.goal==='new goal').every(p=>!JSON.stringify(p).includes(marker)));
+});

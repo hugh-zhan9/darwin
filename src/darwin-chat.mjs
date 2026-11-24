@@ -229,7 +229,6 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
   let rapport;
   const rapportRecords=options.rapport?openDarwinRecords({...config,project:options.project}):null;
   if(rapportRecords){
-    if(options.worker)throw new Error('默契暂不能和子代理同时开启，以免跨任务复制偏好。');
     const row=rapportRecords.get(options.rapport);
     if(row.kind!=='rapport'||row.status!=='approved')throw new Error('仅可选用本项目已人工批准的默契。');
     const {topic,preference,appliesWhen,doesNotApplyWhen}=row.data;
@@ -260,9 +259,17 @@ export async function runDarwinChat({ config, options, transport, io, signal }) 
     const peerInput=options.peerInput?mailbox.readReceived(options.peerInput):
       options.peerReply?mailbox.readReply(options.peerReply):null;
     if(peerInput&&!mailbox.isEnabled())throw new Error('当前主会话未登记同侪邮箱。');
-    const safeWorker=worker=>record.turns.some(turn=>turn.id===worker.parentTurnId &&
-      turn.modelContextVersion===1 && turn.rapportContext===null);
-    const workers=childManager({record,root:config.root,transport,parseReply,save,assertRoot,signal,visible:safeWorker});
+    const workerContext=worker=>record.turns.find(turn=>turn.id===worker.parentTurnId);
+    const safeWorker=worker=>{
+      const origin=workerContext(worker);
+      return origin?.modelContextVersion===1 &&
+        (origin.rapportContext===null || rapportMatches(origin.rapportContext,rapport));
+    };
+    const guardWorker=worker=>{
+      if(!safeWorker(worker))throw new Error('子代理上下文不属于当前默契版本。');
+      if(!isRapportCurrent(workerContext(worker).rapportContext))throw new Error('子代理的默契上下文已撤回。');
+    };
+    const workers=childManager({record,root:config.root,transport,parseReply,save,assertRoot,signal,visible:safeWorker,guard:guardWorker});
     try { while (!signal.aborted) {
       const text=await io.question(options.tea?'茶话问题（不超过 800 字符）：':'你：');
       if (text===null||text.trim()==='/quit')break;

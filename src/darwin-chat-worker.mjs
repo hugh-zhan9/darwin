@@ -26,7 +26,7 @@ export const historicalWorkers = record => record.workerDispatches ?? record.wor
 
 // Each local child is correlated to the parent's session and exact dispatch.
 // Only its active revision can add a fact. Provider output never reopens it.
-export function childManager({record,root,transport,save,parseReply,assertRoot,signal,visible=()=>true}) {
+export function childManager({record,root,transport,save,parseReply,assertRoot,signal,visible=()=>true,guard=()=>{}}) {
   const active=new Map();
   const slots=new Set(); // retain a slot until a cancelled provider call actually settles
   function stop(job,state) {
@@ -63,11 +63,14 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
       const observations=[];
       try {
         while(current()&&child.steps.length<maxSteps) {
-          const reply=parseReply(await transport.decide({
+          guard(child);
+          const output=await transport.decide({
             role:'worker',workerRole:role,goal:text,previous:prior&&workerSummary(prior),
             observations:observations.slice(-4),capabilities:[...allowed],
-          },combined));
+          },combined,()=>guard(child));
           if(!current())return;
+          guard(child);
+          const reply=parseReply(output);
           const step={id:randomUUID(),action:reply.action,state:'proposed',at:now()};
           child.steps.push(step);save();
           if(!allowed.has(reply.action)) {
@@ -127,7 +130,7 @@ export function childManager({record,root,transport,save,parseReply,assertRoot,s
         if(typeof role!=='string'||!/^[a-z][a-z0-9_-]{0,31}$/.test(role))throw new Error('子代理角色无效。');
         const workers=currentWorkers(record);
         if(workers.length>=maxWorkers)throw new Error('本会话的子代理已达上限。');
-        if(workers.some(w=>(w.role??'research')===role))throw new Error('子代理角色已存在，请指定不同角色或追问。');
+        if(workers.some(w=>visible(w)&&(w.role??'research')===role))throw new Error('子代理角色已存在，请指定不同角色或追问。');
         return status(launch(task(args.task),parentTurnId,undefined,role));
       }
       fields(args,action==='worker_follow_up'?['id','revision','task']:['id','revision']);
