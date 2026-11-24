@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -52,7 +52,9 @@ finally:
 `;
 
 function fixture(t) {
-  const dir=mkdtempSync(join(tmpdir(),'darwin-bare-cli-'));
+  // macOS temp directories may have /var or /tmp aliases; the production
+  // project and diagnostic fixtures operate on canonical local paths.
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'darwin-bare-cli-')));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const runtime=join(dir,'app'), entry=join(runtime,'bin','darwin.mjs'), path=join(dir,'path');
   const outer=join(dir,'outer'), inner=join(outer,'inner'), elsewhere=join(dir,'elsewhere'), stateDir=join(dir,'state');

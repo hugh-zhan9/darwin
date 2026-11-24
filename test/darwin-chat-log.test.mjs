@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,symlinkSync,linkSync,statSync,appendFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
+import {spawnSync} from 'node:child_process';
 import {join} from 'node:path';
 import {createChatDiagnosticLog,readChatDiagnosticLogs} from '../src/darwin-chat-log.mjs';
 
@@ -102,4 +103,30 @@ test('missing log directory is a read-only empty result and expired closed recor
   const next=f.logger();next.event('cli-start');next.close();
   assert.deepEqual(f.query({runId:prior.runId}),[]);
   assert.equal(f.query({runId:next.runId}).length,1);
+});
+
+test('a default log works in an aliased HOME but never follows a .darwin symlink',t=>{
+  const f=fixture(t), home=join(f.root,'home'), alias=join(f.root,'home-alias'), other=join(f.root,'unrelated');
+  mkdirSync(home,{mode:0o700});
+  mkdirSync(other,{mode:0o700});
+  symlinkSync(home,alias,'dir');
+  const moduleUrl=new URL('../src/darwin-chat-log.mjs',import.meta.url).href;
+  function run(){
+    return spawnSync(process.execPath,['--input-type=module','-e',`
+      import {createChatDiagnosticLog,readChatDiagnosticLogs} from ${JSON.stringify(moduleUrl)};
+      const log=createChatDiagnosticLog();
+      const written=log.event('cli-start');
+      log.close();
+      if(!written) process.exit(3);
+      process.stdout.write(JSON.stringify(readChatDiagnosticLogs({runId:log.runId})));
+    `],{env:{...process.env,HOME:alias},encoding:'utf8',timeout:5000});
+  }
+  const good=run();
+  assert.equal(good.status,0,good.stderr);
+  assert.equal(JSON.parse(good.stdout)[0].event,'cli-start');
+  rmSync(join(home,'.darwin'),{recursive:true});
+  symlinkSync(other,join(home,'.darwin'),'dir');
+  const refused=run();
+  assert.equal(refused.status,3,refused.stderr);
+  assert.deepEqual(readdirSync(other),[]);
 });

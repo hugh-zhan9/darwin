@@ -18,7 +18,14 @@ const warning='Darwin：无法写入本地诊断日志；本次命令仍会继�
 const flags=fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK;
 const uid=()=>process.getuid();
 
-export function defaultChatDiagnosticDirectory() {return join(homedir(),'.darwin','chat-diagnostics-v1');}
+export function defaultChatDiagnosticDirectory() {
+  const home=homedir();
+  let base=home;
+  // Canonicalize only the OS-selected home. The directory validator still
+  // rejects symlinks below that base and all unsafe explicit paths.
+  try {base=fs.realpathSync(home);}catch{/* normal log validation will handle missing or inaccessible HOME */}
+  return join(base,'.darwin','chat-diagnostics-v1');
+}
 function safeDirectory(directory,create=false) {
   if(typeof directory!=='string'||!isAbsolute(directory))throw new Error('无效的 Darwin 诊断日志目录。');
   const absolute=resolve(directory);
