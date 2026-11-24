@@ -38,7 +38,7 @@ finally:
     except ProcessLookupError: pass
 `;
 
-async function setup(t,{trust='matching'}={}) {
+async function setup(t,{trust='matching',historyScenario=false}={}) {
   // Keep exact-path assertions within the 115-column fixture on macOS, where
   // the default TMPDIR's long /var/folders path legitimately wraps the header.
   const temp=realpathSync(mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'darwin-tui-project-')));
@@ -56,8 +56,12 @@ async function setup(t,{trust='matching'}={}) {
       let json='';
       for await (const chunk of req)json+=chunk;
       requests.push(JSON.parse(json));
-      const action=requests.length===1?{action:'read',args:{path:sourcePath}}:
-        {action:'finish',args:{text:'fixture-project-reply'}};
+      const finish=text=>({action:'finish',args:{text}});
+      const fileRead={action:'read',args:{path:sourcePath}};
+      const action=historyScenario?
+        ([finish('fixture pure answer'),fileRead,finish('fixture file answer'),finish('fixture follow-up answer'),
+          finish('fixture fresh answer')][requests.length-1]??finish('unexpected')):
+        requests.length===1?fileRead:finish('fixture-project-reply');
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({
         choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(action)}}],
       }));
@@ -166,5 +170,29 @@ test('stale trusted binding does not speak without exact destination consent and
   const observation=JSON.stringify(payload(f.requests[1]).observations);
   assert.ok(observation.includes(f.sourcePath));
   assert.ok(observation.includes(f.privateText));
+  await stop(f);
+});
+
+test('same window remembers only pure chat; file turn and cleared history never enter later requests',requiresPty,async t=>{
+  const f=await setup(t,{historyScenario:true});await start(f);
+  await f.waitFor(/fixture pure answer/);
+  assertFirst(f);
+  f.send('explicit fixture file request\r');
+  await f.waitFor(/仅接受键入确认/);
+  assert.deepEqual(payload(f.requests[1]).history,[{prompt:oneGoal,answer:'fixture pure answer'}]);
+  f.send('yes\r');
+  await f.waitFor(/fixture file answer/);
+  assert.ok(JSON.stringify(payload(f.requests[2]).observations).includes(f.privateText));
+  f.send('ordinary fixture follow-up\r');
+  await f.waitFor(/fixture follow-up answer/);
+  const next=payload(f.requests[3]);
+  assert.deepEqual(next.history,[{prompt:oneGoal,answer:'fixture pure answer'}]);
+  for(const privateValue of ['explicit fixture file request','fixture file answer',f.sourcePath,f.privateText,f.cwd])
+    assert.ok(!JSON.stringify(next).includes(privateValue));
+  f.send('/clear\r');
+  await f.waitFor(/已清空聊天上下文/);
+  f.send('new fixture question\r');
+  await f.waitFor(/fixture fresh answer/);
+  assert.deepEqual(Object.keys(payload(f.requests[4])).sort(),['capabilities','goal','role']);
   await stop(f);
 });

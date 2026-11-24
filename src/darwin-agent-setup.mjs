@@ -161,7 +161,7 @@ export async function runAgentSetup(args,defaultConfig,{input=process.stdin,outp
       catch{die('默认模型或私有配置无法确认；未授予直接发送权限。');}
       const {selection:{provider,id},destination,binding}=description;
       print('仅信任此默认模型：'+JSON.stringify({provider,id,destination}));
-      const text='允许裸 darwin 按 Enter 直接把主动键入的文字发给上述地址？项目文件、历史工具结果及新地址仍另行确认。不测试连接。[输入 yes] ';
+      const text='允许裸 darwin 按 Enter 直接把主动键入的文字发给上述地址？同一窗口仅延续不涉及工具的纯聊天；项目文件、历史工具结果及新地址仍另行确认。不测试连接。[输入 yes] ';
       if((await ask(text))?.trim()!=='yes'||controller.signal.aborted){print('未保存。');return;}
       save(path,initial,{...initial.config,trustedChatRecipient:{provider,id,binding}});
       print('已保存此模型和地址的直接输入确认。未发送请求。');

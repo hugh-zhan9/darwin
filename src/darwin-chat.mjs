@@ -314,6 +314,10 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
     }
   }
   return withSession(config,options,async (record,save)=>{
+    // Conversation-only continuity is ephemeral and tied to this exact
+    // runtime invocation/transport. Never rebuild it from persisted turns.
+    const plainChat=[];
+    const rememberPlainChat=config.cwdMode&&!shareEarlierHistory&&!record.forkContext;
     if(transport.selection){
       assertDarwinModelBinding(record,transport,{resume:!!options.resume});
       const {provider,id}=transport.selection;
@@ -400,7 +404,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           id:record.id,forkContext,
           resume:id=>terminalReceipts(config,record,id),
           context:()=>({
-            recent:!shareEarlierHistory||peerInput||handoff?0:modelHistory(record.turns,rapport).history.length,
+            recent:shareEarlierHistory&&!peerInput&&!handoff?modelHistory(record.turns,rapport).history.length:plainChat.length,
             fork:shareForkContext?record.forkContext?.length??0:0,
             rapport:!!rapport&&isRapportCurrent(rapport),peer:!!peerInput,handoff:!!handoff,tea:!!options.tea,
           }),
@@ -448,7 +452,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           const output=await modelDecision({
             role:'parent',goal:turn.prompt,
             ...(shareEarlierHistory?
-              (peerInput||handoff?{history:[]}:modelHistory(record.turns.slice(0,-1),selected)):{}),
+              (peerInput||handoff?{history:[]}:modelHistory(record.turns.slice(0,-1),selected)):plainChat.length?{history:plainChat.slice()}:{}),
             ...(selected?{approvedPreferenceContext:selected}:{}),
             ...(record.forkContext&&shareForkContext?
               {forkContext:{authority:'historical-data-only',summary:record.forkContext}}:{}),
@@ -594,6 +598,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         if(error?.code==='rapport_changed')turn.answer='默契已变更或撤回，本轮已停止；请重新明确目标。';
       }
       turn.finishedAt=now(); record.state=turn.state==='unknown'?'unknown':'ready'; save();
+      if(rememberPlainChat&&['answered','waiting'].includes(turn.state)&&turn.steps.length===1&&
+        ['ask','finish'].includes(turn.steps[0].action)&&turn.answer){
+        plainChat.push({prompt:turn.prompt,answer:turn.answer});
+        if(plainChat.length>4)plainChat.shift();
+      }
       event('turn-end',{turnId:turn.id,phase:'turn',outcome:turn.state,durationMs:Date.now()-turnStart,
         errorCode:turn.state==='unknown'?'receipt_unknown':turnSignal.aborted&&!signal.aborted?'turn_timeout':undefined});
       const unknownPeer=turn.steps.find(s=>s.state==='unknown'&&peerProposals.includes(s.action));
@@ -782,8 +791,8 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         ...chatHeaderPermissions(config,options),state:instant?'处理中':'等待模型授权'});
       const consent=instant?'yes':await question('Darwin 将使用 '+modelLabel(initial)+'。'+
         (startup?'当前目录：'+safeQuote(config.root)+'。'+(config.cwdWorkspace?
-          '本次仅同意发送主动输入的文字；读取或发送项目数据需另行确认。':
-          '此目录仅聊天，不读取项目文件；只发送主动输入的文字。'):
+          '本次只发送主动输入；同一窗口仅延续纯聊天。项目读取或发送需另行确认。':
+          '此目录只发送主动输入并延续同窗口纯聊天，不读取项目文件。'):
           '项目范围：'+safeQuote(config.root)+'。当前输入、最近会话摘要与此项目 Git 跟踪文件的读取结果可能发送。'+
             (options.write?'仅独立工作树允许写入，且每次仍须确认。':''))+
         (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',abort.signal,'approval');
@@ -868,7 +877,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
           if(candidate.provider===selected.provider&&candidate.id===selected.id){display('仍使用 '+label(selected)+'。');return;}
           let target;
           try{target=describe(candidate);}catch{display('该模型配置无效，仍使用 '+label(selected)+'。');return;}
-          if((await question('切换到 '+modelLabel(target)+(config.cwdMode?'，仅发送新会话主动输入，项目数据仍逐项确认？':'，并将新会话输入及相关项目读取结果发给它？')+'旧上下文不会发送。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
+          if((await question('切换到 '+modelLabel(target)+(config.cwdMode?'，新会话只发送主动输入并延续纯聊天，项目数据仍逐项确认？':'，并将新会话输入及相关项目读取结果发给它？')+'旧上下文不会发送。[输入 yes] ',abort.signal,'approval'))?.trim()!=='yes'){
             display('未切换模型。');return;
           }
           try{
