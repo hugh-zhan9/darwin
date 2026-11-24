@@ -8,7 +8,7 @@ export async function createDarwinChatUi({
   if(!plain&&input.isTTY&&output.isTTY&&env.TERM!=='dumb'){
     const {canUseDarwinTui,createDarwinTui}=await import('./darwin-tui.mjs');
     if(canUseDarwinTui({input,output,env})){
-      const screen=createDarwinTui({input,output,commands});
+      const screen=createDarwinTui({input,output,commands,env});
       const offInterrupt=screen.onInterrupt(onInterrupt), offEof=screen.onEof(onEof);
       let closed=false;
       return {

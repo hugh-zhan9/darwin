@@ -116,8 +116,8 @@ function exact(text){return new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'
 for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'nested Git':'non-Git shared parent'} cwd without choosing a project`,
   {skip:!python||process.platform==='win32',timeout:14_000},async t=>{
     const f=await setup(t,{nested});
-    await f.waitFor(exact(f.cwd));
     await f.waitFor(/输入任务/);
+    await f.waitFor(exact(f.cwd));
     assert.match(f.log(),/本地输入.*首次发送前确认/);
     if(nested)await f.waitFor(/模型 fixture\/local · 已配置/);
     assert.doesNotMatch(f.log(),/模型未连接|尚未授权|127\.0\.0\.1/);
@@ -152,8 +152,8 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
 test('nested Git cwd cannot read ancestor files and lists only tracked paths relative to cwd',
   {skip:!python||process.platform==='win32',timeout:14_000},async t=>{
     const f=await setup(t,{nested:true,attemptCrossScope:true});
-    await f.waitFor(exact(f.cwd));
     await f.waitFor(/输入任务/);
+    await f.waitFor(exact(f.cwd));
     f.send('inspect this directory\r');
     await f.waitFor(/仅接受键入确认/);
     f.send('yes\r');

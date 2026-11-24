@@ -53,7 +53,7 @@ try:
             os.write(master, b"no\r")
             response = 3 if style == "plain" else 2
             offset = len(output)
-        if style != "plain" and response == 2 and initial in view and draft in view:
+        if style != "plain" and response == 2 and "› ".encode() + draft in view:
             os.write(master, b"\x03/exit\r")
             response = 3
     else:

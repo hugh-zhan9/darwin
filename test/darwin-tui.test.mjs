@@ -18,9 +18,9 @@ class Output extends EventEmitter {
   isTTY=true; columns=88; rows=24; writes=[];
   write(data){this.writes.push(data);}
 }
-function fixture(t){
+function fixture(t,env={}){
   const input=new Input(),output=new Output();
-  const tui=createDarwinTui({input,output,commands:['/help','/model','/mcp']});
+  const tui=createDarwinTui({input,output,commands:['/help','/model','/mcp'],env});
   t.after(()=>tui.close());
   return {input,output,tui};
 }
@@ -60,21 +60,26 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
   const answer=tui.question('Your goal',{kind:'compose'});
   const initial=screen(output);
   assert.match(initial[0],/^Darwin ·|^Darwin {2}·/);
-  assert.equal(initial[1],'/project/demo');
-  assert.match(initial[2],/grok\/fixture/);
-  assert.match(initial[20],/── Your goal/);
-  assert.match(initial[21],/^› /);
-  assert.match(initial[22],/Ctrl-J/);
-  assert.match(initial[23],/只读.*grok\/fixture.*high/);
-  assert.ok(initial.slice(3,20).every(row=>!row));
+  assert.match(initial[19],/^─+$/);
+  assert.equal(initial[20],'› 输入任务…');
+  assert.match(initial[21],/^─+$/);
+  assert.match(initial[22],/模型 grok\/fixture.*\/project\/demo/);
+  assert.match(initial[23],/只读.*high/);
+  assert.ok(initial.slice(1,19).every(row=>!row));
+  assert.doesNotMatch(initial.join('\n'),/Your goal|Ctrl-J|PgUp/);
+  assert.match(output.writes.join(''),/\x1b\[2;90m› 输入任务…\x1b\[0m/);
   tui.append('one-role-body\x1b[2J',{tone:'assistant'});
   tui.append('two-tool-body',{tone:'tool'});
   const active=screen(output);
-  assert.match(active[3],/one-role-body�\[2J/);
-  assert.match(active[4],/two-tool-body/);
-  assert.equal(active[21],initial[21]);
+  assert.match(active[1],/one-role-body�\[2J/);
+  assert.match(active[2],/two-tool-body/);
+  assert.equal(active[20],initial[20]);
   assert.equal(active[23],initial[23]);
-  input.send('你好');input.send('\n');input.send('保留第二行');
+  input.send('你好');
+  assert.match(output.writes.at(-1),/› 你好/);
+  assert.doesNotMatch(output.writes.at(-1),/\x1b\[2;90m› 你好/);
+  assert.doesNotMatch(screen(output).join('\n'),/输入任务…/);
+  input.send('\n');input.send('保留第二行');
   for (const [columns,rows] of [[48,12],[32,8],[110,30]]) {
     output.columns=columns;output.rows=rows;output.emit('resize');
     const frame=screen(output);
@@ -101,7 +106,7 @@ test('approval can scroll all exact details without moving footer or clipping lo
   let settled=false;
   const answer=tui.question(details,{kind:'approval'}).then(value=>{settled=true;return value;});
   assert.match(screen(output).join('\n'),/EXACT END/);
-  assert.match(screen(output).at(-2),/PgUp/);
+  assert.match(screen(output).at(-6),/PgUp/);
   for(let i=0;i<20;i++)input.send('\x1b[5~');
   assert.match(screen(output).join('\n'),/EXACT START/);
   assert.doesNotMatch(screen(output).join('\n'),/EXACT END/);
@@ -187,7 +192,7 @@ try:
     while time.monotonic() < deadline:
         if select.select([master], [], [], .05)[0]:
             observed += os.read(master, 65536)
-            if not wrote and b'darwin-pty-marker' in observed:
+            if not wrote and '› 输入任务…'.encode() in observed:
                 assert not termios.tcgetattr(slave)[3] & termios.ICANON, 'not raw while waiting'
                 os.write(master, payload)
                 wrote = True
@@ -248,4 +253,13 @@ test('unsent proposal can opt out of history echo until the adapter commits cons
   assert.doesNotMatch(screen(output).join('\n'),/unapproved-draft/);
   tui.append('unapproved-draft',{tone:'user'});
   assert.equal(screen(output).filter(row=>row.includes('unapproved-draft')).length,1);
+});
+
+test('NO_COLOR disables composer ANSI tones without changing geometry or edit behavior',async t=>{
+  const {input,output,tui}=fixture(t,{NO_COLOR:'1'});
+  const result=tui.question('Ignored heading');
+  assert.doesNotMatch(output.writes.join(''),/\x1b\[2;90m/);
+  assert.equal(screen(output).at(-4),'› 输入任务…');
+  input.send('内容\r');
+  assert.equal(await result,'内容');
 });
