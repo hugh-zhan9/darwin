@@ -74,4 +74,4 @@ jobs:
         run: |
           node --test --test-timeout=60000 --test-concurrency=2 \
             test/daemon-backend.test.mjs test/service.test.mjs test/dark-room-compat.test.mjs \
-            test/agent-goal.test.mjs test/darwin-*.test.mjs test/integration/darwin-chat-pi.test.mjs
+            test/agent-goal.test.mjs test/darwin-*.test.mjs test/integration/darwin-native-agent.test.mjs

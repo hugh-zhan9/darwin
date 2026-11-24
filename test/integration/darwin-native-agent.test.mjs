@@ -5,17 +5,19 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createPiTransport } from '../../src/darwin-chat-pi.mjs';
+import { createDarwinTransport } from '../../src/darwin-chat-http.mjs';
 import { runDarwinChat } from '../../src/darwin-chat.mjs';
+import { runContinuityCli } from '../../src/darwin-continuity-cli.mjs';
+import { ChatGoalBridge } from '../../src/darwin-continuity-chat.mjs';
+import { ContinuityStore } from '../../src/darwin-continuity.mjs';
 import { createChatDiagnosticLog, readChatDiagnosticLogs } from '../../src/darwin-chat-log.mjs';
 
 async function fixture(t,respond,{reasoning=false}={}) {
-  const home=realpathSync(mkdtempSync(join(tmpdir(),'darwin-pi-synthetic-')));
+  const home=realpathSync(mkdtempSync(join(tmpdir(),'darwin-native-synthetic-')));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
-  const profileDir=join(home,'pi'), root=join(home,'project'),stateDir=join(home,'state');
-  for(const dir of [profileDir,root,stateDir])mkdirSync(dir);
-  writeFileSync(join(profileDir,'AGENTS.md'),'DO_NOT_SEND_AGENT_CONTEXT_FIXTURE');
-  writeFileSync(join(profileDir,'settings.json'),JSON.stringify({defaultProvider:'fixture',defaultModel:'local'}));
+  const root=join(home,'project'),stateDir=join(home,'state');
+  for(const dir of [root,stateDir])mkdirSync(dir);
+  writeFileSync(join(root,'AGENTS.md'),'DO_NOT_SEND_AGENT_CONTEXT_FIXTURE');
   writeFileSync(join(root,'source.mjs'),'export const testedValue = 42;\n');
   const git=(...args)=>execFileSync('/usr/bin/git',['-C',root,...args],{stdio:'ignore'});
   git('init','-q');git('add','source.mjs');
@@ -27,25 +29,22 @@ async function fixture(t,respond,{reasoning=false}={}) {
     requests.push(body);
     const number=requests.length;
     const result=await respond(body,number);
-    res.writeHead(200,{'content-type':'text/event-stream'});
-    const emit=event=>res.write('event: '+event.type+'\ndata: '+JSON.stringify(event)+'\n\n');
-    emit({type:'message_start',message:{id:'fixture-'+number,type:'message',role:'assistant',model:'local',content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:10,output_tokens:0}}});
-    emit({type:'content_block_start',index:0,content_block:{type:'text',text:''}});
-    emit({type:'content_block_delta',index:0,delta:{type:'text_delta',text:JSON.stringify(result)}});
-    emit({type:'content_block_stop',index:0});
-    emit({type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:10}});
-    emit({type:'message_stop'});res.end();
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(result)}}]}));
   });
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
   t.after(()=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));});
-  writeFileSync(join(profileDir,'models.json'),JSON.stringify({providers:{fixture:{baseUrl:'http://127.0.0.1:'+server.address().port,api:'anthropic-messages',apiKey:'fixture-key',
-    models:[{id:'local',input:['text'],reasoning,contextWindow:64000,maxTokens:1024}]}}}));
-  const model=await createPiTransport({profileDir});
+  const config={
+    modelProviders:{fixture:{baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',allowLocal:true,
+      models:[{id:'local',...(reasoning?{efforts:['low','medium','high']}:{})}]}},
+    defaultModel:{provider:'fixture',id:'local'},
+  };
+  const model=await createDarwinTransport(config);
   t.after(()=>model.close());
-  return {root,stateDir,model,requests};
+  return {root,stateDir,model,requests,config,home};
 }
 const proposal=(action,args)=>({action,args});
-test('pinned pi SDK supplies real model requests and observes Darwin tool results without native tools or context files', { timeout:30000 }, async t=>{
+test('Darwin native transport sends real model requests and observes Darwin tool results without native tools or context files', { timeout:30000 }, async t=>{
   const {root,stateDir,model,requests}=await fixture(t,(_,i)=>i===1?proposal('read',{path:'source.mjs'}):proposal('finish',{text:'Observed 42.'}));
   const inputs=['What is testedValue?','/quit'];
   const directory=join(stateDir,'diagnostic');
@@ -58,6 +57,7 @@ test('pinned pi SDK supplies real model requests and observes Darwin tool result
   assert.match(JSON.stringify(requests[1].messages),/testedValue = 42/);
   assert.doesNotMatch(JSON.stringify(requests),/DO_NOT_SEND_AGENT_CONTEXT_FIXTURE/);
   assert.deepEqual(requests.flatMap(req=>req.tools??[]),[]);
+  logger.close();
   const rows=readChatDiagnosticLogs({directory,sessionId:record.id});
   assert.deepEqual(rows.map(row=>row.event),[
     'session-start','turn-start','model-start','model-end','tool-start','tool-end',
@@ -67,7 +67,7 @@ test('pinned pi SDK supplies real model requests and observes Darwin tool result
   assert.doesNotMatch(JSON.stringify(rows),/testedValue|Observed 42|source\.mjs|fixture-key/);
 });
 
-test('pinned pi SDK sends concurrent isolated child contexts and returns their exact dispatch replies', {timeout:15000},async t=>{
+test('Darwin native transport sends concurrent isolated child contexts and returns their exact dispatch replies', {timeout:15000},async t=>{
   const requestsByRole=new Map(),waiters=[];
   let rootCalls=0,first,second,firstAnswer;
   const {root,stateDir,model}=await fixture(t,body=>{
@@ -98,7 +98,7 @@ test('pinned pi SDK sends concurrent isolated child contexts and returns their e
   assert.doesNotMatch(JSON.stringify([...requestsByRole.values()]),/Private parent-only sample/);
 });
 
-test('session-local effort is applied by the pinned Pi SDK on actual synthetic requests without global mutation', {timeout:12000},async t=>{
+test('session-local effort is applied by Darwin on actual synthetic requests without global mutation', {timeout:12000},async t=>{
   const {model,requests}=await fixture(t,()=>proposal('finish',{text:'fixture'}),{reasoning:true});
   const effort=await model.effort('high');
   assert.equal(effort.accepted,true);
@@ -106,7 +106,38 @@ test('session-local effort is applied by the pinned Pi SDK on actual synthetic r
   assert.equal(denied.accepted,false);
   assert.equal(denied.current,'high');
   await model.decide({goal:'fixture'},AbortSignal.timeout(5000));
-  assert.ok(requests[0].thinking,'provider wire request includes reasoning');
+  assert.equal(requests[0].reasoning_effort,'high');
   model.resetEffort();
   assert.notEqual((await model.effort()).current,'high');
+});
+
+test('native read-only goal continuation uses its bound endpoint and refuses rerouted or legacy history',async t=>{
+  const {root,stateDir,model,requests,config,home}=await fixture(t,()=>proposal('finish',{text:'Done for review.'}));
+  async function start(transport){
+    const input=['Original fixture prompt','/exit'];
+    return runDarwinChat({config:{root,stateDir},options:{project:'demo'},transport,signal:AbortSignal.timeout(5000),
+      io:{question:async()=>input.shift(),progress(){},answer(){}}});
+  }
+  const session=await start(model);
+  const old=await start({selection:model.selection,decide:async()=>JSON.stringify(proposal('finish',{text:'Legacy answer.'}))});
+  const bridge=new ChatGoalBridge(new ContinuityStore({root,stateDir,project:'demo'}));
+  const goal=bridge.bind({session:session.id,goal:'Review artifact',acceptance:'Owner reviews exact evidence'});
+  const legacy=bridge.bind({session:old.id,goal:'Legacy artifact',acceptance:'Owner reviews exact evidence'});
+  const path=join(home,'config.json'),base={projects:{demo:root},stateDir,...config};
+  const args=goal=>['chat-run-read-only','--project','demo','--id',goal.id,'--revision','1','--note','Inspect current revision','--allow-provider'];
+  const announced=[],opts={emit(){},announce:text=>announced.push(text)};
+  writeFileSync(path,JSON.stringify({...base,modelProviders:{fixture:{...config.modelProviders.fixture,baseUrl:'http://127.0.0.1:1/v1'}}}));
+  await assert.rejects(runContinuityCli(args(goal),path,opts),/提供方地址与当前配置不一致/);
+  assert.equal(bridge.get(goal.id).revision,1);
+  writeFileSync(path,JSON.stringify(base));
+  await assert.rejects(runContinuityCli(args(legacy),path,opts),/旧会话没有 Darwin 原生模型绑定/);
+  assert.equal(bridge.get(legacy.id).revision,1);
+  assert.equal(requests.length,1);
+  const result=await runContinuityCli(args(goal),path,opts);
+  assert.equal(result.goal.state,'awaiting_review');
+  assert.equal(requests.length,2);
+  assert.match(announced.at(-1),/fixture\/local.*chat\/completions/);
+  const payload=JSON.parse(requests[1].messages.at(-1).content);
+  assert.equal(payload.history.at(-1).prompt,'Original fixture prompt');
+  assert.ok(!payload.capabilities.includes('edit'));
 });

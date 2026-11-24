@@ -20,6 +20,7 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
   restart      正常停止并重启网关；Codex 任务不受影响
   ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
   agent        本机交互 Agent：chat --project NAME [--resume ID] [--write-worktree] [--allow-worker] [--allow-objection] [--rapport ID] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--config PATH]
+               交互式模型配置：setup [--config PATH] [--allow-local]
                可选本机验收：--assert-json PATH --json-pointer PTR --json-equals SCALAR
                查看会话回执：chat --project NAME --status ID [--config PATH]
                主 Agent 同侪通信：peer help（同一用户、同一项目，本机）
@@ -72,6 +73,10 @@ export async function main(args = process.argv.slice(2), service) {
     const { runService } = await import('../src/service-runner.mjs');
     await runService(root, args[2]);
     return;
+  }
+  if (args[0] === 'agent' && args[1] === 'setup') {
+    const { runAgentSetup } = await import('../src/darwin-agent-setup.mjs');
+    return runAgentSetup(args.slice(2),join(root,'config.json'));
   }
   if (args[0] === 'agent' && args[1] === 'peer') {
     const { runPeerCli } = await import('../src/darwin-peer-cli.mjs');

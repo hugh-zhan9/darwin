@@ -1,6 +1,6 @@
 // A generic chat-based goal keeps its own owner-reviewed outcome; it does not inherit chat permissions.
 import { randomUUID } from 'node:crypto';
-import { inspectChatReceipt, runDarwinChat } from './darwin-chat.mjs';
+import { assertDarwinModelBinding, inspectChatReceipt, runDarwinChat } from './darwin-chat.mjs';
 
 const idPattern=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const safe=(v,n)=>typeof v==='string'&&!!v.trim()&&v.length<=n&&
@@ -127,12 +127,13 @@ export class ChatGoalBridge {
 export async function continueReadOnly(bridge,{id,revision,note,transport,signal=new AbortController().signal}) {
   if(typeof transport?.decide!=='function')fail('缺少已授权的模型连接。');
   signal.throwIfAborted();
+  if(transport.binding)assertDarwinModelBinding(bridge.receipt(bridge.get(id).session),transport);
   const pending=bridge.prepare(id,revision,note,{readOnly:true});
   const {root,stateDir,scope:{project}}=bridge.store;
   let sent=false;
   await runDarwinChat({config:{root,stateDir},options:{project,resume:pending.session,write:false,worker:false},signal,
-    transport:{decide(input,turnSignal) {
-      return transport.decide({...input,capabilities:input.capabilities.filter(x=>x!=='edit')},turnSignal);
+    transport:{selection:transport.selection,binding:transport.binding,decide(input,turnSignal,beforeDispatch) {
+      return transport.decide({...input,capabilities:input.capabilities.filter(x=>x!=='edit')},turnSignal,beforeDispatch);
     }},
     io:{async question() {
       if(sent||signal.aborted)return null;

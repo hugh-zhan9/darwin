@@ -60,10 +60,10 @@ function configured(path,project) {
     if(isAbsolute(value))return value;
     throw new Error('项目或状态路径须为绝对路径。');
   };
-  return {project,root:full(c.projects[project]),stateDir:full(c.stateDir??'~/.local/state/feishu-codex-gateway'),provider:c.piProvider,model:c.piModel};
+  return {project,root:full(c.projects[project]),stateDir:full(c.stateDir??'~/.local/state/feishu-codex-gateway'),modelProviders:c.modelProviders,defaultModel:c.defaultModel};
 }
 
-export async function runContinuityCli(args,defaultConfig,{emit=record=>console.log(JSON.stringify(record)),clock=Date.now,createTransport}={}) {
+export async function runContinuityCli(args,defaultConfig,{emit=record=>console.log(JSON.stringify(record)),clock=Date.now,createTransport,announce=message=>console.error(message)}={}) {
   if(args.length===1&&args[0]==='--help'){emit({usage,flags:operationFlags,optionalFlags,notificationRules:{changed:'结果变化（默认）',problem:'仅失败或未确认',always:'每次有回执',never:'不通知'},providerConsent:'chat-run-read-only requires --allow-provider; goals remain owner-reviewed',example:'schedule-preview --project NAME --when "每隔 30 分钟共 3 次" --goal "确认模块语法" --path "src/example.mjs"'});return;}
   const o=parseContinuityArgs(args);
   const config=configured(o.config??defaultConfig,o.project);
@@ -83,8 +83,14 @@ export async function runContinuityCli(args,defaultConfig,{emit=record=>console.
       process.once('SIGINT',stop);process.once('SIGTERM',stop);
       let transport;
       try {
-        const factory=createTransport??(await import('./darwin-chat-pi.mjs')).createPiTransport;
-        transport=await factory(config);
+        if(createTransport)transport=await createTransport(config);
+        else {
+          const {createDarwinTransport,describeDarwinModel}=await import('./darwin-chat-http.mjs');
+          const target=describeDarwinModel(config);
+          announce('已显式允许 Darwin 向 '+JSON.stringify(target.selection.provider+'/'+target.selection.id)+
+            ' '+JSON.stringify(target.destination)+' 发送该会话的续接。');
+          transport=await createDarwinTransport(config);
+        }
         result=await continueReadOnly(bridge,{id,revision,note:o.note,transport,signal:controller.signal});
       } finally {
         process.off('SIGINT',stop);process.off('SIGTERM',stop);

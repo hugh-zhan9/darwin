@@ -1,6 +1,6 @@
 # Darwin（达尔文）：本机研发工作台与飞书编程助手
 
-终端中直接运行 `darwin`，选择项目后即可进入默认只读的[本机交互 Agent](docs/darwin-agent-chat.md#启动终端-agent)，无需启动飞书网关。
+终端中直接运行 `darwin`，选择项目后即可进入默认只读的[本机交互 Agent](docs/darwin-agent-chat.md#启动终端-agent)，无需启动飞书网关，也不依赖 Pi；使用 `darwin agent setup` 配置 Darwin 直连模型。
 
 打开 Darwin 应用即可进入任务工作台，也可用 `darwin ui` 在浏览器打开。直接浏览本机 Meegle 需求，选定后只需选择项目目录与 Agent，支持多仓库父目录；各仓库隔离开发并使用同一分支名，贯通分析、设计、开发、代码审查、发布与业务验证；决定、产物和恢复操作留在同一项交付里。桌面和浏览器共用后台，关闭窗口不会停止任务。首次配置与操作见[研发工作台](docs/usage.md#本机研发工作台)。
 

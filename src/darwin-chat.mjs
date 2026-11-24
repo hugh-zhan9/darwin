@@ -23,7 +23,7 @@ const maxTurns = 24;
 function resumableRecord(row,{project,rootIdentity}){
   return row.sessionScope==='ordinary'&&row.project===project&&row.rootIdentity===rootIdentity&&
     row.state==='ready'&&[1,2].includes(row.version)&&typeof row.modelSelection?.provider==='string'&&
-    typeof row.modelSelection?.id==='string'&&Array.isArray(row.turns)&&
+    typeof row.modelSelection?.id==='string'&&typeof row.modelBinding==='string'&&Array.isArray(row.turns)&&
     !row.turns.some(t=>t.inputClass||t.scopedChat||t.rapportContext)&&!currentWorkers(row).length;
 }
 function terminalReceipts(config,record,id){
@@ -44,7 +44,7 @@ function terminalReceipts(config,record,id){
     try{
       const dir=privateDir(join(journal,entry)), row=readRecord(dir);
       if(entry===record.id||entry!==row.id||fs.existsSync(join(dir,'writer.lock'))||!resumableRecord(row,record))return [];
-      return [{id:entry,model:row.modelSelection,turns:row.turns.length,startedAt:row.startedAt}];
+      return [{id:entry,model:row.modelSelection,binding:row.modelBinding,turns:row.turns.length,startedAt:row.startedAt}];
     }catch{return [];}
   }).sort((a,b)=>String(b.startedAt).localeCompare(String(a.startedAt))).slice(0,20);
 }
@@ -118,7 +118,7 @@ function configForProject(conf,project) {
   if(!fs.statSync(root).isDirectory() || !fs.statSync(stateDir).isDirectory())throw new Error('配置中的项目和状态目录必须存在。');
   const rel=relative(root,stateDir);
   if(rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')))throw new Error('状态目录不能位于所选项目内。');
-  return { root,stateDir,provider:conf.piProvider,model:conf.piModel,mcpServers:conf.mcpServers };
+  return { root,stateDir,modelProviders:conf.modelProviders,defaultModel:conf.defaultModel,mcpServers:conf.mcpServers };
 }
 
 export function loadChatConfig(path,project) {return configForProject(readChatConfig(path),project);}
@@ -158,7 +158,7 @@ export function inspectChatReceipt(config,project,id) {
   if(![1,2].includes(record.version)||record.id!==id||record.project!==project||record.rootIdentity!==identity(safeStat(config.root)))
     throw new Error('会话与当前项目身份不一致。');
   const latest=record.turns.at(-1);
-  return {id,project,state:record.state,writerPresent:fs.existsSync(join(dir,'writer.lock')),
+  return {id,project,state:record.state,...(record.modelSelection?{modelSelection:record.modelSelection}:{}),...(record.modelBinding?{modelBinding:record.modelBinding}:{}),writerPresent:fs.existsSync(join(dir,'writer.lock')),
     ...(latest?{lastTurn:{id:latest.id,...publicTurn(latest),...(latest.acceptance?{acceptance:latest.acceptance}:{})}}:{}),
     ...(currentWorkers(record).length?{workers:currentWorkers(record).map(workerSummary),worker:workerSummary(currentWorkers(record)[0]),previousWorkerDispatches:historicalWorkers(record)}:{})};
 }
@@ -265,6 +265,15 @@ function proposePeer(mailbox, action, args, peerInput) {
   throw new Error('同侪提案与当前收件人、请求或回执不符。');
 }
 
+export function assertDarwinModelBinding(receipt,transport,{resume=true}={}){
+  if(!transport.binding||!resume)return;
+  if(!receipt.modelBinding)
+    throw new Error('旧会话没有 Darwin 原生模型绑定；可离线查看旧回执，但不能发送旧上下文。请新开一个会话。');
+  if(receipt.modelBinding!==transport.binding||receipt.modelSelection?.provider!==transport.selection?.provider||
+    receipt.modelSelection?.id!==transport.selection?.id)
+    throw new Error('原会话绑定的模型或提供方地址与当前配置不一致。未发送旧上下文。');
+}
+
 export async function runDarwinChat({ config, options, transport, io, signal, logger }) {
   assertHandoffMode(options);
   const handoff=loadHandoff(config,options);
@@ -298,10 +307,15 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
   }
   return withSession(config,options,async (record,save)=>{
     if(transport.selection){
+      assertDarwinModelBinding(record,transport,{resume:!!options.resume});
       const {provider,id}=transport.selection;
       if(record.modelSelection&&(record.modelSelection.provider!==provider||record.modelSelection.id!==id))
         throw new Error('原会话绑定的模型与当前配置不一致；请选回原模型或新开会话。未发送旧上下文。');
-      if(!record.modelSelection){record.modelSelection={provider,id};save();}
+      if(!record.modelSelection){
+        record.modelSelection={provider,id};
+        if(transport.binding)record.modelBinding=transport.binding;
+        save();
+      }
     }
     await io.sessionStarted?.();
     const event=(name,detail={})=>logger?.event(name,{sessionId:record.id,...detail});
@@ -342,7 +356,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
         return output;
       }catch(error){
         const reason=signal.aborted?'cancelled':turnSignal.aborted?(input.role==='worker'?'timeout':'turn_timeout'):
-          ['model_timeout','model_format','model_incomplete','rapport_changed'].includes(error?.code)?
+          ['model_timeout','model_format','model_incomplete','provider_auth','provider_rate_limit','provider_status','provider_error','rapport_changed'].includes(error?.code)?
             (error.code==='rapport_changed'?'stale_revision':error.code):'provider_unclassified';
         event('model-end',{turnId,phase:input.role==='worker'?'worker':'model',
           outcome:signal.aborted?'cancelled':'error',errorCode:reason,durationMs:Date.now()-begin});
@@ -652,7 +666,7 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
       try {conf=readChatConfig(startup.defaultConfig);}
       catch(error) {
         if(error.code==='ENOENT')throw new Error('未找到 Darwin 配置：'+safeQuote(startup.defaultConfig)+
-          '\n首次使用：在上述路径创建 config.json，设置 projects（名称 → Git 项目绝对路径）和已存在且在项目外的私有 stateDir。模型使用 pi 默认模型，或设置 piProvider / piModel。');
+          '\n首次使用：在上述路径创建 config.json，设置 projects（名称 → Git 项目绝对路径）和已存在且在项目外的私有 stateDir。再运行 darwin agent setup 配置 Darwin 自己的模型。');
         throw error;
       }
       const project=await chooseStartupProject(conf,question,startup.cwd);
@@ -663,16 +677,22 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
     }
     const handoff=loadHandoff(config,options);
     if(handoff)console.error('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
+    const {createDarwinTransport,describeDarwinModel}=await import('./darwin-chat-http.mjs');
+    const describe=(selection)=>describeDarwinModel({...config,...(selection?{selectedModel:selection}:{})});
+    const modelLabel=({selection,destination})=>safeQuote(selection.provider+'/'+selection.id)+'（'+safeQuote(destination)+'）';
+    let initial;
+    try {initial=describe();}
+    catch {throw new Error('Darwin 原生模型未配置或配置无效。请运行 darwin agent setup，或核对 config.json 的 modelProviders 和 defaultModel。');}
     setPhase('consent');
-    const consent=await rl.question((startup?'继续前会检查 Darwin 配置或 pi 默认模型；':'使用已配置的 pi 模型；')+
+    const consent=await rl.question('Darwin 将使用 '+modelLabel(initial)+'。'+
       '当前输入、最近会话摘要与项目内读取结果会发给该模型服务。'+
       (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',{signal:abort.signal})
       .catch(error=>{if(abort.signal.aborted)return '';throw error;});
     if(consent.trim()!=='yes'){logger.event('cli-ready',{phase:'consent',outcome:'denied'});return;}
     setPhase('transport');
     assertProjectRoot(config.root,{write:options.write===true});
-    const {createPiTransport}=await import('./darwin-chat-pi.mjs');
-    transport=await createPiTransport(config);
+    try {transport=await createDarwinTransport(config);}
+    catch {throw new Error('无法开启 Darwin 原生模型。请核对配置与凭据环境变量是否已设置；未发送请求。');}
     logger.event('cli-ready',{phase:'transport',outcome:'ready'});
     setPhase('session');
     let restart;
@@ -710,7 +730,7 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
           const label=({provider,id})=>safeQuote(provider+'/'+id);
           const selected=transport.selection;
           if(!args.length){
-            display('当前模型：'+label(selected)+'；以下为本机注册模型，未向提供方验证可用性：');
+            display('当前模型：'+label(selected)+'；以下为 Darwin 已配置模型，未向提供方验证可用性：');
             models.forEach((item,index)=>display((index+1)+'. '+label(item)));
             return;
           }
@@ -718,11 +738,13 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
           const candidate=/^[1-9][0-9]*$/.test(args[0])?models[Number(args[0])-1]:null;
           if(!candidate){display('模型编号无效，请先用 /model 查看列表。');return;}
           if(candidate.provider===selected.provider&&candidate.id===selected.id){display('仍使用 '+label(selected)+'。');return;}
-          if((await question('切换到 '+label(candidate)+'，并将新会话输入及相关项目读取结果发给它？旧上下文不会发送。[输入 yes] '))?.trim()!=='yes'){
+          let target;
+          try{target=describe(candidate);}catch{display('该模型配置无效，仍使用 '+label(selected)+'。');return;}
+          if((await question('切换到 '+modelLabel(target)+'，并将新会话输入及相关项目读取结果发给它？旧上下文不会发送。[输入 yes] '))?.trim()!=='yes'){
             display('未切换模型。');return;
           }
           try{
-            const next=await createPiTransport({...config,provider:candidate.provider,model:candidate.id});
+            const next=await createDarwinTransport({...config,selectedModel:candidate});
             if(next.selection.provider!==candidate.provider||next.selection.id!==candidate.id){
               await next.close();throw new Error('mismatched selection');
             }
@@ -741,17 +763,22 @@ async function interactiveChat(options,config,startup,logger,setPhase) {
             selectedRow=/^[1-9]\d*$/.test(pick)?rows[Number(pick)-1]:null;
             if(!selectedRow){display('会话编号无效。');return;}
           }
-          const {id,model}=selectedRow;
-          const label=safeQuote(model.provider+'/'+model.id);
+          const {id,model,binding}=selectedRow;
+          let target;
+          try{
+            target=describe(model);
+            if(binding!==target.binding)throw new Error('changed endpoint');
+          }catch{display('无法用原模型及地址恢复，未发送旧上下文。');return;}
+          const label=modelLabel(target);
           if((await question('恢复 '+id+'？接下来的问题可能将该会话的近期上下文发给 '+label+'。[输入 yes] '))?.trim()!=='yes'){
             display('未恢复会话。');return;
           }
           const selected=transport.selection;
           let next=transport;
           try{
-            if(selected.provider!==model.provider||selected.id!==model.id)
-              next=await createPiTransport({ ...config,provider:model.provider,model:model.id });
-            if(next.selection.provider!==model.provider||next.selection.id!==model.id)throw new Error('mismatched selection');
+            if(selected.provider!==model.provider||selected.id!==model.id||transport.binding!==binding)
+              next=await createDarwinTransport({ ...config,selectedModel:model });
+            if(next.selection.provider!==model.provider||next.selection.id!==model.id||next.binding!==binding)throw new Error('mismatched selection');
             restart={transport:next,resume:id,previousId:inspect.id};return 'restart';
           }catch{
             if(next!==transport)await next.close();
