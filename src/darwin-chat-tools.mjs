@@ -62,16 +62,16 @@ export function assertProjectRoot(root,{write=false}={}) {
   if(gitDir===common||!gitDir.startsWith(join(common,'worktrees')+'/')||!fs.lstatSync(join(root,'.git')).isFile())
     throw new Error('编辑仅可在明确选择的独立 Git linked worktree 中启用。');
 }
-function tracked(root, path = '.') {
+function trackedEntries(root, path = '.') {
   const stdout=git(root,['ls-files','--stage','-z','--',path]), rows=stdout.split('\0').filter(Boolean);
   return rows.flatMap(row=>{
     const cut=row.indexOf('\t'), name=row.slice(cut+1);
-    return cut>0&&/^100(?:644|755) [0-9a-f]+ 0$/.test(row.slice(0,cut))&&name.split('/').every(visible)?[name]:[];
+    return cut>0&&/^100(?:644|755) [0-9a-f]+ 0$/.test(row.slice(0,cut))&&name.split('/').every(visible)?[{name,indexEntry:row.slice(0,cut)}]:[];
   });
 }
 function enumerate(root, prefix = '.') {
   pathAt(root,prefix,true);
-  const files=tracked(root,prefix);
+  const files=trackedEntries(root,prefix).map(row=>row.name);
   const results=[];
   for(const path of files.slice(0,200)) {
     try {pathAt(root,path);results.push(path);} catch { /* no symlinks or disappeared paths */ }
@@ -81,8 +81,9 @@ function enumerate(root, prefix = '.') {
 }
 function requireTracked(root,path) {
   pathAt(root,path);
-  const rows=tracked(root,path);
-  if(rows.length!==1||rows[0]!==path)throw new Error('仅允许 Git 跟踪的无冲突普通文件。');
+  const rows=trackedEntries(root,path);
+  if(rows.length!==1||rows[0].name!==path)throw new Error('仅允许 Git 跟踪的无冲突普通文件。');
+  return rows[0].indexEntry;
 }
 function only(args, keys) {
   if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k=>!keys.includes(k)))
@@ -177,7 +178,7 @@ export async function useProjectTool(root, action, args, control) {
         !(args.replace === '' || bounded(args.replace,3000)) || args.find === args.replace)
       throw new Error('编辑必须指定刚读取的摘要、唯一原文及不同替换文本。');
     if(!control.allowWrite)throw new Error('本会话不允许编辑。');
-    requireTracked(root,args.path);
+    const beforeIndex=requireTracked(root,args.path);
     const before = sample(root,args.path);
     const index = before.text.indexOf(args.find);
     if (before.digest !== args.digest || index < 0 || before.text.indexOf(args.find,index+1) !== -1) throw new Error('摘要或唯一原文不匹配，未修改。');
@@ -186,7 +187,7 @@ export async function useProjectTool(root, action, args, control) {
     if (!await control.confirm({ path: args.path, digest: before.digest, line: before.text.slice(0,index).split('\n').length, find: args.find, replace: args.replace }))
       return { fact: { path: args.path, outcome: 'denied' }, result: { outcome: 'denied' } };
     controls.throwIfAborted();
-    requireTracked(root,args.path);
+    if(requireTracked(root,args.path)!==beforeIndex)throw new Error('目标 Git 索引记录已变化，未修改。');
     const current = sample(root,args.path);
     if (current.identity !== before.identity || current.digest !== before.digest) throw new Error('文件在确认后发生变化，未修改。');
     control.beforeWrite({ path: args.path, before: before.digest, intended: hash(after) });
@@ -197,11 +198,21 @@ export async function useProjectTool(root, action, args, control) {
       staged = true;
       try { fs.writeFileSync(fd,after); fs.fchmodSync(fd,Number(before.stat.mode & 0o777n)); fs.fsyncSync(fd); }
       finally { fs.closeSync(fd); }
-      const latest = sample(root,args.path);
-      if (latest.identity !== before.identity || latest.digest !== before.digest || controls.aborted) throw new Error('文件发生变化，未完成提交。');
       control.beforeCommit?.();
-      fs.renameSync(pending,current.target); staged = false;
-      if (sample(root,args.path).digest !== hash(after)) throw new Error('写入后无法确认文件内容。');
+      const directory=fs.openSync(dirname(current.target),fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
+      try {
+        // Both checks come after every trust/authorization callback: a
+        // stable working-tree file may have lost or changed its index entry.
+        if(requireTracked(root,args.path)!==beforeIndex)throw new Error('目标 Git 索引记录已变化，未完成提交。');
+        const latest=sample(root,args.path);
+        if(latest.identity!==before.identity||latest.digest!==before.digest||controls.aborted)
+          throw new Error('文件发生变化，未完成提交。');
+        fs.renameSync(pending,current.target);staged=false;
+        // If this fails, the caller keeps its pending intent and never
+        // reports a durable write or retries the rename automatically.
+        fs.fsyncSync(directory);
+        if(sample(root,args.path).digest!==hash(after))throw new Error('写入后无法确认文件内容。');
+      } finally {fs.closeSync(directory);}
     } finally { if (staged) try { fs.unlinkSync(pending); } catch { /* do not mask original result */ } }
     return { fact: { path: args.path, outcome: 'applied', before: before.digest, after: hash(after) }, result: { outcome: 'applied', digest: hash(after) } };
   }

@@ -5,6 +5,10 @@ import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} fr
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {RepairGoalDriver} from '../src/darwin-continuity-repair.mjs';
+import {trackedProjectDigest,useProjectTool} from '../src/darwin-chat-tools.mjs';
 import {ContinuityStore} from '../src/darwin-continuity.mjs';
 
 const path='flags.json', pointer='/flags/enabled';
@@ -98,4 +102,60 @@ test('one repair-run reaches the approved result in two-space JSON while preserv
   assert.equal(receipt.state,'verified');
   assert.equal(readFileSync(f.file,'utf8'),pretty.replace('false','true'));
   assert.equal(f.run('repair-status','--id',draft.id).verifiedAcceptance.attemptId,receipt.attempt.id);
+});
+
+test('losing the exact tracked index entry after durable reservation never changes file bytes',async t=>{
+  const f=fixture(t), approved=f.run('repair-approve',...f.revise(f.preview()));
+  const store=new ContinuityStore({stateDir:f.stateDir,root:f.root,project:'sample'});
+  const write=store.write.bind(store);
+  store.write=fn=>{
+    const result=write(fn);
+    if(result?.id===approved.id&&result.state==='applying'){
+      execFileSync('/usr/bin/git',['-C',f.root,'rm','-q','--cached','--',path]);
+      assert.equal(readFileSync(f.file,'utf8'),prior);
+    }
+    return result;
+  };
+  await assert.rejects(new RepairGoalDriver(store).apply(approved.id,approved.revision),/Git 跟踪/);
+  assert.equal(readFileSync(f.file,'utf8'),prior);
+  const pending=f.run('repair-status','--id',approved.id);
+  assert.equal(pending.state,'applying');
+  assert.match(f.call('sample','repair-run',...f.revise(pending)).stderr,/不会重试写入/);
+});
+
+test('parent directory fsync failure cannot produce a durable write receipt or replay',async t=>{
+  const f=fixture(t), approved=f.run('repair-approve',...f.revise(f.preview()));
+  const store=new ContinuityStore({stateDir:f.stateDir,root:f.root,project:'sample'});
+  const repair=new RepairGoalDriver(store);
+  const target=fs.statSync(f.root);
+  const fsync=fs.fsyncSync;
+  t.mock.method(fs,'fsyncSync',fd=>{
+    const info=fs.fstatSync(fd);
+    if(info.isDirectory()&&info.dev===target.dev&&info.ino===target.ino)
+      throw Object.assign(new Error('SYNTHETIC_DIRECTORY_FSYNC_FAILURE'),{code:'EIO'});
+    return fsync(fd);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(repair.apply(approved.id,approved.revision),/SYNTHETIC_DIRECTORY_FSYNC_FAILURE/);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(f.file,'utf8'),desired);
+  const pending=f.run('repair-status','--id',approved.id);
+  assert.equal(pending.state,'applying');
+  assert.equal(pending.appliedDigest,undefined);
+  assert.match(f.call('sample','repair-apply',...f.revise(pending)).stderr,/不会重放/);
+  assert.equal(f.run('repair-verify',...f.revise(pending)).verifiedAcceptance.source,'recovered-output');
+});
+
+test('the final authorization callback cannot move the selected working file past its identity check',async t=>{
+  const f=fixture(t);
+  const digest=trackedProjectDigest(f.root,path), newer=prior+'\n';
+  await assert.rejects(useProjectTool(f.root,'edit',{path,digest,find:prior,replace:desired},{
+    signal:new AbortController().signal,allowWrite:true,confirm:async()=>true,beforeWrite(){},
+    beforeCommit(){writeFileSync(f.file,newer);},
+  }),/文件发生变化/);
+  assert.equal(readFileSync(f.file,'utf8'),newer);
 });
