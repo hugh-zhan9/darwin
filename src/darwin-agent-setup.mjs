@@ -47,7 +47,7 @@ function snapshot(path) {
   let fd;
   try {fd=fs.openSync(path,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);}
   catch(error){
-    if(error.code==='ENOENT')die('缺少配置文件。请先在私人目录创建 JSON 配置，填写 projects（名称到 Git 项目的绝对路径）和已存在的私有 stateDir，再运行 darwin agent setup --config PATH。');
+    if(error.code==='ENOENT')die('缺少配置文件。请先在私人目录创建 JSON 配置，填写已存在的私有 stateDir，再运行 darwin agent setup --config PATH。裸启动使用当前目录；显式项目命令可另行配置 projects。');
     throw error;
   }
   try {

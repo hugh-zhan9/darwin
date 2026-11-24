@@ -37,7 +37,7 @@ finally:
     except ProcessLookupError: pass
 `;
 
-async function setup(t,{nested=false}={}) {
+async function setup(t,{nested=false,attemptCrossScope=false}={}) {
   const temp=realpathSync(mkdtempSync(join(tmpdir(),'darwin-tui-project-')));
   const stateDir=join(temp,'state'), home=join(temp,'home'), config=join(temp,'config.json');
   const projects={left:join(temp,'left'),right:join(temp,'right'),third:join(temp,'third')};
@@ -45,14 +45,25 @@ async function setup(t,{nested=false}={}) {
   for(const dir of Object.values(projects))execFileSync('/usr/bin/git',['-C',dir,'init','-q']);
   const cwd=nested?join(projects.right,'nested'):temp;
   if(nested)mkdirSync(cwd);
+  if(attemptCrossScope){
+    writeFileSync(join(projects.right,'outside.txt'),'OUTSIDE_FIXTURE_MARKER');
+    writeFileSync(join(cwd,'inside.txt'),'INSIDE_FIXTURE_MARKER');
+    execFileSync('/usr/bin/git',['-C',projects.right,'add','outside.txt','nested/inside.txt']);
+  }
   const requests=[];
   const server=createServer(async(req,res)=>{
     try {
       let json='';
       for await (const chunk of req)json+=chunk;
       requests.push(JSON.parse(json));
+      const actions=[
+        {action:'read',args:{path:'../outside.txt'}},
+        {action:'list',args:{}},
+        {action:'read',args:{path:'inside.txt'}},
+      ];
+      const action=attemptCrossScope&&actions[requests.length-1]||{action:'finish',args:{text:'fixture-project-reply'}};
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({
-        choices:[{finish_reason:'stop',message:{content:JSON.stringify({action:'finish',args:{text:'fixture-project-reply'}})}}],
+        choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(action)}}],
       }));
     } catch {res.writeHead(400);res.end();}
   });
@@ -132,3 +143,23 @@ for(const nested of [false,true])test(`bare TUI is ready in the exact ${nested?'
     f.send('/quit\r');
     assert.equal((await exited)[0],0);
 });
+
+test('nested Git cwd cannot read ancestor files and lists only tracked paths relative to cwd',
+  {skip:!python||process.platform==='win32',timeout:14_000},async t=>{
+    const f=await setup(t,{nested:true,attemptCrossScope:true});
+    await f.waitFor(exact(f.cwd));
+    await f.waitFor(/你：/);
+    f.send('inspect this directory\r');
+    await f.waitFor(/仅接受键入确认/);
+    f.send('yes\r');
+    await f.waitFor(/fixture-project-reply/);
+    const payloads=f.requests.map(row=>JSON.parse(row.messages.at(-1).content));
+    assert.equal(payloads.length,4);
+    assert.equal(payloads[1].observations.at(-1).result.outcome,'rejected');
+    assert.deepEqual(payloads[2].observations.at(-1).result.paths,['inside.txt']);
+    assert.match(JSON.stringify(payloads[3].observations.at(-1)),/INSIDE_FIXTURE_MARKER/);
+    assert.doesNotMatch(JSON.stringify(payloads),/OUTSIDE_FIXTURE_MARKER/);
+    const exited=once(f.child,'exit');
+    f.send('/quit\r');
+    assert.equal((await exited)[0],0);
+  });

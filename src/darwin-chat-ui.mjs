@@ -12,11 +12,12 @@ export async function createDarwinChatUi({
       const offInterrupt=screen.onInterrupt(onInterrupt), offEof=screen.onEof(onEof);
       let closed=false;
       return {
+        isTui:true,
         setHeader({project,cwd,model,state}){screen.setHeader({project,cwd,model,mode:state});},
         display(value){screen.append(value,{tone:'assistant'});},
         progress(value){screen.append(value,{tone:'tool'});},
-        question(prompt,{signal,kind='choice'}={}){
-          return screen.question(prompt,{signal,kind:kind==='composer'?'compose':kind==='approval'?'approval':'select'});
+        question(prompt,{signal,kind='choice',draft}={}){
+          return screen.question(prompt,{signal,kind:kind==='composer'?'compose':kind==='approval'?'approval':'select',draft});
         },
         close(){if(closed)return;closed=true;offInterrupt();offEof();screen.close();},
       };

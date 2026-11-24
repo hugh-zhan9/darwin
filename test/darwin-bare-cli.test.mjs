@@ -123,29 +123,29 @@ test('explicit gateway status still dispatches without consulting a live LaunchA
 });
 
 const requiresPty={skip:!python||process.platform==='win32'};
-test('bare PATH command selects deepest configured cwd and asks before any provider or write',requiresPty,t=>{
+test('bare PATH command uses its exact working directory and asks before any provider or write',requiresPty,t=>{
   const f=fixture(t);f.config();
   const actual=f.interactive(f.inner,[['继续？','no']]);
   assert.equal(actual.status,0,actual.stderr);
-  assert.match(actual.stdout,/Darwin · inner（只读；\/help 查看命令，\/exit 退出）/);
+  assert.ok(actual.stdout.includes('Darwin · '+f.inner+'（当前目录；'));
   assert.doesNotMatch(actual.stdout,/选择 Darwin 项目|Darwin 会话|应用此修改/);
   assert.equal(existsSync(join(f.stateDir,'agent-chat-v1')),false);
 });
 
-test('bare PATH command prompts when cwd does not identify one project',requiresPty,t=>{
+test('bare PATH command uses an unregistered cwd without choosing a configured project',requiresPty,t=>{
   const f=fixture(t);f.config();
-  const chosen=f.interactive(f.elsewhere,[['请输入项目编号','2'],['继续？','no']]);
+  const chosen=f.interactive(f.elsewhere,[['继续？','no']]);
   assert.equal(chosen.status,0,chosen.stderr);
-  assert.match(chosen.stdout,/1\. inner/);
-  assert.match(chosen.stdout,/2\. outer/);
-  assert.match(chosen.stdout,/Darwin · outer（只读/);
+  assert.ok(chosen.stdout.includes('Darwin · '+f.elsewhere));
+  assert.match(chosen.stdout,/此目录仅聊天，不读取项目文件/);
+  assert.doesNotMatch(chosen.stdout,/选择 Darwin 项目|请输入项目编号/);
 });
 
 test('bare PATH command gives setup guidance without claiming a model when setup is incomplete',requiresPty,t=>{
   const f=fixture(t);
   const missing=f.interactive(f.inner);
   assert.equal(missing.status,1,missing.stderr);
-  assert.match(missing.stdout,/projects.*Git 项目绝对路径.*stateDir/);
+  assert.match(missing.stdout,/stateDir.*darwin agent setup.*无需配置项目/);
   const logs=f.command(['agent','logs','--lines','4'],f.inner);
   assert.equal(logs.status,0,logs.stderr);
   assert.match(logs.stdout,/"event":"cli-error".*"phase":"config".*"errorCode":"config_error"/);
@@ -243,7 +243,8 @@ test('real darwin handles local commands, rejects unsupported effort, and clears
 test('real darwin refuses model switch without consent, accepts explicitly, and fences mismatched resume',requiresPty,t=>{
   const f=fixture(t),journal=configureSlash(f);
   const output=f.interactive(f.inner,[['继续？','yes'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],
-    ['[输入 yes]','no'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],['[输入 yes]','yes'],['你：','/exit']]);
+    ['[输入 yes]','no'],['你：','/model'],['"offline-b/two"','model:offline-b/two'],['[输入 yes]','yes'],['你：','/exit']],
+    ['agent','chat','--project','inner','--config',f.configPath]);
   assert.equal(output.status,0,output.stderr||output.stdout);
   assert.match(output.stdout,/未切换模型/);
   assert.match(output.stdout,/已选择 "offline-b\/two"/);
@@ -284,7 +285,8 @@ test('real darwin forks safe completed ordinary dialogue, with independent recor
   assert.deepEqual(child.modelSelection,source.modelSelection);
   assert.equal(JSON.parse(readFileSync(join(journal,source.id,'session.json'))).turns.length,1);
   const resumed=f.interactive(f.inner,[['继续？','yes'],['你：','/resume'],['选择会话编号','session:'+child.id],
-    ['[输入 yes]','yes'],['你：','/context'],['你：','/exit']]);
+    ['[输入 yes]','yes'],['你：','/context'],['你：','/exit']],
+    ['agent','chat','--project','inner','--config',f.configPath]);
   assert.equal(resumed.status,0,resumed.stderr||resumed.stdout);
   assert.match(resumed.stdout,new RegExp('Darwin 会话 '+child.id));
   assert.match(resumed.stdout,/1 条分支摘录/);
