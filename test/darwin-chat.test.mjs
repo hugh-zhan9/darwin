@@ -370,6 +370,30 @@ test('茶话 uses real scoped worker receipts across independent and cross-quest
   assert.equal(readFileSync(f.file,'utf8'),f.code);
 });
 
+test('茶话 does not claim success for empty answers and summarizes agreement against a proposal', async t=>{
+  const f=fixture(t);
+  for(const empty of [true,false]) {
+    const result=await f.run({tea:true,write:false,prompts:['Should we deploy?'],decide:info=>{
+      if(!empty&&!info.observations.length)return act('read',{path:'demo.mjs'});
+      return answer(JSON.stringify({findings:empty?[]:[{topic:'Deploy',stance:'oppose',
+        reason:'Deployment prerequisite missing',evidence:[{path:'demo.mjs',line:1}]}],unresolved:[]}));
+    }});
+    const receipt=JSON.parse(result.results[0].text);
+    assert.equal(receipt.state,empty?'partial':'answered');
+    assert.equal(result.results[0].state,empty?'incomplete':'answered');
+    assert.deepEqual(receipt.recommendations,[]);
+    assert.deepEqual(receipt.dissent,[]);
+    if(empty){
+      assert.equal(result.inputs.length,2);
+      assert.deepEqual(receipt.unresolved.map(v=>v.reason),['no_findings','no_findings']);
+    } else {
+      assert.equal(receipt.objections[0].topic,'Deploy');
+      assert.equal(receipt.objections[0].agreement,'both_perspectives');
+      assert.ok(receipt.objections[0].views.every(v=>v.reason==='Deployment prerequisite missing'));
+    }
+  }
+});
+
 test('only explicitly selected, approved, project-scoped rapport reaches the model and never enables writes', async t=>{
   const f=fixture(t);
   const records=openDarwinRecords({root:f.root,stateDir:f.stateDir,project:'demo'});

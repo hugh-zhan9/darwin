@@ -49,11 +49,14 @@ function replyFor(value, request) {
   return {status:value.status, findings:value.status==='answered'?findings:[], unresolved};
 }
 
+const contributed = response => response.status==='answered' && (response.findings.length>0 || response.unresolved.length>0);
+
 function summarize(replies) {
   const topics=new Map(), unresolved=[];
   for (const {perspective,phase,response} of replies) {
     if (response.status!=='answered')
       unresolved.push({perspective,phase,reason:response.status});
+    else if (!contributed(response)) unresolved.push({perspective,phase,reason:'no_findings'});
     for (const reason of response.unresolved) unresolved.push({perspective,phase,reason});
     for (const v of response.findings) {
       const key=v.topic.normalize('NFC');
@@ -61,7 +64,7 @@ function summarize(replies) {
       topics.get(key).push({perspective,phase,source:'worker_proposal',...v});
     }
   }
-  const recommendations=[], dissent=[];
+  const recommendations=[], objections=[], dissent=[];
   for (const [topic,views] of topics) {
     const support=views.filter(v=>v.stance==='support');
     const opposition=views.filter(v=>v.stance==='oppose');
@@ -70,13 +73,19 @@ function summarize(replies) {
     if (uncertain.length) unresolved.push({topic,reason:'uncertain',views:uncertain});
     const supported=support.filter(v=>v.evidence.length);
     if (support.length && !supported.length) unresolved.push({topic,reason:'unsupported',views:support});
+    if (!support.length && opposition.length) {
+      const corroborated=opposition.filter(v=>v.evidence.length);
+      objections.push({topic,views:opposition,
+        agreement:!uncertain.length && new Set(corroborated.map(v=>v.perspective)).size===perspectives.length
+          ?'both_perspectives':'provisional'});
+    }
     if (!opposition.length && supported.length) recommendations.push({
       topic, views:supported,
       agreement:!uncertain.length && new Set(supported.map(v=>v.perspective)).size===perspectives.length
         ? 'both_perspectives' : 'provisional',
     });
   }
-  return {recommendations,dissent,unresolved};
+  return {recommendations,objections,dissent,unresolved};
 }
 
 /**
@@ -180,7 +189,7 @@ export async function runTea({
     return {
       id,projectId,
       state:signal?.aborted?'cancelled':deadline.signal.aborted?'timed_out':
-        reports.slice(0,2).every(v=>v.response.status==='answered') && reports.every(v=>v.response.status==='answered')
+        reports.length>=2 && reports.every(v=>contributed(v.response))
           ?'answered':'partial',
       reports,...summary,
     };
