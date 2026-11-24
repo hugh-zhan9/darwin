@@ -38,7 +38,9 @@ finally:
 `;
 
 async function setup(t,{nested=false,attemptCrossScope=false}={}) {
-  const temp=realpathSync(mkdtempSync(join(tmpdir(),'darwin-tui-project-')));
+  // Keep exact-path assertions within the 115-column fixture on macOS, where
+  // the default TMPDIR's long /var/folders path legitimately wraps the header.
+  const temp=realpathSync(mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'darwin-tui-project-')));
   const stateDir=join(temp,'state'), home=join(temp,'home'), config=join(temp,'config.json');
   const projects={left:join(temp,'left'),right:join(temp,'right'),third:join(temp,'third')};
   for(const dir of [stateDir,home,...Object.values(projects)])mkdirSync(dir,{mode:0o700});
