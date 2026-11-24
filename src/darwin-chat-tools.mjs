@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const actionNames = ['list', 'search', 'read', 'edit', 'check', 'finish', 'ask'];
 const hash = x => createHash('sha256').update(x).digest('hex');
@@ -61,6 +61,18 @@ export function assertProjectRoot(root,{write=false}={}) {
   const gitDir=git(root,['rev-parse','--absolute-git-dir']).trimEnd(), common=resolve(root,git(root,['rev-parse','--git-common-dir']).trimEnd());
   if(gitDir===common||!gitDir.startsWith(join(common,'worktrees')+'/')||!fs.lstatSync(join(root,'.git')).isFile())
     throw new Error('编辑仅可在明确选择的独立 Git linked worktree 中启用。');
+}
+// Bind a Git-backed bare session to its starting directory, never to the
+// repository root as a tool path. Git pathspecs and results stay relative to cwd.
+export function inspectCwdWorkspace(cwd) {
+  try {
+    const top=git(cwd,['rev-parse','--show-toplevel']).trimEnd();
+    const prefix=git(cwd,['rev-parse','--show-prefix']).trimEnd();
+    const rel=relative(top,cwd);
+    if(!isAbsolute(top)||fs.realpathSync(top)!==top||isAbsolute(rel)||rel==='..'||rel.startsWith('..'+sep)||
+      prefix!==(rel?rel.split(sep).join('/')+'/':''))return null;
+    return {top,prefix};
+  }catch{return null;}
 }
 function trackedEntries(root, path = '.') {
   const stdout=git(root,['ls-files','--stage','-z','--',path]), rows=stdout.split('\0').filter(Boolean);

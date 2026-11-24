@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createDarwinChatUi } from './darwin-chat-ui.mjs';
 import { assertPeerText, openPeerMailbox } from './darwin-peers.mjs';
-import { actionNames, assertProjectRoot, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
+import { actionNames, assertProjectRoot, inspectCwdWorkspace, parseJsonExpectation, projectDigest, trackedProjectDigest, useProjectTool, verifyJsonExpectation } from './darwin-chat-tools.mjs';
 
 import { runTea, teaPerspectiveTask, teaResponseFromWorker } from './darwin-tea.mjs';
 import { openDarwinRecords } from './darwin-records.mjs';
@@ -17,6 +17,7 @@ import { childManager, currentWorkers, historicalWorkers, workerActions, workerS
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const peerProposals = ['peer_propose_send','peer_propose_reply'];
 const handoffActions=actionNames.filter(action=>action!=='edit');
+const conversationActions=['ask','finish'];
 const isScopedChat=options=>Object.keys(options).some(key=>!['project','config','resume','forkContext','slashResume','plain'].includes(key));
 const peerReadActions = ['peer_list','peer_inbox','peer_status'];
 const maxActions = 12;
@@ -276,7 +277,12 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
   if(options.peerInput&&options.peerReply || options.peerPropose&&(!options.peerRead||options.peerReply) ||
     peerImport&&(!uuid.test(peerImport)||!options.peerRead||!options.resume||options.write||options.worker||options.rapport))
     throw new Error('分析已知同侪输入时，只开放读取和独立确认的原请求回复。');
-  assertProjectRoot(config.root,{write:options.write===true});
+  if(config.cwdMode&&(options.write||options.worker||options.tea||options.peerRead||options.handoff||options.objection))
+    throw new Error('裸启动不允许打开额外的项目权限。');
+  if(config.cwdMode&&(fs.realpathSync(config.root)!==config.root||identity(safeStat(config.root))!==config.cwdIdentity))
+    throw new Error('启动目录已变化；未发出模型请求。');
+  if(!config.cwdMode)assertProjectRoot(config.root,{write:options.write===true});
+  const baseActions=config.cwdMode?(config.cwdWorkspace?handoffActions:conversationActions):actionNames;
   if(options.tea&&(options.resume||options.write||options.worker||options.rapport||options.peerRead))throw new Error('茶话只在新的独立只读会话开始。');
   if(options.objection&&(peerImport||options.tea))throw new Error('且慢不接入同侪隔离输入或茶话子代理。');
   const objectionRecords=options.objection&&typeof io.confirmObjection==='function'?openDarwinRecords({...config,project:options.project}):null;
@@ -324,6 +330,11 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
     const assertRoot=()=>{
       if(fs.realpathSync(config.root)!==config.root||identity(safeStat(config.root))!==record.rootIdentity)
         throw new Error('项目目录身份发生变化。');
+      if(config.cwdMode&&config.cwdWorkspace){
+        const current=inspectCwdWorkspace(config.root);
+        if(current?.top!==config.cwdWorkspace.top||current?.prefix!==config.cwdWorkspace.prefix)
+          throw new Error('当前目录的 Git 范围发生变化。');
+      }
     };
     const mailbox=options.peerRead?openPeerMailbox({stateDir:config.stateDir,projectRoot:config.root,project:options.project,sessionId:record.id}):null;
     const peerInput=options.peerInput?mailbox.readReceived(options.peerInput):
@@ -430,7 +441,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             ...(peerInput?{peerInput:{authority:'peer-data-only',requestId:peerInput.requestId,from:peerInput.from,
               body:peerInput.body,...(options.peerReply?{kind:'reply',checkpointId:peerInput.checkpointId}:{})}}:{}),
             ...(handoff?{handoffInput:{authority:'handoff-data-only',recordId:options.handoff,checkpoint:handoff}}:{}),
-            observations:observations.slice(-6),capabilities:[...(peerInput?['ask','finish']:handoff?handoffActions:actionNames),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
+            observations:observations.slice(-6),capabilities:[...(peerInput?conversationActions:handoff?handoffActions:baseActions),...(options.worker?workerActions:[]),...(objection?['objection']:[]),...(mailbox?.isEnabled()?peerReadActions:[]),
               ...(options.peerPropose&&mailbox?.isEnabled()?[peerInput?'peer_propose_reply':'peer_propose_send']:[])],
             ...(options.worker?{workers:currentWorkers(record).filter(safeWorker).map(({id,revision,state,role})=>({id,revision,state,role:role??'research'}))}:{}),
           },turnSignal,assertTurnRapport,turn.id);
@@ -466,6 +477,8 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
           event('tool-start',{turnId:turn.id,phase:'tool',action:step.action});
           try {
             assertRoot();
+            if(config.cwdMode&&!baseActions.includes(reply.action))
+              throw new Error('当前目录未开放此工具。');
             const workerAction=workerActions.includes(reply.action);
             if(workerAction&&!options.worker)throw new Error('当前会话未启用子代理。');
             if(reply.action==='objection') {
@@ -571,36 +584,15 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
   });
 }
 
-async function chooseStartupProject(conf,question,cwd,ui) {
-  const projects=conf.projects;
-  if(!projects||typeof projects!=='object'||Array.isArray(projects))
-    throw new Error('未配置项目；请在 config.json 的 projects 中添加项目名称和绝对路径。');
-  const names=Object.keys(projects).filter(name=>/^[\w-]{1,128}$/.test(name)).sort();
-  const entries=[];
-  for(const name of names) {
-    try {
-      const root=fs.realpathSync(expandChatPath(projects[name]));
-      if(fs.statSync(root).isDirectory())entries.push({name,root});
-    } catch { /* Let the explicit command surface errors for an individual project. */ }
-  }
-  if(!entries.length)throw new Error('没有可用项目；请检查 config.json 的 projects 是否指向现有目录。');
-  if(entries.length===1)return entries[0].name;
-  const current=fs.realpathSync(cwd);
-  const matches=entries.filter(({root})=>{
-    const rel=relative(root,current);
-    return rel===''||!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../');
-  }).sort((a,b)=>b.root.length-a.root.length);
-  if(matches.length&&(matches.length===1||matches[0].root!==matches[1].root))return matches[0].name;
-  const choices=matches.length?matches.filter(e=>e.root===matches[0].root):entries;
-  ui.display('选择 Darwin 项目：\n'+choices.map(({name},index)=>`  ${index+1}. ${name}`).join('\n'));
-  for(;;) {
-    const selection=(await question('请输入项目编号（q 退出）：'))?.trim();
-    if(!selection||selection==='q'||['/quit','/exit'].includes(selection))return null;
-    if(/^[1-9]\d*$/.test(selection)&&Number(selection)<=choices.length)return choices[Number(selection)-1].name;
-    ui.progress('项目编号无效。');
-  }
+function configForCwd(conf,root,cwdIdentity) {
+  const stateDir=fs.realpathSync(expandChatPath(conf.stateDir??'~/.local/state/feishu-codex-gateway'));
+  if(!fs.statSync(root).isDirectory()||!fs.statSync(stateDir).isDirectory())
+    throw new Error('当前目录和已配置的状态目录必须存在。');
+  const rel=relative(root,stateDir);
+  const containsState=rel===''||(!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../'));
+  return {root,stateDir,cwdMode:true,cwdIdentity,cwdWorkspace:containsState?null:inspectCwdWorkspace(root),
+    ...nativeModelFields(conf),mcpServers:conf.mcpServers};
 }
-
 async function withChatDiagnostic(run){
   const defaultWarning=message=>console.error(message);
   let warn=defaultWarning;
@@ -654,25 +646,49 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
   const ui=await createDarwinChatUi({plain:options?.plain??startup?.plain??false,commands:chatSlashCommands,
     onInterrupt:interrupt,onEof:eof});
   process.on('SIGINT',interrupt);
-  const question=(prompt,signal=abort.signal,kind='choice')=>ui.question(prompt,{signal,kind});
+  const question=(prompt,signal=abort.signal,kind='choice',draft)=>ui.question(prompt,{signal,kind,draft});
   const display=value=>ui.display(clean(value));
   const progress=value=>ui.progress(clean(value));
   try {
     setWarning(progress);
-    ui.setHeader({cwd:startup?.cwd??config?.root,state:'准备中 · 尚未授权'});
+    let initialGoal=null,draft='';
+    const cwd=startup?fs.realpathSync(startup.cwd):config.root;
+    const cwdIdentity=startup?identity(safeStat(cwd)):null;
+    const startHeader=()=>ui.setHeader({project:startup?'当前目录':options.project,cwd,model:'',state:'本地输入 · 首次发送前确认'});
+    startHeader();
+    const composerFirst=Boolean(startup&&ui.isTui);
+    async function composeBeforeConsent(){
+      while(!abort.signal.aborted){
+        const text=await question('输入任务',abort.signal,'composer',draft);
+        if(text===null||['/exit','/quit'].includes(text.trim()))return null;
+        if(!text.trim()||text.length>2500){display('请输入不超过 2500 字符的目标。');draft=text;continue;}
+        if(text.trim()==='/help'){
+          display('当前目录由启动位置决定。输入目标后确认模型地址；/exit 退出。联网会话开启后可用 /help 查看完整命令。');
+          draft='';continue;
+        }
+        if(text.trim().startsWith('/')&&!text.trim().startsWith('//')&&!chatSlashCommands.includes(text.trim().split(/\s+/)[0])){
+          display('未知的本机命令；输入 /help 查看帮助。');
+          draft='';continue;
+        }
+        return text;
+      }
+      return null;
+    }
+    if(composerFirst){
+      initialGoal=await composeBeforeConsent();
+      if(initialGoal===null)return;
+    }
     if(startup) {
       let conf;
       try {conf=readDarwinNativeConfig(startup.defaultConfig);}
       catch(error) {
         if(error.code==='ENOENT')throw new Error('未找到 Darwin 配置：'+safeQuote(startup.defaultConfig)+
-          '\n首次使用：在上述路径创建 config.json，设置 projects（名称 → Git 项目绝对路径）和已存在且在项目外的私有 stateDir。再运行 darwin agent setup 配置 Darwin 自己的模型。');
+          '\n首次使用：在上述路径创建 config.json，配置已存在的私有 stateDir，再运行 darwin agent setup 配置模型。裸启动使用当前目录，无需配置项目。');
         throw error;
       }
-      const project=await chooseStartupProject(conf,question,startup.cwd,ui);
-      if(!project)return;
-      options={project};
-      config=configForProject(conf,project);
-      display('Darwin · '+project+'（只读；/help 查看命令，/exit 退出）');
+      options={project:'cwd-'+createHash('sha256').update(cwd).digest('hex').slice(0,32)};
+      config=configForCwd(conf,cwd,cwdIdentity);
+      if(!composerFirst)display('Darwin · '+cwd+'（当前目录；/help 查看命令，/exit 退出）');
     }
     const handoff=loadHandoff(config,options);
     if(handoff)progress('离席续接选择记录 '+options.handoff+'，仅发送这一条交接：'+safeQuote(handoff));
@@ -683,13 +699,24 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
     try {initial=describe();}
     catch {throw new Error('Darwin 原生模型未配置或配置无效。请运行 darwin agent setup，或核对 config.json 的 modelProviders 和 defaultModel。');}
     setPhase('consent');
-    ui.setHeader({project:options.project,cwd:config.root,model:initial.selection.provider+'/'+initial.selection.id,state:'等待模型授权'});
-    const consent=await question('Darwin 将使用 '+modelLabel(initial)+'。'+
-      '当前输入、最近会话摘要与项目内读取结果会发给该模型服务。'+
-      (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',abort.signal,'approval');
-    if(consent?.trim()!=='yes'){logger.event('cli-ready',{phase:'consent',outcome:'denied'});return;}
+    while(true){
+      ui.setHeader({project:startup?'当前目录':options.project,cwd:config.root,model:initial.selection.provider+'/'+initial.selection.id,state:'等待模型授权'});
+      const consent=await question('Darwin 将使用 '+modelLabel(initial)+'。'+
+        (startup?'当前目录：'+safeQuote(config.root)+'。'+(config.cwdWorkspace?
+          '仅可读取此目录内的 Git 跟踪文件；当前输入、近期对话以及读取结果可能发送给该模型。':
+          '此目录仅聊天，不读取项目文件；当前输入与近期对话可能发送给该模型。'):
+          '当前输入、最近会话摘要与项目内读取结果会发给该模型服务。')+
+        (options.peerReply?'仅指定且已回复的同侪答复正文会作为不可信数据发给模型。':options.peerInput?'仅指定且已确认接收的同侪请求正文会作为不可信数据发给模型。':options.peerRead?'显式允许的同侪 ID 和状态也可能发给模型；不会发送同侪正文或回复。':'')+(handoff?'以上交接将作为不可信资料发送，续接只读一轮。':'')+(options.rapport?'选定的已批准默契也会发送。':'')+(options.tea?'茶话的两名只读子 Agent 会分别收到问题。':'')+'继续？[输入 yes] ',abort.signal,'approval');
+      if(consent?.trim()==='yes')break;
+      logger.event('cli-ready',{phase:'consent',outcome:'denied'});
+      if(!composerFirst||abort.signal.aborted)return;
+      draft=initialGoal;
+      startHeader();
+      initialGoal=await composeBeforeConsent();
+      if(initialGoal===null)return;
+    }
     setPhase('transport');
-    assertProjectRoot(config.root,{write:options.write===true});
+    if(!config.cwdMode)assertProjectRoot(config.root,{write:options.write===true});
     try {transport=await createDarwinTransport(config);}
     catch {throw new Error('无法开启 Darwin 原生模型。请核对私有配置或凭据环境变量是否已设置；未发送请求。');}
     logger.event('cli-ready',{phase:'transport',outcome:'ready'});
@@ -699,7 +726,7 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
       restart=null;
       try{await runDarwinChat({config,options,transport,logger,signal:abort.signal,io:{
       async sessionStarted(){
-        ui.setHeader({project:options.project,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,state:options.write?'独立工作树 · 写入须确认':'只读'});
+        ui.setHeader({project:startup?'当前目录':options.project,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,state:options.write?'独立工作树 · 写入须确认':config.cwdMode&&!config.cwdWorkspace?'仅聊天':'只读'});
         if(!fallback)return;
         const previous=fallback.transport;
         fallback=null;
@@ -792,10 +819,13 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
               (special.length?'，另含'+special.join('、'):'')+'；仅在任务使用允许的工具后增加相应回传观察。'));
         } else if(cmd==='/agents'&&!args.length){
           const list=inspect.agents();
-          display('当前主 Agent：'+options.project+'；'+(list.length?
+          display('当前主 Agent：'+(startup?'当前目录':options.project)+'；'+(list.length?
             '子代理（仅本机回执）：\n'+list.map(w=>w.id+' #'+w.revision+' '+(w.role??'research')+' '+w.state).join('\n'):
             '没有子代理回执。')+(options.worker||options.tea?'':'\n当前未启用子代理创建。'));
         } else if(cmd==='/diff'&&!args.length){
+          if(config.cwdMode&&(!config.cwdWorkspace||config.cwdWorkspace.prefix)){
+            display('当前目录未开放仓库级 /diff；不会访问上级目录。');return;
+          }
           try{const {inspectDarwinDiff}=await import('./darwin-chat-diff.mjs');display(await inspectDarwinDiff(config.root));}catch{display('无法读取当前项目的 Git 改动。');}
         } else if(cmd==='/logs'&&args.length<=1){
           const count=args.length&&/^[1-9]\d*$/.test(args[0])?Number(args[0]):args.length?0:30;
@@ -817,7 +847,10 @@ async function interactiveChat(options,config,startup,logger,setPhase,setWarning
           display(localChatAssets.mcp(config.mcpServers));
         } else display('未知或格式错误的本机命令：'+safeQuote(cmd)+'。使用 /help 查看命令。');
       },
-      question:prompt=>question(prompt,abort.signal,'composer'),progress,
+      question:prompt=>{
+        if(initialGoal!==null){const goal=initialGoal;initialGoal=null;return goal;}
+        return question(prompt,abort.signal,'composer');
+      },progress,
       answer:(text,state,facts,acceptance)=>{
         display('Darwin ['+state+']：'+clean(text));
         if(acceptance)display('JSON 验收 ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+

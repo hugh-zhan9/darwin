@@ -170,3 +170,21 @@ test('real PTY ordinary and Ctrl-D exits restore terminal modes and release the 
     assert.equal(result.status,0,result.stderr||result.error?.message);
   }
 });
+
+test('restores a draft only in the next composer and keeps it editable after local selection is cancelled',async t=>{
+  const {input,output,tui}=fixture(t);
+  const select=tui.question('切换项目',{kind:'select',draft:'should not select'});
+  assert.ok(!output.writes.at(-1).includes('should not select'));
+  input.send('\x1b');await wait(60);
+  assert.equal(await select,null);
+  const resumed=tui.question('目标',{kind:'compose',draft:'保留的草稿'});
+  assert.match(output.writes.at(-1),/保留的草稿/);
+  input.send('\x7f新\r');
+  assert.equal(await resumed,'保留的草新');
+  const approval=tui.question('应用此修改？',{kind:'approval',draft:'yes'});
+  input.send('\r');
+  assert.equal(await approval,'');
+  const next=tui.question('目标',{kind:'compose',draft:'x'.repeat(11000)});
+  input.send('\r');
+  assert.equal((await next).length,10000);
+});
