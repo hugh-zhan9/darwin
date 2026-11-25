@@ -38,7 +38,7 @@ finally:
     except ProcessLookupError: pass
 `;
 
-async function setup(t,{trust='matching',historyScenario=false,permissionScenario=false,bypassScenario=false,args=[]}={}) {
+async function setup(t,{trust='matching',historyScenario=false,permissionScenario=false,bypassScenario=false,activityScenario=false,args=[]}={}) {
   // Keep exact-path assertions within the 115-column fixture on macOS, where
   // the default TMPDIR's long /var/folders path legitimately wraps the header.
   const temp=realpathSync(mkdtempSync(join(process.platform==='darwin'?'/tmp':tmpdir(),'darwin-tui-project-')));
@@ -52,6 +52,9 @@ async function setup(t,{trust='matching',historyScenario=false,permissionScenari
   execFileSync('/usr/bin/git',['-C',cwd,'add',sourcePath]);
   if(permissionScenario||bypassScenario)execFileSync('/usr/bin/git',['-C',cwd,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture']);
   const requests=[];
+  let releaseAnswer;
+  const holdAnswer=new Promise(resolve=>{releaseAnswer=resolve;});
+  const reasoningSentinel='INTERNAL-PROVIDER-REASONING-MUST-NOT-BE-DISPLAYED';
   const server=createServer(async(req,res)=>{
     try {
       let json='';
@@ -67,14 +70,16 @@ async function setup(t,{trust='matching',historyScenario=false,permissionScenari
         ([finish('fixture pure answer'),fileRead,finish('fixture file answer'),finish('fixture follow-up answer'),
           finish('fixture fresh answer')][requests.length-1]??finish('unexpected')):
         requests.length===1?fileRead:finish('fixture-project-reply');
+      if(activityScenario&&requests.length===2)await holdAnswer;
       res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({
-        choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(action)}}],
+        choices:[{finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(action),...(activityScenario?{reasoning_content:reasoningSentinel}:{})}}],
       }));
     } catch {res.writeHead(400);res.end();}
   });
   server.listen(0,'127.0.0.1');await once(server,'listening');
   let child;
   t.after(async()=>{
+    releaseAnswer();
     if(child?.exitCode===null)child.kill();
     server.closeAllConnections();
     await new Promise(resolve=>server.close(resolve));
@@ -115,7 +120,7 @@ async function setup(t,{trust='matching',historyScenario=false,permissionScenari
       child.stdout.on('data',check);child.on('exit',stopped);check();
     });
   }
-  return {cwd,stateDir,child,requests,log,raw:()=>out,waitFor,sourcePath,privateText,send:text=>child.stdin.write(text)};
+  return {cwd,stateDir,child,requests,releaseAnswer,reasoningSentinel,log,raw:()=>out,waitFor,sourcePath,privateText,send:text=>child.stdin.write(text)};
 }
 
 
@@ -262,8 +267,9 @@ test('actual terminal defaults to Manual, Shift+Tab enters Plan, and Accept edit
     assert.match(f.log(),/Enable Accept edits for this session only/);
     assert.equal(f.requests.length,3);
     f.send('yes\r');
-    await f.waitFor(/Accept edits.*Scoped edits only/);
-    await f.waitFor(/Type a task…/);
+    // The renderer can emit the composer and permission footer in the same
+    // paint, where cursor-row ordering places the composer first.
+    await f.waitFor(/(?:Type a task…[\s\S]*?Accept edits[^\n]*Scoped edits only|Accept edits[^\n]*Scoped edits only[\s\S]*?Type a task…)/);
     f.send('fixture clean target edit\r');
     await f.waitFor(/Type to confirm/);
     assert.equal(f.requests.length,4);
@@ -313,3 +319,23 @@ test('declining the launch bypass sends no model request and leaves the worktree
     assert.equal(f.requests.length,0);
     assert.match(readFileSync(join(f.cwd,f.sourcePath),'utf8'),/unique-file-content/);
   });
+
+test('real terminal shows an observed tool receipt ahead of the answer and expands authorized local tool output via Ctrl+O',requiresPty,async t=>{
+  const f=await setup(t,{activityScenario:true});
+  await start(f);
+  await f.waitFor(/fixture-private-source\.mjs/);
+  await f.waitFor(/Type to confirm/);
+  f.send('yes\r');
+  await f.waitFor(/Read fixture-private-source\.mjs/);
+  await f.waitFor(/Ctrl\+O for details/);
+  assert.ok(!f.log().includes(f.privateText));
+  assert.ok(!f.log().includes(f.reasoningSentinel));
+  assert.ok(!f.log().includes('fixture-project-reply'));
+  f.send('\x0f');
+  await f.waitFor(/unique-file-content-that-must-not-be-sent-before-exact-permission/);
+  f.releaseAnswer();
+  await f.waitFor(/fixture-project-reply/);
+  assert.ok(!f.log().includes(f.reasoningSentinel));
+  assert.equal(f.requests.length,2);
+  await stop(f);
+});
