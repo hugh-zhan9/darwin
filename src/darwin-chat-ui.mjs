@@ -15,6 +15,9 @@ export async function createDarwinChatUi({
         isTui:true,
         setHeader(fields){screen.setHeader(fields);},
         display(value){screen.append(value);},
+        toolActivity({title,outcome,details}){screen.append('• '+title+'\n└ '+outcome+(details.length?' · Ctrl+O for details':''),{tone:'tool',details});},
+        details(){screen.toggleDetails();},
+        clearDetails(){screen.clearToolDetails();},
         answer(value){screen.append(value,{tone:'assistant'});},
         progress(value){screen.append(value,{tone:'tool'});},
         user(value){screen.append(value,{tone:'user'});},
@@ -31,8 +34,19 @@ export async function createDarwinChatUi({
   }});
   rl.on('SIGINT',onInterrupt);rl.once('close',onEof);
   const write=(destination,value)=>destination.write(String(value)+'\n');
+  const latest=[];
   return {
     setHeader(){},
+    toolActivity({title,outcome,details}){
+      latest.push({title,details});
+      if(latest.length>12)latest.shift();
+      write(errorOutput,'• '+title+'\n  └ '+outcome+(details.length?' · /details for output':''));
+    },
+    clearDetails(){latest.length=0;},
+    details(){
+      const rows=latest.filter(card=>card.details.length);
+      write(output,rows.length?rows.map(card=>card.title+'\n'+card.details.map(detail=>'  '+detail).join('\n')).join('\n'):'No tool output details in this terminal session.');
+    },
     user(){},
     display(value){write(output,value);},
     answer(value){write(output,value);},

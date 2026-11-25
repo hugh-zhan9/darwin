@@ -92,7 +92,7 @@ function footerIdentity(header,contentWidth){
   return [modelName,path,id].filter(Boolean).join(sep);
 }
 
-export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offset=0,
+export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offset=0,showDetails=false,
   prompt='',kind='compose',draft=[],caret=draft.length,commands=[]}={}){
   const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
   const contentWidth=w-1;
@@ -127,7 +127,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const {attempt,maxRetries}=header.modelRetry??{};
   const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
   const pendingLabel=header.modelPending===true?(retry?'… Retrying '+attempt+'/'+maxRetries:'Pondering…'):'';
-  const runtime=pendingLabel||(kind==='busy'&&state==='Running tool'?'Running tool…':'');
+  const runtime=pendingLabel||(kind==='busy'&&/…$/.test(state)?state:'');
   const meta=footerIdentity(header,contentWidth);
   // Shrinking a live terminal never clears the draft or exits raw mode. The
   // start-up gate chooses readline for already-small terminals.
@@ -153,8 +153,13 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
     ...(status?[[status,statusTone]]:[]),
   ];
   const bodyHeight=Math.max(0,h-top.length-footer.length);
-  const history=entries.flatMap(entry=>rowsFor(entry,contentWidth).map(text=>[text,
-    entry.tone==='user'?'user':entry.tone==='tool'?'muted':'plain']));
+  const history=entries.flatMap(entry=>{
+    const style=entry.tone==='user'?'user':entry.tone==='tool'?'muted':'plain';
+    const rows=rowsFor(entry,contentWidth).map(text=>[text,style]);
+    if(showDetails&&entry.details?.length)
+      for(const detail of entry.details)rows.push(...wrap(scrub(detail),Math.max(1,contentWidth-6)).map(text=>['      '+text,'plain']));
+    return rows;
+  });
   const maxOffset=Math.max(0,history.length-bodyHeight);
   const boundedOffset=Math.min(maxOffset,Math.max(0,offset));
   const end=history.length-boundedOffset;
@@ -177,14 +182,14 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   let buffered='',pasting=false,pasted='',discardPaste=false,frame,escapeTimer,geometry='';
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
   const interrupts=new Set(),eofs=new Set(),cycles=new Set();
-  let suggestionsHidden=false;
+  let suggestionsHidden=false,showDetails=false;
   const validCommands=commands.filter(cmd=>typeof cmd==='string'&&/^\/[\w.-]{1,40}$/.test(cmd));
   function paint(){
     if(closed)return;
     const previous=frame, currentGeometry=output.columns+'x'+output.rows;
     const resized=geometry!==currentGeometry;
     geometry=currentGeometry;
-    frame=renderDarwinFrame({columns:output.columns,rows:output.rows,header,entries,offset,
+    frame=renderDarwinFrame({columns:output.columns,rows:output.rows,header,entries,offset,showDetails,
       kind:pending?.kind??(entries.length?'busy':'compose'),prompt:pending?.prompt,draft,caret,commands:suggestionsHidden?[]:validCommands});
     offset=Math.min(offset,frame.maxOffset);
     const ansi=(row,col)=>CSI+row+';'+col+'H';
@@ -197,14 +202,15 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     }).join('');
     output.write(CSI+'?25l'+(resized?CSI+'2J':'')+plane+ansi(frame.row,frame.column)+CSI+'?25h');
   }
-  function append(text,{tone='notice'}={}){
+  function append(text,{tone='notice',details=[]}={}){
     const body=scrub(text);
     const display=body.length>65536?body.slice(0,65536)+'\n[Display truncated]':body;
-    const entry={text:display,tone};
+    const entry={text:display,tone,details:Array.isArray(details)?details.slice(0,12).map(text=>scrub(text).slice(0,1500)):[]};
+    entry.weight=display.length+entry.details.reduce((total,detail)=>total+detail.length,0);
     entries.push(entry);
-    entryLength+=display.length;
+    entryLength+=entry.weight;
     if(offset>0)offset+=rowsFor(entry,Math.min(360,Math.max(2,output.columns||80))-1).length;
-    while(entries.length>200||entryLength>240_000)entryLength-=entries.shift().text.length;
+    while(entries.length>200||entryLength>240_000)entryLength-=entries.shift().weight;
     paint();
   }
   function settle(value){
@@ -224,7 +230,12 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     caret=clusters(prefix).length;
     draft=clusters(prefix+suffix);
   }
+  function toggleDetails(){
+    if(pending?.kind==='approval'||pending?.kind==='select')return;
+    showDetails=!showDetails;offset=0;paint();
+  }
   function key(token){
+    if(token==='\x0f'){toggleDetails();return;}
     if(token==='\x03'){
       if(pending?.kind==='compose'&&draft.length){draft=[];caret=0;return;}
       for(const call of interrupts)call('ctrl-c');
@@ -329,7 +340,17 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   } catch(error){try{close();}catch{/* preserve initialization error */}throw error;}
   return {
     setHeader(next){header={...header,...next};paint();},
-    append,
+    append,toggleDetails,
+    clearToolDetails(){
+      showDetails=false;
+      for(const entry of entries)if(entry.details.length){
+        entryLength-=entry.weight;
+        entry.text=entry.text.replace(/ · Ctrl\+O for details$/,'');
+        entry.weight=entry.text.length;entry.details=[];
+        entryLength+=entry.weight;
+      }
+      paint();
+    },
     question(prompt,{signal,kind='compose',draft:initialDraft,echo=true}={}){
       if(closed||signal?.aborted)return Promise.resolve(null);
       if(pending)throw new Error('Darwin TUI is already waiting for input.');

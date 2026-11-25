@@ -66,6 +66,7 @@ node bin/darwin.mjs agent chat --project demo --status <会话ID> --config /绝�
 - `/status` 看当前回执，`/context` 核对下一轮可能外发的上下文范围，`/agents` 看本机子代理状态，`/diff` 查看当前项目已跟踪改动的本机摘要和有限行级补丁（不执行外部 diff 或转换器）。
 - `/skills [show 名称]` 列出 Darwin 本机目录 `~/.darwin/skills/<名称>/SKILL.md` 或本机预览，不向模型发送。`/mcp` 仅列本机 Darwin `config.json` 的可选 `mcpServers` 映射中的名字，不输出连接细节；交互 Agent 不会连接它们或继承约定的 MCP 能力。
 
+- 工具活动默认显示简短回执（如 `Read`、`Edited`、`Checked syntax`），以及实际结果、未执行或待核对的状态。按 `Ctrl+O` 或输入 `/details` 展开本次会话里已经获准的本地工具输出；`--plain` 使用 `/details`。展开不重新运行工具，也不会发送网络请求。文件摘录和修改预览有长度上限，只保留在当前会话内存，不进入诊断日志；新开、切换或恢复会话不恢复这些摘录。等待状态和回执不展示模型的私有推理。
 - `/logs [行数]` 查看当前终端这次运行的最近事件；启动失败后可用 `darwin agent logs --lines 50`，支持 `--session ID`。诊断记录仅存本机私有目录 `~/.darwin/chat-diagnostics-v1`，滚动保留；不写提示词、模型正文、文件内容、凭据或错误原文。现有网关命令 `darwin logs` 不变。
 
 ## 能力和边界

@@ -1,3 +1,4 @@
+import { describeToolProgress, toolWaitTitle } from './darwin-chat-progress.mjs';
 import { formatChatDataApproval, isTrustedChatRecipient } from './darwin-chat-data-policy.mjs';
 import { nativeModelFields, readDarwinModelPreview, readDarwinNativeConfig } from './darwin-native-config.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -533,8 +534,14 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             }
             break;
           }
-          io.activity?.('Running tool');
+          io.activity?.('Checking tool proposal…');
           const toolStart=Date.now();
+          let observedResult, exactEdit;
+          const showActivity=()=>{
+            const card=describeToolProgress({...step,result:observedResult,edit:exactEdit,durationMs:Date.now()-toolStart});
+            if(io.toolActivity&&card)io.toolActivity(card);
+            else io.progress('Step '+turn.steps.length+': '+step.action+' / '+(step.fact?.outcome??step.state));
+          };
           event('tool-start',{turnId:turn.id,phase:'tool',action:step.action});
           try {
             if((config.cwdMode||chatOnly||reply.action==='edit')&&!allowedActions.includes(reply.action))
@@ -561,16 +568,16 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
                   turn.state=signal.aborted||turnController.signal.aborted?'cancelled':'waiting';
                   if(error?.code==='objection_evidence_stale')
                     turn.answer='且慢所引用的证据已改变或不再被跟踪。本轮未继续；请核对新证据，再发起一轮。';
-                  save();break;
+                  save();showActivity();break;
                 }
                 throw error;
               }
               step.state='observed';step.fact=decision;
               if(decision.outcome==='stop'){
-                turn.state='waiting'; turn.answer='你选择停止了这项且慢所涉及的操作，本轮未继续。';save();break;
+                turn.state='waiting'; turn.answer='你选择停止了这项且慢所涉及的操作，本轮未继续。';save();showActivity();break;
               }
               observations.push({action:reply.action,result:{...decision,authority:'no-new-permission'}});
-              save();continue;
+              save();showActivity();continue;
             }
             if(peerProposals.includes(reply.action)) {
               if(!options.peerPropose||typeof io.confirmPeer!=='function')
@@ -599,7 +606,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
               }
               observations.push({action:reply.action,result:step.fact});
               if(step.state==='rejected')save();
-              io.progress('Step '+turn.steps.length +': '+step.action+' / '+step.fact.outcome+' / '+requestId);
+              showActivity();
               continue;
             }
             if(handoff&&!handoffActions.includes(reply.action))throw new Error('离席续接不允许编辑或发送。');
@@ -607,6 +614,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
               throw new Error('同侪数据分析不读取、执行或修改项目文件。');
             if(reply.action==='edit'&&(!readDigests.has(reply.args.path)||readDigests.get(reply.args.path)!==reply.args.digest))
               throw new Error('修改前须在本轮读取同一份 Git 跟踪文件及其当前摘要。');
+            io.activity?.(toolWaitTitle(reply.action));
             let autoEdit=null;
             const interactiveEdit=chosen==='Manual'||chosen==='Accept edits'||chosen==='Bypass permissions';
             const checkEditMetadata=(path,digest)=>{
@@ -616,6 +624,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             const tool=peerReadActions.includes(reply.action)?observePeers(mailbox,reply.action,reply.args):workerAction?await workers.action(reply.action,reply.args,turn.id,turnSignal):await useProjectTool(config.root,reply.action,reply.args,{
               signal:turnSignal,confirm:async edit=>{
                 checkEditMetadata(edit.path,edit.digest);
+                exactEdit=edit;
                 if(bypassEdit())return true;
                 if(chosen==='Accept edits'&&io.acceptEdits?.()===true&&eligibleForAutomaticEdit(config.root,edit.path,edit.digest)){
                   autoEdit=edit;return true;
@@ -635,14 +644,14 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
             });
             if(reply.action==='read')readDigests.set(tool.fact.path,tool.fact.digest);
             if(reply.action==='edit'&&tool.fact.outcome==='applied')readDigests.delete(tool.fact.path);
-            step.state='observed';step.fact=tool.fact;
+            step.state='observed';step.fact=tool.fact;observedResult=tool.result;
             const evidenceId=objection?.observe(reply.action,tool);
             observations.push({action:reply.action,result:evidenceId?{...tool.result,evidenceId}:tool.result});
           } catch(error) {
             if(error?.code==='rapport_changed'){
               step.state='rejected';step.fact={outcome:'rapport-changed-before-effect'};throw error;
             }
-            if(step.state==='writing') {turn.state='unknown';step.state='unknown';save();break;}
+            if(step.state==='writing') {turn.state='unknown';step.state='unknown';save();showActivity();break;}
             if(turnSignal.aborted)throw error;
             step.state='rejected';step.fact={outcome:'rejected'};
             observations.push({action:reply.action,result:{outcome:'rejected',reason:'路径、输入、权限或本地状态检查未通过。'}});
@@ -653,7 +662,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
               errorCode,durationMs:Date.now()-toolStart});
           }
           save();
-          io.progress('Step '+turn.steps.length +': '+step.action+' / '+(step.fact?.outcome??step.state));
+          showActivity();
         }
         if(turn.state==='running')turn.state='incomplete';
       } catch (error) {
@@ -679,7 +688,7 @@ export async function runDarwinChat({ config, options, transport, io, signal, lo
       io.answer(turn.answer??(turn.state==='cancelled'?'Cancelled.':unknownPeer?
         '同侪提交结果未确认；请使用 peer status 核对请求 '+unknownPeer.fact.requestId+'，不要自动重发。':
         turn.state==='unknown'?'Write result is unconfirmed. Inspect the file before retrying.':
-          modelFailure?(retryUsed?'Retried '+retryUsed+(retryUsed===1?' time. ':' times. '):'')+safeModelFailure[modelFailure]:'Not enough evidence to complete the task.'),turn.state,turn.verifiedArtifacts??[],turn.acceptance,{modelReply,modelFailure,retryUsed});
+          modelFailure?(retryUsed?'Retried '+retryUsed+(retryUsed===1?' time. ':' times. '):'')+safeModelFailure[modelFailure]:'Not enough evidence to complete the task.'),turn.state,turn.verifiedArtifacts??[],turn.acceptance,{modelReply,modelFailure,retryUsed,durationMs:Date.now()-turnStart});
       if(handoff||options.tea||record.state==='unknown')break;
     } } finally {
       try{io.turnController?.(null);workers.close();}finally{event('session-end',{phase:'session',outcome:signal.aborted?'cancelled':record.state});}
@@ -832,6 +841,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         const text=await question('Type a task',abort.signal,'composer',draft,false);
         if(text===null||['/exit','/quit'].includes(text.trim()))return null;
         if(!text.trim()||text.length>2500){display('Enter a task of at most 2,500 characters.');draft=text;continue;}
+        if(text.trim()==='/details'){ui.details();draft='';continue;}
         if(text.trim()==='/permissions'){
           display('Manual is the Git default; Plan explores without edits. Once a session starts, use /permissions accept-edits to explicitly enable automatic clean-file edits. Non-Git folders are Chat only.');
           draft='';continue;
@@ -945,6 +955,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
       acceptGrant=null;
       try{await runDarwinChat({config,options,transport,logger,foreground:true,signal:abort.signal,io:{
       async sessionStarted(sessionId){
+        ui.clearDetails();
         let effort='provider-default';
         try{effort=(await transport.effort()).current;}catch{/* no network; keep the unknown default label */}
         ui.setHeader({project:projectLabel,cwd:config.root,model:transport.selection.provider+'/'+transport.selection.id,sessionId,
@@ -957,6 +968,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
       },
       async slash(cmd,args,inspect){
         const scoped=isScopedChat(options);
+        if(cmd==='/details'&&!args.length){ui.details();return;}
         if(cmd==='/permissions'){
           if(!args.length){
             display('Current permissions: '+permission+'. '+(policyAvailable?
@@ -980,7 +992,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
           permission=next;updatePermissions();return;
         }
         if(cmd==='/help'&&!args.length){
-          display('/help commands · /status last receipt · /exit or /quit\n'+
+          display('/help commands · /details tool output · /status last receipt · /exit or /quit\n'+
             '/clear new session · /fork branch · /model [number] · /effort [level] · /permissions\n'+
             '/skills [show name] local skills · /mcp configured servers\n'+
             '/resume [ID] · /context outgoing context · /diff project changes · /agents subagents · /logs [lines]\n'+
@@ -1105,6 +1117,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
       bypassEdits:()=>grantMatches(bypassGrant,config),
       turnController:controller=>{activeTurn=controller;},
       activity:state=>ui.setHeader({state}),
+      toolActivity:card=>ui.toolActivity(card),
       modelPending:value=>ui.setHeader({modelPending:value}),
       modelRetry:value=>{
         ui.setHeader({modelRetry:value});
@@ -1114,7 +1127,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
         if(initialGoal!==null){const goal=initialGoal;initialGoal=null;ui.user(clean(goal));ui.setHeader({state:'Running'});return goal;}
         return question(ui.isTui?(options.tea?'Tea question (up to 800 characters)':handoff?'Handoff: what should be verified?':'Type a task'):prompt,abort.signal,'composer');
       },progress,
-      answer:(text,state,facts,acceptance,{modelReply,modelFailure}={})=>{
+      answer:(text,state,facts,acceptance,{modelReply,modelFailure,durationMs}={})=>{
         ui.setHeader({state:state==='unknown'?'Result unconfirmed':state==='cancelled'?'Stopped':'Turn complete'});
         if(ui.isTui){
           if(modelReply)ui.answer(clean(text));
@@ -1123,6 +1136,7 @@ async function interactiveChat(options,launch,startup,logger,setPhase,setWarning
           else if(state==='cancelled')progress('Turn stopped.');
           else if(state==='unknown')progress('Result still unconfirmed.');
         }else ui.answer('Darwin ['+state+']：'+clean(text));
+        if(ui.isTui&&Number.isFinite(durationMs)&&durationMs>=2000)progress('Turn '+(state==='cancelled'?'stopped':'ended')+' in '+(durationMs/1000).toFixed(1)+'s');
         if(acceptance)display('JSON verification ['+acceptance.outcome+'] '+safeQuote(acceptance.path)+
           ' '+safeQuote(acceptance.pointer)+' = '+safeQuote(acceptance.expected)+(acceptance.digest?' SHA-256 '+acceptance.digest:''));
         for(const f of facts)display('Syntax verified: '+clean(f.path)+' '+f.digest+' (does not verify the task or feature)');
