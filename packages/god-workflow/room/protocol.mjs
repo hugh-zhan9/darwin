@@ -37,6 +37,7 @@ export function validatePlan(text, { delivery: d, attempt: a, tasks, artifacts, 
       object(command, ['type', 'taskId', 'memberId', 'stage', 'kind', 'objective', 'dependencies', 'repoIndex', 'expectedArtifacts']);
       ids([command.taskId]); ids([command.memberId]); ids(command.dependencies); string(command.objective); ids(command.expectedArtifacts, 20); check(command.expectedArtifacts.every(kind=>['analysis','design','report'].includes(kind)), 'expectedArtifacts仅允许analysis/design/report文档类型；implementation是任务用途，不是文档类型。');
       check(stages.includes(command.stage) && stages.indexOf(command.stage) >= stages.indexOf(d.stage) && kinds.includes(command.kind) && command.kind !== 'review', '任务阶段或类型无效；审查仅由宿主生成。');
+      check(!['implementation', 'repair', 'test'].includes(command.kind) || command.stage === 'develop', '实现、修复与测试任务只能在 develop 阶段安排。');
       const member = d.teamSnapshot.members.find(m => m.memberId === command.memberId);
       check(member && member.profile !== 'coordinator', '任务成员必须来自冻结团队，协调员不能兼任成员任务。');
       check(['analysis', 'design'].includes(command.kind) ? ['developer', 'observer'].includes(member.profile) : member.profile === 'developer', '成员执行类型不能承担此任务。', 'role_forbidden');

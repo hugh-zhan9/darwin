@@ -22,7 +22,11 @@ export class RoomRecovery {
       else if(changed)this.r.w.changed(d.id);
       return current;
     });
-    if(cancelled){const run=this.db.store.runRecord(cancelled.runId);if(!run.endedAt||this.r.g.runs.slots.has(run.id))this.r.g.runs.finish(run.id,'cancelled');}
+    if(cancelled){
+      const queued=this.r.g.runs.queue.some(job=>job.row.id===cancelled.runId);
+      if(queued)this.r.g.runs.cancel(cancelled.runId);
+      else{const run=this.db.store.runRecord(cancelled.runId);if(!run.endedAt||this.r.g.runs.slots.has(run.id))this.r.g.runs.finish(run.id,'cancelled');}
+    }
   }
   completeStopped(d,a,status) {
     a=this.db.update('attempt',a.id,a.revision,{active:false,state:status,error:null,errorCode:null});this.db.store.updateRun(a.runId,{executionEnded:true});
@@ -84,11 +88,14 @@ export class RoomRecovery {
     requireValue(this.r.row(id).revision===expected,'stale_action','核实期间房间变化。');
     this.db.atomic(()=>{
       const current=this.r.row(id);requireValue(current.revision===expected,'stale_action','核实期间房间变化。');this.r.w.guard(current);this.r.w.sourceIdentity(current);
+      const manualRelease=current.stage==='release'&&current.state==='paused'&&!current.autoRelease?.enabled&&!this.db.all('release').some(r=>r.deliveryId===id&&['submitting','unknown','running','approval_required','deployed','verifying','finalizing','accepting'].includes(r.state));
+      if(manualRelease)this.r.stages.assert(current,'verify');
       const attemptIds=this.db.all('attempt').filter(a=>a.deliveryId===id&&!a.active&&!a.submitted&&!a.turnId&&a.state==='failed'&&a.errorCode==='agent_unavailable'&&this.db.store.runRecord(a.runId)?.executionEnded&&current.teamSnapshot.members.some(m=>m.memberId===a.memberId&&m.backend===a.backend&&m.model===a.model)).map(a=>a.id);
       if(attemptIds.length)this.db.create('artifact',{deliveryId:id,kind:'room_identity_recovery',basis:roomBasis(current),teamHash:current.teamHash,generation:current.ownershipGeneration,authGeneration:current.authGeneration,sourceBindingRevision:current.sourceBindingRevision,attemptIds,summary:'本人继续后已核实冻结后端与既有会话恢复',valid:true});
       for(const task of this.r.tasks(id).filter(t=>t.state==='paused'&&t.basis===roomBasis(current))){const a=this.db.get('attempt',task.resumeOfAttemptId);requireValue(a&&!a.active&&['interrupted','cancelled'].includes(a.state)&&this.db.store.runRecord(a.runId)?.executionEnded,'retry_unavailable','原暂停任务尚未核实结束。');this.db.update('roomTask',task.id,task.revision,{state:'planned',preserveRepairWorkspace:a.mode==='write'});}
       for(const m of this.r.messages(id).filter(m=>m.state==='paused')){const a=this.db.get('attempt',m.pausedAttemptId);requireValue(a?.stage===current.stage&&!a.active&&this.db.store.runRecord(a.runId)?.executionEnded,'retry_unavailable','原暂停问答尚未核实结束。');this.db.update('roomMessage',m.id,m.revision,{state:'queued',activeAttemptId:null});}
-      const next=this.r.update(id,{...(current.stage==='verify'&&this.db.get('attempt',current.roomCheckAttemptId)?.state!=='completed'?{roomCheckAttemptId:null}:{}),state:['release','acceptance'].includes(current.stage)?current.state:'ready',stopRequested:false,error:null,errorCode:null,roomNeedsCoordinate:true});this.r.repairs.refreshAttention(next);
+      const state=manualRelease?'verified':['release','acceptance'].includes(current.stage)?current.state:'ready';
+      const next=this.r.update(id,{...(current.stage==='verify'&&this.db.get('attempt',current.roomCheckAttemptId)?.state!=='completed'?{roomCheckAttemptId:null}:{}),state,stopRequested:false,error:null,errorCode:null,roomNeedsCoordinate:true});this.r.repairs.refreshAttention(next);
     });
     this.r.w.track(this.r.schedule(id).catch(e=>this.r.block(id,e)));return this.r.w.view(id);
   }

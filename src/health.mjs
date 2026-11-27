@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { CodexRpc } from './rpc.mjs';
+import { resolveAgyBin } from './agents/agy.mjs';
 import { alive } from './instance.mjs';
 import { Flux } from './flux.mjs';
 import { createSourceProviders } from './sources/index.mjs';
@@ -18,7 +19,9 @@ export function readHealth(stateDir, { now = Date.now(), pid, isAlive = alive } 
 }
 export function writeHealth(config, gateway, feishu, scheduler, now = Date.now()) {
   const rows = gateway.store.runRecords();
+  const tgAdapter = [...(gateway.channels?.adapters?.values() ?? [])].find(adapter => adapter.channel === 'telegram');
   const data = { pid: process.pid, updatedAt: now, feishu: feishu.connectionStatus(),
+    ...(tgAdapter ? { telegram: tgAdapter.connectionStatus() } : {}),
     agents: Object.fromEntries([...gateway.agents].map(([id, agent]) => [id, { available: agent.available }])),
     runs: { active: gateway.runs.slots.size, queued: gateway.runs.queue.length, unknown: rows.filter(row => row.state === 'unknown').length },
     inputs: { awaitingResume: (gateway.store.inputs?.() ?? []).filter(row => row.phase === 'awaiting_resume').length },
@@ -41,6 +44,8 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
   for (const [name, dependency] of [['Claude', '@anthropic-ai/claude-agent-sdk'], ['pi', '@earendil-works/pi-coding-agent']]) {
     try { if (!existsSync(fileURLToPath(import.meta.resolve(dependency)))) throw new Error('missing entry'); add(`${name} 依赖`, 'ok', '已安装'); } catch { add(`${name} 依赖`, 'error', '未安装'); }
   }
+  if (resolveAgyBin(config, env)) add('AGY CLI', 'ok', '可执行程序已找到，未调用模型验证');
+  else add('AGY CLI', config.defaultAgent === 'agy' ? 'error' : 'unverified', '未找到 agy 可执行程序；安装或配置 agyBin 后可使用 AGY');
   const rpc = rpcFactory({ ...config, timeoutMs: 3000 });
   try { await rpc.initialize(); add('Codex 协议', 'ok', '共享后端已连接，未调用模型'); }
   catch { add('Codex 协议', 'error', '共享后端连接失败，请检查 socket 与后端进程'); }
@@ -55,6 +60,12 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
     add('飞书认证', 'ok', '应用凭据有效；未发送消息');
   } catch { add('飞书认证', 'error', '认证或网络检查失败，请检查应用凭据和网络'); }
   add('飞书消息/资源权限', 'unverified', '未通过真实发送、上传或下载验证');
+  if (config.channels?.telegram?.enabled) {
+    const missing = [!env.TELEGRAM_BOT_TOKEN && 'TELEGRAM_BOT_TOKEN', !config.channels.telegram.ownerChatId && 'ownerChatId'].filter(Boolean);
+    add('Telegram', missing.length ? 'warning' : 'unverified', missing.length ? `缺少 ${missing.join('、')}。` : '已配置 Bot 凭据与所有者，未发起网络请求。');
+  }
+  const hindsight = config.memory?.hindsight;
+  if (hindsight?.enabled !== false && (hindsight?.enabled === true || Boolean(hindsight?.apiUrl))) add('Hindsight 记忆', 'unverified', `端点 ${hindsight.apiUrl ?? '本机配置或 http://127.0.0.1:8888'}；未发起网络请求。`);
   add('Claude 认证', 'unverified', env.ANTHROPIC_API_KEY || env.CLAUDE_CODE_OAUTH_TOKEN ? '已配置凭据，未调用模型验证' : '原生登录是否有效需实际请求确认');
   let piCredential = false;
   try { const data = JSON.parse(readFileSync(join(env.PI_CODING_AGENT_DIR ?? join(env.HOME ?? homedir(), '.pi', 'agent'), 'auth.json'), 'utf8')); piCredential = Boolean(config.piProvider && data[config.piProvider]); } catch {}
@@ -74,11 +85,14 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
   for(const source of config.sources??[]) {
     if(source.configError){add(`来源 ${source.id}`,'error','来源配置无效，未启用。');continue;}
     if(!source.enabled)continue;
-    let detail;
-    try {accessSync(source.cliPath,constants.F_OK);accessSync(source.cliPath,constants.X_OK);}
-    catch(error){detail=error.code==='ENOENT'?'CLI 程序不存在。':'CLI 缺少执行权限或不可访问。';}
-    if(!detail&&!providers[source.provider])detail='此构建的来源业务适配器未就绪；CLI 存在不代表业务响应已验证。';
-    add(`来源 ${source.id}`,detail?'warning':'unverified',detail?`${detail}普通聊天不受影响。`:'CLI 可执行；实际认证、类型与权限需来源预检，未发起业务请求。');
+    if (source.provider === 'local') add(`来源 ${source.id}`, 'unverified', '本地需求不依赖 CLI；未读取数据库。');
+    else {
+      let detail;
+      try {accessSync(source.cliPath,constants.F_OK);accessSync(source.cliPath,constants.X_OK);}
+      catch(error){detail=error.code==='ENOENT'?'CLI 程序不存在。':'CLI 缺少执行权限或不可访问。';}
+      if(!detail&&!providers[source.provider])detail='此构建的来源业务适配器未就绪；CLI 存在不代表业务响应已验证。';
+      add(`来源 ${source.id}`,detail?'warning':'unverified',detail?`${detail}普通聊天不受影响。`:'CLI 可执行；实际认证、类型与权限需来源预检，未发起业务请求。');
+    }
     const observed=runtime.state==='current'&&runtime.workitems?.sources?.find(s=>s.id===source.id);
     if(observed?.unavailable)add(`来源运行态 ${source.id}`,'warning','最近来源预检或读取不可用，未推进扫描水位；请在本人面板检查。');
   }

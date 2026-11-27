@@ -190,7 +190,7 @@ export class Transport extends EventEmitter {
           }
           return { files };
         });
-        this.imageQueue = work; return work;
+        this.imageQueue = work.then(() => {}, () => {}); return work;
       }
       if (method === 'downloadImages') {
         const keys = p.imageKeys;
@@ -217,7 +217,7 @@ export class Transport extends EventEmitter {
           }
           return { images };
         });
-        this.imageQueue = work;
+        this.imageQueue = work.then(() => {}, () => {});
         return work;
       }
       throw new Error('Unsupported transport operation');

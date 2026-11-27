@@ -25,7 +25,8 @@ const copy = (source, destination) => cpSync(source, destination, { recursive: t
 
 export function migratedConfig(raw, config, dataDir) {
   return { ...raw, projects: config.projects, stateDir: config.stateDir, socketPath: config.socketPath,
-    ...(config.claudeBin ? { claudeBin: config.claudeBin } : {}), tasksDir: join(dataDir, 'tasks') };
+    ...(config.claudeBin ? { claudeBin: config.claudeBin } : {}),
+    ...(config.agyBin ? { agyBin: config.agyBin } : {}), tasksDir: join(dataDir, 'tasks') };
 }
 
 export function rollbackProjectMove(move){

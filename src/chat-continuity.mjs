@@ -163,13 +163,13 @@ export class ChatContinuity {
         for(const job of [...this.g.runs.queue])if(job.row.sessionId===source.nativeSessionId)this.g.runs.cancel(job.row.id,{continuationHeld:true});
         if(this.store.inputs().some(r=>r.sessionId===source.nativeSessionId&&r.submissionPhase==='not_submitted'&&r.phase==='preparing'))throw Object.assign(new Error('原输入仍在准备；保留到达顺序等待收拢。'),{code:'continuation_input_preparing'});
         if(!this.sameBasis(op))throw new Error('来源依据已变化。');
-        if(op.requiresYield&&!op.checkpointIntent){
+        if(op.requiresYield&&!op.checkpointIntent&&(typeof agent.cooperativeYield==='function'||agent.capabilities?.steer===true)){
           op=this.store.noteContinuation(id,op.revision,{checkpointIntent:{sessionId:source.nativeSessionId,turnId:op.sourceTurnId}});
           if(typeof agent.cooperativeYield==='function')await agent.cooperativeYield(source.nativeSessionId,op.sourceTurnId);
           else await agent.steer(source.nativeSessionId,op.sourceTurnId,[{type:'text',text:checkpoint}]);
           op=this.store.noteContinuation(id,op.revision,{checkpointAccepted:true});
         }
-        if(op.requiresYield&&!op.checkpointAccepted)throw new Error('检查点接受结果未确认；不再次提交。');
+        if(op.checkpointIntent&&!op.checkpointAccepted)throw new Error('检查点接受结果未确认；不再次提交。');
         await this.ended(agent,source.nativeSessionId,op.sourceTurnId);this.store.updateRun(op.sourceRunId,{executionEnded:true});
         op=this.store.transitionContinuation(id,op.revision,'summarizing',{},()=>this.sameBasis(op));
       }
@@ -277,7 +277,9 @@ export class ChatContinuity {
   }
   completed(record){
     if(!record?.sessionId)return;
-    this.track(this.g.continuityOwners.reconcileHistorical(record.sessionId),record.target??this.store.route(record.sessionId));
+    const target=record.target??this.store.route(record.sessionId);
+    if(target)this.track(this.g.continuityOwners.reconcileHistorical(record.sessionId),target);
+    else void this.g.continuityOwners.reconcileHistorical(record.sessionId).catch(()=>{});
     const sourceOperation=this.store.continuationForSource(record.sessionId);
     if(sourceOperation?.state==='draining'&&!this.inFlight.has(sourceOperation.id))this.track(this.continue(sourceOperation.id),sourceOperation.sourceTarget);
     const pending=new Set(this.store.inputs().filter(r=>r.sessionId===record.sessionId&&r.continuationId&&r.phase==='received'&&r.submissionPhase==='not_submitted').map(r=>r.continuationId));

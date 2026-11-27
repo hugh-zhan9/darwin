@@ -16,6 +16,7 @@ export class Store {
     if (Object.hasOwn(config, 'integrations')) validateIntegrations(config.integrations);
     validateRunners(config.releaseRunners);
     this.dir = dir;
+    this.defaultAgent = config.defaultAgent ?? 'codex';
     this.continuityConfig = config.sessionContinuity;
     if(config.sessionContinuity!==undefined)continuityPolicy(config.sessionContinuity);
     this.topicScopes = new Map();
@@ -86,6 +87,7 @@ export class Store {
         CREATE TABLE IF NOT EXISTS wb_operations (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_notices (id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, message_id TEXT);
         CREATE TABLE IF NOT EXISTS wb_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_local_requirements (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_connections (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_projects (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_room_templates (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -139,6 +141,9 @@ export class Store {
         run_status TEXT NOT NULL DEFAULT 'completed', pid INTEGER, last_text TEXT NOT NULL DEFAULT '', error TEXT, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS claude_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, materialized INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL DEFAULT 'idle', run_id TEXT, pid INTEGER, last_text TEXT NOT NULL DEFAULT '', error TEXT, updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS agy_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, native_id TEXT, materialized INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'idle', run_id TEXT, run_status TEXT NOT NULL DEFAULT 'completed', pid INTEGER, last_text TEXT NOT NULL DEFAULT '',
+        last_model TEXT, error TEXT, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS session_metadata (session_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
         favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1)), archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
         revision INTEGER NOT NULL DEFAULT 0, binding_revision INTEGER NOT NULL DEFAULT 0,
@@ -291,7 +296,7 @@ export class Store {
     this.db.prepare('INSERT INTO project_groups VALUES (?, ?)').run(this.chatKey(chatId,'group'), project);
   }
   topic(chatId, topicId) { const row = this.db.prepare('SELECT * FROM routes WHERE route_key=?').get(keyOf({ ...this.target(chatId,'group'), topicId })); return row && this.targetOf(row); }
-  selected(target) { return isPrivateTarget(this.target(target)) ? this.db.prepare('SELECT backend_id FROM agent_preferences WHERE chat_id=?').get(this.chatKey(target))?.backend_id ?? 'codex' : this.db.prepare('SELECT backend_id FROM routes WHERE route_key=?').get(this.targetKey(target))?.backend_id ?? 'codex'; }
+  selected(target) { return isPrivateTarget(this.target(target)) ? this.db.prepare('SELECT backend_id FROM agent_preferences WHERE chat_id=?').get(this.chatKey(target))?.backend_id ?? this.defaultAgent : this.db.prepare('SELECT backend_id FROM routes WHERE route_key=?').get(this.targetKey(target))?.backend_id ?? 'codex'; }
   groupAgent(chatId) { return this.db.prepare('SELECT backend_id FROM group_agent_preferences WHERE chat_id=?').get(this.chatKey(chatId,'group'))?.backend_id ?? 'codex'; }
   sessionModel(id) { return this.db.prepare('SELECT model FROM session_models WHERE session_id=?').get(id)?.model; }
   setSessionModel(id, model) {
@@ -345,7 +350,7 @@ export class Store {
     return this.atomic(()=>{
       if(typeof id!=='string'||!id||id.length>200)return false;
       // This remembers the requested origin, never evidence of native permission.
-      const known=this.route(id)||this.workflowSession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(id)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(id)||(id.startsWith('claude:')&&this.claudeSession(id.slice(7)))||(id.startsWith('pi:')&&this.piSession(id.slice(3)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(id)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?").get(id,id)||this.runRecords().some(r=>r.executionEnded!==true&&(r.historyCandidateSessionId===id||r.historySourceSessionId===id));
+      const known=this.route(id)||this.workflowSession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(id)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(id)||(id.startsWith('claude:')&&this.claudeSession(id.slice(7)))||(id.startsWith('pi:')&&this.piSession(id.slice(3)))||(id.startsWith('agy:')&&this.agySession(id.slice(4)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(id)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?").get(id,id)||this.runRecords().some(r=>r.executionEnded!==true&&(r.historyCandidateSessionId===id||r.historySourceSessionId===id));
       if(known)return false;
       this.db.prepare("INSERT INTO thread_modes VALUES (?, 'read')").run(id);return true;
     });
@@ -584,6 +589,13 @@ export class Store {
   saveSource(row,expected) { return this.saveWork('source_bindings',row,expected); }
   saveWorkItem(row,expected) { return this.saveWork('work_items',row,expected); }
   saveWorkAttempt(row,expected) { return this.saveWork('work_attempts',row,expected); }
+  localRequirement(id) { return this.workRecord('wb_local_requirements', id); }
+  localRequirements() { return this.workRows('wb_local_requirements'); }
+  saveLocalRequirement(row, expected) { return this.saveWork('wb_local_requirements', row, expected); }
+  pruneWorkbenchEvents(keep = 5000) {
+    if (!Number.isSafeInteger(keep) || keep < 1) return 0;
+    return this.db.prepare('DELETE FROM wb_events WHERE seq <= (SELECT seq FROM wb_events ORDER BY seq DESC LIMIT 1 OFFSET ?)').run(keep).changes;
+  }
   workRevisions(itemId) { return this.db.prepare('SELECT data FROM work_revisions ORDER BY rowid').all().map(row=>JSON.parse(row.data)).filter(row=>!itemId || row.itemId===itemId); }
   addWorkRevision(row) { this.db.prepare('INSERT INTO work_revisions VALUES (?,?,?)').run(row.id,row.itemId,JSON.stringify(row)); return row; }
   workflowSession(id) { return this.db.prepare('SELECT * FROM wb_sessions WHERE session_id=?').get(id); }
@@ -610,6 +622,23 @@ export class Store {
     return next;
   }
   claudeSessions(cwd) { return this.db.prepare('SELECT * FROM claude_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd).filter(row=>this.canExecuteSession(`claude:${row.id}`)); }
+  configureAgy(identity) {
+    const fingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+    const old = this.db.prepare("SELECT value FROM metadata WHERE key='agy_scope'").get();
+    if (old && old.value !== fingerprint) return false;
+    this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('agy_scope',?)").run(fingerprint);
+    return true;
+  }
+  agySession(id) { return this.db.prepare('SELECT * FROM agy_sessions WHERE id=?').get(id); }
+  saveAgy(row) {
+    this.assertSessionWritable(`agy:${row.id}`);
+    const next = { native_id: null, materialized: 0, state: 'idle', run_status: 'completed', run_id: null, pid: null, last_text: '', last_model: null, error: null, ...this.agySession(row.id), ...row, updated_at: Date.now() };
+    this.db.prepare(`INSERT INTO agy_sessions (id,cwd,native_id,materialized,state,run_id,run_status,pid,last_text,last_model,error,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET native_id=excluded.native_id,materialized=excluded.materialized,state=excluded.state,run_id=excluded.run_id,run_status=excluded.run_status,pid=excluded.pid,last_text=excluded.last_text,last_model=excluded.last_model,error=excluded.error,updated_at=excluded.updated_at`)
+      .run(next.id,next.cwd,next.native_id,next.materialized,next.state,next.run_id,next.run_status,next.pid,next.last_text,next.last_model,next.error,next.updated_at);
+    return next;
+  }
+  agySessions(cwd) { return this.db.prepare('SELECT * FROM agy_sessions WHERE cwd=? ORDER BY updated_at DESC,id').all(cwd).filter(row=>this.canExecuteSession(`agy:${row.id}`)); }
   configurePi(identity) {
     const fingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
     const old = this.db.prepare("SELECT value FROM metadata WHERE key='pi_scope'").get();
@@ -792,7 +821,7 @@ export class Store {
     const logical=this.continuityLogical(op.logicalId);this.writeLogical({...logical,automaticSuspended:true},logical.revision);return this.continuation(id);
   });}
   continuityNativeClaimed(native,exceptOperation) {
-    return !!(this.route(native)||this.workflowSession(native)||this.workSession(native)||this.collaborationMember(native)||this.sessionMetadata(native)||this.runsForSession(native).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(native)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(native)||(native.startsWith('claude:')&&this.claudeSession(native.slice(7)))||(native.startsWith('pi:')&&this.piSession(native.slice(3)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(native)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE id<>? AND (json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?)").get(exceptOperation??'',native,native)||this.handoffRecords().some(r=>r.targetId===native)||this.runRecords().some(r=>r.historyCandidateSessionId===native||r.historySourceSessionId===native));
+    return !!(this.route(native)||this.workflowSession(native)||this.workSession(native)||this.collaborationMember(native)||this.sessionMetadata(native)||this.runsForSession(native).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(native)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(native)||(native.startsWith('claude:')&&this.claudeSession(native.slice(7)))||(native.startsWith('pi:')&&this.piSession(native.slice(3)))||(native.startsWith('agy:')&&this.agySession(native.slice(4)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(native)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE id<>? AND (json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?)").get(exceptOperation??'',native,native)||this.handoffRecords().some(r=>r.targetId===native)||this.runRecords().some(r=>r.historyCandidateSessionId===native||r.historySourceSessionId===native));
   }
   recordContinuationReceipt(id,expected,receipt) {return this.atomic(()=>{
     const row=this.continuation(id);

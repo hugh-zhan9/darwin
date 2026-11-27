@@ -47,8 +47,10 @@ export function parseStatus(text) {
 
 export class Service {
   constructor({ root, codeRoot = root, executable, home = homedir(), uid = process.getuid?.(), platform = process.platform, run = spawnSync, timeoutMs = 30000, env = process.env, label = LABEL } = {}) {
-    Object.assign(this, { root: realpathSync(root), home, uid, platform, run, timeoutMs, env, label });
-    this.codeRoot = realpathSync(codeRoot);
+    try { this.root = realpathSync(root); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; this.root = resolve(root); }
+    Object.assign(this, { home, uid, platform, run, timeoutMs, env, label });
+    this.codeRoot = codeRoot === root ? this.root : realpathSync(codeRoot);
     this.executable = executable;
     this.domain = `gui/${uid}`; this.target = `${this.domain}/${label}`;
     this.path = join(home, 'Library/LaunchAgents', `${label}.plist`);
@@ -159,6 +161,7 @@ export class Service {
   }
   async mutate(command) {
     this.mac();
+    realpathSync(this.root);
     const release = mutex(join(this.home, '.local/state/god-service-control.sqlite'));
     try {
       const descriptor = this.descriptor(); this.assertLinks();

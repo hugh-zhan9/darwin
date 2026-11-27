@@ -33,8 +33,9 @@ export class PiRpc {
         else ipc(value);
       } catch { this.fail(); }
     });
-    this.child.on('error', () => this.rejectPending());
-    this.child.on('close', () => { this.closed = true; this.rejectPending(); this.resolveDone(); exited(); });
+    const finish = () => { if (this.closed) return; this.closed = true; this.rejectPending(); this.resolveDone(); exited(); };
+    this.child.on('error', () => { if (!this.child.pid) finish(); else this.rejectPending(); });
+    this.child.on('close', finish);
   }
   rejectPending() {
     for (const request of this.pending.values()) {

@@ -1,9 +1,9 @@
 /** Sources own external fact conversion only. No Agent, scheduling or permission decisions. */
 export type SourceConfig = {
   manualOnly?: boolean;
-  id: string; provider: 'github' | 'meegle'; enabled: boolean; operatorPaused: boolean;
+  id: string; provider: 'github' | 'meegle' | 'local'; enabled: boolean; operatorPaused: boolean;
   host: string; account: string; profile: string; cliPath: string; container: string; types: string[];
-  project: string; agent: 'codex' | 'claude' | 'pi'; mode: 'write' | 'inspect';
+  project: string; agent: 'codex' | 'claude' | 'pi' | 'agy'; mode: 'write' | 'inspect';
   initialSync: 'baseline' | 'enqueue'; trustedActors: string[];
   filters: { states: string[]; labels?: string[]; assignees?: string[] };
   pollIntervalSeconds: number; maxPages: number; maxItems: number;

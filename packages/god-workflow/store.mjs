@@ -27,7 +27,10 @@ export class WorkflowStore {
     const digest = hash(content), id = hash([source.id, fact.id, fact.type, digest]);
     return this.get('snapshot', id) ?? this.save('snapshot', { id, sourceId: source.id, objectId: fact.id, type: fact.type, sourceIdentity: source.config ? {provider:source.config.provider,host:source.config.host,account:source.config.account,container:source.config.container} : null, platformVersion: fact.version ?? null, contentDigest: digest, fact, createdAt: Date.now() });
   }
-  active(sourceKey) { return this.all('delivery').find(d => d.active && d.sourceKey === sourceKey); }
+  active(sourceKey) {
+    const row = this.store.db.prepare("SELECT id,revision,data FROM wb_deliveries WHERE json_extract(data,'$.active')=1 AND json_extract(data,'$.sourceKey')=?").get(sourceKey);
+    return row && { ...JSON.parse(row.data), id: row.id, revision: row.revision };
+  }
   operation(scope, key, input, work) {
     requireValue(typeof key === 'string' && key.length >= 8 && key.length <= 150, 'invalid_request', '操作标识无效。', 400);
     return this.atomic(() => {

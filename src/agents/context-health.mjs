@@ -13,6 +13,7 @@ export class ContextObservations {
     const old=this.states.get(sessionId)??{sequence:0,generation:0,model};
     const generation=old.generation+(invalidate||old.model!==model?1:0);
     const next={sequence:old.sequence+1,generation,model};this.states.set(sessionId,next);
+    if(this.states.size>2000)this.states.delete(this.states.keys().next().value);
     return {type:'contextHealth',sessionId,runId:turnId,contextHealth:contextHealth({...values,sessionId,turnId,model,instanceId:contextInstanceId(agent.id,agent.discoveryIdentity()),sequence:next.sequence,compactionGeneration:generation})};
   }
 }

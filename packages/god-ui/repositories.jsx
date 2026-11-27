@@ -13,7 +13,7 @@ export function RepositoryPicker({project,value,onChange}){
  return <div className="repository-picker"><p className="subtle">项目目录：{project.root}</p>{loading?<p role="status">正在识别代码仓库…</p>:<>{options.map(r=><label className="check" key={r.path}><input type="checkbox" checked={value.includes(r.path)} onChange={e=>onChange(e.target.checked?[...value,r.path]:value.filter(p=>p!==r.path))}/><span>{r.label}<small className="repository-path">{r.path}</small></span></label>)}{!options.length&&<p>此目录内尚未识别到 Git 仓库。</p>}{truncated&&<p className="subtle">目录较大，仅列出浅层仓库；可用选择目录定位。</p>}</>}{bridge?<button type="button" disabled={choosing} onClick={choose}>{choosing?'正在选择…':'选择目录…'}</button>:<p className="subtle">在 Darwin 桌面应用中可打开 Finder 选择更深层的仓库目录。</p>}{error&&<p className="alert" role="alert">{error.message}</p>}</div>;
 }
 export function AgentPicker({value,onChange}){
- return <label>Agent<select value={value} onChange={e=>onChange(e.target.value)}><option value="codex">Codex</option><option value="claude">Claude</option><option value="pi">Pi（开发）</option></select></label>;
+ return <label>Agent<select value={value} onChange={e=>onChange(e.target.value)}><option value="codex">Codex</option><option value="claude">Claude</option><option value="pi">Pi（开发）</option><option value="agy">AGY（开发）</option></select></label>;
 }
 
 export function DirectoryPicker({project,value,onChange}){

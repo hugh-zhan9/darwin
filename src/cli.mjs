@@ -18,7 +18,7 @@ import { Channels } from './channels/index.mjs';
 import { createSourceProviders } from './sources/index.mjs';
 import { logEvent } from './diagnostics.mjs';
 
-const usage = `飞书 ↔ 本地 Codex / Claude / pi 网关
+const usage = `飞书 ↔ 本地 Codex / Claude / pi / AGY 网关
 用法：node src/cli.mjs <start|check|doctor> [--config config.json] [--json]
   start       启动 agent 适配器和飞书长连接
   check       校验配置与 Codex 协议连接，不连接飞书、不调用模型
@@ -31,23 +31,29 @@ const usage = `飞书 ↔ 本地 Codex / Claude / pi 网关
 继续指定会话：codex resume --remote unix:// <会话ID>
 退出网关不会关闭共享 Codex 后端。`;
 
-let rpc, store, feishu, gateway, scheduler, instance, healthTimer, workbench;
+let rpc, store, feishu, telegram, gateway, scheduler, instance, healthTimer, workbench;
 let shuttingDown = false;
 async function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(healthTimer);
-  if (gateway) gateway.stopped = true;
-  gateway?.runs.close();
-  gateway?.workitems.close();
-  await workbench?.close();
-  feishu?.close();
-  await scheduler?.close();
-  await gateway?.close();
-  rpc?.close();
-  await gateway?.idle();
-  store?.close();
-  instance?.release();
+  try {
+    if (gateway) gateway.stopped = true;
+    gateway?.runs.close();
+    gateway?.workitems.close();
+    telegram?.close();
+    for (const adapter of gateway?.channels?.adapters?.values() ?? []) {
+      if (adapter.channel !== 'feishu' && adapter !== telegram) await adapter.close();
+    }
+    await workbench?.close();
+    feishu?.close();
+    await scheduler?.close();
+    await gateway?.close();
+    rpc?.close();
+    await gateway?.idle();
+  } finally {
+    try { store?.close(); } finally { instance?.release(); }
+  }
   process.exitCode = code;
 }
 
@@ -82,6 +88,12 @@ async function main(args) {
   const codex = new CodexAgent({ rpc, config });
   await codex.initialize({ strict: command === 'check' });
   if (command === 'check') {
+    const badSources = (config.sources ?? []).filter(s => s.configError);
+    if (badSources.length) {
+      for (const source of badSources) console.error(`来源 ${source.id}：${source.configError}`);
+      await shutdown(1);
+      return;
+    }
     console.log('配置和 Codex 共享后端连接正常；未连接飞书，未执行模型任务。');
     await shutdown();
     return;
@@ -90,14 +102,19 @@ async function main(args) {
     try { const account = await rpc.request('account/read', { refreshToken: false }); logEvent(console.error, 'codex.auth_state', { backend: 'codex', authMode: account.account?.type ?? 'none' }); }
     catch (error) { logEvent(console.error, 'codex.auth_state_failed', {}, error, [config.appSecret]); }
   }
-  const [{ Feishu }, { ClaudeAgent }, { PiAgent }] = await Promise.all([import('./feishu.mjs'), import('./agents/claude.ts'), import('./agents/pi.mjs')]);
+  const [{ Feishu }, { ClaudeAgent }, { PiAgent }, { AgyAgent }] = await Promise.all([import('./feishu.mjs'), import('./agents/claude.ts'), import('./agents/pi.mjs'), import('./agents/agy.mjs')]);
   feishu = new Feishu(config);
   store = new Store(config.stateDir, config);
-  const channels = new Channels([feishu],store.identity);
+  const telegramToken = process.env.TELEGRAM_BOT_TOKEN;
+  if (config.channels?.telegram?.enabled && telegramToken) {
+    const { TelegramChannel } = await import('./channels/telegram.mjs');
+    telegram = new TelegramChannel({ config: config.channels.telegram, token: telegramToken });
+  }
+  const channels = new Channels([feishu, ...(telegram ? [telegram] : [])],store.identity);
   const runs = new Runs({ store, config, messenger: channels });
   runs.recover();
   scheduler = new Scheduler({ config, rpc, store, messenger: channels, tasksDir: config.tasksDir, runs });
-  gateway = new Gateway({ config, agents: [codex, new ClaudeAgent({ config, store }), new PiAgent({ config, store })], store, messenger: channels, channels, scheduler, runs, sourceProviders: createSourceProviders({ ownFact:(source,fact)=>gateway.workitems.ownFact(source,fact) }) });
+  gateway = new Gateway({ config, agents: [codex, new ClaudeAgent({ config, store }), new PiAgent({ config, store }), new AgyAgent({ config, store })], store, messenger: channels, channels, scheduler, runs, sourceProviders: createSourceProviders({ store, ownFact:(source,fact)=>gateway.workitems.ownFact(source,fact) }) });
   feishu.on('disconnect', error => {
     if (!shuttingDown) { logEvent(console.error, 'gateway.feishu_disconnected', {}, error, [config.appSecret]); void shutdown(1); }
   });
@@ -107,6 +124,10 @@ async function main(args) {
   gateway.ready = new Promise(resolve => { release = resolve; });
   try {
     await feishu.start(data => gateway.receive(data), data => gateway.receiveCard(data));
+    if (telegram) {
+      try { await telegram.start(data => gateway.receive(data), data => gateway.receiveCard(data)); }
+      catch (error) { logEvent(console.error, 'gateway.telegram_start_failed', {}, error, [telegramToken]); }
+    }
     await gateway.restore();
   } finally { release(); }
   if (shuttingDown) return;
@@ -129,7 +150,7 @@ async function main(args) {
 
 export async function runGateway(args = process.argv.slice(2)) {
   try { await main([...args]); }
-  catch (error) { logEvent(console.error, 'gateway.start_failed', {}, error, [process.env.FEISHU_APP_SECRET]); await shutdown(1); }
+  catch (error) { logEvent(console.error, 'gateway.start_failed', {}, error, [process.env.FEISHU_APP_SECRET, process.env.TELEGRAM_BOT_TOKEN]); await shutdown(1); }
 }
 
 if (process.argv[1] && basename(fileURLToPath(import.meta.url)) === 'cli.mjs' && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await runGateway();

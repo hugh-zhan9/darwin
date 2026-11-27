@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { validatePiMcp } from './agents/pi-mcp.mjs';
+import { AGENT_IDS } from './agents/registry.mjs';
 import { Runs } from './runs.mjs';
 import { safeError, logEvent } from './diagnostics.mjs';
 import { markdownCard } from './feishu/cards.mjs';
@@ -16,7 +17,7 @@ import { extractFiles, fileInstructions, filePath, snapshotFile, MAX_FILES } fro
 
 const CRON_FIELD_RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
 const TASK_ID = /^[\w-]{1,64}$/;
-const TASK_AGENTS = ['codex', 'claude', 'pi'];
+const TASK_AGENTS = AGENT_IDS;
 const messageOf = error => String(error?.message ?? error ?? '未知错误');
 const FAILURE_LABELS = { preparation_failed: '准备阶段失败，未提交模型任务', execution_unconfirmed: '执行结果未确认', execution_failed: '执行失败', execution_interrupted: '执行已中断' };
 
@@ -164,6 +165,10 @@ export class Scheduler {
     if (task.agent === 'claude') {
       const { ClaudeAgent } = await import('./agents/claude.ts');
       return new ClaudeAgent({ config: this.config, store: this.store, mcpServers: task.mcpServers ?? {}, extraTools: task.tools ?? [] });
+    }
+    if (task.agent === 'agy') {
+      const { AgyAgent } = await import('./agents/agy.mjs');
+      return new AgyAgent({ config: this.config, store: this.store, log: this.log });
     }
     const { PiAgent } = await import('./agents/pi.mjs');
     return new PiAgent({ config: { ...this.config, piProvider: task.piProvider ?? this.config.piProvider, piModel: task.piModel ?? this.config.piModel }, store: this.store, mcpServers: task.mcpServers, extraTools: task.tools, requireMcpResult: task.requireMcpResult });
@@ -366,7 +371,7 @@ export class Scheduler {
     try {
       const startedAt = new Date(this.now());
       const previous = this.state[task.id] ?? {};
-      const record = this.runs.create({ source: 'task', cwd:this.config.projects[task.project], taskId: task.id, target: this.store.target(this.config.ownerOpenId), project: task.project, backend: task.agent, model: task.piModel ?? (task.agent === 'pi' ? this.config.piModel ?? null : null) });
+      const record = this.runs.create({ source: 'task', cwd:this.config.projects[task.project], taskId: task.id, target: this.store.target(this.config.ownerOpenId), project: task.project, backend: task.agent, model: task.piModel ?? (task.agent === 'pi' ? this.config.piModel ?? null : task.agent === 'agy' ? this.config.agyModel ?? null : null) });
       this.saveState(task.id, { ...previous, activeRunId: record.id, lastStatus: 'starting', lastRunAt: startedAt.toISOString(), nextRunAt: nextCronDate(task.cron, startedAt)?.toISOString() ?? null });
       let outcome;
       try { outcome = await this.runs.schedule(record, () => this.execute(task, previous, startedAt, record), () => !this.stopped && this.tasks.has(task.id)).done; }
@@ -478,7 +483,7 @@ export class Scheduler {
         const model = candidates[index];
         try {
           const attempt = await attemptOnce(model);
-          const stored = task.agent === 'pi' && attempt.sessionId ? this.store.piSession(attempt.sessionId.slice(3)) : null;
+          const stored = attempt.sessionId ? (task.agent === 'pi' ? this.store.piSession(attempt.sessionId.slice(3)) : task.agent === 'agy' ? this.store.agySession(attempt.sessionId.slice(4)) : task.agent === 'claude' ? this.store.claudeSession(attempt.sessionId.slice(7)) : null) : null;
           return { status: attempt.status ?? 'completed', error: null, text: attempt.text, token: run.token,
             model: model ?? stored?.last_model ?? null, attempts: run.failures };
         } catch (error) {

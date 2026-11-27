@@ -14,21 +14,21 @@ const executable = name => {
   return join(home, '.local/bin', name);
 };
 const sourceOnly = ['test', 'tests', 'docs', 'examples', '.loopx', 'README.md', '.gitignore', 'config.example.json'];
-const app = join(home, 'Applications/God Gateway.app/Contents'), built = 'dist/God Gateway.app/Contents';
+const app = join(home, 'Applications/Darwin.app/Contents'), built = 'dist/Darwin.app/Contents';
 const node = join(app, 'Resources/runtime/node'), npm = realpathSync(executable('npm'));
 const npmCommand = (...args) => [node, npm, ...args];
 const god = {
   project: 'god', setup: [npmCommand('ci', '--ignore-scripts')], verify: [npmCommand('run', 'check'), npmCommand('test')],
   prepare: [npmCommand('run', 'build:app'), npmCommand('run', 'test:app')], install: [npmCommand('run', 'install:app')],
-  health: [[join(app, 'MacOS/god'), 'doctor', '--json']], sourceOnly,
+  health: [[join(app, 'MacOS/darwin'), 'doctor', '--json']], sourceOnly,
   files: [
     { from: built + '/Resources/app/bin', to: join(app, 'Resources/app/bin'), inputs: ['src', 'packages', 'bin', 'scripts', 'package.json', 'package-lock.json', 'tsconfig.json'] },
     { from: built + '/Resources/app/build.json', to: join(app, 'Resources/app/build.json'), inputs: ['src', 'packages', 'bin', 'scripts', 'package.json', 'package-lock.json'] },
     { from: built + '/Resources/app/package-lock.json', to: join(app, 'Resources/app/package-lock.json'), inputs: ['package-lock.json'] },
     { from: built + '/Resources/app/ui', to: join(app, 'Resources/app/ui'), inputs: ['packages/god-ui', 'scripts/build-ui.mjs', 'package.json', 'package-lock.json'] },
-    { from: built + '/MacOS/god-desktop', to: join(app, 'MacOS/god-desktop'), inputs: ['packages/god-desktop', 'scripts/build-app.mjs'] },
+    { from: built + '/MacOS/darwin-desktop', to: join(app, 'MacOS/darwin-desktop'), inputs: ['packages/god-desktop', 'scripts/build-app.mjs'] },
     { from: built + '/Info.plist', to: join(app, 'Info.plist'), inputs: ['scripts/build-app.mjs'] },
-    { from: built + '/MacOS/god', to: join(app, 'MacOS/god'), inputs: ['scripts/app-launcher.c'] },
+    { from: built + '/MacOS/darwin', to: join(app, 'MacOS/darwin'), inputs: ['scripts/app-launcher.c'] },
   ],
 };
 const loopxBin = executable('loopx'), prefix = dirname(dirname(loopxBin));

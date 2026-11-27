@@ -18,9 +18,9 @@ export class WorkflowContinuity {
   constructor(w){this.w=w;this.g=w.g;this.store=w.g.store;this.inFlight=new Map();for(const op of this.store.continuations())if(this.store.continuityLogical(op.logicalId)?.ownerKind==='workflow'&&['creating','starting'].includes(op.state))this.store.transitionContinuation(op.id,op.revision,'unknown',{failureCode:'continuation_restart_unknown'});}
   managed(id){
     const member=this.w.db.session(id),a=member&&this.w.db.get('attempt',member.attempt_id),agent=a&&this.g.agents.get(a.backend);
-    if(!a||!['claude','pi'].includes(a.backend)||!this.w.row(a.deliveryId).sessionContinuity&&!this.binding(id)&&!this.g.continuityOwners?.hasHistoricalIntent(id))return undefined;
+    if(!a||!['claude','pi','agy'].includes(a.backend)||!this.w.row(a.deliveryId).sessionContinuity&&!this.binding(id)&&!this.g.continuityOwners?.hasHistoricalIntent(id))return undefined;
     const run=this.store.runsForSession(id)[0];if(!run)return undefined;
-    const nativeTurn=a.backend==='claude'?this.store.claudeSession(id.slice(7))?.run_id:this.store.piSession(id.slice(3))?.run_id;
+    const nativeTurn=a.backend==='claude'?this.store.claudeSession(id.slice(7))?.run_id:a.backend==='agy'?this.store.agySession(id.slice(4))?.run_id:this.store.piSession(id.slice(3))?.run_id;
     const evidenceRun=nativeTurn?this.store.runForTurn(id,nativeTurn)??run:run;
     return {evidence:evidenceRun?.executionGroup??null,persist:evidence=>{const current=this.store.runRecord(run.id);requireValue(current?.source==='workflow'&&current.sessionId===id&&current.backend===agent.id&&(!current.turnId||current.turnId===evidence.turnId)&&(!current.executionGroup||current.executionGroup.turnId===evidence.turnId),'execution_children_unknown','受管执行事实归属已变化。');this.store.updateRun(run.id,{executionGroup:evidence});}};
   }
@@ -102,7 +102,7 @@ export class WorkflowContinuity {
         requireValue(this.same(op),'stale_action','阶段依据已变化。');
         const thread=await this.sourceIdentity(agent,source,logical),turn=thread.turns?.find(t=>t.id===op.sourceTurnId);
         requireValue(turn,'execution_children_unknown','原轮次缺失。');
-        if(turn.status==='inProgress'&&!op.checkpointIntent){op=this.store.noteContinuation(id,op.revision,{checkpointIntent:{sessionId:source.nativeSessionId,turnId:op.sourceTurnId}});if(typeof agent.cooperativeYield==='function')await agent.cooperativeYield(source.nativeSessionId,op.sourceTurnId);else await agent.steer(source.nativeSessionId,op.sourceTurnId,[{type:'text',text:continuityCheckpoint}]);op=this.store.noteContinuation(id,op.revision,{checkpointAccepted:true});}
+        if(turn.status==='inProgress'&&!op.checkpointIntent&&(typeof agent.cooperativeYield==='function'||agent.capabilities?.steer===true)){op=this.store.noteContinuation(id,op.revision,{checkpointIntent:{sessionId:source.nativeSessionId,turnId:op.sourceTurnId}});if(typeof agent.cooperativeYield==='function')await agent.cooperativeYield(source.nativeSessionId,op.sourceTurnId);else await agent.steer(source.nativeSessionId,op.sourceTurnId,[{type:'text',text:continuityCheckpoint}]);op=this.store.noteContinuation(id,op.revision,{checkpointAccepted:true});}
         requireValue(!op.checkpointIntent||op.checkpointAccepted,'continuation_yield_unknown','让出接受未知，不重发。');
         await this.ended(agent,source.nativeSessionId,op.sourceTurnId);
         const sourceAttempt=this.w.db.get('attempt',op.sourceAttemptId);if(isNativeExecution(sourceAttempt)){await this.w.execution.sealContinuation(op,sourceAttempt);await assertSegmentExecutionEnded(this.store,agent,source.nativeSessionId,op.sourceTurnId);}

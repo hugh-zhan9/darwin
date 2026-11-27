@@ -49,10 +49,13 @@ export function evolutionSettings(config) {
       if (item.block !== undefined && !/^[a-z][a-z0-9-]{0,63}$/.test(item.block)) throw new Error('托管文档块身份无效。');
       return { from, to, inputs: inputs.map(relativeFile), ...(item.block ? { block: item.block } : {}) };
     });
+    const install = commands(recipe.install, true, 'god:copy');
+    if (install.some(([command]) => command === 'god:copy') &&
+        new Set(files.map(file => file.block ? file.to + '#' + file.block : file.to)).size !== files.length) throw new Error('god:copy 安装目标不能重复。');
     const sourceOnly = recipe.sourceOnly ?? [];
     if (!Array.isArray(sourceOnly) || sourceOnly.some(path => !/^(?:tests?(?:\/|$)|docs(?:\/|$)|examples(?:\/|$)|\.loopx(?:\/|$)|README(?:\.[\w-]+)?\.md$|\.gitignore$|\.gitattributes$|config\.example\.json$)/.test(path))) throw new Error('sourceOnly 只能声明文档、示例和测试，不能跳过功能代码安装。');
     return [name, { project: recipe.project, root, setup: commands(recipe.setup ?? []), verify: commands(recipe.verify, true), prepare: commands(recipe.prepare ?? []),
-      install: commands(recipe.install, true, 'god:copy'), health: commands(recipe.health, true), rollback: commands(recipe.rollback ?? [], false, 'god:restore'), files,
+      install, health: commands(recipe.health, true), rollback: commands(recipe.rollback ?? [], false, 'god:restore'), files,
       sourceOnly: sourceOnly.map(relativeFile) }];
   }));
   if (raw.enabled && !Object.keys(recipes).length) throw new Error('启用自迭代须配置至少一个目标配方。');

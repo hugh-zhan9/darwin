@@ -174,18 +174,20 @@ export class Collaborations {
     }
   }
   async create(scope, project, requirement, options = {}) {
+    const destination = this.store.target(scope.target ?? scope.chatId, scope.type);
+    if (this.g.channels && !this.g.channels.adapter(destination)[0].capabilities?.topics) throw new Error('当前渠道不支持话题协作，请在飞书群或私聊中使用。');
     if (scope.type === 'group') project = this.store.group(scope.target ?? scope.chatId);
     this.g.project(project); requirement = text(requirement, 16000);
     const settings = discussionSettings(options);
     for (const backend of ['codex', 'claude']) if (!this.g.agents.get(backend)?.available || !this.g.agents.get(backend).capabilities.inspect) throw new Error(`${backend} 的协作只读能力不可用。`);
     const row = this.store.createCollaboration({ id: randomUUID(), project, scope, requirement, ...settings, requirementRevision: 1, generation: 0, cursor: 0, repairCount: 0, transcript: [], createdAt: Date.now() });
     try {
-      const root = await this.g.messenger.send(this.store.target(scope.target ?? scope.chatId,scope.type), `协作任务 · ${project}\n${requirement.slice(0, 300)}`);
+      const root = await this.g.messenger.send(destination, `协作任务 · ${project}\n${requirement.slice(0, 300)}`);
       if (!root?.messageId) throw new Error('协作根消息未确认。');
       this.change(row.id, { rootMessageId: root.messageId });
-      const destination = root.receiptTarget ?? this.store.target(scope.target ?? scope.chatId,scope.type);
-      const target = this.store.target(await this.g.messenger.openTopic(destination, root.messageId, 'Codex 和 Claude 将在此讨论；确认方案后才执行。'));
-      if (!sameChat(target,destination) || target.rootMessageId !== root.messageId || !target.topicId) throw new Error('协作话题身份未确认。');
+      const receivedAt = root.receiptTarget ?? destination;
+      const target = this.store.target(await this.g.messenger.openTopic(receivedAt, root.messageId, 'Codex 和 Claude 将在此讨论；确认方案后才执行。'));
+      if (!sameChat(target,receivedAt) || target.rootMessageId !== root.messageId || !target.topicId) throw new Error('协作话题身份未确认。');
       this.change(row.id, { target, state: 'discussing' });
       this.discuss(row.id); await this.panel(row.id); return this.row(row.id);
     } catch (error) { this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); throw error; }
@@ -446,7 +448,7 @@ export class Collaborations {
     this.stage(id, { backend, role: 'discuss', kind: 'answer', label: '指定回答', prompt: `只读回答，不执行。原需求：\n${row.requirement}\n公开方案：\n${row.plan ?? '尚未生成'}\n用户指定问题：\n${text(question)}` });
   }
   async command(target, input, context) {
-    if (context.senderId !== this.g.config.ownerOpenId) throw new Error('协作仅配置的本人可操作。');
+    if (!this.g.isOwner(context.senderId, target)) throw new Error('协作仅配置的本人可操作。');
     const current = this.store.collaborationTopic(target);
     if (!current) {
       const scope = this.g.management.scope(target, context), parts = input.split(/\s+/);

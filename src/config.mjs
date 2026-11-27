@@ -10,6 +10,18 @@ export function expandPath(value) {
   return value.startsWith('~/') ? resolve(homedir(), value.slice(2)) : value;
 }
 
+function configObject(value, path, allowed) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${path} 必须是对象。`);
+  for (const key of Object.keys(value)) {
+    if (['token', 'secret', 'apiToken'].includes(key)) throw new Error(`${path}.${key} 请放入 .env，不要写入 JSON 配置。`);
+    if (!allowed.includes(key)) throw new Error(`${path} 含未知配置字段 ${key}。`);
+  }
+}
+
+function httpUrl(value) {
+  return typeof value === 'string' && /^https?:\/\//i.test(value) && URL.canParse(value);
+}
+
 export function loadConfig(path, env = process.env, requireSecret = true) {
   const raw = JSON.parse(readFileSync(path, 'utf8'));
   const config = { ...raw, appSecret: env.FEISHU_APP_SECRET };
@@ -24,6 +36,33 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
   if (requireSecret && !config.appSecret) throw new Error('请通过 FEISHU_APP_SECRET 环境变量提供应用密钥。');
   if (!Array.isArray(config.allowedGroupIds) || config.allowedGroupIds.some(id => typeof id !== 'string' || !id.startsWith('oc_') || id.includes('replace'))) {
     throw new Error('allowedGroupIds 必须是允许的群 ID 数组；只用私聊时填 []。');
+  }
+  if (config.channels !== undefined) {
+    configObject(config.channels, 'channels', ['telegram', 'qq', 'wechat']);
+    for (const [id, settings] of Object.entries(config.channels)) {
+      const path = `channels.${id}`;
+      configObject(settings, path, id === 'telegram' ? ['enabled', 'accountId', 'ownerChatId', 'allowedGroupIds', 'apiBase'] : ['enabled']);
+      if (settings.enabled !== undefined && typeof settings.enabled !== 'boolean') throw new Error(`${path}.enabled 必须是布尔值。`);
+      if (id !== 'telegram') continue;
+      const { accountId, ownerChatId, allowedGroupIds, apiBase } = settings;
+      const chatId = value => (typeof value === 'string' && value.trim()) || Number.isSafeInteger(value);
+      if ((accountId !== undefined && (typeof accountId !== 'string' || !accountId.trim())) ||
+          (ownerChatId !== undefined && !chatId(ownerChatId)) ||
+          (allowedGroupIds !== undefined && (!Array.isArray(allowedGroupIds) || !allowedGroupIds.every(chatId))) ||
+          (apiBase !== undefined && !httpUrl(apiBase))) throw new Error(`${path} 配置无效。`);
+    }
+  }
+  if (config.memory !== undefined) {
+    configObject(config.memory, 'memory', ['hindsight']);
+    if (config.memory.hindsight !== undefined) {
+      const settings = config.memory.hindsight;
+      configObject(settings, 'memory.hindsight', ['enabled', 'apiUrl', 'bankId', 'autoRecall', 'autoRetain', 'timeoutMs']);
+      const { apiUrl, bankId, timeoutMs } = settings;
+      if (['enabled', 'autoRecall', 'autoRetain'].some(key => settings[key] !== undefined && typeof settings[key] !== 'boolean') ||
+          (apiUrl !== undefined && !httpUrl(apiUrl)) ||
+          (bankId !== undefined && (typeof bankId !== 'string' || !bankId.trim())) ||
+          (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 500 || timeoutMs > 60000))) throw new Error('memory.hindsight 配置无效。');
+    }
   }
   if (!config.projects || typeof config.projects !== 'object' || Array.isArray(config.projects) || !Object.keys(config.projects).length) {
     throw new Error('至少配置一个 projects 项目目录。');
@@ -46,8 +85,16 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
     config.claudeBin = realpathSync(expandPath(config.claudeBin));
     if (!statSync(config.claudeBin).isFile()) throw new Error('claudeBin 必须是可执行文件。');
   }
-  for (const key of ['piProvider', 'piModel']) {
+  if (config.agyBin !== undefined) {
+    if (typeof config.agyBin !== 'string' || !isAbsolute(expandPath(config.agyBin))) throw new Error('agyBin 必须是 AGY 可执行程序的绝对路径。');
+    config.agyBin = realpathSync(expandPath(config.agyBin));
+    if (!statSync(config.agyBin).isFile()) throw new Error('agyBin 必须是可执行文件。');
+  }
+  for (const key of ['piProvider', 'piModel', 'agyModel']) {
     if (config[key] !== undefined && (typeof config[key] !== 'string' || !config[key].trim())) throw new Error(`${key} 必须是非空字符串。`);
+  }
+  if (config.defaultAgent !== undefined && !['codex', 'claude', 'pi', 'agy'].includes(config.defaultAgent)) {
+    throw new Error('defaultAgent 必须为 codex、claude、pi 或 agy。');
   }
   for (const [key, fallback] of Object.entries({ retentionDays: 7, cacheMaxBytes: 1073741824, maxConcurrentRuns: 2, maxQueuedRuns: 20 })) {
     config[key] ??= fallback;
@@ -80,12 +127,13 @@ export function sourceConfig(source, projects) {
   const keys=['id','provider','enabled','manualOnly','operatorPaused','host','account','profile','cliPath','container','types','project','agent','mode','initialSync','trustedActors','filters','pollIntervalSeconds','maxPages','maxItems'];
   if (!source || typeof source!=='object' || Array.isArray(source) || Object.keys(source).some(key=>!keys.includes(key))) throw new Error('来源含未知配置字段。');
   for (const key of ['id','host','account','profile','cliPath','container','project']) if (typeof source[key]!=='string' || !source[key].trim()) throw new Error(`来源缺少 ${key}。`);
-  if (!/^[\w-]+$/.test(source.id) || !['github','meegle'].includes(source.provider) || typeof source.enabled!=='boolean' || (source.manualOnly!==undefined&&typeof source.manualOnly!=='boolean') || (source.operatorPaused!==undefined && typeof source.operatorPaused!=='boolean')) throw new Error('来源身份或启用策略无效。');
-  if (!isAbsolute(source.cliPath) || !projects[source.project] || !['codex','claude','pi'].includes(source.agent) || !['write','inspect'].includes(source.mode) || (source.mode==='inspect' && source.agent==='pi')) throw new Error('来源项目、程序路径或 Agent 权限无效。');
+  if (!/^[\w-]+$/.test(source.id) || !['github','meegle','local'].includes(source.provider) || typeof source.enabled!=='boolean' || (source.manualOnly!==undefined&&typeof source.manualOnly!=='boolean') || (source.operatorPaused!==undefined && typeof source.operatorPaused!=='boolean')) throw new Error('来源身份或启用策略无效。');
+  if (!isAbsolute(source.cliPath) || !projects[source.project] || !['codex','claude','pi','agy'].includes(source.agent) || !['write','inspect'].includes(source.mode) || (source.mode==='inspect' && ['pi','agy'].includes(source.agent))) throw new Error('来源项目、程序路径或 Agent 权限无效。');
   if (source.provider==='github' && (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(source.host) || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(source.container) || source.container.split('/').some(v=>v==='.'||v==='..') || source.types?.some(v=>!['issue','pr'].includes(v)) || source.trustedActors?.includes('github:unattributed'))) throw new Error('GitHub host、repo、类型或信任主体无效。');
   if (source.provider==='meegle' && source.trustedActors?.includes('meegle:unattributed')) throw new Error('Meegle 信任主体无效。');
   if (!['baseline','enqueue'].includes(source.initialSync)) throw new Error('来源必须明确 initialSync。');
   for (const key of ['trustedActors','types']) if (!Array.isArray(source[key]) || !source[key].length || source[key].some(v=>typeof v!=='string' || !v.trim())) throw new Error(`来源 ${key} 必须明确。`);
+  if (source.provider==='local' && (source.cliPath!=='/local' || source.host!=='local' || source.account!=='owner' || source.types.length!==1 || source.types[0]!=='requirement')) throw new Error('本地来源身份、路径或需求类型无效。');
   if (!source.filters || Array.isArray(source.filters) || Object.keys(source.filters).some(k=>!['states','labels','assignees'].includes(k)) || !Array.isArray(source.filters.states) || !source.filters.states.length || Object.values(source.filters).some(v=>!Array.isArray(v) || v.some(x=>typeof x!=='string' || !x))) throw new Error('来源 filters 无效。');
   for (const key of ['pollIntervalSeconds','maxPages','maxItems']) if (!Number.isSafeInteger(source[key]) || source[key]<1 || source[key]>100000) throw new Error(`来源 ${key} 必须为有界正整数。`);
   return {...source,operatorPaused:source.operatorPaused??false};

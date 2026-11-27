@@ -17,6 +17,7 @@ export class RoomPreparation {
     const members = validateMembers(input.members ?? template.members);
     let sourceId = input.sourceId ?? this.w.project(input.projectId).sourceId;
     if (input.selectionId) sourceId = (await this.w.catalog.deliverySource(input.projectId, input.selectionId, input.objectId, input.type)).id;
+    if (sourceId === 'local-' + input.projectId && !this.w.g.store.sourceBinding(sourceId)) this.w.ensureLocalSource(input.projectId);
     const source = this.w.g.store.sourceBinding(sourceId);
     requireValue(source, 'identity_changed', '需求来源已变化。', 403);
     const identity = { sourceBindingRevision: source.bindingRevision, authGeneration: source.authGeneration };
@@ -42,7 +43,7 @@ export class RoomPreparation {
     requireValue(this.w.project(p.projectId).revision === p.mappingRevision && this.templates.get(p.templateId).revision === p.templateRevision, 'stale_action', '项目或团队模板已变化，请重新准备。');
   }
   view(p) {
-    return { integrationDigest:p.integrationDigest,integrations:p.integrationSnapshot?{flux:{enabled:p.integrationSnapshot.flux.enabled},loopx:{enabled:p.integrationSnapshot.loopx.enabled},origin:p.origin}:{origin:'legacy'},roomId: this.room(p.sourceKey)?.id ?? null, projectId: p.projectId, sourceId: p.sourceId, snapshotId: p.snapshotId, mappingRevision: p.mappingRevision,
+    return { integrationDigest:p.integrationDigest,integrations:p.integrationSnapshot?{flux:{enabled:p.integrationSnapshot.flux.enabled},loopx:{enabled:p.integrationSnapshot.loopx.enabled},origin:p.origin}:{flux:{enabled:true},loopx:{enabled:true},origin:'legacy'},roomId: this.room(p.sourceKey)?.id ?? null, projectId: p.projectId, sourceId: p.sourceId, snapshotId: p.snapshotId, mappingRevision: p.mappingRevision,
       requirement: p.requirement, repositories: p.repositories, ...(p.directoryMode ? { directoryMode: true, directory: p.directory } : {}), existingDeliveryId: p.existingDeliveryId,
       templateId: p.templateId, templateRevision: p.templateRevision, members: p.team.members ?? p.configuredMembers, teamHash: p.team.teamHash, prepareHash: p.prepareHash,
       missing: p.team.missing, frozen: false, canStart: p.team.missing.length === 0, unavailableReason: p.team.missing.length ? '请补齐所选成员的 Agent 或模型配置。' : null };

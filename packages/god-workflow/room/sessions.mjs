@@ -16,7 +16,8 @@ export class RoomSessions {
       const prior = this.db.session(saved.session_id), old = prior && this.db.get('attempt', prior.attempt_id), run = old && this.store.runRecord(old.runId);
       requireValue(old && old.backend === a.backend && !old.active && old.memberId === a.memberId && run?.executionEnded, 'session_unavailable', '原成员运行尚未确认结束。');
       const ready = await agent.resume(saved.session_id);
-      requireValue(r.valid(a.id) && ready?.id === saved.session_id && ready.cwd === cwd && ready.status?.type === 'idle' && (!ready.model || ready.model === a.model) && !r.g.activeTurn(ready), 'session_unavailable', '原生会话缺失或未确认空闲，未创建替代会话。');
+      requireValue(r.valid(a.id), 'stale_action', '会话准备期间任务已变化。');
+      requireValue(ready?.id === saved.session_id && ready.cwd === cwd && ready.status?.type === 'idle' && (!ready.model || ready.model === a.model) && !r.g.activeTurn(ready), 'session_unavailable', '原生会话缺失或未确认空闲，未创建替代会话。');
       this.db.atomic(() => {
         requireValue(r.valid(a.id), 'stale_action', '会话准备期间任务已变化。');
         this.db.reuseSession(saved.session_id, a.id, a.mode);
@@ -46,7 +47,8 @@ export class RoomSessions {
       }
     });
     const ready = await agent.resume(session.id);
-    requireValue(r.valid(a.id) && ready?.id === session.id && ready.cwd === cwd && ready.status?.type === 'idle' && !r.g.activeTurn(ready), 'session_unavailable', '新会话未确认空闲，未提交任务。');
+    requireValue(r.valid(a.id), 'stale_action', '会话准备期间任务已变化。');
+    requireValue(ready?.id === session.id && ready.cwd === cwd && ready.status?.type === 'idle' && !r.g.activeTurn(ready), 'session_unavailable', '新会话未确认空闲，未提交任务。');
     const binding=await r.continuity.enable(a,ready,{fresh:true});this.store.updateRun(a.runId,{sessionId:session.id,...binding,contextModelRevision:this.store.sessionMetadata(session.id)?.model_revision??0});
     return a;
   }

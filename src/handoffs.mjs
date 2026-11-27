@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { backendOf } from './agents/identity.mjs';
+import { supportsGroupDefault } from './agents/registry.mjs';
 import { chatOf, sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
 import { boundedText } from './sessions.mjs';
 import { cardForm, cardInput, cardSelect, cardMarkdown as md, escapeCardText as esc } from './feishu/cards.mjs';
@@ -70,7 +71,7 @@ export class Handoffs {
   }
   targets(source) {
     return [...this.g.agents].filter(([id, agent]) => id !== source.backend && agent.available &&
-      (isPrivateTarget(source.route) || id !== 'claude') && (source.mode !== 'read' || agent.capabilities.readOnly));
+      (isPrivateTarget(source.route) || supportsGroupDefault(id)) && (source.mode !== 'read' || agent.capabilities.readOnly));
   }
   async setup(scope, id) {
     const source = await this.source(scope, id), choices = this.targets(source);

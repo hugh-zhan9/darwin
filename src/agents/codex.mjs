@@ -34,7 +34,7 @@ export class CodexAgent extends EventEmitter {
     this.available = !rpc.closed;
     rpc.on('notification', event => this.notification(event).catch(error => this.diagnostic('codex.notification_failed', { method: event.method, sessionId: event.params?.threadId, turnId: event.params?.turnId ?? event.params?.turn?.id }, error)));
     rpc.on('request', request => this.handleRequest(request).catch(error => this.diagnostic('codex.interaction_failed', { method: request.method, sessionId: request.params?.threadId, turnId: request.params?.turnId }, error)));
-    rpc.on('disconnect', error => { this.available = false; (this.policyClients??this.flux).close(); this.requests.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
+    rpc.on('disconnect', error => { this.available = false; (this.policyClients??this.flux).close(); this.requests.clear(); this.fileChanges.clear(); this.catchups.clear(); this.pendingSubscriptions.clear(); this.contextModels.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
   }
   discoveryIdentity(){return this.discoveryInstance;}
   diagnostic(event, context, error) { logEvent(this.log, event, { backend: this.id, ...context }, error, [this.config.appSecret]); }
@@ -118,7 +118,7 @@ export class CodexAgent extends EventEmitter {
     (this.policyClients??this.flux).cancel(id, runId);
     for (const [key, entry] of this.fileChanges) if (entry.threadId === id && (runId === undefined || entry.turnId === runId)) this.fileChanges.delete(key);
     for (const [key, entry] of this.requests) if (entry.params.threadId === id && (runId === undefined || entry.params.turnId === runId)) this.requests.delete(key);
-    if (runId === undefined) { this.pendingSubscriptions.delete(id); this.catchups.delete(id); }
+    if (runId === undefined) { this.pendingSubscriptions.delete(id); this.catchups.delete(id); this.contextModels.delete(id); }
   }
   validateThread(thread) {
     if (!thread?.id || !isAllowedCwd(this.config, thread.cwd)) throw new Error('该会话不属于配置允许的项目目录。');

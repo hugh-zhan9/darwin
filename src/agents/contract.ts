@@ -37,12 +37,12 @@ export interface Agent {
    */
   configuredModel?(cwd: string, requestedModel?: string): Promise<string | null>;
   /** Report the stable run association synchronously before delivering events.
-   * Optional input-accepted proves the native input was accepted (not merely an
-   * ID reserved before prompt/query). The callback may throw on persistence failure.
+   * reserved records an ID before submission. input-accepted, or an omitted
+   * phase, confirms the input. The callback may throw on persistence failure.
    * cwd-confirmed follows input-accepted only after native directory verification.
    * Callbacks must finish before start settles. Successful start returns this ID.
    */
-  start(id: string, input: AgentInput[], onAccepted?: (runId: string, phase?: 'input-accepted' | 'cwd-confirmed') => void, model?: string): Promise<AgentTurn>;
+  start(id: string, input: AgentInput[], onAccepted?: (runId: string, phase?: 'reserved' | 'input-accepted' | 'cwd-confirmed') => void, model?: string): Promise<AgentTurn>;
   steer(id: string, runId: string, input: AgentInput[], onAccepted?: (runId: string) => void): Promise<unknown>;
   interrupt(id: string, runId: string): Promise<unknown>;
   interruptAndWait(id: string, runId: string): Promise<unknown>;

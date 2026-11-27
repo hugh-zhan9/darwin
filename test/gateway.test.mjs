@@ -697,7 +697,7 @@ test('death accepts synchronous stop completion, idle and unbound sessions; old 
   await gateway.dispatch('dm', '/death');
   assert.equal(calls.filter(c => c.method === 'turn/interrupt').length, 1);
   await gateway.dispatch('dm', '/help');
-  assert.match(output.at(-1).text, /\/death/); assert.doesNotMatch(output.at(-1).text, /\/detach/);
+  assert.match(output.at(-1).text, /\/end.*\/death/); assert.doesNotMatch(output.at(-1).text, /\/detach/);
 });
 
 test('death retains the binding on stop error, timeout, disconnect, a newer active turn or unsubscribe failure', async t => {
@@ -750,7 +750,7 @@ test('successful task starts acknowledge the input once without a start message;
   assert.equal(calls.filter(c => c.method === 'turn/start').length, 1);
   assert.deepEqual(output, []);
   await gateway.dispatch('dm', '/help');
-  assert.match(output.at(-1).text, /\/resume/); assert.doesNotMatch(output.at(-1).text, /\/use/);
+  assert.match(output.at(-1).text, /\/help all/); assert.doesNotMatch(output.at(-1).text, /\/resume|\/use/);
   const original = rpc.request;
   rpc.request = async (method, params) => {
     if (method === 'turn/start') throw new Error('submission failed');
@@ -776,13 +776,17 @@ test('reaction failure cannot mark an accepted task unknown, send a start fallba
   assert.equal(logs.length, 1); assert.doesNotMatch(logs[0], /sensitive/);
 });
 
-test('private help contains private command forms and no group management instructions', async t => {
+test('private help shows six core commands and keeps advanced commands in help all', async t => {
   const { gateway, calls, store, output } = fixture(t);
   await gateway.dispatch('dm', '/help');
   const help = output.at(-1).text;
-  for (const command of ['/new 项目名', '/sessions 项目名 [游标]', '/resume 会话ID', '/death', '/approve 请求码']) assert.ok(help.includes(command));
+  assert.deepEqual([...help.matchAll(/^\/([a-z]+).*? —/gm)].map(match => match[1]), ['new', 'agent', 'model', 'stop', 'end', 'status']);
   assert.match(help, /了解.*不代表已完成/);
-  assert.doesNotMatch(help, /\/bind|\/ask|@机器人|群管理/);
+  assert.doesNotMatch(help, /\/bind|\/ask|@机器人|群管理|\/resume|\/sessions|\/approve/);
+  await gateway.dispatch('dm', '/help all');
+  const all = output.at(-1).text;
+  for (const command of ['/new 项目名', '/sessions 项目名 [游标]', '/resume 会话ID', '/approve 请求码', '/end — 同 /death', '/agent [名称] — 同 /cc', '/menu', '/workbench', '/evolve', '/tasks', '/resend']) assert.ok(all.includes(command), command);
+  assert.doesNotMatch(all, /\/bind|\/ask|@机器人|群管理/);
   assert.equal(calls.length, 0);
   assert.equal(store.bindings().length, 0);
 });
@@ -966,11 +970,14 @@ test('attachments use the shared text input contract across agents and associate
 
 test('help and bounded system notices use JSON 2.0 cards with exact destinations; results retain complete text', async t => {
   const f = fixture(t), cards = [];
-  f.gateway.messenger.card = async (target, card) => { cards.push({ target, card }); };
+  f.gateway.messenger.card = async (target, card) => {
+    cards.push({ target, card });
+    return { messageId: `help-card-${cards.length}`, receiptTarget: f.store.target(target) };
+  };
   f.gateway.receive(event('/help')); await f.gateway.idle();
   assert.deepEqual(cards[0].target, f.store.target('dm')); assert.equal(cards[0].card.schema, '2.0');
   assert.equal(cards[0].card.header.title.content, '私聊使用帮助');
-  assert.match(cards[0].card.body.elements[0].content, /\/resend/); assert.equal(f.output.length, 0);
+  assert.match(cards[0].card.body.elements[0].content, /\/help all/); assert.equal(f.output.length, 0);
   await f.gateway.dispatch('group', '/help', { chatType: 'group', senderId: 'owner' });
   assert.equal(cards.at(-1).card.header.title.content, '群聊使用帮助');
   assert.match(cards.at(-1).card.body.elements[0].content, /同一项目可绑定多个群/);

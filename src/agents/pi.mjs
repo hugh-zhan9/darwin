@@ -128,29 +128,36 @@ export class PiAgent {
     let readyResolve, readyReject;
     const toolReady = new Promise((ok, fail) => { readyResolve = ok; readyReject = fail; });
     const timer = setTimeout(() => readyReject(new Error('pi 启动权限校验超时；未提交任务。')), this.timeoutMs);
-    entry.rpc = this.rpcFactory([fileURLToPath(new URL('./pi-worker.mjs', import.meta.url)), JSON.stringify(options)], {
-      cwd: row.cwd, env: this.env, timeoutMs: this.timeoutMs,
-      event: event => this.event(id,entry,event),
-      ipc: message => {
-        if (message?.type === 'god_ready') {
-          const expected = row.mode === 'read' ? (options.fluxEnabled?['project_query', 'flux_skill', 'flux']:['project_query']) : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', ...options.mcpTools.map(t => t.name)];
-          if (!Array.isArray(message.tools) || message.tools.length !== expected.length || expected.some(name => !message.tools.includes(name))) readyReject(new Error('pi 工具权限未生效；未提交任务。'));
-          else readyResolve();
-        } else if(message?.type==='god_execution')this.execution(id,entry,message);
-        else void this.tool(id, entry, message).catch(() => entry.rpc.fail());
-      },
-      exited: () => {
-        readyReject(new Error('pi 启动或运行进程已退出。'));
-        this.forget(id);
-        if(entry.run?.managed)entry.run.executionFailed=true;
-        if (entry.run) this.complete(id, entry, entry.closing ? 'interrupted' : 'failed', 'pi 进程退出；未重发任务。');
-        if (this.clients.get(id) === entry) {
-          this.clients.delete(id);
-          this.store.savePi({ id: row.id, state: 'idle', pid: null });
-        }
-      },
-    });
-    this.store.savePi({ id: row.id, pid: entry.rpc.child.pid ?? null });
+    try {
+      entry.rpc = this.rpcFactory([fileURLToPath(new URL('./pi-worker.mjs', import.meta.url)), JSON.stringify(options)], {
+        cwd: row.cwd, env: this.env, timeoutMs: this.timeoutMs,
+        event: event => this.event(id,entry,event),
+        ipc: message => {
+          if (message?.type === 'god_ready') {
+            const expected = row.mode === 'read' ? (options.fluxEnabled?['project_query', 'flux_skill', 'flux']:['project_query']) : ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', ...options.mcpTools.map(t => t.name)];
+            if (!Array.isArray(message.tools) || message.tools.length !== expected.length || expected.some(name => !message.tools.includes(name))) readyReject(new Error('pi 工具权限未生效；未提交任务。'));
+            else readyResolve();
+          } else if(message?.type==='god_execution')this.execution(id,entry,message);
+          else void this.tool(id, entry, message).catch(() => entry.rpc.fail());
+        },
+        exited: () => {
+          readyReject(new Error('pi 启动或运行进程已退出。'));
+          this.forget(id);
+          if(entry.run?.managed)entry.run.executionFailed=true;
+          if (entry.run) this.complete(id, entry, entry.closing ? 'interrupted' : 'failed', 'pi 进程退出；未重发任务。');
+          if (this.clients.get(id) === entry) {
+            this.clients.delete(id);
+            const current = this.store.piSession(row.id);
+            this.store.savePi({ id: row.id, state: current?.state === 'unknown' ? 'unknown' : 'idle', pid: null });
+          }
+        },
+      });
+      this.store.savePi({ id: row.id, pid: entry.rpc.child.pid ?? null });
+    } catch (error) {
+      clearTimeout(timer);
+      if (this.clients.get(id) === entry) this.clients.delete(id);
+      throw error;
+    }
     entry.ready = (async () => {
       try {
         await toolReady;
@@ -195,7 +202,7 @@ export class PiAgent {
     if(run.managed){try{this.persistExecution(id,run,{...run.evidence,settledStatus:status,executionUnknown:run.executionFailed===true});}catch{status='unknown';error='Pi 执行事实保存失败；保留原运行等待核实。';}}
     entry.lastRun=run; entry.run = null; this.forget(id, run.id);
     const row = this.store.piSession(id.slice(3));
-    this.store.savePi({ id: row.id, state: 'idle', run_status: status, materialized: row.session_file && existsSync(row.session_file) ? 1 : row.materialized, error: error ?? (status === 'failed' ? 'pi 模型执行失败；请检查本机模型配置。' : null) });
+    this.store.savePi({ id: row.id, state: status === 'unknown' ? 'unknown' : 'idle', run_status: status, materialized: row.session_file && existsSync(row.session_file) ? 1 : row.materialized, error: error ?? (status === 'failed' ? 'pi 模型执行失败；请检查本机模型配置。' : null) });
     this.emit({ type: 'completed', sessionId: id, runId: run.id, status, ...(error || status === 'failed' ? { error: { message: error ?? 'pi 模型执行失败；未重发任务。', ...(run.failureCode ? { code: run.failureCode } : {}) } } : {}) });
   }
   persistExecution(id,run,evidence) {
@@ -270,6 +277,7 @@ export class PiAgent {
         this.store.savePi({ id: row.id, state: 'unknown', last_model: null });
         entry.rpc.fail();
         await entry.rpc.close();
+        this.store.savePi({ id: row.id, state: 'idle', pid: null });
       }
       // No prompt or begin token was sent; preserve that evidence for every caller.
       throw Object.assign(error, { status: 'failed', submitted: false, failureCode: 'preparation_failed' });

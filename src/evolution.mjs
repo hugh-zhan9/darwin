@@ -1,4 +1,4 @@
-import { evolutionSettings, policyDigest, fingerprint, grantEvolutionWorkspace } from './evolution-policy.mjs';
+import { evolutionSettings, policyDigest, fingerprint, grantEvolutionWorkspace, revokeEvolutionWorkspace } from './evolution-policy.mjs';
 import { createEvolutionWorkspace, validateEvolutionWorkspace, assertEvolutionVersion, evolutionChanges, assertInstallationCoverage, commitEvolution, artifactManifest, assertInstalledBaseline, createEvolutionBuild, validateEvolutionBuild, evolutionGit, assertCanonicalSource } from './evolution-repository.mjs';
 import { evolutionWorkspaces, evolutionBuilds, evolutionReleases, installerAlive, releasePaths, releaseObservation, launchEvolutionInstaller, inspectEvolutionInstallation, readReleaseJson, writeReleaseJson } from './evolution-release.mjs';
 import { runEvolutionCommand } from './evolution-command.mjs';
@@ -17,15 +17,19 @@ export class Evolution {
     this.g = gateway; this.store = gateway.store; this.settings = evolutionSettings(gateway.config); this.digest = policyDigest(gateway.config);
     this.launchInstaller = launchInstaller; this.operations = new Set(); this.closed = false;
     this.controller = new AbortController();
-    for (const row of this.records()) if (row.workspace) {
-      try { this.register(row); } catch (error) { if (!terminal.has(row.state)) this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); }
+    if (this.settings.enabled) for (const row of this.records()) if (row.workspace && !terminal.has(row.state)) {
+      try { this.register(row); } catch (error) { this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); }
     }
     this.syncMaintenance();
   }
   records() { return this.store.evolutionRecords().filter(row => row.id !== 'control'); }
   versions() { return Object.fromEntries(['god', 'loopx', 'flux'].map(kind => [kind, this.records().filter(row => row.kind === kind && row.state === 'installed').at(-1)?.commit]).filter(([, commit]) => commit)); }
   row(id) { const row = this.store.evolution(id); if (!row || row.id === 'control') throw new Error('自迭代记录不存在。'); return row; }
-  change(id, patch) { const row = this.row(id); return this.store.saveEvolution({ ...row, ...patch, updatedAt: Date.now() }, row.revision); }
+  change(id, patch) {
+    const row = this.row(id), saved = this.store.saveEvolution({ ...row, ...patch, updatedAt: Date.now() }, row.revision);
+    if (terminal.has(saved.state)) revokeEvolutionWorkspace(this.g.config, id);
+    return saved;
+  }
   control() { return this.g.config.stateDir ? readReleaseJson(join(evolutionReleases(this.g.config), 'control.json')) ?? { paused: false } : { paused: false }; }
   paused() { return this.control().paused; }
   hold(id, next) { if (!this.paused()) return false; this.change(id, { state: 'held', next }); return true; }
@@ -41,7 +45,7 @@ export class Evolution {
     const recipe = this.settings.targets[row.kind];
     if (!recipe || recipe.project !== row.project) throw new Error('自迭代目标已变化。');
     validateEvolutionWorkspace(recipe, evolutionWorkspaces(this.g.config), row);
-    grantEvolutionWorkspace(this.g.config, row.id, row.workspace);
+    if (this.settings.enabled && !terminal.has(row.state)) grantEvolutionWorkspace(this.g.config, row.id, row.workspace);
     return row.workspace;
   }
   workspace(id) { const row = this.row(id); return row.workspace ? this.register(row) : this.g.project(row.project); }
@@ -64,7 +68,7 @@ export class Evolution {
   async observe(record) {
     if (!this.settings.enabled || this.paused() || !record || record.source !== 'chat' || record.purpose || !record.inputIds?.length || record.state !== 'completed') return;
     const inputs = record.inputIds.map(id => this.store.input(id));
-    if (inputs.some(input => !input || input.senderId !== this.g.config.ownerOpenId || input.mode !== 'write' || !input.payload || input.expiresAt <= Date.now())) return;
+    if (inputs.some(input => !input || !this.g.isOwner(input.senderId, input.target) || input.mode !== 'write' || !input.payload || input.expiresAt <= Date.now())) return;
     this.assertPolicy();
     const id = fingerprint('discovery:' + record.id);
     if (this.store.evolution(id) || this.records().filter(row => !terminal.has(row.state)).length >= this.settings.maxPending) return;
@@ -114,7 +118,18 @@ export class Evolution {
     this.ticking = true;
     try {
       await this.pollInstallations();
-      if (!this.settings.enabled || this.paused()) return;
+      if (!this.settings.enabled) return;
+      for (const row of this.records().filter(row => ['executing', 'reviewing', 'discovering'].includes(row.state))) {
+        const collab = this.store.collaboration(row.collaborationId);
+        if (collab?.state === 'unknown' || collab?.state === 'paused') this.change(row.id, { state: collab.state === 'unknown' ? 'unknown' : 'blocked', error: collab.error });
+        else if (Date.now() - row.phaseAt > this.settings.timeoutMs) {
+          await this.g.collaborations.pause(row.collaborationId, '自迭代阶段达到时间预算。');
+          const after = this.store.collaboration(row.collaborationId);
+          if (after?.state === 'paused') this.change(row.id, { state: 'blocked', error: after.error });
+          else this.change(row.id, { state: 'unknown', error: '阶段超时，等待原运行结束确认。' });
+        }
+      }
+      if (this.paused()) return;
       const held = this.records().find(row => row.state === 'held');
       if (held) {
         try {
@@ -125,11 +140,6 @@ export class Evolution {
           else if (held.next === 'execute') { this.change(held.id, { state: 'executing', phaseAt: Date.now() }); this.g.collaborations.execute(held.collaborationId); }
         } catch (error) { await this.fail(held.id, error); }
         return;
-      }
-      for (const row of this.records().filter(row => ['executing', 'reviewing', 'discovering'].includes(row.state))) {
-        const collab = this.store.collaboration(row.collaborationId);
-        if (collab?.state === 'unknown' || collab?.state === 'paused') this.change(row.id, { state: collab.state === 'unknown' ? 'unknown' : 'blocked', error: collab.error });
-        else if (Date.now() - row.phaseAt > this.settings.timeoutMs) { await this.g.collaborations.pause(row.collaborationId, '自迭代阶段达到时间预算。'); this.change(row.id, { state: 'unknown', error: '阶段超时，等待原运行结束确认。' }); }
       }
       if (this.records().some(row => active.has(row.state))) {
         for (const row of this.records().filter(row => row.state === 'install_pending')) { try { await this.install(row); } catch (error) { await this.fail(row.id, error); } }
@@ -189,10 +199,10 @@ export class Evolution {
       assertInstallationCoverage(this.settings.targets[row.kind], evolutionChanges(row.workspace, row.base));
       if (this.hold(id, 'verify')) return;
       row = this.change(id, { state: 'reviewing', checks, phaseAt: Date.now() });
-      this.g.collaborations.change(row.collaborationId, { frameworkVerification: checks });
+      this.g.collaborations.change(row.collaborationId, { frameworkVerification: checks, executionFeedback: null });
       this.g.collaborations.review(row.collaborationId);
     } catch (error) {
-      if (!this.closed && this.hold(id, 'verify')) return;
+      if (!this.closed && !error.uncertain && this.hold(id, 'verify')) return;
       const collab = this.store.collaboration(row.collaborationId);
       if (!this.closed && !this.paused() && !error.uncertain && error.evidence?.code && collab.repairCount < 3) {
         this.g.collaborations.change(collab.id, { repairCount: collab.repairCount + 1, executionFeedback: this.g.safeError(error) });
@@ -211,7 +221,7 @@ export class Evolution {
       const collab = this.store.collaboration(row.collaborationId), recipe = this.settings.targets[row.kind];
       assertInstallationCoverage(recipe, evolutionChanges(row.workspace, row.base));
       const commit = commitEvolution(row.workspace, row.base, collab.reviewSnapshot.id, row.title, row.commitChecks);
-      row = this.change(id, { commit, snapshotId: collab.reviewSnapshot.id, state: 'preparing', phaseAt: Date.now() });
+      row = this.change(id, { commit, snapshotId: workspaceSnapshot(row.workspace).id, state: 'preparing', phaseAt: Date.now() });
       await this.prepare(row);
     } catch (error) { await this.fail(id, error); }
   }
@@ -254,20 +264,25 @@ export class Evolution {
   }
   async pollInstallations() {
     for (const row of this.records().filter(row => ['installing', 'unknown'].includes(row.state) && row.requestPath)) {
-      const observed = releaseObservation(this.g.config, row.id);
-      if (observed.alive !== false) continue;
-      if (!observed.receipt) {
-        const admitted = existsSync(observed.paths.admission);
-        this.change(row.id, { state: admitted ? 'unknown' : 'failed', error: admitted ? '安装执行方已结束但没有终态回执，未重放。' : '安装执行方在接收前结束，未执行安装。' });
-        if (!admitted) this.releaseProject(row);
-        continue;
+      const { paths, receipt, alive } = releaseObservation(this.g.config, row.id);
+      if (alive !== false) continue;
+      let state = 'unknown', error;
+      if (!receipt) {
+        const admitted = existsSync(paths.admission);
+        state = admitted ? 'unknown' : 'failed';
+        error = admitted ? '安装执行方已结束但没有终态回执，未重放。' : '安装执行方在接收前结束，未执行安装。';
+      } else if (receipt.state === 'installed' && receipt.commit === row.commit) {
+        try { await this.completeInstallation(row); continue; }
+        catch (failure) { error = this.g.safeError(failure); }
+      } else if (['failed', 'unknown'].includes(receipt.state)) {
+        ({ state, error } = receipt);
+      } else {
+        error = '原安装进程组已结束，但缺少终态回执；未重放安装。';
       }
-      if (observed.receipt.state === 'installed' && observed.receipt.commit === row.commit) {
-        try { await this.completeInstallation(row); } catch (error) { this.change(row.id, { state: 'unknown', error: this.g.safeError(error) }); }
-      } else if (['failed', 'unknown'].includes(observed.receipt.state)) {
-        this.change(row.id, { state: observed.receipt.state, error: observed.receipt.error });
-        if (observed.receipt.state === 'failed') this.releaseProject(row);
-      } else this.change(row.id, { state: 'unknown', error: '原安装进程组已结束，但缺少终态回执；未重放安装。' });
+      const current = this.row(row.id);
+      if (current.state === 'unknown' && state === 'unknown' && (current.error === error || current.maintenanceReleased)) continue;
+      this.change(row.id, { state, error });
+      if (state === 'failed') this.releaseProject(row);
     }
     this.syncMaintenance();
   }
@@ -279,6 +294,7 @@ export class Evolution {
     if (this.row(row.id).state === 'installed') return;
     if (this.row(row.id).revision !== row.revision) throw new Error('安装记录已变化，请重新核对。');
     const completed = this.store.saveEvolution({ ...row, state: 'installed', installedAt: Date.now(), error: null }, row.revision);
+    revokeEvolutionWorkspace(this.g.config, row.id);
     this.releaseProject(completed); this.syncMaintenance(); await this.notify(completed);
   }
   async recoverNative(row) {
@@ -307,7 +323,7 @@ export class Evolution {
     return `自迭代：${this.settings.enabled ? (this.paused() ? '已暂停' : '自动运行') : '未启用'}\n` + (rows.map(row => `${row.id}\n${row.kind ?? '复盘'} · ${row.state} · ${row.title ?? ''}${row.commit ? '\n源码提交：' + row.commit : ''}${row.installedAt ? '\n安装已核对：' + new Date(row.installedAt).toISOString() : ''}${row.error ? '\n' + row.error : ''}${usage(row)}`).join('\n\n') || '暂无改进记录。');
   }
   async command(target, args, context) {
-    if (!isPrivateTarget(target) || context.senderId !== this.g.config.ownerOpenId) throw new Error('/evolve 仅本人私聊可管理。');
+    if (!isPrivateTarget(target) || !this.g.isOwner(context.senderId, target)) throw new Error('/evolve 仅本人私聊可管理。');
     if (!args.length || args[0] === 'status') return this.g.say(target, this.describe(args[1]));
     if (args.length === 1 && ['pause', 'resume'].includes(args[0])) {
       writeReleaseJson(join(evolutionReleases(this.g.config), 'control.json'), { paused: args[0] === 'pause' });

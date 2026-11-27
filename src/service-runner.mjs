@@ -60,13 +60,13 @@ export async function ensureBackend(config, { root, codexBin, startupTimeoutMs =
     if (configuredSocket === defaultSocket && managedSocket !== defaultSocket) {
       throw new Error('socketPath 与 CODEX_HOME 的默认控制地址不一致；未启动后端，请核对配置。');
     }
+    const { FEISHU_APP_SECRET: _secret, TELEGRAM_BOT_TOKEN: _telegram, HINDSIGHT_API_TOKEN: _hindsight, ...backendEnv } = env;
     if (configuredSocket === managedSocket) {
       // The daemon owns this endpoint, including a dangling symlink and its PID files.
       // Never replace it with an unmanaged listener or restart active shared tasks.
-      const { FEISHU_APP_SECRET: _secret, ...daemonEnv } = env;
       try {
         await promisify(execFile)(codexBin, ['app-server', 'daemon', 'start'], {
-          cwd: root, env: daemonEnv, timeout: startupTimeoutMs, maxBuffer: 1024 * 1024,
+          cwd: root, env: backendEnv, timeout: startupTimeoutMs, maxBuffer: 1024 * 1024,
         });
       } catch {
         throw new Error('Codex daemon 启动未确认；请检查 codex app-server daemon start 的结果。未回退创建后端或重启已有任务。');
@@ -79,14 +79,16 @@ export async function ensureBackend(config, { root, codexBin, startupTimeoutMs =
       unlinkSync(config.socketPath);
     }
     mkdirSync(dirname(config.socketPath), { recursive: true, mode: 0o700 });
-    // A crash between spawn and recording its PID must not permit duplicate launch.
-    writeFileSync(pidFile, 'starting', { mode: 0o600 });
     const fd = openSync(join(root, '.state/codex-app-server.log'), 'a', 0o600);
-    const { FEISHU_APP_SECRET: _secret, ...backendEnv } = env;
-    const child = spawn(codexBin, ['app-server', '--listen', `unix://${config.socketPath}`], { cwd: root, env: backendEnv, detached: true, stdio: ['ignore', fd, fd] });
-    try { await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); }); }
-    catch (error) { unlinkSync(pidFile); throw error; }
-    finally { closeSync(fd); }
+    let child;
+    try {
+      // A crash between spawn and recording its PID must not permit duplicate launch.
+      writeFileSync(pidFile, 'starting', { mode: 0o600 });
+      try {
+        child = spawn(codexBin, ['app-server', '--listen', `unix://${config.socketPath}`], { cwd: root, env: backendEnv, detached: true, stdio: ['ignore', fd, fd] });
+        await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+      } catch (error) { unlinkSync(pidFile); throw error; }
+    } finally { closeSync(fd); }
     child.unref();
     writeFileSync(pidFile, String(child.pid), { mode: 0o600 });
     const end = Date.now() + startupTimeoutMs;

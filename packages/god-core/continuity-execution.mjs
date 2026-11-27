@@ -1,5 +1,6 @@
 import {contextInstanceId} from '../../src/agents/context-health.mjs';
 import {assertPiExecutionEnded} from '../../src/agents/pi-execution.mjs';
+import {MANAGED_EXECUTION_AGENT_IDS} from '../../src/agents/registry.mjs';
 import {assertAgentExecutionEnded,assertProcessGroupEnded} from './agent-execution.mjs';
 
 // Closure facts only; scheduling and adoption belong to the caller.
@@ -10,11 +11,11 @@ export async function assertSegmentExecutionEnded(store,agent,sessionId,turnId){
     for(const run of store.runsForSession(sessionId)){
       if(run.turnId&&run.executionGroup){
         if(agent.id==='pi')assertPiExecutionEnded(run.executionGroup,run.turnId);
-        else if(agent.id==='claude'){
+        else if(MANAGED_EXECUTION_AGENT_IDS.includes(agent.id)){
           if(!run.executionGroup.settledStatus||run.executionGroup.executionUnknown)throw Object.assign(new Error('历史受管轮次缺少结束证明。'),{code:'execution_children_unknown'});
           assertProcessGroupEnded(run.executionGroup,run.turnId);
         }
-      }else if(run.turnId&&run.logicalSessionId&&['claude','pi'].includes(agent.id))throw Object.assign(new Error('历史受管轮次的登记事实缺失。'),{code:'execution_children_unknown'});
+      }else if(run.turnId&&run.logicalSessionId&&MANAGED_EXECUTION_AGENT_IDS.includes(agent.id))throw Object.assign(new Error('历史受管轮次的登记事实缺失。'),{code:'execution_children_unknown'});
       for(const group of run.hostToolGroups??[]){
         if(group.state!=='exited'||!Number.isSafeInteger(group.processGroupId)||group.processGroupId<=1)throw Object.assign(new Error('历史宿主工具终态未确认。'),{code:'execution_children_unknown'});
         let absent=false;try{process.kill(-group.processGroupId,0);}catch(error){absent=error.code==='ESRCH';}

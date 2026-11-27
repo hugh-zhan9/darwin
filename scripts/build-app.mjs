@@ -1,4 +1,5 @@
 import { runtimeCompatibility } from '../packages/god-core/runtime-compat.mjs';
+import { executableDigestBytes } from '../src/evolution-release.mjs';
 import { buildUI } from './build-ui.mjs';
 import { build } from 'esbuild';
 import { mkdirSync, readFileSync, writeFileSync, copyFileSync, chmodSync, rmSync, renameSync, mkdtempSync, readdirSync, lstatSync, existsSync } from 'node:fs';
@@ -48,7 +49,8 @@ try {
   platform: 'node', format: 'esm', target: 'node24', minify: true, keepNames: true,
   sourcemap: false, legalComments: 'eof', define: { GOD_BUNDLED: 'true' } });
   for (const path of ['src/workitems.mjs', 'src/sources/github.mjs', 'src/sources/meegle.mjs', 'src/sources/index.mjs', 'src/sources/cli.mjs', 'src/sources/contract.ts',
-    'src/agents/discovery.mjs', 'src/agents/history-metadata.mjs', 'src/agents/history-reader.mjs', 'src/agents/context-health.mjs',
+    'src/channels/telegram.mjs', 'src/channels/registry.mjs', 'src/sources/local.mjs', 'packages/god-integrations/github-catalog.mjs', 'packages/god-integrations/hindsight.mjs',
+    'src/agents/agy.mjs', 'src/agents/discovery.mjs', 'src/agents/history-metadata.mjs', 'src/agents/history-reader.mjs', 'src/agents/context-health.mjs',
     'src/history.mjs', 'src/chat-continuity.mjs', 'src/continuity-management.mjs', 'src/continuity-owners.mjs',
     'packages/god-core/continuity.mjs', 'packages/god-core/continuity-execution.mjs', 'packages/god-core/native-check-profile.mjs',
     'packages/god-workflow/continuity.mjs', 'packages/god-workflow/room/continuity.mjs']) {
@@ -70,9 +72,9 @@ try {
   const dirty = Boolean(run('git', ['status', '--porcelain'], { encoding: 'utf8', stdio: 'pipe' }).stdout.trim());
   const hash = createHash('sha256');
   for (const entry of readdirSync(join(code, 'bin')).sort()) hash.update(entry).update(readFileSync(join(code, 'bin', entry)));
-  hash.update(readFileSync(join(code, 'package-lock.json'))).update(readFileSync(join(contents, 'MacOS/darwin')));
+  hash.update(readFileSync(join(code, 'package-lock.json'))).update(executableDigestBytes(join(contents, 'MacOS/darwin')));
   for (const file of ['index.html','app.js','app.css']) hash.update(file).update(readFileSync(join(code,'ui',file)));
-  hash.update(readFileSync(join(contents,'MacOS/darwin-desktop')));
+  hash.update(executableDigestBytes(join(contents,'MacOS/darwin-desktop')));
   const sourceFiles = {};
   function sourceIdentity(path) {
     for (const entry of readdirSync(join(root,path),{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))) {

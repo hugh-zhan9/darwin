@@ -6,6 +6,7 @@ import { RoomMessages } from './messages.mjs';
 import { RoomRecovery } from './recovery.mjs';
 import { RoomRepairs } from './repairs.mjs';
 import { randomUUID } from 'node:crypto';
+import { nativeSessionTurnId } from '../../../src/agents/registry.mjs';
 import { requireValue, WorkbenchError } from '../../god-core/errors.mjs';
 import { assertExecutable, canExecute } from '../../god-core/runtime-compat.mjs';
 import { assertAgentExecutionEnded } from '../../god-core/agent-execution.mjs';
@@ -24,7 +25,9 @@ export class RoomStageRunner {
   constructor(workflow) { this.w = workflow; this.db = workflow.db; this.g = workflow.g; this.sessions = new RoomSessions(this); this.completions = new Map(); this.workspaces = new RoomWorkspaces(this); this.integrations = new RoomIntegrations(this); this.inputs=new RoomMessages(this); this.recovery=new RoomRecovery(this); this.repairs=new RoomRepairs(this); this.stages=new RoomStages(this); this.continuity=new RoomContinuity(this); }
   view(id) {
     const d=this.row(id),source=this.db.get('snapshot',d.snapshotId),incoming=d.newSnapshotId&&this.db.get('snapshot',d.newSnapshotId),active=this.active(id),actions=[];
-    if(d.state==='unknown'||active.some(a=>a.state==='unknown')||d.roomChange||!active.length&&this.recovery.unsettled(id))actions.push({id:'inspect',label:'核实原运行'},{id:'pause',label:'暂停小黑屋'});
+    const binding=this.g.store.sourceBinding(d.sourceId);
+    if(!active.length&&(binding?.authGeneration!==d.authGeneration||binding?.bindingRevision!==d.sourceBindingRevision))actions.push({id:'reauthorize_source',label:'核实原需求连接'});
+    else if(d.state==='unknown'||active.some(a=>a.state==='unknown')||d.roomChange||!active.length&&this.recovery.unsettled(id))actions.push({id:'inspect',label:'核实原运行'},{id:'pause',label:'暂停小黑屋'});
     else if(active.length)actions.push({id:'pause',label:'暂停小黑屋'});
     else if(d.state==='needs_decision')actions.push({id:'decide',label:d.approvalReady?'确认完整设计':'补充决定'});
     else if(d.roomAttention?.kind==='agent_unavailable'||this.coordinatorBlocked(d))actions.push({id:'continue',label:'核实原成员恢复并继续'});
@@ -32,7 +35,7 @@ export class RoomStageRunner {
     else if(['paused','blocked'].includes(d.state))actions.push({id:'continue',label:'继续原团队'});
     else if(d.stage==='release'&&d.state==='verified')actions.push({id:'prepare_release',label:'核对发布与验收范围'});
     else if(d.state!=='completed')actions.push({id:'pause',label:'暂停小黑屋'});
-    return {...d,readOnly:false,frozen:true,taskCounts:Object.fromEntries([...new Set(this.tasks(id).map(t=>t.state))].map(state=>[state,this.tasks(id).filter(t=>t.state===state).length])),availableActions:actions.map(a=>({...a,expectedRevision:d.revision})),canChangeTestBranch:this.w.autoRelease.test.canChangeBranch(d),
+    return {...d,readOnly:false,frozen:true,attempt:active[0]??null,taskCounts:Object.fromEntries([...new Set(this.tasks(id).map(t=>t.state))].map(state=>[state,this.tasks(id).filter(t=>t.state===state).length])),availableActions:actions.map(a=>({...a,expectedRevision:d.revision})),canChangeTestBranch:this.w.autoRelease.test.canChangeBranch(d),
       questions:(d.questions??[]).map((q,i)=>typeof q==='string'?{id:'room-question-'+i,text:q}:q),
       phaseLabel:{analyze:'分析',design:'设计',develop:'开发',verify:'代码审查',release:'发布',acceptance:'业务验证'}[d.stage]??d.stage,
       canKeepSource:!!d.sourceIssue&&!this.w.pinnedSource(d)&&!active.length&&!this.w.sourcePinBusy(id),sourcePinned:this.w.pinnedSource(d),notifyFeishu:this.w.notificationsEnabled(d),
@@ -92,7 +95,7 @@ export class RoomStageRunner {
     return agent;
   }
   executionEvidence(a) {
-    const nativeTurn=a.backend==='claude'&&this.db.store.claudeSession(a.sessionId?.slice(7))?.run_id,summary=nativeTurn&&this.db.store.runForTurn(a.sessionId,nativeTurn);
+    const nativeTurn=nativeSessionTurnId(this.db.store,a.backend,a.sessionId),summary=nativeTurn&&this.db.store.runForTurn(a.sessionId,nativeTurn);
     if(summary?.purpose==='continuity-summary'&&summary.executionMode==='room/v1')return summary.executionGroup??null;
     // A new turn's evidence, even incomplete, must never fall back to an older
     // execution. The previous record only bridges the idle native row before
@@ -346,7 +349,7 @@ export class RoomStageRunner {
       a = this.db.update('attempt', a.id, a.revision, { turnId: error.nativeTurnId, submitted: true });
     }
     if(error.submitted===false&&!a.turnId&&!error.nativeAccepted&&!error.uncertain)a=this.db.update('attempt',a.id,a.revision,{submitted:false});
-    if(!a.submitted&&!a.turnId&&!error.uncertain&&a.state==='queued'&&(error.code==='stale_action'||error.status==='cancelled')){this.recovery.cancelUnsent(a);this.recovery.settle(a.deliveryId);return;}
+    if(!a.submitted&&!a.turnId&&!error.uncertain&&['queued','preparing'].includes(a.state)&&(error.code==='stale_action'||error.status==='cancelled')){this.recovery.cancelUnsent(a);this.recovery.settle(a.deliveryId);return;}
     const unknown = a.submitted || a.state === 'creating' || error.uncertain,globalDecision=this.repairs.requiresGlobalDecision(error.code);
     this.db.atomic(() => {
       this.db.update('attempt', a.id, a.revision, { active: !!unknown, state: unknown ? 'unknown' : 'failed', errorCode:error.code??'native_failed', error: this.g.safeError(error) });
@@ -377,7 +380,7 @@ export class RoomStageRunner {
       return grantDirectory(this.w.config,d.project,d.directory);
     }
     if(a.purpose==='coordinate'&&['develop','verify','release','acceptance'].includes(a.stage)){const saved=this.sessions.get(a);requireValue(saved?.session_id===a.sessionId&&saved.cwd===a.cwd,'session_unavailable','原协调会话绑定缺失。');return this.w.sessionDirectory(d,a.stage,a.cwd);}
-    const roots=this.roots(d,a);requireValue(roots.includes(a.cwd),'session_unavailable','原只读会话目录不属于本轮范围。');return a.cwd;
+    const roots=this.roots(['analyze','design'].includes(a.stage)?{...d,stage:a.stage}:d,a);requireValue(roots.includes(a.cwd),'session_unavailable','原只读会话目录不属于本轮范围。');return a.cwd;
   }
   async inspectAttempt(a) {
     const continuation=this.continuity.pending(a);if(continuation)return this.continuity.inspect(continuation.id);

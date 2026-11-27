@@ -241,5 +241,6 @@ export class Runs {
       if (row && this.store.canExecuteRun(row) && !this.live(row) && (state.lastError || state.lastPreview)) this.store.saveTask(id, { ...state, lastError: null, lastPreview: null });
     }
     this.cache.prune();
+    this.store.pruneWorkbenchEvents?.();
   }
 }

@@ -6,7 +6,7 @@ export class RoomTemplates {
   constructor(workflow) { this.w = workflow; this.db = workflow.db; }
   get(id) {
     requireValue(typeof id === 'string' && /^[\w-]{1,100}$/.test(id), 'invalid_team', '模板 ID 无效。', 400);
-    const row = this.db.get('roomTemplate', id) ?? (id === 'default' ? { id, revision: 0, name: '默认团队', members: defaultMembers() } : null);
+    const row = this.db.get('roomTemplate', id) ?? (id === 'default' ? { id, revision: 0, name: '默认团队', members: defaultMembers(['codex', 'claude', 'agy'].includes(this.w.config?.defaultAgent) ? this.w.config.defaultAgent : 'codex') } : null);
     requireValue(row, 'not_found', '团队模板不存在。', 404);
     return { id: row.id, revision: row.revision, name: row.name, members: validateMembers(row.members) };
   }

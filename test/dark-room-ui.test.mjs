@@ -22,8 +22,14 @@ const members=()=>defaultMembers().map(m=>({...m,model:'fixed-model',execution:[
 test('setup can add custom members and freezes exact prepared team before a single start',async t=>{
  const calls=[],opened=[];let chosen;globalThis.fetch=async(url,options)=>{const body=options?.body&&JSON.parse(options.body);calls.push({url,body});if(url==='/api/room-templates')return response({items:[{id:'default',revision:0,name:'默认团队',memberCount:3}],nextCursor:null});if(url==='/api/room-templates/default')return response({id:'default',revision:0,name:'默认团队',members:defaultMembers()});if(url==='/api/rooms/prepare'){chosen=body;return response({requirement:{title:'test requirement'},members:body.members.map(m=>({...m,model:'fixed-model'})),missing:[],canStart:true,prepareHash:'prepared-hash'});}if(url==='/api/rooms/start')return response({deliveryId:'delivery'});throw Error(url);};
  await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{objectId:'42',type:'story',selectionId:'selection'},notifyFeishu:false,autoRelease:{enabled:false},open:id=>opened.push(id)});
+ const agent=document.querySelector('.room-member-editor select:has(option[value="agy"])');
+ assert.equal(agent.querySelector('option[value="agy"]').textContent,'AGY');
+ await act(async()=>{agent.value='agy';agent.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
+ assert.equal(agent.value,'agy');
  await click(button('添加自定义成员'));assert.equal(document.querySelectorAll('.room-member-editor').length,4);assert.equal(document.querySelector('option[value="pi"]'),null);
  await click(button('核对需求与团队'));assert.equal(chosen.members.length,4);assert.match(document.body.textContent,/fixed-model/);
+ assert.equal(chosen.members[0].backend,'agy');assert.equal(chosen.members[3].backend,'agy');
+ assert.equal(chosen.selectionId,'selection');assert.equal('sourceId' in chosen,false);
  await act(async()=>{button('冻结团队并开始分析').click();button('冻结团队并开始分析').click();});
  assert.equal(calls.filter(c=>c.url==='/api/rooms/start').length,1);assert.deepEqual(opened,['delivery']);const sent=calls.find(c=>c.url==='/api/rooms/start').body;assert.equal(sent.prepareHash,'prepared-hash');assert.deepEqual(sent.members,chosen.members);assert.equal(sent.notifyFeishu,false);
 });
@@ -31,6 +37,19 @@ test('setup can add custom members and freezes exact prepared team before a sing
 test('setup displays missing model and never offers effective start',async t=>{
  globalThis.fetch=async(url,options)=>response(url==='/api/room-templates'?{items:[{id:'default',name:'默认团队',memberCount:3}],nextCursor:null}:url==='/api/room-templates/default'?{id:'default',revision:0,name:'默认团队',members:defaultMembers()}:{requirement:{title:'test'},members:defaultMembers(),missing:[{memberId:'developer',message:'指定模型'}],canStart:false,prepareHash:'hash'});
  await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{objectId:'42',type:'story'},open(){}});await click(button('核对需求与团队'));assert.match(document.body.textContent,/指定模型/);assert.ok(button('冻结团队并开始分析').disabled);
+});
+
+test('setup prepares a GitHub requirement with sourceId and no selectionId',async t=>{
+ const team=defaultMembers(),opened=[];let sent;
+ globalThis.fetch=async(url,options)=>{
+   if(url==='/api/room-templates')return response({items:[{id:'default',name:'默认团队',memberCount:3}],nextCursor:null});
+   if(url==='/api/room-templates/default')return response({id:'default',revision:0,name:'默认团队',members:team});
+   assert.equal(url,'/api/rooms/prepare');sent=JSON.parse(options.body);return response({existingDeliveryId:'existing'});
+ };
+ await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{objectId:'42',type:'issue',sourceId:'github-source'},open:id=>opened.push(id)});
+ await click(button('核对需求与团队'));
+ assert.deepEqual(sent,{projectId:'p',objectId:'42',type:'issue',sourceId:'github-source',directoryMode:true,directory:'/repo',templateId:'default',templateRevision:0,members:team});
+ assert.deepEqual(opened,['existing']);
 });
 
 test('frozen collaboration view sends named read-only message and distinguishes save from execution',async t=>{

@@ -1,4 +1,14 @@
 import { normalizeTarget, messageKey, nativeMessageId, legacyIdentity } from '../target.mjs';
+
+export function isChannelOwner(config, senderId, targetOrChannel) {
+  const channel = typeof targetOrChannel === 'string' ? targetOrChannel : targetOrChannel?.channel;
+  if (channel === 'telegram') {
+    const owner = config.channels?.telegram?.ownerChatId;
+    return Boolean(owner) && String(senderId) === String(owner);
+  }
+  return senderId === config.ownerOpenId;
+}
+
 const inbound = new WeakSet();
 export function channelMessage(identity, fields) {
   const target = Object.freeze(normalizeTarget(fields.target));

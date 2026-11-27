@@ -1,3 +1,5 @@
+import { agentLabel } from './agents/registry.mjs';
+
 // Diagnostics deliberately receive identifiers and errors, never input/tool payloads.
 export function safeError(error, secrets = []) {
   let text = String(typeof error === 'string' ? error : error?.message ?? '操作失败');
@@ -18,7 +20,7 @@ export function safeError(error, secrets = []) {
 
 export function agentError(error, backend, secrets = []) {
   const detail = safeError(error, secrets);
-  const name = { codex: 'Codex', claude: 'Claude', pi: 'pi' }[backend] ?? 'Agent';
+  const name = agentLabel(backend);
   if (backend === 'codex' && /access token could not be refreshed|refresh_token_(?:expired|reused|invalidated)|token_revoked/i.test(detail)) return 'Codex 后台登录失效，或尚未接上重新登录后的身份。新建会话和解绑无法修复登录；任务与历史已保留。若已重新登录，需要检查后台是否已接入当前登录。';
   if (backend === 'codex' && /failed to read session metadata .+: rollout at .+ is empty/.test(detail)) return 'Codex 新会话记录尚未写入，结果订阅暂未建立。';
   if (/invalid_api_key|incorrect api key|401\b|authentication[_ ]error/i.test(detail)) {

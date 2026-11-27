@@ -5,6 +5,7 @@ import { SelectedHistory } from './history.mjs';
 import { ContinuityManagement } from './continuity-management.mjs';
 import { Sessions } from './sessions.mjs';
 import { backendOf } from './agents/identity.mjs';
+import { supportsGroupDefault } from './agents/registry.mjs';
 import { chatOf, keyOf, sameTarget, isPrivateTarget, sameChat, sameAccount } from './target.mjs';
 import { sessionStatus } from './presentation.mjs';
 import { extractFiles } from './artifacts.mjs';
@@ -22,7 +23,7 @@ export class Management {
   }
   scope(target, context) {
     target = this.g.store.target(target, context.chatType === 'group' ? 'group' : undefined);
-    if (context.senderId !== this.g.config.ownerOpenId) throw new Error('管理界面仅配置的本人可操作。');
+    if (!this.g.isOwner(context.senderId, target)) throw new Error('管理界面仅配置的本人可操作。');
     const chatId = chatOf(target);
     const type = isPrivateTarget(target) ? 'private' : 'group';
     if (context.chatType && (context.chatType === 'p2p') !== (type === 'private')) throw new Error('入口会话类型不一致。');
@@ -30,7 +31,12 @@ export class Management {
     if (!context.chatType) throw new Error('无法确认管理入口。');
     return { type, chatId, target };
   }
-  validScope(scope) { return !this.g.stopped && (scope.type === 'private' || !!this.g.store.group(scope.target ?? scope.chatId)); }
+  validScope(scope) {
+    if (this.g.stopped) return false;
+    if (scope.type === 'private') return true;
+    const bound = !!this.g.store.group(scope.target ?? scope.chatId);
+    return scope.allowUnboundGroup ? !bound : bound;
+  }
   prune() {
     for (const [token, row] of this.actions) if (row.expiresAt <= this.now()) this.actions.delete(token);
     while (this.actions.size > 2000) this.actions.delete(this.actions.keys().next().value);
@@ -64,7 +70,7 @@ export class Management {
     return result;
   }
   receive(event) {
-    if (event?.origin?.actorId !== this.g.config.ownerOpenId || this.g.stopped) return;
+    if (!this.g.isOwner(event?.origin?.actorId, event?.origin) || this.g.stopped) return;
     const token = event.action?.value?.token;
     if (typeof token !== 'string') return;
     this.prune();
@@ -191,17 +197,41 @@ export class Management {
       ])]:[]),button('返回续接管理','continuityList',{filter:{}}),
     ]);
   }
+  async helpCard(scope, summaryText) {
+    return this.send(scope, '私聊使用帮助', button => [
+      md(summaryText),
+      buttonRow(button('新建会话', 'startForm', {}, { primary: true }), button('切换 Agent', 'agentPicker'), button('会话中心', 'center')),
+      buttonRow(button('任务面板', 'dashboard'), button('研发工作台', 'workflow_list'), button('查看全部命令', 'helpAll')),
+    ]);
+  }
+  async agentPicker(scope) {
+    const current = this.g.store.selected(scope.target);
+    return this.send(scope, '切换 Agent', button => [
+      md(`当前 Agent：${esc(current)}`),
+      ...[...this.g.agents].filter(([, agent]) => agent.available).map(([id, agent]) =>
+        button(`${agent.label}${id === current ? '（当前）' : ''}`, 'selectAgent', { backend: id }, { primary: id === current })),
+    ]);
+  }
+  async bindProjectCard(chatId, context) {
+    const target = this.g.store.target(chatId, 'group');
+    if (!this.g.isOwner(context.senderId, target) || context.chatType !== 'group' || isPrivateTarget(target) || target.topicId || this.g.store.group(target)) throw new Error('仅配置的本人可在未绑定的群主消息流选择项目。');
+    const scope = { type: 'group', chatId: chatOf(target), target, allowUnboundGroup: true };
+    return this.send(scope, '绑定项目', button => [
+      md('选择要绑定到本群的项目。'),
+      ...Object.keys(this.g.config.projects).map(project => button(project, 'bindGroupProject', { project })),
+    ]);
+  }
   async newForm(scope) {
     return this.send(scope, '新建会话', button => [md(scope.type === 'group' ? `在本群新建独立可写话题 · 项目 ${esc(this.g.store.group(scope.target ?? scope.chatId))}` : '选择项目和 Agent，新建独立会话。原历史保留。'), cardForm('new_session', [
       ...(scope.type === 'private' ? [cardSelect('project', '项目', Object.keys(this.g.config.projects).map(key => [key, key]), Object.keys(this.g.config.projects)[0])] : []),
-      cardSelect('agent', 'Agent', [...this.g.agents].filter(([id]) => scope.type === 'private' || id !== 'claude').map(([id, a]) => [id, a.label]), scope.type === 'group' ? this.g.store.groupAgent(scope.target) : this.g.store.selected(scope.target)),
+      cardSelect('agent', 'Agent', [...this.g.agents].filter(([id]) => scope.type === 'private' || supportsGroupDefault(id)).map(([id, a]) => [id, a.label]), scope.type === 'group' ? this.g.store.groupAgent(scope.target) : this.g.store.selected(scope.target)),
       button('创建', 'new', {}, { name: 'new_submit', submit: true, primary: true }),
     ])]);
   }
   pendingStart(scope, id, revision) {
     this.g.inputs.prune();
     const row = this.g.store.input(id);
-    if (!row || (revision !== undefined && row.revision !== revision) || row.inputKind !== 'unbound' || row.phase !== 'received' || row.submissionPhase !== 'not_submitted' || row.startRequested || !row.payload || row.expiresAt <= this.now() || row.senderId !== this.g.config.ownerOpenId || !sameTarget(row.target, scope.target)) throw Object.assign(new Error('这条任务已处理、已过期或创建结果待核实，未重复执行。'), { submitted: false });
+    if (!row || (revision !== undefined && row.revision !== revision) || row.inputKind !== 'unbound' || row.phase !== 'received' || row.submissionPhase !== 'not_submitted' || row.startRequested || !row.payload || row.expiresAt <= this.now() || !this.g.isOwner(row.senderId, row.target) || !sameTarget(row.target, scope.target)) throw Object.assign(new Error('这条任务已处理、已过期或创建结果待核实，未重复执行。'), { submitted: false });
     return row;
   }
   async startForm(scope, inputId) {
@@ -268,7 +298,7 @@ export class Management {
   async create(scope, project, backend, { mode = 'write', onTarget = () => {}, onCreated = () => {}, onCreating = () => {}, announce = true, valid = () => true } = {}) {
     const g = this.g, agent = g.agents.get(backend);
     g.project(project);
-    if (!agent?.available || (scope.type === 'group' && backend === 'claude') || (mode === 'read' && !agent.capabilities.readOnly)) throw new Error('目标 Agent 不支持此入口或模式。');
+    if (!agent?.available || (scope.type === 'group' && !supportsGroupDefault(backend)) || (mode === 'read' && !agent.capabilities.readOnly)) throw new Error('目标 Agent 不支持此入口或模式。');
     if (!valid()) throw new Error('来源已变化，未创建目标。');
     if (scope.type === 'private') {
       for (const id of [g.store.binding(scope.target), g.store.binding(scope.target, backend)]) if (this.busy(id)) throw new Error('当前或目标会话正在排队或执行。');
@@ -535,6 +565,13 @@ export class Management {
     if (operation === 'collabList') return this.g.collaborations.list(scope, data.page, view === 'collaborationList' ? messageId : undefined);
     if (operation.startsWith('collab')) return this.g.collaborations.handle(scope, operation, data, form);
     switch (operation) {
+      case 'helpAll': return this.g.notice(scope.target, this.g.privateHelpAll(), '私聊完整命令');
+      case 'agentPicker': return this.agentPicker(scope);
+      case 'selectAgent': return this.g.serialize(scope.target, () => this.g.switchAgent(scope.target, [data.backend]));
+      case 'bindGroupProject':
+        this.g.project(data.project);
+        this.g.store.bindGroup(scope.target, data.project);
+        return this.g.notice(scope.target, `此群已绑定项目 ${data.project}。\n@机器人提问创建只读话题；/new 创建可写话题；/sessions 查看历史。`);
       case 'workflow_list': return workbenchCard(this,scope);
       case 'workflow_detail': return workbenchCard(this,scope,data.id);
       case 'workflow_open': if(scope.type!=='private')throw new Error('仅本人私聊可打开。');if(data.id)this.g.workflow.row(data.id);await openDesktop(data.id);return this.g.notice(scope.target,'已请求在运行 Darwin 的本机打开工作台；原任务保留。');

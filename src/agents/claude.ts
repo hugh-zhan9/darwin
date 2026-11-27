@@ -218,7 +218,7 @@ export class ClaudeAgent implements Agent {
     } catch { return deny('问题发送失败，未获得回答。'); }
     finally { signal.removeEventListener('abort', abort); this.requests.delete(id); }
   }
-  async start(id: string, input: AgentInput[], onAccepted: (runId: string) => void = () => {}, model?: string) {
+  async start(id: string, input: AgentInput[], onAccepted: NonNullable<Parameters<Agent['start']>[2]> = () => {}, model?: string) {
     if (model !== undefined) modelName(model);
     if (!this.available) throw new Error('Claude 适配器已关闭。');
     const row = this.row(id);
@@ -228,7 +228,7 @@ export class ClaudeAgent implements Agent {
     if (managed && process.platform === 'win32') throw new Error('当前平台不能核实独立执行进程组。');
     const run: Run = { sessionId: id, runId: randomUUID(), interrupted: false, ...(managed ? {managed, evidence:{turnId:'',processGroupId:null,pendingTaskIds:[],pendingToolUseIds:[]}} : {}) };
     if (run.evidence) this.persistExecution(run, {turnId:run.runId});
-    onAccepted(run.runId);
+    onAccepted(run.runId, 'reserved');
     this.store.saveClaude({ id: row.id, state: 'active', run_id: run.runId, run_status: 'inProgress', pid: null, last_text: '', error: null });
     this.runs.set(id, run);
     let accept!: () => void, reject!: (error: Error) => void;
@@ -306,7 +306,7 @@ export class ClaudeAgent implements Agent {
         for await (const message of run.query) {
           if (message.type === 'system' && message.subtype === 'compact_boundary') await this.emit(this.observations.event(this,id,run.runId,this.store.claudeSession(row.id)?.last_model ?? null,{},true));
           if (message.type === 'assistant') (run.contextQueries ??= []).push(this.observeContext(id,run,row.id));
-          if (message.type === 'system' && message.subtype === 'init') { if (run.managed && message.session_id !== row.id) { run.evidenceFailed = true; throw new Error('原生会话身份未确认。'); } clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress', last_model: message.model ?? null }); accept(); }
+          if (message.type === 'system' && message.subtype === 'init') { if (run.managed && message.session_id !== row.id) { run.evidenceFailed = true; throw new Error('原生会话身份未确认。'); } clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress', last_model: message.model ?? null }); onAccepted(run.runId, 'input-accepted'); accept(); }
           else if (message.type === 'system' && message.subtype === 'background_tasks_changed' && run.managed) {
             if (message.session_id !== row.id || !Array.isArray(message.tasks) || message.tasks.some(task => typeof task.task_id !== 'string' || !task.task_id)) { run.evidenceFailed = true; throw new Error('后台任务身份无法核实。'); }
             run.taskSnapshot = message.tasks.map(task => task.task_id);
@@ -376,33 +376,36 @@ export class ClaudeAgent implements Agent {
         if (!completed && !run.interrupted) failure = 'Claude 在返回最终结果前退出；未重发任务。';
       } catch (error) { logEvent(this.log, 'claude.query_failed', { backend: this.id, sessionId: id, turnId: run.runId }, error, [this.config.appSecret, this.env.ANTHROPIC_API_KEY, this.env.ANTHROPIC_AUTH_TOKEN, this.env.CLAUDE_CODE_OAUTH_TOKEN]); failure = 'Claude 执行连接失败；未重发任务，请检查本机环境。'; }
       finally {
-        run.inputClosed=true;run.wakeInput?.();
-        if(run.checkpoint&&!run.checkpoint.consumed)run.checkpoint.reject(new Error('检查点请求结果未确认；保留原轮次。'));
-        clearTimeout(timer);
-        reject(new Error(failure ?? 'Claude 未确认接收任务。'));
-        await run.interrupting?.catch(() => {});
-        this.forget(id, run.runId);
-        await Promise.all(run.contextQueries ?? []);
-        if(run.checkpoint&&run.managed&&(run.evidenceFailed||run.evidence?.pendingTaskIds.length||run.evidence?.pendingToolUseIds.length)&&!run.interrupted&&run.child?.exitCode===null){
-          this.store.saveClaude({id:row.id,state:'unknown',run_status:'unknown',error:'受管工作结束未确认；没有为接棒终止原进程。'});
-          await this.emit({type:'completed',sessionId:id,runId:run.runId,status:'unknown'});
-          await run.exited;
-        }
-        run.query?.close();
-        if (run.exited) await run.exited;
-        let status = run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed';
-        if (run.managed) {
-          try {
-            if (run.evidenceFailed) throw new Error('执行进程组事实未能完整保存。');
-            assertProcessGroupEnded(this.context(id).managedExecution?.evidence, run.runId);
-            this.persistExecution(run, {settledStatus:status as 'completed' | 'failed' | 'interrupted'});
-          } catch { status = 'unknown'; failure = '执行进程组或工具终态未确认；保留原运行，不要重发。'; }
-        }
-        this.store.saveClaude({ id: row.id, state: status === 'unknown' ? 'unknown' : 'idle', run_status: status, error: failure ?? (run.interrupted ? '任务已中断。' : null), ...(status === 'unknown' ? {} : {pid:null}) });
-        this.runs.delete(id);
+        let status: 'completed' | 'failed' | 'interrupted' | 'unknown';
+        try {
+          run.inputClosed=true;run.wakeInput?.();
+          if(run.checkpoint&&!run.checkpoint.consumed)run.checkpoint.reject(new Error('检查点请求结果未确认；保留原轮次。'));
+          clearTimeout(timer);
+          reject(new Error(failure ?? 'Claude 未确认接收任务。'));
+          await run.interrupting?.catch(() => {});
+          this.forget(id, run.runId);
+          await Promise.all(run.contextQueries ?? []);
+          if(run.checkpoint&&run.managed&&(run.evidenceFailed||run.evidence?.pendingTaskIds.length||run.evidence?.pendingToolUseIds.length)&&!run.interrupted&&run.child?.exitCode===null){
+            this.store.saveClaude({id:row.id,state:'unknown',run_status:'unknown',error:'受管工作结束未确认；没有为接棒终止原进程。'});
+            await this.emit({type:'completed',sessionId:id,runId:run.runId,status:'unknown'});
+            await run.exited;
+          }
+          run.query?.close();
+          if (run.exited) await run.exited;
+          status = run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed';
+          if (run.managed) {
+            try {
+              if (run.evidenceFailed) throw new Error('执行进程组事实未能完整保存。');
+              assertProcessGroupEnded(this.context(id).managedExecution?.evidence, run.runId);
+              this.persistExecution(run, {settledStatus:status});
+            } catch { status = 'unknown'; failure = '执行进程组或工具终态未确认；保留原运行，不要重发。'; }
+          }
+          this.store.saveClaude({ id: row.id, state: status === 'unknown' ? 'unknown' : 'idle', run_status: status, error: failure ?? (run.interrupted ? '任务已中断。' : null), ...(status === 'unknown' ? {} : {pid:null}) });
+        } finally { this.runs.delete(id); }
         await this.emit({ type: 'completed', sessionId: id, runId: run.runId, status, ...(failure ? { error: { message: failure } } : {}) });
       }
     })();
+    void run.done.catch(error => logEvent(this.log, 'claude.settlement_failed', { backend: this.id, sessionId: id, turnId: run.runId }, error, [this.config.appSecret, this.env.ANTHROPIC_API_KEY, this.env.ANTHROPIC_AUTH_TOKEN, this.env.CLAUDE_CODE_OAUTH_TOKEN]));
     await accepted;
     return { id: run.runId, status: 'inProgress', items: [] };
   }

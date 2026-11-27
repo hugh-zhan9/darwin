@@ -1,14 +1,14 @@
-import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, realpathSync, lstatSync, readdirSync, readlinkSync, openSync, readSync, closeSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync, renameSync, existsSync, realpathSync, lstatSync, readdirSync, readlinkSync, openSync, readSync, closeSync } from 'node:fs';
 import { dirname, basename, join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { policyDigest, evolutionSettings, fingerprint, within } from './evolution-policy.mjs';
 import { validateEvolutionWorkspace, validateEvolutionBuild, artifactManifest, verifyInstalledArtifacts, assertCanonicalSource } from './evolution-repository.mjs';
 import { runEvolutionCommand } from './evolution-command.mjs';
 import { loadConfig } from './config.mjs';
 import { safeError } from './diagnostics.mjs';
-import { setPriority } from 'node:os';
+import { setPriority, tmpdir } from 'node:os';
 import { copyEvolutionArtifacts, restoreEvolutionArtifacts } from './evolution-files.mjs';
 
 export const evolutionReleases = config => join(dirname(config.stateDir), '.' + basename(config.stateDir) + '-evolution-releases');
@@ -39,6 +39,19 @@ export function releaseObservation(config, id) {
   const paths = releasePaths(config, id), receipt = readReleaseJson(paths.receipt), launcher = readReleaseJson(paths.launcher);
   return { paths, receipt, launcher, alive: installerAlive(receipt?.pid ?? launcher?.pid) };
 }
+export function executableDigestBytes(file) {
+  const bytes = readFileSync(file);
+  if (process.platform !== 'darwin' || bytes.length < 4 ||
+      ![0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca].includes(bytes.readUInt32BE())) return bytes;
+  const dir = mkdtempSync(join(tmpdir(), 'darwin-executable-')), copy = join(dir, 'executable');
+  try {
+    writeFileSync(copy, bytes, { mode: 0o700 });
+    const result = spawnSync('/usr/bin/codesign', ['--remove-signature', copy], { encoding: 'utf8' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`codesign --remove-signature 失败（${result.status ?? result.signal}）：${result.stderr.trim()}`);
+    return readFileSync(copy);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
 export function verifyGodBuild(manifestPath, commit) {
   const build = JSON.parse(readFileSync(manifestPath, 'utf8')), root = dirname(manifestPath);
   if (build.revision !== commit || build.dirty !== false || build.appId !== 'dev.god.gateway' || build.platform !== process.platform || build.arch !== process.arch || !/^[a-f0-9]{64}$/.test(build.build)) throw new Error('god 构建身份与已审查提交不一致。');
@@ -49,13 +62,14 @@ export function verifyGodBuild(manifestPath, commit) {
     if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('god 运行代码不是普通文件。');
     hash.update(entry).update(readFileSync(file));
   }
-  for (const file of [join(root, 'package-lock.json'), resolve(root, '../../MacOS/darwin')]) {
+  const lockfile = join(root, 'package-lock.json'), launcher = resolve(root, '../../MacOS/darwin');
+  for (const file of [lockfile, launcher]) {
     if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('god 锁文件或启动器不是普通文件。');
-    hash.update(readFileSync(file));
   }
+  hash.update(readFileSync(lockfile)).update(executableDigestBytes(launcher));
   if (build.buildFormat === 2) {
     for (const entry of ['index.html','app.js','app.css']) { const file=join(root,'ui',entry);if(!lstatSync(file).isFile()||lstatSync(file).isSymbolicLink())throw new Error('Darwin 界面不是普通文件。');hash.update(entry).update(readFileSync(file)); }
-    const desktop=resolve(root,'../../MacOS/darwin-desktop');if(!lstatSync(desktop).isFile()||lstatSync(desktop).isSymbolicLink())throw new Error('Darwin 桌面程序无效。');hash.update(readFileSync(desktop));
+    const desktop=resolve(root,'../../MacOS/darwin-desktop');if(!lstatSync(desktop).isFile()||lstatSync(desktop).isSymbolicLink())throw new Error('Darwin 桌面程序无效。');hash.update(executableDigestBytes(desktop));
   } else if (build.buildFormat !== undefined) throw new Error('不支持的 Darwin 构建格式。');
   if (hash.digest('hex') !== build.build) throw new Error('god 实际运行包哈希与版本声明不一致。');
   return { ...build, treeHash: godApplicationDigest(resolve(root, '../../..')) };
@@ -100,7 +114,8 @@ export async function launchEvolutionInstaller(config, request) {
   if (!config.configPath) throw Object.assign(new Error('自动安装需要原配置文件路径。'), { submitted: false });
   const paths = releasePaths(config, request.id);
   if (existsSync(paths.request)) throw new Error('安装请求已存在，不重放。');
-  writeReleaseJson(paths.request, { ...request, configPath: config.configPath });
+  try { writeReleaseJson(paths.request, { ...request, configPath: config.configPath }); }
+  catch (error) { throw Object.assign(error, { submitted: false }); }
   const child = spawn(process.execPath, [fileURLToPath(new URL('./evolution-worker.mjs', import.meta.url)), paths.request],
     { cwd: request.workspace, detached: true, stdio: 'ignore', env: Object.fromEntries(Object.entries(process.env).filter(([key]) => ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'npm_config_prefix', 'NPM_CONFIG_PREFIX'].includes(key))) });
   await new Promise((resolve, reject) => { child.once('spawn', () => { try { setPriority(child.pid, 10); } catch (error) { if (error.code !== 'ESRCH') { reject(error); return; } } resolve(); }); child.once('error', error => reject(Object.assign(error, { submitted: false }))); });
@@ -123,7 +138,10 @@ function releaseContext(requestPath) {
     const manifests = recipe.files.filter(unit => basename(unit.from) === 'build.json');
     if (manifests.length !== 1) throw new Error('god 更新须核对唯一的 build.json 安装映射。');
     verifyGodBuild(join(request.buildWorkspace, manifests[0].from), request.commit);
-    if (typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED && resolve(manifests[0].to) !== fileURLToPath(new URL('../build.json', import.meta.url))) throw new Error('god 安装目标不是当前应用位置。');
+    if (typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED) {
+      const canonical = path => { try { return realpathSync(path); } catch { return resolve(path); } };
+      if (canonical(manifests[0].to) !== canonical(fileURLToPath(new URL('../build.json', import.meta.url)))) throw new Error('god 安装目标不是当前应用位置。');
+    }
   }
   return { request, config, paths, recipe };
 }
@@ -164,7 +182,13 @@ export async function executeEvolutionInstallation(requestPath) {
     writeReleaseJson(paths.receipt, { id: request.id, state: 'installed', pid: process.pid, commit: request.commit, checks, finishedAt: Date.now() });
   } catch (error) {
     let rollback = null;
-    try { if (effectsStarted && releaseContext(requestPath).recipe.rollback.length) { await commands(initial.recipe.rollback); rollback = 'completed'; } }
+    try {
+      if (effectsStarted && releaseContext(requestPath).recipe.rollback.length) {
+        await commands(initial.recipe.rollback);
+        verifyInstalledArtifacts(request.expectedInstalled ?? []);
+        rollback = 'completed';
+      }
+    }
     catch (rollbackError) { rollback = safeError(rollbackError); }
     writeReleaseJson(paths.receipt, { id: request.id, state: !effectsStarted || rollback === 'completed' ? 'failed' : 'unknown', pid: process.pid,
       commit: request.commit, error: safeError(error), rollback, checks, finishedAt: Date.now() });

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { requireValue } from './errors.mjs';
+const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 export async function workbenchURL(stateDir,{deliveryId}={}){
   let descriptor;try{descriptor=JSON.parse(readFileSync(join(stateDir,'workbench.json'),'utf8'));}catch{throw new Error('本机工作台未就绪，请启动已更新的 Darwin 应用。');}
   const url=new URL(descriptor.origin);
@@ -9,12 +10,11 @@ export async function workbenchURL(stateDir,{deliveryId}={}){
   const response=await fetch(url.origin+'/api/tickets',{method:'POST',headers:{Authorization:'Bearer '+descriptor.bootstrap},signal:AbortSignal.timeout(5000)});
   requireValue(response.ok,'pair_failed','本机配对失败，请重新打开 Darwin。');const result=await response.json(),paired=new URL(result.url);
   requireValue(paired.origin===url.origin&&paired.pathname==='/'&&/^#ticket=[\w-]{40,}$/.test(paired.hash),'invalid_local_endpoint','配对回执目标无效。');
-  if(deliveryId){requireValue(/^[a-f0-9-]{36}$/i.test(deliveryId),'invalid_delivery','交付编号无效。');paired.searchParams.set('delivery',deliveryId);}
+  if(deliveryId!==undefined){requireValue(uuid(deliveryId),'invalid_delivery','交付编号无效。');paired.searchParams.set('delivery',deliveryId);}
   return paired.href;
 }
 
 export async function executionControl(stateDir, {operation, deliveryId, attemptId, checkpointId}) {
-  const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
   requireValue(['checkpoint','complete'].includes(operation) && uuid(deliveryId) && uuid(attemptId) && (operation === 'complete' ? uuid(checkpointId) : checkpointId === undefined), 'invalid_execution', '执行回执参数无效。', 400);
   const url = new URL(await workbenchURL(stateDir));
   const pair = await fetch(url.origin+'/api/pair', {method:'POST', redirect:'error', headers:{Origin:url.origin,'Content-Type':'application/json'}, body:JSON.stringify({ticket:url.hash.slice('#ticket='.length)}), signal:AbortSignal.timeout(5000)});

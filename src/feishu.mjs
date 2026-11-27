@@ -85,6 +85,7 @@ export class Feishu extends EventEmitter {
       const messageId = previous ? previous.messageId : (await this.call('send', { ...this.destination(chatId), text })).messageId;
       if (previous) await this.call('edit', { messageId, text });
       this.progressMessages.set(key, { messageId, updatedAt: Date.now() });
+      if (this.progressMessages.size > 500) this.progressMessages.delete(this.progressMessages.keys().next().value);
     });
   }
   finish(chatId, key, text) {
@@ -101,6 +102,7 @@ export class Feishu extends EventEmitter {
     this.closed = true;
     for (const request of this.pending.values()) { clearTimeout(request.timer); request.controller.abort(); request.reject(error); }
     this.pending.clear();
+    this.progressMessages.clear();
     this.transport?.close();
     this.emit('disconnect', error);
   }

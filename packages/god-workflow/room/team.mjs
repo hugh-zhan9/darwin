@@ -17,7 +17,7 @@ export function validateMembers(members, { frozen = false } = {}) {
     fields(member, ['memberId', 'name', 'roleLabel', 'responsibilities', 'profile', 'backend', 'model']);
     requireValue(typeof member.memberId === 'string' && /^[\w-]{1,100}$/.test(member.memberId), 'invalid_team', '成员 ID 无效。', 400);
     requireValue(profiles.has(member.profile), 'invalid_team', '执行类型无效。', 400);
-    requireValue(['codex', 'claude'].includes(member.backend), 'invalid_team', '小黑屋只支持 Codex 和 Claude。', 400);
+    requireValue(['codex', 'claude', 'agy'].includes(member.backend), 'invalid_team', '小黑屋只支持 Codex、Claude 和 AGY。', 400);
     const row = { memberId: member.memberId, name: text(member.name, 100, '成员名称'), roleLabel: text(member.roleLabel, 100, '角色名称'), responsibilities: text(member.responsibilities, 8000, '职责'), profile: member.profile, backend: member.backend };
     if (member.model !== undefined || frozen) {
       try { row.model = modelName(member.model); } catch { throw new WorkbenchError('invalid_team', '成员模型需要有效的模型 ID。', 400); }

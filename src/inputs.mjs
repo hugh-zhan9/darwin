@@ -1,5 +1,6 @@
 import { randomUUID,createHash } from 'node:crypto';
 import { sameTarget, isPrivateTarget, sameChat, rootTarget } from './target.mjs';
+import { isChannelOwner } from './channels/index.mjs';
 
 // Startup classification does not submit, schedule or infer a native turn.
 export function holdUnsubmittedInputs(store, now = Date.now()) {
@@ -60,7 +61,7 @@ export class Inputs {
     const project = isPrivateTarget(target) ? Object.entries(this.config.projects ?? {}).find(([, cwd]) => cwd === thread.cwd)?.[0] : this.store.group(target);
     const mode = this.store.threadMode(thread.id);
     const derivedTopic = row.inputKind === 'unbound' && !isPrivateTarget(row.target) && !row.target.topicId && typeof target === 'object' && sameChat(rootTarget(target), rootTarget(row.target)) && target.rootMessageId === (row.nativeMessageId ?? row.messageId) && mode === 'read';
-    const owner = row.senderId === this.config.ownerOpenId;
+    const owner = isChannelOwner(this.config, row.senderId, row.target);
     if ((!sameRoute(row.target) && !derivedTopic) || !sameRoute(entry) || !sameRoute(route) || this.store.binding(target) !== thread.id || !project || this.store.readWake(thread.id) ||
         this.config.projects?.[project] !== thread.cwd || (!owner && (isPrivateTarget(target) || mode !== 'read' || this.store.mode(target) !== 'read'))) {
       throw Object.assign(new Error('首次输入的入口、项目或角色权限未确认，未提交。'), { submitted: false });

@@ -63,7 +63,9 @@ export function validateEvolutionWorkspace(recipe, parent, row) {
   return row.workspace;
 }
 export function assertEvolutionVersion(workspace, expectedHead, snapshotId) {
-  if (evolutionGit(workspace, ['rev-parse', 'HEAD']) !== expectedHead || workspaceSnapshot(workspace).id !== snapshotId) throw new Error('自迭代源码或提交版本已变化，验证结论失效。');
+  const snapshot = evolutionGit(workspace, ['rev-parse', 'HEAD']) === expectedHead && workspaceSnapshot(workspace);
+  if (!snapshot || snapshot.id !== snapshotId) throw new Error('自迭代源码或提交版本已变化，验证结论失效。');
+  return snapshot;
 }
 export function assertCanonicalSource(recipe, head) {
   if (!head || evolutionGit(recipe.root, ['rev-parse', 'HEAD']) !== head || evolutionGit(recipe.root, ['status', '--porcelain', '--untracked-files=no'])) throw new Error('原项目提交或用户工作已变化，未安装旧基线。');
@@ -95,18 +97,23 @@ export function assertInstallationCoverage(recipe, changed) {
   const missing = changed.filter(file => ![...inputs, ...recipe.sourceOnly].some(prefix => covered(prefix, file)));
   if (missing.length) throw new Error('改动没有完整安装映射：' + missing.slice(0, 10).join(', '));
 }
+function normalizedEvolutionTree(workspace, { files } = workspaceSnapshot(workspace)) {
+  return fingerprint(files.filter(file => file.kind !== 'missing').map(({ text, bytes, ...identity }) => identity));
+}
 export function commitEvolution(workspace, base, snapshotId, title, commitChecks) {
-  assertEvolutionVersion(workspace, base, snapshotId);
+  const reviewed = assertEvolutionVersion(workspace, base, snapshotId);
+  const beforeTree = normalizedEvolutionTree(workspace, reviewed);
   if (!commitChecks || fingerprint(captureCommitChecks(workspace)) !== fingerprint(commitChecks)) throw new Error('提交检查配置在执行期间变化，未跳过或执行新钩子。');
   if (evolutionGit(workspace, ['diff', '--cached', '--name-only'])) throw new Error('执行者修改了暂存区，未自动提交。');
   const changed = evolutionChanges(workspace, base);
   if (!changed.length) throw new Error('自迭代没有源码改动，未创建空提交。');
   evolutionGit(workspace, ['diff', '--check']);
   evolutionGit(workspace, ['add', '--all', '--', ...changed]);
-  assertEvolutionVersion(workspace, base, snapshotId);
+  if (normalizedEvolutionTree(workspace) !== beforeTree || evolutionGit(workspace, ['rev-parse', 'HEAD']) !== base) throw new Error('自迭代源码或提交版本已变化，验证结论失效。');
   evolutionGit(workspace, ['commit', '-m', `evolution: ${safeError(title).replace(/[\r\n]/g, ' ').slice(0, 120)}`]);
   const commit = evolutionGit(workspace, ['rev-parse', 'HEAD']);
-  assertEvolutionVersion(workspace, commit, snapshotId);
+  if (normalizedEvolutionTree(workspace) !== beforeTree || evolutionGit(workspace, ['status', '--porcelain']) ||
+      evolutionGit(workspace, ['rev-parse', commit + '^']) !== base || evolutionGit(workspace, ['rev-parse', 'HEAD']) !== commit) throw new Error('自迭代源码或提交版本已变化，验证结论失效。');
   if (fingerprint(captureCommitChecks(workspace)) !== fingerprint(commitChecks)) throw new Error('提交钩子或配置已变化，未进入安装。');
   return commit;
 }

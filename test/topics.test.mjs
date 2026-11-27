@@ -591,8 +591,12 @@ test('help is scoped to group or topic without private command forms or permissi
   await f.input('/help', { mention: true });
   const groupHelp = f.output.at(-1).text;
   assert.match(groupHelp, /项目群/);
-  for (const command of ['/bind 项目名', '/new —', '/ask [问题] —', '/sessions [游标]', '/resume 会话ID', '/death 会话ID']) assert.ok(groupHelp.includes(command));
-  assert.doesNotMatch(groupHelp, /私聊|\/new 项目名|\/sessions 项目名|\/approve|无需 @|\/use\b|\/detach\b/);
+  for (const command of ['/bind [项目]', '/new —', '/ask [问题] —', '/center、/dashboard', '/help all']) assert.ok(groupHelp.includes(command), command);
+  assert.doesNotMatch(groupHelp, /私聊|\/new 项目名|\/sessions|\/resume|\/death|\/approve|无需 @|\/use\b|\/detach\b/);
+  await f.input('/help all', { mention: true });
+  const all = f.output.at(-1).text;
+  for (const command of ['/bind 项目名', '/sessions [游标]', '/resume 会话ID', '/death 会话ID', '/end 会话ID', '/agent [名称] — 同 /cc', '/menu', '/workbench']) assert.ok(all.includes(command), command);
+  assert.doesNotMatch(all, /\/new 项目名|\/sessions 项目名|\/approve|无需 @|\/use\b|\/detach\b/);
   assert.equal(f.calls.length, 0);
   assert.equal(f.store.bindings().length, 0);
   await f.input('/bind p', { mention: true });
@@ -603,6 +607,7 @@ test('help is scoped to group or topic without private command forms or permissi
   await f.input('/help', { topic: write.topic_id });
   assert.match(f.output.at(-1).text, /可写任务话题/);
   assert.match(f.output.at(-1).text, /\/approve 请求码/);
+  assert.match(f.output.at(-1).text, /\/end 同 \/death/);
   assert.doesNotMatch(f.output.at(-1).text, /私聊|\/new 项目名|\/sessions 项目名/);
   await f.input('/help', { topic: read.topic_id });
   assert.match(f.output.at(-1).text, /只读问答话题/);
