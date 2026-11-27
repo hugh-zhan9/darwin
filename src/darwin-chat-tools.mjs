@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { checkDarwinNodeSyntax } from './darwin-verification-cache.mjs';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -297,16 +298,25 @@ export async function useProjectTool(root, action, args, control) {
   if (action === 'check') {
     only(args, ['path']);
     if (typeof args.path !== 'string' || !/\.(?:mjs|cjs)$/.test(args.path)) throw new Error('本版只能验证 .mjs / .cjs 的语法。');
-    requireTracked(root,args.path);
+    const index=requireTracked(root,args.path);
     const file = sample(root,args.path);
-    const result = spawnSync(process.execPath, ['--check','--input-type='+(extname(args.path)==='.mjs'?'module':'commonjs')], {
-      cwd:'/', env:{PATH:'/usr/bin:/bin', LANG:'C'}, shell:false, input:file.text, encoding:'utf8', timeout:3000, maxBuffer:16*1024,
+    const stable = () => {
+      if(controls.aborted)return false;
+      try {
+        if(requireTracked(root,args.path)!==index)return false;
+        const after = sample(root,args.path);
+        return after.identity === file.identity && after.digest === file.digest && !controls.aborted;
+      }catch{return false;}
+    };
+    const syntax = checkDarwinNodeSyntax(file.text,{
+      dialect:extname(args.path)==='.mjs'?'module':'commonjs',
+      offlinePreview:!!control.syntaxPreview,cacheDirectory:control.syntaxPreview?.cacheDirectory,validateSnapshot:stable,
     });
-    const after = sample(root,args.path);
-    const stable = after.identity === file.identity && after.digest === file.digest;
-    const outcome = !stable || result.error ? 'unknown' : result.status===0 ? 'pass' : result.status===1 && /^SyntaxError:/m.test(result.stderr) ? 'fail' : 'unknown';
-    const line = /^\[stdin\]:(\d+)(?:\r)?$/m.exec(result.stderr??'')?.[1];
-    const fact = { path: args.path, profile: 'node-syntax/v1', digest: file.digest, outcome, ...(outcome==='fail' && line ? { line:Number(line) } : {}) };
+    const outcome = syntax.outcome;
+    const fact = { path: args.path, profile: 'node-syntax/v1', digest: file.digest, outcome,
+      ...(outcome==='fail'&&syntax.line ? {line:syntax.line} : {}),
+      ...(control.syntaxPreview ? {evidence:syntax.evidence,liveGate:false} : {}),
+    };
     return { fact, result: fact };
   }
   throw new Error('动作没有授权。');

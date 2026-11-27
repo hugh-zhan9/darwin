@@ -20,6 +20,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: "Delivery binding PR ${{ github.event.pull_request.number }} head ${{ github.event.pull_request.head.sha }} base ${{ github.event.pull_request.base.sha }}"
+        shell: bash
+        env:
+          DELIVERY_HEAD: ${{ github.event.pull_request.head.sha }}
+          DELIVERY_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          parents="$(git cat-file commit HEAD | awk 'NF == 0 { exit } $1 == "parent" { print $2 }')"
+          test "$parents" = "$(printf '%s\n%s' "$DELIVERY_BASE" "$DELIVERY_HEAD")"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'

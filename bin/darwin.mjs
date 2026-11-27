@@ -34,6 +34,8 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
                茶话：chat --project NAME --tea [--config PATH]
                决策、偏好、离席、异议：records --help
                着落及约定：continuity --help
+               Check delivery: delivery check --repo OWNER/REPO --pr NUMBER [--head SHA]
+               Preview tracked JS syntax locally: syntax-preview PATH
   execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
   status       查看安装、运行及启动就绪状态；支持 --json
   logs         查看最近日志；--lines N（1～1000，默认100）
@@ -101,6 +103,17 @@ export async function main(args = process.argv.slice(2), service) {
     }
     const {runChatLogsCli}=await import('../src/darwin-chat.mjs');
     return runChatLogsCli(args.slice(2));
+  }
+  if (args[0] === 'agent' && args[1] === 'delivery') {
+    const {runDeliveryCheckCli}=await import('../src/darwin-delivery-check.mjs');
+    process.exitCode=await runDeliveryCheckCli(args.slice(2));
+    return;
+  }
+  if (args[0] === 'agent' && args[1] === 'syntax-preview') {
+    const {runCachedSyntaxCli}=await import('../src/darwin-verification-cache.mjs');
+    const result=await runCachedSyntaxCli(args.slice(2));
+    if(result.outcome!=='pass')process.exitCode=1;
+    return;
   }
   if (args[0] === 'agent' && args[1] === 'chat') {
     const { runChatCli } = await import('../src/darwin-chat.mjs');
