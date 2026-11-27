@@ -23,8 +23,12 @@ function httpUrl(value) {
 }
 
 export function loadConfig(path, env = process.env, requireSecret = true) {
-  const raw = JSON.parse(readFileSync(path, 'utf8'));
-  const config = { ...raw, appSecret: env.FEISHU_APP_SECRET };
+  const text = readFileSync(path, 'utf8');
+  let raw;
+  try { raw = JSON.parse(text); } catch { throw new Error('Darwin 本机配置不是有效的 JSON。'); }
+  // The gateway does not own native model authentication and must not carry it to other backends.
+  const { modelProviders: _nativeProviders, ...gateway } = raw;
+  const config = { ...gateway, appSecret: env.FEISHU_APP_SECRET };
   if (Object.hasOwn(raw,'sessionContinuity')) continuityPolicy(raw.sessionContinuity);
   config.configPath = realpathSync(path);
   config.allowedGroupIds ??= []; // Legacy migration scope; new groups are authorized by /bind.

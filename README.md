@@ -1,5 +1,7 @@
 # Darwin（达尔文）：本机研发工作台与飞书编程助手
 
+终端中直接运行 `darwin`，选择项目后即可进入默认只读的[本机交互 Agent](docs/darwin-agent-chat.md#启动终端-agent)，无需启动飞书网关，也不依赖 Pi；使用 `darwin agent setup` 配置 Darwin 直连模型。
+
 打开 Darwin 应用即可进入任务工作台，也可用 `darwin ui` 在浏览器打开。直接浏览本机 Meegle 需求，选定后只需选择项目目录与 Agent，支持多仓库父目录；各仓库隔离开发并使用同一分支名，贯通分析、设计、开发、代码审查、发布与业务验证；决定、产物和恢复操作留在同一项交付里。桌面和浏览器共用后台，关闭窗口不会停止任务。首次配置与操作见[研发工作台](docs/usage.md#本机研发工作台)。
 
 Darwin 把飞书私聊和群话题连接到本机的编程 agent。你可以创建或恢复会话、发送文字、图片和文档附件、查看进度、补充要求或停止任务。本人让 agent 导出的文件可以直接作为附件发回原聊天，无需运行 Codex 桌面 App 或 Hermes Agent。
@@ -24,6 +26,10 @@ Darwin 把飞书私聊和群话题连接到本机的编程 agent。你可以创�
 网关提供定时任务调度能力，默认不附带已安装的任务。使用者在本机 `tasks/` 目录自行编写任务（可选 codex、claude 或 pi），到点执行并将结果以飞书卡片推送到本人私聊。该目录不纳入 Git；`examples/tasks/` 仅供参考，不会自动加载。私聊 `/tasks` 查看状态，`/tasks run 任务ID` 立即执行。接口见[运维与开发指南](docs/operations.md)的「定时任务」一节。
 
 自迭代可从本人任务中发现 god、loopx、Flux 的改进，自动实现、测试、审查、提交及安装本机更新；默认关闭，配置、版本与恢复规则见[自迭代指南](docs/evolution.md)。
+
+需要交互式编码帮助时，可使用 [Darwin 本机交互 Agent](docs/darwin-agent-chat.md)，通过现有 pi 模型调查、在独立工作树内逐项确认编辑，并查看准确的语法证据。
+
+Darwin 原生目标的首个只读能力可在本机验证指定项目的 Git HEAD，保留可查询的证据回执。见[原生目标用法](docs/agent-goals.md)。
 
 ## 安装
 
@@ -84,6 +90,8 @@ FEISHU_APP_SECRET=替换为应用密钥
 
 ### 启动
 
+终端 Agent（`darwin`）和前台网关（`node src/cli.mjs start`）可在 macOS 和 Linux 上运行；网关使用的本地 Codex 后端需要支持 Unix 域套接字。当前项目不提供 Linux 系统服务安装器；Darwin.app、`darwin install/start/stop/restart/status/logs` 的 LaunchAgent 服务管理只支持 macOS。在 Linux 终端，Agent 诊断可用 `darwin agent logs`，这和网关服务日志是两个命令。
+
 macOS 下构建独立应用并安装当前用户的登录自启服务（构建需要 Xcode Command Line Tools 和官方 Node.js 24+，例如通过 nvm 安装）：
 
 ```sh
@@ -105,6 +113,15 @@ npm run install:app
 ```
 
 最后在飞书私聊机器人发送 `/help`，确认实际收发。前台启动、Codex 终端共享及故障排查见[运维与开发指南](docs/operations.md)。
+
+## 消息渠道
+
+已运行 Darwin 的本机工作台新增「消息渠道」，可以查看现有飞书连接，或独立连接 Telegram、个人微信。仍用原飞书配置启动 Darwin；添加微信或 Telegram 不会迁移原飞书机器人、项目群、话题或会话。
+
+- **Telegram**：在 BotFather 新建 Darwin 专用 Bot，把 Token 填进本机工作台，再用本人账号在该 Bot 的私聊中发送一次性绑定指令。Darwin 使用长轮询，不移除其他应用的 webhook；不要共用 Bot。
+- **微信**：在工作台生成二维码，用本人微信扫码确认，然后在微信里与刚接入的机器人私聊，发送工作台上的一次性码。走腾讯官方 iLink 机器人通道，不读取个人微信收件箱或微信群。若微信要求额外 PIN，本版会停止绑定，不绕过校验。
+- 等页面显示「已连接」再发任务。新渠道只支持**绑定者本人私聊文本**；发送 `/projects` 查看可用项目，`/new 项目名` 建立本渠道会话，等机器人确认已绑定后发需求。用 `/help` 查看可用命令。新渠道不开放飞书卡片、历史会话接管、群聊、附件或远程审批，不会自动跨渠道转发。
+- 绑定和凭据保存在本机 Darwin 状态目录的私有普通文件（目录 0700，文件 0600），不是系统钥匙串。断开只移除该渠道的本地凭据和路由，不删除历史或注销平台机器人；重新连接会建立一个新路由。令牌、配对码和二维码不要转发。
 
 ## 开始使用
 

@@ -221,7 +221,7 @@ function App() {
             goSettings={project => { setSettingsProject(project || null); navigate('projects'); }}/></div>
           {page === 'rooms' && <RoomsPage deliveries={deliveries} open={open} navigate={navigate}/>}
           {page === 'memory' && <MemoryPage projects={projects}/>}
-          {page === 'channels' && <ChannelsPage/>}
+          {page === 'channels' && <ChannelsPage refreshKey={epoch}/>}
           {page === 'sessions' && <SessionsPage projects={projects}/>}
           {page === 'automation' && <AutomationPage/>}
           {page === 'projects' && <ProjectSettings initialProject={settingsProject} projects={projects} defaultRoot={defaultRoot} sources={sources} perform={perform} reload={refresh}/>}

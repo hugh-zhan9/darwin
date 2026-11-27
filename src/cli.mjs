@@ -15,6 +15,7 @@ import { Scheduler } from './scheduler.mjs';
 import { Runs } from './runs.mjs';
 import { doctor, formatDoctor, writeHealth } from './health.mjs';
 import { Channels } from './channels/index.mjs';
+import { ChannelConnections } from './channels/connections.mjs';
 import { createSourceProviders } from './sources/index.mjs';
 import { logEvent } from './diagnostics.mjs';
 
@@ -31,7 +32,7 @@ const usage = `飞书 ↔ 本地 Codex / Claude / pi / AGY 网关
 继续指定会话：codex resume --remote unix:// <会话ID>
 退出网关不会关闭共享 Codex 后端。`;
 
-let rpc, store, feishu, telegram, gateway, scheduler, instance, healthTimer, workbench;
+let rpc, store, feishu, telegram, gateway, scheduler, instance, healthTimer, workbench, channelConnections;
 let shuttingDown = false;
 async function shutdown(code = 0) {
   if (shuttingDown) return;
@@ -43,9 +44,9 @@ async function shutdown(code = 0) {
     gateway?.workitems.close();
     telegram?.close();
     for (const adapter of gateway?.channels?.adapters?.values() ?? []) {
-      if (adapter.channel !== 'feishu' && adapter !== telegram) await adapter.close();
+      if (adapter.channel !== 'feishu' && adapter !== telegram && typeof adapter.close === 'function') await adapter.close();
     }
-    await workbench?.close();
+    await Promise.all([workbench?.close(), channelConnections?.close()]);
     feishu?.close();
     await scheduler?.close();
     await gateway?.close();
@@ -115,6 +116,8 @@ async function main(args) {
   runs.recover();
   scheduler = new Scheduler({ config, rpc, store, messenger: channels, tasksDir: config.tasksDir, runs });
   gateway = new Gateway({ config, agents: [codex, new ClaudeAgent({ config, store }), new PiAgent({ config, store }), new AgyAgent({ config, store })], store, messenger: channels, channels, scheduler, runs, sourceProviders: createSourceProviders({ store, ownFact:(source,fact)=>gateway.workitems.ownFact(source,fact) }) });
+  channelConnections = new ChannelConnections({ config, channels, onMessage: message => gateway.receive(message), log: console.error });
+  gateway.channelConnections = channelConnections;
   feishu.on('disconnect', error => {
     if (!shuttingDown) { logEvent(console.error, 'gateway.feishu_disconnected', {}, error, [config.appSecret]); void shutdown(1); }
   });
@@ -131,6 +134,7 @@ async function main(args) {
     await gateway.restore();
   } finally { release(); }
   if (shuttingDown) return;
+  channelConnections.start();
   if(config.workbench?.enabled!==false){
     const bundled=typeof GOD_BUNDLED!=='undefined'&&GOD_BUNDLED;
     const assets=resolve(dirname(fileURLToPath(import.meta.url)),bundled?'../ui':'../dist/workbench');

@@ -10,6 +10,7 @@ export async function buildUI(destination=resolve(root,'dist/workbench')) {
   mkdirSync(join(destination,'licenses'),{recursive:true});
   for(const name of ['mermaid','dompurify'])copyFileSync(join(root,'node_modules',name,'LICENSE'),join(destination,'licenses',name+'-LICENSE'));
   copyFileSync(join(root,'node_modules/dompurify/LICENSE-MPL'),join(destination,'licenses/dompurify-LICENSE-MPL'));
+  copyFileSync(join(root,'packages/god-ui/vendor/QRCODE-LICENSE'),join(destination,'licenses/qrcode-generator-LICENSE'));
   return destination;
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))console.log(await buildUI(process.argv[2]));

@@ -5,25 +5,43 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { Service } from '../src/service.mjs';
 
 const codeRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const bundled = typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED;
 const root = bundled ? resolve(process.env.GOD_DATA_DIR ?? join(homedir(), 'Library/Application Support/darwin')) : codeRoot;
 const executable = bundled ? resolve(codeRoot, '../../MacOS/darwin') : undefined;
+// The native terminal agent must not load gateway dependencies just to start.
+async function gatewayService(){
+  const { Service } = await import('../src/service.mjs');
+  return new Service({root,codeRoot,executable});
+}
 const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .darwin）
-用法：darwin <命令> [选项]
+用法：darwin [命令] [选项]
+  darwin        在交互式终端打开 Agent；--plain 使用纯文本模式（不启动网关）
+                --dangerously-skip-permissions 在 Git 目录显式启用本次会话的工作区编辑 bypass
   install      安装到 ~/.local/bin，启用 macOS 登录自启并立即启动
   start        启动已安装的网关；复用或启动 Codex 后端
   stop         停止网关，保留下次登录自启和 Codex 后端
   restart      正常停止并重启网关；Codex 任务不受影响
   ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
+  agent        本机交互 Agent：chat --project NAME [--plain] [--resume ID] [--write-worktree] [--allow-worker] [--allow-objection] [--rapport ID] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--config PATH]
+               交互式模型配置：setup [--config PATH] [--allow-local]
+               可选本机验收：--assert-json PATH --json-pointer PTR --json-equals SCALAR
+               查看会话回执：chat --project NAME --status ID [--config PATH]
+               主 Agent 同侪通信：peer help（同一用户、同一项目，本机）
+               本机只读目标：verify-head --project NAME --commit SHA [--config PATH]
+               查验回执：status RUN_ID [--config PATH]
+               茶话：chat --project NAME --tea [--config PATH]
+               决策、偏好、离席、异议：records --help
+               着落及约定：continuity --help
   execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
   status       查看安装、运行及启动就绪状态；支持 --json
   logs         查看最近日志；--lines N（1～1000，默认100）
   check        校验项目配置和 Codex 连接，不调用模型
   doctor       检查依赖、目录、飞书认证和实时连接；支持 --json，不调用模型
   uninstall    取消自启并移除命令；保留配置、会话、日志及 Codex 后端
+  agent logs   查看本机终端 Agent 诊断（--session ID / --lines N）
+               Observe a local run: --run UUID [--after CURSOR] [--lines N] [--follow]
   --help       显示帮助
   --version    显示版本
 配置：应用版位于 ~/Library/Application Support/darwin；开发版位于项目目录。可在任意目录执行。
@@ -31,7 +49,7 @@ const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .
 重启/停止会终止网关拥有的 Claude 任务；Codex 共享后端保持运行。`;
 
 export function parse(args) {
-  if (!args.length || (args.length === 1 && ['--help', 'help'].includes(args[0]))) return { command: 'help' };
+  if (!args.length || (args.length === 1 && ['--help', 'help', '--plain'].includes(args[0]))) return { command: 'help' };
   if (args.length === 1 && args[0] === '--version') return { command: 'version' };
   const [command, ...options] = args;
   const uuid = value => /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value??'');
@@ -51,6 +69,16 @@ export function parse(args) {
 }
 
 export async function main(args = process.argv.slice(2), service) {
+  const chatFlags=['--plain','--dangerously-skip-permissions'];
+  const bareChat=args.every(arg=>chatFlags.includes(arg))&&new Set(args).size===args.length;
+  if(bareChat&&process.stdin.isTTY&&process.stdout.isTTY) {
+    const {runBareChatCli}=await import('../src/darwin-chat.mjs');
+    return runBareChatCli(join(root,'config.json'),process.cwd(),{
+      plain:args.includes('--plain'),bypass:args.includes('--dangerously-skip-permissions'),
+    });
+  }
+  if(args.includes('--dangerously-skip-permissions'))
+    throw new Error('Permission bypass is only available in a bare interactive Darwin session.');
   if (bundled && args[0] === '--run-service') {
     if (args.length !== 3 || realpathSync(args[1]) !== realpathSync(root)) throw new Error('内部启动参数无效。');
     process.loadEnvFile(join(root, '.env'));
@@ -58,10 +86,55 @@ export async function main(args = process.argv.slice(2), service) {
     await runService(root, args[2]);
     return;
   }
+  if (args[0] === 'agent' && args[1] === 'setup') {
+    const { runAgentSetup } = await import('../src/darwin-agent-setup.mjs');
+    return runAgentSetup(args.slice(2),join(root,'config.json'));
+  }
+  if (args[0] === 'agent' && args[1] === 'peer') {
+    const { runPeerCli } = await import('../src/darwin-peer-cli.mjs');
+    return runPeerCli(args.slice(2), join(root, 'config.json'));
+  }
+  if (args[0] === 'agent' && args[1] === 'logs') {
+    if(args.slice(2).some(arg=>['--run','--after','--follow'].includes(arg))){
+      const {runChatObserveCli}=await import('../src/darwin-chat-log.mjs');
+      return runChatObserveCli(args.slice(2));
+    }
+    const {runChatLogsCli}=await import('../src/darwin-chat.mjs');
+    return runChatLogsCli(args.slice(2));
+  }
+  if (args[0] === 'agent' && args[1] === 'chat') {
+    const { runChatCli } = await import('../src/darwin-chat.mjs');
+    return runChatCli(args.slice(2), join(root, 'config.json'));
+  }
+  if (args[0] === 'agent' && args[1] === 'records') {
+    const { runDarwinRecordsCli } = await import('../src/darwin-records-cli.mjs');
+    const { loadChatConfig, inspectChatReceipt } = await import('../src/darwin-chat.mjs');
+    return runDarwinRecordsCli(args.slice(2),{
+      loadConfig:(path,project)=>loadChatConfig(resolve(path??join(root,'config.json')),project),
+      inspectSession:inspectChatReceipt,
+    });
+  }
+  if (args[0] === 'agent' && args[1] === 'continuity') {
+    const { runContinuityCli } = await import('../src/darwin-continuity-cli.mjs');
+    return runContinuityCli(args.slice(2),join(root,'config.json'));
+  }
+  if (args[0] === 'agent') {
+    const { parseAgentGoal, readAgentGoal, verifyAgentHead } = await import('../src/agent-goal.mjs');
+    const goal = parseAgentGoal(args.slice(1));
+    const config = goal.configPath
+      ? (await import('../src/config.mjs')).loadConfig(resolve(goal.configPath), {}, false)
+      : (service ?? await gatewayService()).config();
+    const receipt = goal.operation === 'status'
+      ? readAgentGoal(config.stateDir, goal.id)
+      : verifyAgentHead(config, goal, id => console.error(`目标运行 ID: ${id}`));
+    console.log(JSON.stringify(receipt));
+    if (goal.operation !== 'status' && receipt.state !== 'verified') process.exitCode = 2;
+    return;
+  }
   const options = parse(args);
   if (options.command === 'help') return console.log(help);
   if (options.command === 'version') return console.log(JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version);
-  service ??= new Service({ root, codeRoot, executable });
+  service ??= await gatewayService();
   if(options.command==='execution'){console.log(JSON.stringify(await executionControl(service.config().stateDir,options)));return;}
   if(options.command==='ui'){const url=await workbenchURL(service.config().stateDir,{deliveryId:options.deliveryId});if(options.url)console.log(url);else {const result=spawnSync('/usr/bin/open',[url],{stdio:'ignore'});if(result.error||result.status!==0)throw new Error('无法打开浏览器，请从 Darwin 应用进入工作台。');}return;}
   if (options.command === 'logs') return process.stdout.write(service.logs(options.lines));

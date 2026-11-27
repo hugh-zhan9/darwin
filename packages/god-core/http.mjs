@@ -49,7 +49,7 @@ export class WorkbenchServer {
       const runInput=/^\/api\/runs\/([a-f0-9-]{36})\/input$/.exec(path);if(runInput)return json(res,200,this.runInputView(this.runInput(runInput[1])));
       if(path==='/api/session')return json(res,200,{csrf:session.csrf,eventCursor:this.cursor()});
       if(path==='/api/events')return this.subscribe(req,res,req.headers['last-event-id']??url.searchParams.get('after'));
-      if(path==='/api/channels')return json(res,200,{channels:channelOverview(this.g.config,this.g.channels)});
+      if(path==='/api/channels'){const connections=this.g.channelConnections?this.g.channelConnections.report():{};return json(res,200,{...connections,channels:channelOverview(this.g.config,this.g.channels)});}
       if(path==='/api/automation/tasks')return json(res,200,tasksOverview(this.g));
       if(path==='/api/automation/evolution')return json(res,200,evolutionOverview(this.g));
       if(path==='/api/sources/github')return json(res,200,{sources:this.w.githubCatalog.listSources()});
@@ -86,9 +86,24 @@ export class WorkbenchServer {
   }
   runInputView(input){return select(input,['messageId','revision','phase','runId','sessionId']);}
   management(){requireValue(this.g.management?.continuityManagement,'management_unavailable','会话管理尚未接通。',503);return this.g.management.continuityManagement;}
+  channelConnections(){requireValue(this.g.channelConnections,'channel_unavailable','消息渠道尚未接通。',503);return this.g.channelConnections;}
   async command(path,b){
     if(path==='/api/automation/tasks/action')return taskAction(this.g,b);
     if(path==='/api/automation/evolution/action')return evolutionAction(this.g,b);
+    const channel=/^\/api\/channels\/(telegram|wechat)\/(start|disconnect)$/.exec(path);
+    if(channel) {
+      const service=this.channelConnections();
+      try {
+        if(channel[2]==='start')return await service.enroll(channel[1],b);
+        requireValue(Object.keys(b).length===0,'invalid_request','断开连接不接受额外参数。',400);
+        return service.disconnect(channel[1]);
+      } catch(error) {
+        if(error instanceof WorkbenchError)throw error;
+        if(['invalid_request','channel_unavailable','channel_conflict'].includes(error?.code))
+          throw new WorkbenchError(error.code,error.message,error.status);
+        throw new WorkbenchError('channel_unavailable','本机渠道操作未完成，请检查状态再试。',503);
+      }
+    }
     if(path==='/api/channels/test'){
       const {channel}=b;
       if(typeof channel!=='string'||!Object.hasOwn(CHANNEL_SPECS,channel))return {ok:false,status:'unknown_channel'};

@@ -9,6 +9,7 @@ export type MessageReceipt = { messageId: string; deliveryTarget?: ChannelTarget
 export type ChannelCapabilities = { cards: boolean; update: boolean; files: boolean; reactions: boolean; resourceRead: boolean; topics: boolean };
 export interface Channel {
   channel: string; accountId: string; capabilities: ChannelCapabilities;
+  isOwner?(target: ChannelTarget, senderId: string): boolean;
   send(target: ChannelTarget, text: string, valid?: () => boolean, signal?: AbortSignal): Promise<MessageReceipt>;
   card?(target: ChannelTarget, content: Record<string, unknown>, valid?: () => boolean, signal?: AbortSignal): Promise<MessageReceipt>;
   updateCard?(target: ChannelTarget, id: string, content: Record<string, unknown>, valid?: () => boolean, signal?: AbortSignal): Promise<MessageReceipt>;

@@ -671,3 +671,22 @@ label>textarea,label>select,label>input:not([type=checkbox]):not([type=radio]) {
   .source-version-note>details { max-width:none; margin-top:6px }
   .progress-heading h2 { font-size:18px }
 }
+
+/* Workbench message-channel enrollment helpers */
+.channel-enroll-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:14px; margin-top:16px }
+.channel-enroll-card { min-width:0; padding:18px; border:1px solid var(--line); border-radius:12px; background:var(--surface) }
+.channel-card-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+.channel-card-head>div:nth-child(2) { flex:1 1 110px }
+.channel-card-head h3 { margin:0; font-weight:600 }
+.channel-stamp { display:grid; place-items:center; width:36px; height:36px; flex:0 0 36px; border-radius:10px; font-size:15px; font-weight:700 }
+.channel-telegram { color:light-dark(#145b82,#b1e4ff); background:light-dark(#e1f4ff,#16374b) }
+.channel-wechat { color:light-dark(#126641,#a6ecc3); background:light-dark(#e1f8eb,#1b3c2d) }
+.channel-status { margin-inline-start:auto; padding:2px 8px; border-radius:999px; color:var(--muted); background:var(--bg); font-size:12px; white-space:nowrap }
+.channel-status[data-state=connected] { color:light-dark(#126641,#a6ecc3); background:light-dark(#e1f8eb,#1b3c2d) }
+.channel-status[data-state^=waiting], .channel-status[data-state=error], .channel-alert { color:var(--warning-ink); background:var(--warning) }
+.channel-step, .channel-disconnect, .channel-alert { margin:12px 0; padding:12px; border-radius:8px }
+.channel-step, .channel-disconnect { border:1px solid var(--line); background:var(--bg) }
+.channel-step p:last-child, .channel-disconnect p:first-child { margin-bottom:0 }
+.channel-disconnect .row { margin-top:10px }
+.channel-qr { display:block; max-width:100%; height:auto; margin:10px auto; background:white; border-radius:6px; image-rendering:pixelated }
+@media (max-width:710px) { .channel-enroll-grid { grid-template-columns:minmax(0,1fr) } }
