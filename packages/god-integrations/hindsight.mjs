@@ -63,7 +63,7 @@ export class HindsightMemory {
   }
 
   #projectConfig(projectId) {
-    const row = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(projectPrefix + projectId);
+    const row = this.store?.db.prepare('SELECT value FROM metadata WHERE key=?').get(projectPrefix + projectId);
     return row ? JSON.parse(row.value) : {};
   }
 
@@ -95,7 +95,7 @@ export class HindsightMemory {
     const start = performance.now();
     const [health, banks] = await Promise.allSettled([this.#request('/health'), this.#request(banksPath)]);
     const latencyMs = Math.round(performance.now() - start);
-    const storedIds = this.store.db.prepare("SELECT key FROM metadata WHERE key LIKE 'memory-project:%'").all()
+    const storedIds = (this.store?.db.prepare("SELECT key FROM metadata WHERE key LIKE 'memory-project:%'").all() ?? [])
       .map(row => row.key.slice(projectPrefix.length));
     const projectIds = new Set([...Object.keys(this.projects), ...storedIds]);
     const availableBanks = banks.status === 'fulfilled' ? banks.value.banks : [];

@@ -1,0 +1,1213 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { parse } from '../bin/darwin.mjs';
+import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissionGuard, formatApprovalPreview, formatResumeSession, formatSessionTime,
+  listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli } from '../src/darwin-runtime.mjs';
+import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
+import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
+
+const bin = fileURLToPath(new URL('../bin/darwin.mjs', import.meta.url));
+
+function fixture(t) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'darwin-runtime-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cwd = join(dir, 'project');
+  const configPath = join(dir, 'config.json');
+  const stateDir = join(dir, 'state');
+  mkdirSync(cwd);
+  const config = { stateDir, projects: { example: cwd } };
+  return { cwd, dir, configPath, stateDir, config };
+}
+
+function visible(output, pattern) {
+  return new Promise(resolve => {
+    const listen = chunk => {
+      const text = chunk.toString();
+      if (pattern.test(text)) { output.off('data', listen); resolve(text); }
+    };
+    output.on('data', listen);
+  });
+}
+
+test('formats session times by local calendar day', () => {
+  const now = new Date(2026, 2, 9, 8, 5);
+  assert.equal(formatSessionTime(new Date(2026, 2, 9, 7, 4), now), '今天 07:04');
+  assert.equal(formatSessionTime(new Date(2026, 2, 8, 22, 6), now), '昨天 22:06');
+  assert.equal(formatSessionTime(new Date(2026, 0, 3, 12, 0), now), '01-03 12:00');
+  assert.equal(formatSessionTime(new Date(2025, 11, 31, 23, 59), now), '2025-12-31 23:59');
+  assert.equal(formatSessionTime('not a date', now), '');
+  assert.equal(formatSessionTime(undefined, now), '');
+});
+
+test('formats resume items with compact display metadata and a full searchable ID', () => {
+  const id = '12345678-1234-4234-8123-123456789abc';
+  const now = new Date(2026, 2, 9, 8, 5);
+  const created = new Date(2026, 2, 8, 22, 6);
+  assert.deepEqual(formatResumeSession({ id, firstMessage: '  First\n\t message  ', created, modified: now, messageCount: 4 },
+    { currentId: id, now }), {
+    value: id, label: 'First message', description: '今天 08:05 · 4 条 · 12345678', badge: '当前', searchText: id,
+  });
+  assert.deepEqual(formatResumeSession({ id, name: 'Named session', firstMessage: 'Ignored', created, messageCount: 0 }, { now }), {
+    value: id, label: 'Named session', description: '昨天 22:06 · 12345678', badge: undefined, searchText: id,
+  });
+});
+
+test('marks only argument-taking slash commands for composer completion', () => {
+  assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
+    ['/tea', '/alt', '/deliver', '/room', '/fix']);
+  assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
+    ['/help', '/agents', '/connect', '/skills', '/diff', '/mcp', '/mode', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
+});
+
+test('lists shallow project files outside Git and respects Git tracking and excludes inside it', t => {
+  const { cwd } = fixture(t);
+  for (const dir of ['.git', 'node_modules', 'dist', 'a/b/c/d']) mkdirSync(join(cwd, dir), { recursive: true });
+  for (const path of ['main.mjs', '文件 名.md', '.git/internal', 'node_modules/module', 'dist/bundle', 'a/b/c/visible', 'a/b/c/d/hidden']) {
+    writeFileSync(join(cwd, path), 'fixture');
+  }
+  assert.deepEqual(listProjectFiles(cwd).sort(), ['a/b/c/visible', 'main.mjs', '文件 名.md']);
+
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd }).status, 0);
+  writeFileSync(join(cwd, '.gitignore'), 'node_modules/\ndist/\n');
+  assert.equal(spawnSync('git', ['add', 'main.mjs'], { cwd }).status, 0);
+  assert.deepEqual(listProjectFiles(cwd).sort(), ['.gitignore', 'a/b/c/d/hidden', 'a/b/c/visible', 'main.mjs', '文件 名.md']);
+});
+
+test('formats bounded approval previews for bash, edit, and write', () => {
+  assert.equal(formatApprovalPreview('bash', { command: 'git status --short' }), '$ git status --short');
+  assert.equal(formatApprovalPreview('edit', { file_path: 'config.json', oldText: 'before', newText: 'after' }),
+    'config.json\n- before\n+ after');
+  assert.equal(formatApprovalPreview('edit', { path: 'config.json', edits: [{ oldText: 'a\nb\nc', newText: 'x\ny\nz' }] }),
+    'config.json\n- a\n- b\n+ x\n+ y\n…');
+  assert.equal(formatApprovalPreview('write', { path: 'notes.md', content: 'one\ntwo\nthree\nfour\n' }),
+    'notes.md\n4 行\none\ntwo\nthree\n…');
+});
+
+test('approval previews show subagent roles, modes and bounded tasks, and room targets', () => {
+  assert.equal(formatApprovalPreview('darwin_subagent', { tasks: [
+    { role: 'reviewer', task: 'Inspect\n  tests' },
+    { role: 'developer', mode: 'write', task: 'x'.repeat(90) },
+  ] }), `reviewer (read) · Inspect tests\ndeveloper (write) · ${'x'.repeat(79)}…`);
+  assert.equal(formatApprovalPreview('darwin_subagent', { task: 'Update tests', mode: 'write' }), '子代理 #1 (write) · Update tests');
+  assert.equal(formatApprovalPreview('darwin_subagent', { action: 'send', agentId: 'sub-1', message: 'Continue' }), 'send · sub-1 · Continue');
+  assert.equal(formatApprovalPreview('darwin_subagent', { action: 'wait', agentIds: ['sub-1', 'sub-2'] }), 'wait · sub-1, sub-2');
+  assert.equal(formatApprovalPreview('darwin_subagent', { action: 'connect', agent: 'codex', sessionId: 'external-1' }), 'connect · codex · external-1');
+  assert.equal(formatApprovalPreview('darwin_room', { action: 'start', title: 'Local requirement', templateId: 'team' }),
+    'start · Local requirement · team');
+  assert.equal(formatApprovalPreview('darwin_room', { action: 'message', deliveryId: 'delivery-1', text: 'Proceed' }),
+    'message · delivery-1 · Proceed');
+});
+
+test('parses the Agent flags without changing the gateway parser', () => {
+  assert.deepEqual(parseCliArgs([]), {});
+  assert.deepEqual(parseCliArgs(['--mode', 'plan', '--model', 'custom/team/model', '-p', 'hello', '-c', '--plain', '--config', 'dev.json']), {
+    mode: 'plan', modelSpec: 'custom/team/model', prompt: 'hello', continueLast: true, plain: true, configPath: 'dev.json',
+  });
+  assert.deepEqual(parseCliArgs(['--yolo', '--print', 'hello', '--resume', 'session-id']),
+    { mode: 'full-auto', prompt: 'hello', resumeId: 'session-id' });
+  assert.deepEqual(parseCliArgs(['--dangerously-skip-permissions', '--continue']), { mode: 'full-auto', continueLast: true });
+  assert.deepEqual(parseCliArgs(['--thinking', 'xhigh', '--speed', 'ultrafast']), { thinkingLevel: 'xhigh', speed: 'ultrafast' });
+  assert.throws(() => parseCliArgs(['--mode', 'invalid']), /权限模式/);
+  assert.throws(() => parseCliArgs(['--model', 'id']), /provider\/id/);
+  assert.throws(() => parseCliArgs(['--thinking', 'extreme']), /思考深度须为 off \/ minimal \/ low \/ medium \/ high \/ xhigh \/ max/);
+  assert.throws(() => parseCliArgs(['--speed', 'slow']), /速度档位须为 default \/ flex \/ fast \/ ultrafast \/ priority/);
+  assert.throws(() => parseCliArgs(['--resume']), /缺少参数/);
+  assert.throws(() => parseCliArgs(['--resume', 'id', '-c']), /只能选一个/);
+  assert.throws(() => parseCliArgs(['--project', 'legacy']), /未知参数/);
+  assert.deepEqual(parse(['status', '--json']), { command: 'status', json: true });
+  assert.deepEqual(parse(['logs', '--lines', '17']), { command: 'logs', lines: 17 });
+  assert.deepEqual(parse(['--plain']), { command: 'help' });
+});
+
+test('resolves service tier from speed with model and provider overrides', () => {
+  const model = { provider: 'openai', id: 'chat' };
+  const config = { modelProviders: { openai: { speedMap: { flex: 'economy', ultrafast: 'burst' },
+    models: [{ id: 'chat', speedMap: { ultrafast: 'model-burst' } }] } } };
+  assert.equal(resolveServiceTier({ model }), undefined);
+  assert.equal(resolveServiceTier({ speed: 'default', model, config }), undefined);
+  assert.equal(resolveServiceTier({ speed: 'fast', model }), 'priority');
+  assert.equal(resolveServiceTier({ speed: 'fast', model: { ...model, provider: 'openai-codex' } }), 'priority');
+  assert.equal(resolveServiceTier({ speed: 'fast', model, config }), 'fast');
+  assert.equal(resolveServiceTier({ speed: 'fast', model: { ...model, provider: 'proxy' } }), 'fast');
+  assert.equal(resolveServiceTier({ speed: 'ultrafast', model }), 'ultrafast');
+  assert.equal(resolveServiceTier({ speed: 'ultrafast', model, config }), 'model-burst');
+  assert.equal(resolveServiceTier({ speed: 'flex', model, config }), 'economy');
+});
+
+test('all four modes allow read tools and read actions without confirming', async () => {
+  const reads = {
+    read: [''], grep: [''], find: [''], ls: [''], darwin_tea: [''],
+    darwin_history: ['list'], darwin_memory: ['recall', 'status'],
+    darwin_issues: ['list', 'view'], darwin_delivery: ['list', 'status'],
+    darwin_room: ['list', 'templates', 'status'],
+  };
+  for (const mode of ['plan', 'ask', 'auto-edit', 'full-auto']) {
+    const guard = createPermissionGuard({ getMode: () => mode, confirm: () => assert.fail('read should not ask') });
+    for (const [toolName, actions] of Object.entries(reads)) {
+      for (const action of actions) assert.equal(await guard({ toolName, input: { action } }), undefined);
+    }
+  }
+});
+
+test('subagent permissions use resolved modes for both spawns and connections', async t => {
+  const config = { subagentProfiles: { writer: { agent: 'codex', mode: 'write' }, reader: { agent: 'claude', mode: 'read' } } };
+  const reads = [{ task: 'Inspect' }, { task: 'Inspect', mode: 'read' }, { tasks: [{ task: 'Inspect' }, { task: 'Review', mode: 'read' }] },
+    { action: 'connect', profile: 'reader' }, { action: 'connect', agent: 'codex', sessionId: 'existing' }];
+  const writes = [{ task: 'Edit', mode: 'write' }, { task: 'Edit', profile: 'writer' },
+    { action: 'spawn', tasks: [{ task: 'Inspect' }, { task: 'Edit', profile: 'writer' }] },
+    { action: 'connect', profile: 'writer' }, { action: 'connect', agent: 'codex', mode: 'write' }];
+  for (const mode of ['plan', 'ask', 'auto-edit', 'full-auto']) {
+    const confirm = t.mock.fn(async () => 'y');
+    const guard = createPermissionGuard({ getMode: () => mode, confirm, config });
+    for (const input of reads) assert.equal(await guard({ toolName: 'darwin_subagent', input }), undefined);
+    for (const action of ['list', 'status', 'wait', 'abort', 'send']) {
+      assert.equal(await guard({ toolName: 'darwin_subagent', input: { action, mode: 'write' } }), undefined);
+    }
+    assert.equal(await guard({ toolName: 'notify_main', input: { message: 'Ready' } }), undefined);
+    assert.equal(confirm.mock.callCount(), 0);
+    for (const input of writes) {
+      const decision = await guard({ toolName: 'darwin_subagent', input });
+      assert.equal(decision?.block, mode === 'plan' ? true : undefined);
+    }
+    assert.deepEqual(confirm.mock.calls.map(call => call.arguments[0]), mode === 'ask' || mode === 'auto-edit'
+      ? writes.map(input => ({ toolName: 'darwin_subagent', input })) : []);
+  }
+});
+
+test('room start and message require separate approvals in Ask and Auto-edit', async t => {
+  for (const mode of ['ask', 'auto-edit']) {
+    const confirm = t.mock.fn(async ({ input }) => input.action === 'start' ? 'a' : 'n');
+    const guard = createPermissionGuard({ getMode: () => mode, confirm });
+    const start = { toolName: 'darwin_room', input: { action: 'start', title: 'Local requirement' } };
+    const message = { toolName: 'darwin_room', input: { action: 'message', deliveryId: 'delivery-1', text: 'Proceed' } };
+    assert.equal(await guard(start), undefined);
+    assert.equal(await guard(start), undefined);
+    assert.deepEqual(await guard(message), { block: true, reason: '用户取消了该操作。' });
+    assert.deepEqual(confirm.mock.calls.map(call => call.arguments[0]), [start, message]);
+  }
+});
+
+test('Plan blocks edits, shell, and external changes while Full-auto permits them', async () => {
+  for (const mode of ['plan', 'full-auto']) {
+    const guard = createPermissionGuard({ getMode: () => mode, confirm: () => assert.fail('should not ask') });
+    for (const [toolName, action] of [
+      ['write'], ['edit'], ['bash'], ['darwin_delivery', 'start'], ['darwin_delivery', 'decide'],
+      ['darwin_room', 'start'], ['darwin_room', 'message'],
+      ['darwin_issues', 'watch_task'], ['darwin_history', 'record'], ['darwin_memory', 'retain'], ['mcp__server__search'],
+    ]) {
+      const result = await guard({ toolName, input: { action } });
+      if (mode === 'plan') assert.deepEqual(result, {
+        block: true, reason: '当前为 Plan 只读模式，请切换到 ask / auto-edit / full-auto 后再修改。',
+      });
+      else assert.equal(result, undefined);
+    }
+  }
+});
+
+test('Ask accepts once, promotes edits, remembers tool approvals, and blocks declines', async () => {
+  let mode = 'ask';
+  const answers = ['y', 'a', 'a', 'a', 'n', null];
+  const calls = [];
+  const guard = createPermissionGuard({
+    getMode: () => mode, setMode: next => { mode = next; },
+    confirm: async request => { calls.push(request); return answers.shift(); },
+  });
+  const check = (toolName, input = {}) => guard({ toolName, input });
+  assert.equal(await check('write', { path: 'new.txt' }), undefined);
+  assert.equal(mode, 'ask');
+  assert.equal(await check('edit'), undefined);
+  assert.equal(mode, 'auto-edit');
+  assert.equal(await check('write'), undefined);
+  assert.equal(await check('edit'), undefined);
+  assert.equal(await check('bash'), undefined);
+  assert.equal(await check('bash'), undefined);
+  assert.equal(await check('darwin_delivery', { action: 'start' }), undefined);
+  assert.equal(await check('darwin_delivery', { action: 'start' }), undefined);
+  assert.deepEqual(await check('darwin_delivery', { action: 'decide' }), { block: true, reason: '用户取消了该操作。' });
+  assert.deepEqual(await check('mcp__server__tool'), { block: true, reason: '用户取消了该操作。' });
+  assert.deepEqual(calls.map(call => call.toolName), ['write', 'edit', 'bash', 'darwin_delivery', 'darwin_delivery', 'mcp__server__tool']);
+  assert.deepEqual(calls[0].input, { path: 'new.txt' });
+  mode = 'plan';
+  assert.equal((await check('bash')).block, true);
+});
+
+test('loads missing and development configs, registers providers, and protects inline credentials', t => {
+  const { cwd, stateDir, configPath, config } = fixture(t);
+  assert.deepEqual(loadRuntimeConfig(configPath, cwd), {
+    config: {}, stateDir: join(homedir(), '.local/state/darwin'), projectId: 'project',
+  });
+  config.modelProviders = {
+    proxy: { baseUrl: 'https://openai.example.invalid/v1', apiKeyEnv: 'PROXY_KEY', models: [
+      { id: 'team/chat' }, { id: 'limited', efforts: ['high', 'max'] },
+      { id: 'mapped', thinkingLevelMap: { high: 'deep' } }, { id: 'no-reasoning', reasoning: false },
+    ] },
+    bespoke: { baseUrl: 'https://anthropic.example.invalid', api: 'anthropic-messages', models: [{ id: 'sonnet', reasoning: true }], apiKeyEnv: 'BESPOKE_KEY' },
+  };
+  const devPath = join(cwd, 'config.json');
+  assert.equal(spawnSync('git', ['init', '-q', cwd]).status, 0);
+  writeFileSync(devPath, JSON.stringify(config));
+  const resolved = loadRuntimeConfig(devPath, cwd);
+  assert.deepEqual(resolved, { config, stateDir, projectId: 'example' });
+  const registered = new Map();
+  const registry = { registerProvider: (name, spec) => registered.set(name, spec) };
+  registerDarwinProviders(registry, resolved.config, { PROXY_KEY: 'synthetic-proxy', BESPOKE_KEY: 'synthetic-bespoke' });
+  assert.equal(registered.get('proxy').api, 'openai-completions');
+  assert.equal(registered.get('proxy').apiKey, 'synthetic-proxy');
+  const [chat, limited, mapped, noReasoning] = registered.get('proxy').models;
+  assert.equal(chat.id, 'team/chat');
+  assert.equal(chat.reasoning, true);
+  assert.deepEqual(chat.thinkingLevelMap, { xhigh: 'xhigh', max: 'max' });
+  assert.deepEqual(limited.thinkingLevelMap, { minimal: null, low: null, medium: null, high: 'high', xhigh: null, max: 'max' });
+  assert.deepEqual(mapped.thinkingLevelMap, { high: 'deep' });
+  assert.equal(noReasoning.reasoning, false);
+  assert.equal(noReasoning.thinkingLevelMap, undefined);
+  assert.equal(registered.get('bespoke').api, 'anthropic-messages');
+  assert.equal(registered.get('bespoke').apiKey, 'synthetic-bespoke');
+  assert.equal(registered.get('bespoke').models[0].reasoning, true);
+
+  delete config.modelProviders.proxy.apiKeyEnv;
+  config.modelProviders.proxy.apiKey = 'synthetic-private';
+  writeFileSync(devPath, JSON.stringify(config), { mode: 0o600 });
+  assert.throws(() => loadRuntimeConfig(devPath, cwd), /私有配置文件/);
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  registerDarwinProviders(registry, loadRuntimeConfig(configPath, cwd).config, {});
+  assert.equal(registered.get('proxy').apiKey, 'synthetic-private');
+  assert.throws(() => registerDarwinProviders(registry, config, {}), /内联密钥须来自私有配置/);
+});
+
+test('Magpie overlays preserve private native credentials and register per-model settings', t => {
+  const { cwd, dir, configPath, config } = fixture(t);
+  config.modelProviders = { native: { baseUrl: 'https://native.example.invalid/v1', apiKey: 'synthetic-native',
+    compat: { supportsStore: false }, models: [{ id: 'native-model' }] } };
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  const model = { id: 'gateway-model', name: 'Gateway model', api: 'openai-responses', reasoning: true,
+    compat: { supportsStrictMode: true }, thinkingLevelMap: { off: null, medium: 'medium' },
+    contextWindow: 160_000, maxTokens: 8_000 };
+  const magpie = { baseUrl: 'http://localhost:1234/v1', apiKey: '!overlay$key', api: 'openai-completions',
+    compat: { sendSessionAffinityHeaders: true }, models: [model] };
+  writeFileSync(join(dir, 'magpie-models.json'), JSON.stringify({ providers: { magpie } }));
+  writeFileSync(join(dir, 'magpie-startup.json'), JSON.stringify({ defaultProvider: 'magpie', defaultModel: model.id }));
+
+  const merged = loadRuntimeConfig(configPath, cwd).config;
+  assert.equal(merged[PRIVATE_INLINE_AUTH], true);
+  assert.deepEqual(merged.modelProviders, config.modelProviders);
+  assert.deepEqual(merged.magpieDefaultModel, { provider: 'magpie', id: model.id });
+  const registered = new Map();
+  registerDarwinProviders({ registerProvider: (name, spec) => registered.set(name, spec) }, merged, {});
+  assert.equal(registered.get('native').apiKey, config.modelProviders.native.apiKey);
+  assert.deepEqual(registered.get('native').compat, config.modelProviders.native.compat);
+  assert.deepEqual(registered.get('magpie'), { ...magpie, apiKey: '$!overlay$$key', models: [
+    { input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...model },
+  ] });
+});
+
+test('Magpie overlay fields come only from bounded adjacent files with allowed URLs', t => {
+  const { cwd, dir, configPath, config } = fixture(t);
+  const modelsPath = join(dir, 'magpie-models.json');
+  const magpie = { baseUrl: 'http://localhost.example.invalid/v1', models: [{ id: 'model' }] };
+  writeFileSync(configPath, JSON.stringify({ ...config, magpieProviders: { magpie }, magpieDefaultModel: { provider: 'magpie', id: 'model' } }));
+  writeFileSync(modelsPath, JSON.stringify({ providers: { magpie } }));
+  writeFileSync(join(dir, 'magpie-startup.json'), '{}');
+  assert.deepEqual(loadRuntimeConfig(configPath, cwd).config, config);
+  writeFileSync(modelsPath, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20));
+  assert.throws(() => loadRuntimeConfig(configPath, cwd), /magpie-models\.json.*4 MiB/);
+});
+
+test('session startup prefers the available Magpie model and respects explicit selection or the native fallback', async t => {
+  const { cwd, dir, configPath, config } = fixture(t);
+  config.defaultModel = 'native/native-model';
+  config.modelProviders = { native: { baseUrl: 'http://127.0.0.1:1234/v1', allowLocal: true, models: [{ id: 'native-model' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(join(dir, 'magpie-models.json'), JSON.stringify({ 'providers.magpie': {
+    baseUrl: 'http://[::1]:1234/v1', models: [{ id: 'gateway-model', api: 'openai-responses', reasoning: true,
+      thinkingLevelMap: { medium: 'medium', high: 'high' } }],
+  } }));
+  const startup = join(dir, 'magpie-startup.json');
+  writeFileSync(startup, JSON.stringify({ defaultProvider: 'magpie', defaultModel: 'gateway-model' }));
+  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = join(dir, 'pi');
+  t.after(() => {
+    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
+  });
+
+  const start = selection => createDarwinSession({ cwd, ...loadRuntimeConfig(configPath, cwd), readOnly: true, env: {}, ...selection });
+  async function assertSelection(selection, model, level) {
+    const { session, dispose } = await start(selection);
+    try {
+      assert.equal(`${session.model.provider}/${session.model.id}`, model);
+      assert.equal(session.thinkingLevel, level);
+    } finally { await dispose(); }
+  }
+  await assertSelection({}, 'magpie/gateway-model', 'medium');
+  await assertSelection({ thinkingLevel: 'high' }, 'magpie/gateway-model', 'high');
+  await assertSelection({ modelSpec: 'native/native-model' }, 'native/native-model', 'off');
+  await assert.rejects(start({ modelSpec: 'magpie/unavailable' }), /模型 magpie\/unavailable 不可用/);
+  for (const overlay of [{}, { defaultProvider: 'magpie', defaultModel: 'unavailable' }]) {
+    writeFileSync(startup, JSON.stringify(overlay));
+    await assertSelection({}, 'native/native-model', 'off');
+  }
+});
+
+test('system prompt includes bounded root instructions, actual skills and shelved project alternatives', t => {
+  const { cwd, stateDir } = fixture(t);
+  writeFileSync(join(cwd, 'DARWIN.md'), 'Darwin project instructions');
+  writeFileSync(join(cwd, 'AGENTS.md'), 'Agents project instructions');
+  writeFileSync(join(cwd, 'CLAUDE.md'), 'Claude project instructions\n' + 'x'.repeat(16_384) + 'unread-trailer');
+  const skill = join(cwd, '.darwin', 'skills', 'fixture');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), '---\nname: runtime-fixture\ndescription: Runtime skill evidence\n---\nBody');
+  const storePath = defaultHistoryPath({ stateDir });
+  recordAlternative({ storePath, project: 'example', topic: 'Queue tradeoff', alternative: 'Use the small queue' });
+  recordAlternative({ storePath, project: 'other', topic: 'Other project', alternative: 'Excluded here' });
+  const prompt = buildDarwinSystemPrompt({ cwd, stateDir, projectId: 'example' });
+  for (const text of ['Darwin project instructions', 'Agents project instructions', 'Claude project instructions',
+    'darwin_tea', 'darwin_subagent', 'darwin_room',
+    'runtime-fixture', 'Runtime skill evidence', join(skill, 'SKILL.md'), '未发生的历史', 'Queue tradeoff', 'Use the small queue']) {
+    assert.ok(prompt.includes(text), text);
+  }
+  assert.doesNotMatch(prompt, /Other project|unread-trailer/);
+});
+
+test('bin serves help, handles the two setup routes, and lists and updates alternatives without a model', t => {
+  const { cwd, configPath, stateDir, config } = fixture(t);
+  writeFileSync(configPath, JSON.stringify(config));
+  const item = recordAlternative({ storePath: defaultHistoryPath({ stateDir }), project: 'example', topic: 'Fixture choice', alternative: 'Use a smaller design' });
+  const cli = (...args) => {
+    const result = spawnSync(process.execPath, [bin, ...args], { cwd, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const help = cli('--help');
+  assert.match(help, /--mode plan\|ask\|auto-edit\|full-auto/);
+  assert.match(help, /--thinking off\|minimal\|low\|medium\|high\|xhigh\|max/);
+  assert.match(help, /--speed default\|flex\|fast\|ultrafast\|priority/);
+  assert.match(cli('setup', '--help'), /darwin agent setup/);
+  assert.match(cli('agent', 'setup', '--help'), /darwin agent setup/);
+  assert.match(cli('alt', 'list', '--config', configPath), /Fixture choice[\s\S]*Use a smaller design/);
+  assert.match(cli('alt', 'reopen', item.id, '--config', configPath), /reopened/);
+});
+
+test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking and in-place tool rows', { timeout: 15_000 }, async t => {
+  const { cwd, dir, configPath, stateDir, config } = fixture(t);
+  const requests = [];
+  const path = `blocked-${'x'.repeat(60)}.txt`;
+  const file = join(cwd, path);
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const data = JSON.parse(Buffer.concat(parts));
+    requests.push({ url: req.url, auth: req.headers.authorization, data });
+    const last = data.messages.at(-1);
+    const tuiRun = last.role === 'user' && JSON.stringify(last.content).includes('TUI tool fixture');
+    const tools = [
+      { index: 0, id: 'call_read', type: 'function',
+        function: { name: 'read', arguments: JSON.stringify({ path: 'DARWIN.md' }) } },
+      { index: 1, id: 'call_write', type: 'function',
+        function: { name: 'write', arguments: JSON.stringify({ path: tuiRun ? 'needs-approval.txt' : path, content: 'blocked' }) } },
+    ];
+    const first = requests.length === 1 || tuiRun;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [delta, finish_reason] of [
+      ...(tuiRun ? [[{ role: 'assistant', reasoning_content: 'Fixture private reasoning' }, null]] : []),
+      [first ? { role: 'assistant', tool_calls: tools } : { role: 'assistant', content: 'SDK stream' }, null],
+      [{}, first ? 'tool_calls' : 'stop'],
+    ]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = { provider: 'fixture', id: 'fixture' };
+  config.modelProviders = { fixture: {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY', models: [{ id: 'fixture' }, { id: 'other' }],
+  } };
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(join(cwd, 'DARWIN.md'), 'Injected real SDK instructions');
+  const env = { HOME: dir, PATH: process.env.PATH, PI_CODING_AGENT_DIR: join(dir, 'pi'), PI_OFFLINE: '1', FIXTURE_KEY: 'synthetic-pi' };
+  async function cli(args, stdin = '') {
+    const child = spawn(process.execPath, [bin, '--config', configPath, ...args], { cwd, env });
+    t.after(() => child.kill());
+    child.stdin.end(stdin);
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    const [code] = await once(child, 'close');
+    return { code, stdout, stderr };
+  }
+  const result = await cli(['--mode', 'plan'], 'Run the fixture');
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, 'SDK stream');
+  const lines = result.stderr.split('\n');
+  const shortened = `blocked-${'x'.repeat(51)}…`;
+  for (const [tool, summary, status] of [['read', 'DARWIN.md', '✓'], ['write', shortened, '✗']]) {
+    const start = lines.indexOf(`▶ ${tool}  ${summary}`);
+    assert.notEqual(start, -1, result.stderr);
+    assert.ok(lines.indexOf(`${status} ${tool}  ${summary}`) > start, result.stderr);
+  }
+  assert.equal(existsSync(file), false);
+  assert.equal(requests[0].url, '/v1/chat/completions');
+  assert.equal(requests[0].auth, 'Bearer synthetic-pi');
+  assert.equal(Object.hasOwn(requests[0].data, 'reasoning_effort'), false);
+  assert.equal(Object.hasOwn(requests[0].data, 'service_tier'), false);
+  assert.match(requests[0].data.messages[0].content, /Injected real SDK instructions/);
+  assert.match(requests[0].data.messages[0].content, /Darwin（达尔文）/);
+  assert.match(requests[0].data.messages[0].content, /当前模型：fixture\/fixture/);
+  assert.doesNotMatch(requests[0].data.messages[0].content, /operating inside pi|Pi documentation/i);
+  assert.match(JSON.stringify(requests[1].data.messages), /当前为 Plan 只读模式/);
+  const sessions = await SessionManager.list(cwd, join(stateDir, 'cli-sessions'));
+  assert.equal(sessions.length, 1);
+  for (const [resume, model] of [[['-c'], 'fixture'], [['--resume', sessions[0].id, '--model', 'fixture/other'], 'other']]) {
+    const next = await cli([...resume, '-p', 'Continue fixture']);
+    assert.equal(next.code, 0, next.stderr);
+    assert.equal(next.stdout, 'SDK stream');
+    assert.equal(requests.at(-1).data.model, model);
+    assert.match(JSON.stringify(requests.at(-1).data.messages), /Run the fixture/);
+  }
+  assert.equal((await SessionManager.list(cwd, join(stateDir, 'cli-sessions'))).length, 1);
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  t.after(() => input.end());
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { ...env, TERM: 'xterm', NO_COLOR: '1' } });
+  await ready;
+  const resumeMenu = visible(output, /恢复会话（共 1 条）[\s\S]*Run the fixture/);
+  input.write('/resume\r');
+  const menu = await resumeMenu;
+  assert.match(menu, /今天 \d{2}:\d{2} · \d+ 条/);
+  assert.ok(menu.includes(sessions[0].id.slice(0, 8)));
+  let replayLog = '';
+  const capture = chunk => { replayLog += chunk.toString(); };
+  output.on('data', capture);
+  const resumed = visible(output, /已恢复会话/);
+  input.write('\r');
+  const resumedScreen = await resumed;
+  const resumedComposer = visible(output, /Shift\+Tab 模式/);
+  output.off('data', capture);
+  assert.ok(resumedScreen.includes(sessions[0].id));
+  assert.match(replayLog, /Run the fixture[\s\S]*SDK stream[\s\S]*已恢复会话/);
+  await resumedComposer;
+
+  const thinking = visible(output, /Pondering…/);
+  const approval = visible(output, /允许执行 write？/);
+  input.write('TUI tool fixture\r');
+  assert.doesNotMatch(await thinking, /Fixture private reasoning/);
+  const card = await approval;
+  assert.match(card, /允许一次[\s\S]*本会话自动编辑[\s\S]*拒绝/);
+  assert.match(card, /needs-approval\.txt[\s\S]*1 行[\s\S]*blocked/);
+  const answer = visible(output, /SDK stream/);
+  const compose = visible(output, /Shift\+Tab 模式/);
+  input.write('n');
+  await answer;
+  await compose;
+  assert.equal(existsSync(join(cwd, 'needs-approval.txt')), false);
+  const repaint = visible(output, /✗ write  needs-approval\.txt/);
+  output.rows++;
+  output.emit('resize');
+  const finalFrame = await repaint;
+  assert.equal([...finalFrame.matchAll(/write  needs-approval\.txt/g)].length, 1);
+  assert.match(finalFrame, /✓ read  DARWIN\.md/);
+  assert.doesNotMatch(finalFrame, /Pondering…|Fixture private reasoning/);
+  input.write('\x04');
+  await done;
+
+  const tuned = await cli(['--thinking', 'xhigh', '--speed', 'ultrafast', '-p', 'Use requested tiers']);
+  assert.equal(tuned.code, 0, tuned.stderr);
+  assert.equal(tuned.stdout, 'SDK stream');
+  assert.equal(requests.at(-1).data.reasoning_effort, 'xhigh');
+  assert.equal(requests.at(-1).data.service_tier, 'ultrafast');
+});
+
+test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t => {
+  const { cwd, configPath, config } = fixture(t);
+  const release = { alpha: Promise.withResolvers(), alphaResult: Promise.withResolvers(), beta: Promise.withResolvers() };
+  const requests = { main: [], 'Scout-A': [], 'Scout-B': [] };
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(parts));
+    const role = /角色：(Scout-[AB])/.exec(messages[0].content)?.[1] ?? 'main';
+    const count = requests[role].push(messages);
+    const last = JSON.stringify(messages.at(-1).content);
+    let tool, answer;
+    if (role === 'Scout-A') {
+      if (count === 1) {
+        await release.alpha.promise;
+        tool = { name: 'notify_main', arguments: JSON.stringify({ message: 'Alpha found a dependency' }) };
+      } else if (count === 2) {
+        await release.alphaResult.promise;
+        answer = 'Alpha isolated result';
+      } else answer = 'Alpha follow-up result';
+    } else if (role === 'Scout-B') {
+      await release.beta.promise;
+      answer = 'Beta isolated result';
+    } else if (count === 1) {
+      tool = { name: 'darwin_subagent', arguments: JSON.stringify({ background: true, tasks: [
+        { role: 'Scout-A', task: 'Inspect alpha' }, { role: 'Scout-B', task: 'Inspect beta' },
+      ] }) };
+    } else if (last.includes('Alpha found a dependency')) answer = 'Main received alpha progress';
+    else if (last.includes('Alpha isolated result')) answer = 'Main received alpha completion';
+    else if (last.includes('Beta isolated result')) answer = 'Main received beta completion';
+    else if (last.includes('Back in main')) answer = 'Main follow-up reply';
+    else answer = 'Main launched workers';
+
+    const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: tool }] }
+      : { role: 'assistant', content: answer };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [chunk, finish_reason] of [[delta, null], [{}, tool ? 'tool_calls' : 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 40;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
+  async function screen() {
+    const frame = visible(output, /\x1b\[2J/);
+    output.rows++;
+    output.emit('resize');
+    return frame;
+  }
+  try {
+    await ready;
+    await t.test('background agents appear in the footer and wake main for reports and results', async () => {
+      const launched = visible(output, /Main launched workers/);
+      const composer = visible(output, /Shift\+Tab 模式/);
+      input.write('Start background work\r');
+      await launched;
+      await composer;
+      const running = await screen();
+      assert.match(running, /↓ 子代理[\s\S]*Scout-A[\s\S]*Scout-B/);
+
+      const progress = visible(output, /\[子代理 Scout-A \(sub-1\)\] Alpha found a dependency/);
+      const progressReply = visible(output, /Main received alpha progress/);
+      const progressIdle = visible(output, /Shift\+Tab 模式/);
+      release.alpha.resolve();
+      await progress;
+      await progressReply;
+      await progressIdle;
+      assert.match(JSON.stringify(requests.main.at(-1).at(-1).content), /来自子代理 Scout-A[\s\S]*Alpha found a dependency/);
+
+      for (const [role, releaseResult, answer] of [
+        ['Scout-A', release.alphaResult, /Main received alpha completion/],
+        ['Scout-B', release.beta, /Main received beta completion/],
+      ]) {
+        const completion = visible(output, new RegExp(`✓ 子代理「${role}」完成`));
+        const reply = visible(output, answer);
+        const idle = visible(output, /Shift\+Tab 模式/);
+        releaseResult.resolve();
+        await completion;
+        await reply;
+        await idle;
+        assert.match(JSON.stringify(requests.main.at(-1).at(-1).content), new RegExp(`子代理 ${role} .*已完成`));
+      }
+    });
+
+    await t.test('switching views keeps transcripts separate and follow-ups go to the selected agent', async () => {
+      const alpha = visible(output, /Darwin · 子代理：Scout-A/);
+      input.write('\x1b[B\x1b[B\r');
+      await alpha;
+      const child = await screen();
+      assert.match(child, /Inspect alpha[\s\S]*\[汇报主线程\] Alpha found a dependency[\s\S]*Alpha isolated result/);
+      assert.doesNotMatch(child, /Main launched workers|Beta isolated result/);
+
+      const mainCount = requests.main.length;
+      const continued = visible(output, /Alpha follow-up result/);
+      input.write('Continue alpha only\r');
+      await continued;
+      const followup = await screen();
+      assert.equal([...followup.matchAll(/❯ Continue alpha only/g)].length, 1);
+      const last = requests['Scout-A'].at(-1);
+      assert.match(JSON.stringify(last), /Inspect alpha[\s\S]*Alpha isolated result[\s\S]*Continue alpha only/);
+      assert.equal(requests['Scout-B'].length, 1);
+
+      const back = visible(output, /Main launched workers/);
+      input.write('/agents main\r');
+      await back;
+      await visible(output, /Shift\+Tab 模式/);
+      const main = await screen();
+      assert.doesNotMatch(main, /Continue alpha only|Alpha follow-up result/);
+      const mainReply = visible(output, /Main follow-up reply/);
+      input.write('Back in main\r');
+      await mainReply;
+      assert.equal(requests.main.length, mainCount + 1);
+      assert.doesNotMatch(JSON.stringify(requests.main.at(-1)), /Continue alpha only/);
+    });
+  } finally {
+    input.end();
+    for (const gate of Object.values(release)) gate.resolve();
+    await done;
+  }
+});
+
+test('read-only child transcripts persist separately and resume with their original context', { timeout: 5000 }, async t => {
+  const { cwd, stateDir, configPath, config } = fixture(t);
+  const childRequests = [];
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(parts));
+    const child = messages[0].content.includes('角色：Archivist');
+    const spawn = !child && messages.at(-1).role === 'user';
+    const delta = spawn ? { role: 'assistant', tool_calls: [{ index: 0, id: 'save_child', type: 'function', function: {
+      name: 'darwin_subagent', arguments: JSON.stringify({ role: 'Archivist', task: 'Investigate saved data' }),
+    } }] } : { role: 'assistant', content: child
+      ? childRequests.push(messages) === 1 ? 'Original child findings' : 'Child follow-up reply'
+      : 'Main received the findings' };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [chunk, finish_reason] of [[delta, null], [{}, spawn ? 'tool_calls' : 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' };
+  const first = await createDarwinSession({ cwd, stateDir, config, env });
+  const sid = first.session.sessionId;
+  let agent;
+  try {
+    await first.session.prompt('Delegate the archive lookup');
+    assert.equal(first.session.getLastAssistantText(), 'Main received the findings');
+    [agent] = first.subagents.list();
+    assert.equal(agent.role, 'Archivist');
+    assert.equal(agent.mode, 'read');
+    assert.equal(agent.lastOutput, 'Original child findings');
+    assert.equal(dirname(agent.sessionFile), join(stateDir, 'cli-subagents', sid));
+    assert.ok(existsSync(agent.sessionFile));
+  } finally { await first.dispose(); }
+
+  const sessions = await SessionManager.list(cwd, join(stateDir, 'cli-sessions'));
+  assert.deepEqual(sessions.map(session => session.id), [sid]);
+  const manifest = JSON.parse(readFileSync(join(stateDir, 'cli-subagents', `${sid}.json`), 'utf8'));
+  assert.equal(manifest.length, 1);
+  assert.equal(manifest[0].sessionFile, agent.sessionFile);
+  assert.equal(manifest[0].lastOutput, agent.lastOutput);
+
+  const resumed = await createDarwinSession({ cwd, stateDir, config, env, resumeId: sid });
+  try {
+    assert.deepEqual(resumed.subagents.list(), [agent]);
+    assert.equal(childRequests.length, 1);
+    const continued = await resumed.subagents.send(agent.id, 'Follow up', { wait: true });
+    assert.equal(continued.sessionFile, agent.sessionFile);
+    assert.equal(continued.lastOutput, 'Child follow-up reply');
+    assert.equal(childRequests.length, 2);
+    assert.match(JSON.stringify(childRequests[1]), /Investigate saved data[\s\S]*Original child findings[\s\S]*Follow up/);
+  } finally { await resumed.dispose(); }
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const startup = visible(output, /已恢复会话/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env, continueLast: true });
+  try {
+    assert.ok((await startup).includes(sid));
+    await ready;
+    const replayed = visible(output, /Child follow-up reply/);
+    input.write(`/agents ${agent.id}\r`);
+    assert.match(await replayed, /Darwin · 子代理：Archivist[\s\S]*Investigate saved data[\s\S]*Original child findings[\s\S]*Follow up/);
+    assert.equal(childRequests.length, 2);
+  } finally {
+    input.end();
+    await done;
+  }
+});
+
+test('CLI integrates external subagent profiles and existing sessions', { timeout: 10_000 }, async t => {
+  const { cwd, configPath, config } = fixture(t);
+  const requests = [];
+  const sessions = [];
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(parts));
+    requests.push(messages);
+    const user = JSON.stringify(messages.findLast(message => message.role === 'user').content);
+    const spawn = user.includes('Spawn profile fixture');
+    const args = spawn ? { profile: 'codex-sol', task: 'Inspect fixture' }
+      : { action: 'connect', agent: 'codex', sessionId: 'ext-uuid-1', message: 'ping' };
+    const callTool = messages.at(-1).role === 'user';
+    const delta = callTool ? { role: 'assistant', tool_calls: [{ index: 0, id: `external_${requests.length}`, type: 'function',
+      function: { name: 'darwin_subagent', arguments: JSON.stringify(args) } }] }
+      : { role: 'assistant', content: spawn ? 'Main received spawn result' : 'Main received connect reply' };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [chunk, finish_reason] of [[delta, null], [{}, callTool ? 'tool_calls' : 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  config.subagentProfiles = { 'codex-sol': { agent: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'xhigh',
+    serviceTier: 'ultrafast', mode: 'write' } };
+  config.codexBin = '/fixture/bin/codex';
+  writeFileSync(configPath, JSON.stringify(config));
+
+  function externalAgentFactory(options) {
+    const prompts = [];
+    sessions.push({ options, prompts });
+    let sessionId = options.sessionId;
+    let answer = '';
+    return {
+      async prompt(text) {
+        prompts.push(text);
+        sessionId ??= 'ext-spawned';
+        answer = `External reply ${sessionId}: ${text}`;
+        options.onEvent({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: answer } });
+        options.onEvent({ type: 'message_end', message: { role: 'assistant' } });
+      },
+      get sessionId() { return sessionId; },
+      isStreaming: false,
+      getLastAssistantText: () => answer,
+      dispose() {},
+    };
+  }
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 40;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, externalAgentFactory,
+    env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
+  try {
+    await ready;
+    await t.test('profile spawn requires approval and forwards settings and the captured external ID', async () => {
+      const approval = visible(output, /允许执行 darwin_subagent？/);
+      const reply = visible(output, /Main received spawn result/);
+      const idle = visible(output, /Shift\+Tab 模式/);
+      input.write('Spawn profile fixture\r');
+      assert.match(await approval, /\(write\) · codex-sol · codex · Inspect fixture/);
+      assert.equal(sessions.length, 0);
+      input.write('y');
+      await reply;
+      await idle;
+      const { agent, model, reasoningEffort, serviceTier, mode, bin } = sessions[0].options;
+      assert.deepEqual({ agent, model, reasoningEffort, serviceTier, mode, bin },
+        { ...config.subagentProfiles['codex-sol'], bin: config.codexBin });
+      assert.deepEqual(sessions[0].prompts, ['Inspect fixture']);
+      assert.match(requests[0][0].content, /codex-sol \(codex · gpt-6\.2-sol · xhigh · ultrafast · write\)/);
+      assert.match(requests.at(-1).at(-1).content, /外部会话 ID：`ext-spawned`/);
+    });
+
+    await t.test('the connect tool sends a message to the supplied external session and returns its reply', async () => {
+      const reply = visible(output, /Main received connect reply/);
+      const idle = visible(output, /Shift\+Tab 模式/);
+      input.write('Tool connect fixture\r');
+      await reply;
+      await idle;
+      const { agent, sessionId, mode } = sessions[1].options;
+      assert.deepEqual({ agent, sessionId, mode }, { agent: 'codex', sessionId: 'ext-uuid-1', mode: 'read' });
+      assert.deepEqual(sessions[1].prompts, ['ping']);
+      assert.match(requests.at(-1).at(-1).content, /sub-2 · ext-uuid-1[\s\S]*External reply ext-uuid-1: ping/);
+    });
+
+    await t.test('/connect selects the external view and sends user input only to that session', async () => {
+      const attached = visible(output, /已连接 codex 会话（sub-3 · ext-uuid-2）/);
+      input.write('/connect codex ext-uuid-2\r');
+      await attached;
+      await visible(output, /Shift\+Tab 模式/);
+      const frame = visible(output, /\x1b\[2J/);
+      output.rows++;
+      output.emit('resize');
+      assert.match(await frame, /Darwin · 子代理：\[codex\] codex \(ext-uuid\)[\s\S]*● \[codex\] codex \(ext-uuid\)/);
+
+      const requestCount = requests.length;
+      const reply = visible(output, /External reply ext-uuid-2: TUI follow-up/);
+      input.write('TUI follow-up\r');
+      await reply;
+      assert.equal(sessions[2].options.sessionId, 'ext-uuid-2');
+      assert.deepEqual(sessions[2].prompts, ['TUI follow-up']);
+      assert.equal(requests.length, requestCount);
+    });
+  } finally {
+    input.end();
+    await done;
+  }
+});
+
+test('TUI runs slash commands between tool rounds and clears a busy session safely', { timeout: 5000 }, async t => {
+  const { cwd, configPath, stateDir, config } = fixture(t);
+  const requests = [];
+  const rounds = Array.from({ length: 2 }, () => ({ requested: Promise.withResolvers(), reply: Promise.withResolvers() }));
+  const heldRequest = Promise.withResolvers();
+  const interrupted = Promise.withResolvers();
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const index = requests.push(JSON.parse(Buffer.concat(parts))) - 1;
+    if (index === 3) {
+      res.once('close', interrupted.resolve);
+      heldRequest.resolve();
+      return;
+    }
+    const previous = rounds[index - 1];
+    if (previous) {
+      previous.requested.resolve();
+      await previous.reply.promise;
+    }
+    const tool = index < rounds.length;
+    const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: `call_read_${index}`, type: 'function',
+      function: { name: 'read', arguments: JSON.stringify({ path: 'fixture.txt' }) } }] }
+      : { role: 'assistant', content: 'Tool rounds complete' };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [chunk, finish_reason] of [[delta, null], [{}, tool ? 'tool_calls' : 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(join(cwd, 'fixture.txt'), 'Readable fixture');
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
+  try {
+    await ready;
+    input.write('Run two tool rounds\r');
+    const composer = visible(output, /Shift\+Tab 模式/);
+    const completed = visible(output, /Tool rounds complete/);
+    const timer = /[\u2800-\u28ff] \d+\.\d+s/;
+    for (const [index, round] of rounds.entries()) {
+      await round.requested.promise;
+      assert.equal(requests.at(-1).messages.at(-1).role, 'tool');
+      const repaint = visible(output, /\x1b\[2J/);
+      output.rows++;
+      output.emit('resize');
+      const waiting = await repaint;
+      assert.match(waiting, /Pondering…\s+·\s+Esc to interrupt/);
+      assert.match(waiting, timer);
+      if (index === 0) {
+        const speedChanged = visible(output, /fixture\/fixture \(ultrafast\)/);
+        input.write('/ultrafast\r');
+        await speedChanged;
+        const modeChanged = visible(output, /Auto-edit\s+·\s+fixture\/fixture \(ultrafast\)/);
+        input.write('/mode auto-edit\r');
+        await modeChanged;
+        const unknown = visible(output, /未知命令。使用 \/help 查看可用命令。/);
+        input.write('/permission\r');
+        await unknown;
+      } else {
+        const picker = visible(output, /恢复会话（共 1 条）/);
+        input.write('/resume\r');
+        await picker;
+      }
+      round.reply.resolve();
+    }
+    await completed;
+    input.write('\x1b');
+    await composer;
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].service_tier, 'ultrafast');
+    const userMessages = requests.flatMap(({ messages }) => messages.filter(({ role }) => role === 'user'));
+    assert.doesNotMatch(JSON.stringify(userMessages), /\/(?:ultrafast|mode|permission|resume)/);
+
+    input.write('/re');
+    const repaint = visible(output, /\x1b\[2J/);
+    output.rows++;
+    output.emit('resize');
+    const idle = await repaint;
+    assert.match(idle, /Tool rounds complete/);
+    assert.match(idle, /Shift\+Tab 模式/);
+    assert.match(idle, /\/resume\s+查看或恢复历史会话/);
+    assert.doesNotMatch(idle, /Pondering…|Esc to interrupt/);
+    assert.doesNotMatch(idle, timer);
+
+    const [previous] = await SessionManager.list(cwd, join(stateDir, 'cli-sessions'));
+    input.write('\x03');
+    input.write('Hold until clear\r');
+    await heldRequest.promise;
+    const cleared = visible(output, /已开启新会话 [\da-f-]+/);
+    input.write('/clear\r');
+    const newSession = /已开启新会话 ([\da-f-]+)/.exec(await cleared)[1];
+    await interrupted.promise;
+    assert.notEqual(newSession, previous.id);
+    assert.equal(requests.length, 4);
+  } finally {
+    input.end();
+    for (const round of rounds) round.reply.resolve();
+    await done;
+  }
+});
+
+for (const promote of [false, true]) {
+  test(promote ? 'TUI promotes a queued message into the current turn on empty Enter'
+    : 'TUI sends a queued message after the current turn finishes', { timeout: 5000 }, async t => {
+    const { cwd, configPath, config } = fixture(t);
+    const requests = [];
+    const requested = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const server = createServer(async (req, res) => {
+      const parts = [];
+      for await (const chunk of req) parts.push(chunk);
+      const index = requests.push(JSON.parse(Buffer.concat(parts))) - 1;
+      const first = index === 0;
+      if (first) {
+        requested.resolve();
+        await release.promise;
+      }
+      const delta = first ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_read', type: 'function',
+        function: { name: 'read', arguments: JSON.stringify({ path: 'fixture.txt' }) } }] }
+        : { role: 'assistant', content: index === 1 ? 'Original answer finished' : 'Queued answer finished' };
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      for (const [chunk, finish_reason] of [[delta, null], [{}, first ? 'tool_calls' : 'stop']]) {
+        res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+          choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+      }
+      res.end('data: [DONE]\n\n');
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    config.defaultModel = 'fixture/fixture';
+    config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+      models: [{ id: 'fixture' }] } };
+    writeFileSync(configPath, JSON.stringify(config));
+    writeFileSync(join(cwd, 'fixture.txt'), 'Readable fixture');
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    input.isTTY = output.isTTY = true;
+    input.setRawMode = value => { input.isRaw = value; };
+    output.columns = 140;
+    output.rows = 32;
+    const ready = visible(output, /Shift\+Tab 模式/);
+    const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
+    try {
+      await ready;
+      input.write('Original task\r');
+      await requested.promise;
+      const pending = visible(output, /▸ Queued follow-up  \(再按回车立即插队\)/);
+      input.write('Queued follow-up\r');
+      await pending;
+      const queuedFrame = visible(output, /\x1b\[2J/);
+      output.rows++;
+      output.emit('resize');
+      assert.doesNotMatch(await queuedFrame, /❯ Queued follow-up/);
+      assert.equal(requests.length, 1);
+
+      if (promote) {
+        const echoed = visible(output, /❯ Queued follow-up/);
+        input.write('\r');
+        await echoed;
+        const promotedFrame = visible(output, /\x1b\[2J/);
+        output.rows++;
+        output.emit('resize');
+        assert.doesNotMatch(await promotedFrame, /再按回车立即插队/);
+      }
+
+      const idle = visible(output, /Shift\+Tab 模式/);
+      release.resolve();
+      await idle;
+      assert.equal(requests.length, promote ? 2 : 3);
+      const messages = requests.at(-1).messages;
+      assert.equal(messages.at(-1).role, 'user');
+      assert.match(JSON.stringify(messages.at(-1).content), /Queued follow-up/);
+      if (promote) {
+        assert.equal(messages.at(-2).role, 'tool');
+      } else {
+        assert.equal(requests[1].messages.at(-1).role, 'tool');
+        assert.doesNotMatch(JSON.stringify(requests[1].messages), /Queued follow-up/);
+        assert.match(JSON.stringify(messages.at(-2)), /Original answer finished/);
+      }
+    } finally {
+      input.end();
+      release.resolve();
+      await done;
+    }
+  });
+}
+
+test('TUI shows slash command help, lists skills and MCP, and lists, inspects and starts rooms', { timeout: 5000 }, async t => {
+  const { cwd, dir, stateDir, configPath, config } = fixture(t);
+  config.defaultModel = 'fixture/chat';
+  config.modelProviders = { fixture: { baseUrl: 'https://example.invalid/v1', apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'chat' }, { id: 'other', efforts: ['high'] }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  const skill = join(cwd, '.darwin', 'skills', 'display-fixture');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), '---\ndescription: Runtime skill evidence\n---\nModel-only body');
+  const origin = 'http://127.0.0.1:3456';
+  mkdirSync(stateDir);
+  writeFileSync(join(stateDir, 'workbench.json'), JSON.stringify({ origin, bootstrap: 'bootstrap' }));
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const { pathname } = new URL(url);
+    requests.push(pathname);
+    if (pathname === '/api/pair') return Response.json({ csrf: 'csrf' }, { headers: { 'Set-Cookie': 'god_workbench=abc' } });
+    return Response.json({
+      '/api/tickets': { url: `${origin}/#ticket=pair-ticket` },
+      '/api/deliveries': { deliveries: [{ id: 'existing', title: 'Existing room', project: 'example', state: 'running', stage: 'design', executionMode: 'room/v1' }] },
+      '/api/deliveries/existing/room': { members: [{ name: 'Fixture coordinator' }] },
+      '/api/deliveries/existing/room/messages': { messages: [], nextCursor: null },
+      '/api/sources/local': { id: 'local-requirement', sourceId: 'local-example' },
+      '/api/room-templates': { items: [{ id: 'team', revision: 1 }] },
+      '/api/rooms/prepare': { canStart: true, integrationDigest: 'digest', prepareHash: 'hash' },
+      '/api/rooms/start': { deliveryId: 'new-delivery', roomId: 'new-room', state: 'ready' },
+    }[pathname]);
+  });
+  for (const [key, value] of Object.entries({ HOME: dir, PI_CODING_AGENT_DIR: join(dir, 'pi') })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  for (const plain of [false, true]) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    input.isTTY = output.isTTY = true;
+    input.setRawMode = mode => { input.isRaw = mode; };
+    input.isRaw = false;
+    output.columns = 140;
+    output.rows = 32;
+    const ready = visible(output, plain ? /darwin> / : /Ask\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab 模式/);
+    const welcome = plain ? undefined : visible(output, /1 个技能 · 0 个 MCP/);
+    const done = runDarwinCli({ cwd, configPath, plain, input, output,
+      env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
+    await ready;
+    if (!plain) {
+      await welcome;
+      assert.equal(input.isRaw, true);
+      for (const tier of ['fast', 'ultrafast']) {
+        const enabled = visible(output, new RegExp(`fixture/chat \\(${tier}\\)[^\\x1b]*Shift\\+Tab 模式`));
+        input.write(`/${tier}\r`);
+        await enabled;
+        const restored = visible(output, /fixture\/chat\s+·\s+ctx 0%[^\x1b]*Shift\+Tab 模式/);
+        input.write(`/${tier}\r`);
+        await restored;
+      }
+      const cycled = visible(output, /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%/);
+      input.write('\x1b[Z');
+      await cycled;
+      const fileCompletion = visible(output, /display-fixture\/SKILL\.md/);
+      input.write('@SKILL');
+      await fileCompletion;
+      input.write('\x03');
+      const completion = visible(output, /\/skills\s+查看或搜索已加载技能/);
+      input.write('/sk');
+      await completion;
+      const skillList = visible(output, /• display-fixture — Runtime skill evidence/);
+      input.write('ills disp\r');
+      const skills = await skillList;
+      assert.match(skills, /已加载技能（共 1 个）[\s\S]*### 项目技能/);
+      assert.doesNotMatch(skills, /SKILL\.md|Darwin skills|Use the relevant skill|Model-only body/);
+      const helpShown = visible(output, /Esc 中断/);
+      input.write('/help\r');
+      const help = await helpShown;
+      assert.match(help, /### 常用对话与特色[\s\S]*\/skills — 查看或搜索已加载技能[\s\S]*### 会话与系统[\s\S]*\/mode — 切换权限模式/);
+      assert.match(help, /\/room — 查看或发起小黑屋多 Agent 协作/);
+      assert.match(help, /### 快捷键：Shift\+Tab 切权限 · Ctrl\+O 展开工具详情 · Ctrl\+J 换行 · ↑\/↓ 历史 · PgUp\/PgDn\/滚轮翻页 · Esc 中断/);
+      const mcpShown = visible(output, /尚未配置 MCP 服务器/);
+      input.write('/mcp\r');
+      assert.match(await mcpShown, /config\.json 中配置 mcpServers/);
+
+      const skillMenu = visible(output, /技能列表（共 1 个）/);
+      input.write('/skills\r');
+      assert.match(await skillMenu, /display-fixture[\s\S]*Runtime skill evidence/);
+      const detail = visible(output, /## 技能：display-fixture/);
+      input.write('\r');
+      assert.match(await detail, /SKILL\.md[\s\S]*Model-only body/);
+
+      const modelMenu = visible(output, /选择模型/);
+      input.write('/model\r');
+      assert.match(await modelMenu, /fixture\/chat[^\x1b]*当前/);
+      const changedModel = visible(output, /fixture\/other\s+·/);
+      input.write('other\r');
+      await changedModel;
+
+      const thinkingMenu = visible(output, /关闭推理/);
+      input.write('/thinking\r');
+      assert.match(await thinkingMenu, /思考深度[\s\S]*off  \[当前\][\s\S]*high/);
+      const thinkingChanged = visible(output, /思考深度：high/);
+      input.write('\x1b[B\r');
+      await thinkingChanged;
+
+      const speedMenu = visible(output, /默认，不附加 service_tier/);
+      input.write('/speed\r');
+      assert.match(await speedMenu, /速度档位[\s\S]*default  \[当前\][\s\S]*ultrafast/);
+      const speedChanged = visible(output, /fixture\/other \(high · ultrafast\)/);
+      input.write('\x1b[B'.repeat(3) + '\r');
+      await speedChanged;
+
+      const modeMenu = visible(output, /auto-edit  \[当前\]/);
+      input.write('/mode\r');
+      assert.match(await modeMenu, /权限模式[\s\S]*auto-edit  \[当前\][\s\S]*full-auto/);
+      const changedMode = visible(output, /权限模式 ask/);
+      input.write('\x1b[B\r');
+      await changedMode;
+
+      const rooms = visible(output, /查看进行中的小黑屋/);
+      input.write('/room \r');
+      assert.match(await rooms, /Existing room/);
+      const roomStatus = visible(output, /Fixture coordinator/);
+      input.write('\r');
+      await roomStatus;
+
+      const roomApproval = visible(output, /允许执行 darwin_room/);
+      input.write('/room New room\r');
+      assert.match(await roomApproval, /start · New room/);
+      assert.ok(!requests.includes('/api/sources/local'));
+      const roomStarted = visible(output, /\?delivery=new-delivery/);
+      input.write('y');
+      assert.match(await roomStarted, /小黑屋已发起：New room/);
+      input.write('\x04');
+    } else input.end();
+    await done;
+    assert.equal(input.isRaw, false);
+  }
+});

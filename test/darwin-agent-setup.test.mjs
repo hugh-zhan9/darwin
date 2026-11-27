@@ -5,8 +5,7 @@ import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { describeDarwinModel } from '../src/darwin-chat-http.mjs';
-import { readDarwinNativeConfig } from '../src/darwin-native-config.mjs';
+import { describeDarwinModel, readDarwinNativeConfig } from '../src/darwin-native-config.mjs';
 import { runAgentSetup } from '../src/darwin-agent-setup.mjs';
 
 const bin=fileURLToPath(new URL('../bin/darwin.mjs',import.meta.url));

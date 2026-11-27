@@ -1,140 +1,149 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runTea, teaPerspectiveTask, teaResponseFromWorker } from '../src/darwin-tea.mjs';
+import test from 'node:test';
+import { runTea } from '../src/darwin-tea.mjs';
 
-const options={id:'session-1',projectId:'project-42',question:'如何减少回归测试重复？'};
-const evidence=[{path:'test/demo.test.mjs',line:4}];
-const finding=(topic,stance='support',refs=evidence)=>({topic,stance,reason:'观察到相关证据',evidence:refs});
-const respond=(request,findings=[],unresolved=[],status='answered')=>({requestId:request.requestId,status,findings,unresolved});
-const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r});return {promise,resolve};};
+const question = '是否应当启用共享缓存？';
 
-test('runs two independent contexts concurrently; reports consensus, dissent and unsupported proposals explicitly',async()=>{
-  const twoStarted=deferred(), requests=[];
-  const result=await runTea({...options,runPerspective:async(request)=>{
-    requests.push(request);
-    if(requests.length===2)twoStarted.resolve();
-    await twoStarted.promise;
-    return respond(request,[
-      finding('保留现有记录'),
-      finding('立即合并',request.perspective==='explore'?'support':'oppose'),
-      finding('迁移全部测试','support',[]),
-    ]);
-  }});
-  assert.equal(result.state,'answered');
-  assert.deepEqual(requests.map(r=>r.requestId),['session-1:independent:explore','session-1:independent:challenge']);
-  assert.ok(requests.every(r=>r.mode==='read-only'&&r.projectId===options.projectId&&
-    r.question===options.question&&!('peerObservation' in r)&&!('history' in r)));
-  assert.equal(result.recommendations.length,1);
-  assert.equal(result.recommendations[0].agreement,'both_perspectives');
-  assert.equal(result.dissent[0].topic,'立即合并');
-  assert.equal(result.dissent[0].support[0].perspective,'explore');
-  assert.equal(result.dissent[0].opposition[0].perspective,'challenge');
-  assert.equal(result.unresolved[0].reason,'unsupported');
+test('runs two independent rounds in parallel and keeps objections in Markdown', async () => {
+  const names = ['务实推进视角', '审慎反方视角'];
+  const first = ['建议启用共享缓存，依据 `src/cache.mjs`。', '反对启用共享缓存，依据 `src/session.mjs`。'];
+  const second = ['认同风险，但可以复用隔离层。', '仍然反对，隔离层不覆盖共享会话。'];
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  const calls = [];
+  const progress = [];
+  const resultPromise = runTea({
+    question, cwd: '/work', onProgress: event => progress.push(event.round),
+    createSession: () => assert.fail('custom runner should take precedence'),
+    async runPerspective(perspective, prompt, { round }) {
+      calls.push({ name: perspective.name, prompt, round });
+      await gates[round - 1].promise;
+      return (round === 1 ? first : second)[names.indexOf(perspective.name)];
+    },
+  });
+
+  await Promise.race([resultPromise, new Promise(resolve => setImmediate(resolve))]);
+  assert.deepEqual(calls.map(({ name, round }) => [name, round]), names.map(name => [name, 1]));
+  for (const { prompt } of calls) {
+    assert.ok(prompt.includes(question));
+    assert.match(prompt, /文件路径/);
+    assert.doesNotMatch(prompt, /src\/(cache|session)\.mjs/);
+  }
+  gates[0].resolve();
+
+  await Promise.race([resultPromise, new Promise(resolve => setImmediate(resolve))]);
+  assert.deepEqual(calls.slice(2).map(({ name, round }) => [name, round]), names.map(name => [name, 2]));
+  for (const [index, { prompt }] of calls.slice(2).entries()) {
+    assert.ok(prompt.includes(first[1 - index]));
+    assert.match(prompt, /核心分歧/);
+  }
+  gates[1].resolve();
+
+  const result = await resultPromise;
+  assert.deepEqual(progress, [1, 2]);
+  assert.equal(result.question, question);
+  assert.equal(result.partial, false);
+  assert.deepEqual(result.perspectives, names.map((name, index) => ({
+    name, round1: first[index], round2: second[index],
+  })));
+  assert.ok(result.markdown.startsWith(`# 茶话：${question}\n`));
+  for (const text of [...first, ...second]) assert.ok(result.markdown.includes(text));
+  assert.match(result.markdown, /## 汇总提示\n\n.*\/alt/);
+  assert.doesNotMatch(result.markdown, /"round[12]"|```json/);
 });
 
-test('cross-question waits for both initial replies and sends only one bounded peer finding',async()=>{
-  const requests=[], first=deferred();
-  const pending=runTea({...options,crossQuestion:true,runPerspective:async(request)=>{
-    requests.push(request);
-    if(request.phase==='cross_question') {
-      assert.equal(request.peerObservation.topic,request.perspective==='explore'?'challenge':'explore');
-      assert.deepEqual(Object.keys(request.peerObservation).sort(),['evidence','reason','stance','topic']);
-      assert.ok(Object.isFrozen(request.peerObservation.evidence[0]));
-      return respond(request,[finding(request.peerObservation.topic,'oppose')]);
-    }
-    if(request.perspective==='explore')await first.promise;
-    return respond(request,[finding(request.perspective),finding('不传递这条')],['私有的未解问题']);
-  }});
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(requests.length,2);
-  first.resolve();
-  const result=await pending;
-  assert.equal(requests.length,4);
-  assert.deepEqual(requests.slice(2).map(r=>r.requestId),['session-1:cross_question:explore','session-1:cross_question:challenge']);
-  assert.deepEqual(result.dissent.map(x=>x.topic),['explore','challenge']);
+test('keeps the surviving first-round view when its peer fails', async () => {
+  const calls = [];
+  const result = await runTea({ question, runPerspective({ name }, _prompt, { round }) {
+    calls.push(round);
+    if (name === '审慎反方视角') throw new Error('模型不可用');
+    return '先在网关保留本地缓存。';
+  } });
+  assert.deepEqual(calls, [1, 1]);
+  assert.equal(result.partial, true);
+  assert.deepEqual(result.perspectives[1], {
+    name: '审慎反方视角', round1: '', round2: '', error: '模型不可用',
+  });
+  assert.match(result.markdown, /不完整/);
+  assert.match(result.markdown, /先在网关保留本地缓存/);
 });
 
-test('keeps a single supported recommendation provisional when a worker is blocked',async()=>{
-  let calls=0;
-  const result=await runTea({...options,crossQuestion:true,runPerspective:r=>{
-    calls++;
-    return r.perspective==='explore'?respond(r,[finding('保留记录')]):respond(r,[finding('不可信')],['缺少访问证据'],'blocked');
-  }});
-  assert.equal(calls,2);
-  assert.equal(result.state,'partial');
-  assert.deepEqual(result.recommendations.map(x=>[x.topic,x.agreement]),[['保留记录','provisional']]);
-  assert.ok(result.unresolved.some(v=>v.reason==='blocked'));
+test('keeps both first-round views and the surviving cross-question when round two fails', async () => {
+  const result = await runTea({ question, async runPerspective({ name }, _prompt, { round }) {
+    if (round === 2 && name === '务实推进视角') throw new Error('交锋失败');
+    return round === 1 ? `${name}的原始观点` : '基于现有文件，我仍反对。';
+  } });
+  assert.equal(result.partial, true);
+  assert.equal(result.perspectives[0].error, '交锋失败');
+  assert.match(result.markdown, /务实推进视角的原始观点/);
+  assert.match(result.markdown, /审慎反方视角的原始观点/);
+  assert.match(result.markdown, /我仍反对/);
 });
 
-test('rejects stale identities, unsafe evidence and oversized input without re-dispatch',async()=>{
-  let calls=0;
-  const runPerspective=r=>{
-    calls++;
-    return r.perspective==='explore'?{...respond(r,[finding('错身份')]),requestId:r.requestId+':old'}
-      :respond(r,[finding('越界','support',[{path:'../private.txt',line:1}])]);
-  };
-  const result=await runTea({...options,crossQuestion:true,runPerspective});
-  assert.equal(result.state,'partial');
-  assert.equal(calls,2);
-  assert.ok(result.reports.every(x=>x.response.status==='unknown'));
-  assert.deepEqual(result.recommendations,[]);
-  await assert.rejects(runTea({...options,question:'x'.repeat(1501),runPerspective}),/茶话需要/);
-  assert.equal(calls,2);
+test('rejects a blank question before calling a perspective', async () => {
+  await assert.rejects(runTea({ question: ' \n ', runPerspective: () => assert.fail('unexpected dispatch') }), /question/);
 });
 
-test('cancellation fences a late response and preserves already returned supported observations',async()=>{
-  const cancellation=new AbortController(), slow=deferred(), started=deferred();
-  let calls=0;
-  const pending=runTea({...options,crossQuestion:true,signal:cancellation.signal,runPerspective:(r,{signal})=>{
-    calls++;
-    if(r.perspective==='explore')return respond(r,[finding('直接观察')]);
-    assert.equal(signal.aborted,false);
-    started.resolve(r);
-    return slow.promise;
-  }});
-  const request=await started.promise;
-  await new Promise(resolve=>setImmediate(resolve));
-  cancellation.abort();
-  const result=await pending;
-  assert.equal(result.state,'cancelled');
-  assert.deepEqual(result.recommendations.map(x=>x.topic),['直接观察']);
-  slow.resolve(respond(request,[finding('迟到')]));
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(calls,2);
-  assert.deepEqual(result.recommendations.map(x=>x.topic),['直接观察']);
+test('aborts a stalled perspective without dropping the completed one', async () => {
+  const controller = new AbortController();
+  const late = Promise.withResolvers();
+  const calls = [];
+  const pending = runTea({ question, signal: controller.signal, runPerspective({ name }, _prompt, { round, signal }) {
+    calls.push({ round, signal });
+    return name === '务实推进视角' ? '先改网关。' : late.promise;
+  } });
+
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  const result = await Promise.race([pending, new Promise(resolve => setImmediate(resolve))]);
+  late.resolve('迟到的观点');
+  assert.ok(result, 'abort should settle even if the perspective ignores the signal');
+  assert.deepEqual(calls, [{ round: 1, signal: controller.signal }, { round: 1, signal: controller.signal }]);
+  assert.equal(result.partial, true);
+  assert.equal(result.perspectives[0].round1, '先改网关。');
+  assert.equal(result.perspectives[1].round1, '');
+  assert.match(result.markdown, /已中断/);
+  assert.doesNotMatch(result.markdown, /迟到的观点/);
 });
 
-test('overall time budget ends a stalled port without starting a second round',async()=>{
-  let calls=0;
-  const result=await runTea({...options,timeoutMs:20,crossQuestion:true,runPerspective:()=>{
-    calls++;
-    return new Promise(()=>{});
-  }});
-  assert.equal(result.state,'timed_out');
-  assert.ok(result.reports.every(x=>x.response.status==='timed_out'));
-  assert.equal(calls,2);
+test('does not dispatch work when the signal is already aborted', async () => {
+  const dispatched = [];
+  const result = await runTea({ question, signal: AbortSignal.abort(), runPerspective(perspective) {
+    dispatched.push(perspective);
+    return '不应该出现。';
+  } });
+  assert.deepEqual(dispatched, []);
+  assert.equal(result.partial, true);
 });
 
-test('native worker adapter binds exact dispatch and discards citations absent from that dispatch',()=>{
-  const r={...options,requestId:'session-1:cross_question:explore',perspective:'explore',phase:'cross_question',
-    question:'问'.repeat(800),
-    peerObservation:{topic:'topic',stance:'support',reason:'"'.repeat(480),evidence},
-    history:['PRIVATE NEVER IN PROMPT'],
-  };
-  const prompt=teaPerspectiveTask(r);
-  assert.ok(prompt.length<=1500);
-  assert.match(prompt,/finish/);
-  assert.doesNotMatch(prompt,/PRIVATE NEVER IN PROMPT/);
-  const receipt={id:'child-1',revision:2,state:'answered',
-    answer:JSON.stringify({findings:[finding('主张','support',[
-      {path:'src/demo.js',line:7},{path:'src/demo.js',line:8},{path:'src/unread.js',line:7},
-    ])],unresolved:[]}),
-    steps:[{action:'read',state:'observed',fact:{path:'src/demo.js',digest:'a'.repeat(64),from:7}},
-      {action:'read',state:'rejected',fact:{path:'src/unread.js',digest:'b'.repeat(64),from:7}}],
-  };
-  assert.equal(teaResponseFromWorker(r,{childId:'child-1',revision:1,receipt}).status,'unknown');
-  assert.equal(teaResponseFromWorker(r,{childId:'other',revision:2,receipt}).status,'unknown');
-  const response=teaResponseFromWorker(r,{childId:'child-1',revision:2,receipt});
-  assert.equal(response.requestId,r.requestId);
-  assert.deepEqual(response.findings[0].evidence,[{path:'src/demo.js',line:7}]);
+test('uses independent read-only Pi sessions for custom perspectives', async () => {
+  const perspectives = [
+    { name: '存储', focus: '看缓存接口' }, { name: '会话', focus: '找会话隔离风险' },
+  ];
+  const sessions = [];
+  const result = await runTea({ question, cwd: '/work', perspectives, async createSession(options) {
+    const index = sessions.length;
+    const session = { options, prompts: [], disposed: false };
+    sessions.push(session);
+    return {
+      async prompt(prompt) { session.prompts.push(prompt); },
+      getLastAssistantText() {
+        return session.prompts.length === 1 ? `${perspectives[index].name}的代码依据` : `${perspectives[index].name}的反对理由`;
+      },
+      dispose() { session.disposed = true; },
+    };
+  } });
+  assert.equal(result.partial, false);
+  assert.equal(sessions.length, 2);
+  for (const [index, session] of sessions.entries()) {
+    const { name, focus } = perspectives[index];
+    const peer = perspectives[1 - index].name;
+    assert.deepEqual(Object.keys(session.options).sort(), ['cwd', 'readOnly', 'systemPrompt']);
+    assert.equal(session.options.cwd, '/work');
+    assert.equal(session.options.readOnly, true);
+    assert.ok(session.options.systemPrompt.includes(focus));
+    assert.equal(session.prompts.length, 2);
+    assert.ok(session.prompts[1].includes(`${peer}的代码依据`));
+    assert.deepEqual(result.perspectives[index], { name, round1: `${name}的代码依据`, round2: `${name}的反对理由` });
+    assert.equal(session.disposed, true);
+  }
 });

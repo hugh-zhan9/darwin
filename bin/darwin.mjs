@@ -15,38 +15,37 @@ async function gatewayService(){
   const { Service } = await import('../src/service.mjs');
   return new Service({root,codeRoot,executable});
 }
-const help = `Darwin（达尔文）— 飞书 Agent 网关（命令：darwin / .darwin）
+const help = `Darwin（达尔文）— 本机研发 Agent 与飞书网关
 用法：darwin [命令] [选项]
-  darwin        在交互式终端打开 Agent；--plain 使用纯文本模式（不启动网关）
-                --dangerously-skip-permissions 在 Git 目录显式启用本次会话的工作区编辑 bypass
-  install      安装到 ~/.local/bin，启用 macOS 登录自启并立即启动
-  start        启动已安装的网关；复用或启动 Codex 后端
+  darwin       打开 Agent，非终端时从 stdin 读取提示词
+               --plain  使用纯文本界面
+               --mode plan|ask|auto-edit|full-auto  权限模式（默认 ask）
+               --yolo / --dangerously-skip-permissions  使用 full-auto 模式
+               --model provider/id  选择模型
+               --thinking off|minimal|low|medium|high|xhigh|max  思考深度
+               --speed default|flex|fast|ultrafast|priority  速度档位
+               -c / --continue  继续最近会话；--resume ID  恢复指定会话
+               -p / --print PROMPT  运行一次并输出到 stdout
+               --config PATH  指定配置
+  setup        设置默认模型（也可用 darwin agent setup）
+  tea QUESTION 双视角只读茶话
+  alt          未发生的历史：list | add | reopen | adopt
+  fix TARGET   快修 Issue 编号或描述
+
+网关：
+  install      安装命令，启用 macOS 登录自启并立即启动
+  start        启动网关；复用或启动 Codex 后端
   stop         停止网关，保留下次登录自启和 Codex 后端
-  restart      正常停止并重启网关；Codex 任务不受影响
-  ui           打开本机研发工作台；--url 仅供桌面启动器取得一次性地址
-  agent        本机交互 Agent：chat --project NAME [--plain] [--resume ID] [--write-worktree] [--allow-worker] [--allow-objection] [--rapport ID] [--allow-peer-read [--allow-peer-propose] [--peer-input REQUEST | --peer-reply REQUEST]] [--config PATH]
-               交互式模型配置：setup [--config PATH] [--allow-local]
-               可选本机验收：--assert-json PATH --json-pointer PTR --json-equals SCALAR
-               查看会话回执：chat --project NAME --status ID [--config PATH]
-               主 Agent 同侪通信：peer help（同一用户、同一项目，本机）
-               本机只读目标：verify-head --project NAME --commit SHA [--config PATH]
-               查验回执：status RUN_ID [--config PATH]
-               茶话：chat --project NAME --tea [--config PATH]
-               决策、偏好、离席、异议：records --help
-               着落及约定：continuity --help
-  execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
-  status       查看安装、运行及启动就绪状态；支持 --json
-  logs         查看最近日志；--lines N（1～1000，默认100）
+  restart      正常停止并重启网关
+  ui           打开本机工作台；--url 输出一次性地址，--delivery ID 直达交付
+  status       查看运行和就绪状态；支持 --json
+  logs         查看日志；--lines N（1～1000，默认100）
   check        校验项目配置和 Codex 连接，不调用模型
-  doctor       检查依赖、目录、飞书认证和实时连接；支持 --json，不调用模型
-  uninstall    取消自启并移除命令；保留配置、会话、日志及 Codex 后端
-  agent logs   查看本机终端 Agent 诊断（--session ID / --lines N）
-               Observe a local run: --run UUID [--after CURSOR] [--lines N] [--follow]
+  doctor       检查依赖、目录、飞书认证和实时连接；支持 --json
+  execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
+  uninstall    取消自启并移除命令，保留数据和 Codex 后端
   --help       显示帮助
-  --version    显示版本
-配置：应用版位于 ~/Library/Application Support/darwin；开发版位于项目目录。可在任意目录执行。
-自动启动指当前 macOS 用户登录后启动；不要求 sudo。
-重启/停止会终止网关拥有的 Claude 任务；Codex 共享后端保持运行。`;
+  --version    显示版本`;
 
 export function parse(args) {
   if (!args.length || (args.length === 1 && ['--help', 'help', '--plain'].includes(args[0]))) return { command: 'help' };
@@ -69,16 +68,6 @@ export function parse(args) {
 }
 
 export async function main(args = process.argv.slice(2), service) {
-  const chatFlags=['--plain','--dangerously-skip-permissions'];
-  const bareChat=args.every(arg=>chatFlags.includes(arg))&&new Set(args).size===args.length;
-  if(bareChat&&process.stdin.isTTY&&process.stdout.isTTY) {
-    const {runBareChatCli}=await import('../src/darwin-chat.mjs');
-    return runBareChatCli(join(root,'config.json'),process.cwd(),{
-      plain:args.includes('--plain'),bypass:args.includes('--dangerously-skip-permissions'),
-    });
-  }
-  if(args.includes('--dangerously-skip-permissions'))
-    throw new Error('Permission bypass is only available in a bare interactive Darwin session.');
   if (bundled && args[0] === '--run-service') {
     if (args.length !== 3 || realpathSync(args[1]) !== realpathSync(root)) throw new Error('内部启动参数无效。');
     process.loadEnvFile(join(root, '.env'));
@@ -86,50 +75,24 @@ export async function main(args = process.argv.slice(2), service) {
     await runService(root, args[2]);
     return;
   }
-  if (args[0] === 'agent' && args[1] === 'setup') {
+  const [command, ...rest] = args;
+  const configPath = join(root, 'config.json');
+  if (command === 'setup' || command === 'agent' && rest[0] === 'setup') {
     const { runAgentSetup } = await import('../src/darwin-agent-setup.mjs');
-    return runAgentSetup(args.slice(2),join(root,'config.json'));
+    return runAgentSetup(command === 'setup' ? rest : rest.slice(1), configPath);
   }
-  if (args[0] === 'agent' && args[1] === 'peer') {
-    const { runPeerCli } = await import('../src/darwin-peer-cli.mjs');
-    return runPeerCli(args.slice(2), join(root, 'config.json'));
+  if (['tea', 'alt', 'fix'].includes(command)) {
+    const { fixPrompt, parseCliArgs, runDarwinCli, runStandaloneAltCli, runStandaloneTeaCli } = await import('../src/darwin-runtime.mjs');
+    const index = rest.indexOf('--config');
+    const config = index < 0 ? configPath : parseCliArgs(rest.splice(index, 2)).configPath;
+    const cwd = process.cwd();
+    if (command === 'tea') return runStandaloneTeaCli(rest, config, cwd);
+    if (command === 'alt') return runStandaloneAltCli(rest, config, cwd);
+    return runDarwinCli({ configPath: config, cwd, prompt: fixPrompt(rest.join(' ')) });
   }
-  if (args[0] === 'agent' && args[1] === 'logs') {
-    if(args.slice(2).some(arg=>['--run','--after','--follow'].includes(arg))){
-      const {runChatObserveCli}=await import('../src/darwin-chat-log.mjs');
-      return runChatObserveCli(args.slice(2));
-    }
-    const {runChatLogsCli}=await import('../src/darwin-chat.mjs');
-    return runChatLogsCli(args.slice(2));
-  }
-  if (args[0] === 'agent' && args[1] === 'chat') {
-    const { runChatCli } = await import('../src/darwin-chat.mjs');
-    return runChatCli(args.slice(2), join(root, 'config.json'));
-  }
-  if (args[0] === 'agent' && args[1] === 'records') {
-    const { runDarwinRecordsCli } = await import('../src/darwin-records-cli.mjs');
-    const { loadChatConfig, inspectChatReceipt } = await import('../src/darwin-chat.mjs');
-    return runDarwinRecordsCli(args.slice(2),{
-      loadConfig:(path,project)=>loadChatConfig(resolve(path??join(root,'config.json')),project),
-      inspectSession:inspectChatReceipt,
-    });
-  }
-  if (args[0] === 'agent' && args[1] === 'continuity') {
-    const { runContinuityCli } = await import('../src/darwin-continuity-cli.mjs');
-    return runContinuityCli(args.slice(2),join(root,'config.json'));
-  }
-  if (args[0] === 'agent') {
-    const { parseAgentGoal, readAgentGoal, verifyAgentHead } = await import('../src/agent-goal.mjs');
-    const goal = parseAgentGoal(args.slice(1));
-    const config = goal.configPath
-      ? (await import('../src/config.mjs')).loadConfig(resolve(goal.configPath), {}, false)
-      : (service ?? await gatewayService()).config();
-    const receipt = goal.operation === 'status'
-      ? readAgentGoal(config.stateDir, goal.id)
-      : verifyAgentHead(config, goal, id => console.error(`目标运行 ID: ${id}`));
-    console.log(JSON.stringify(receipt));
-    if (goal.operation !== 'status' && receipt.state !== 'verified') process.exitCode = 2;
-    return;
+  if (!command || (command.startsWith('-') && !['--help', '--version'].includes(command))) {
+    const { parseCliArgs, runDarwinCli } = await import('../src/darwin-runtime.mjs');
+    return runDarwinCli({ configPath, ...parseCliArgs(args) });
   }
   const options = parse(args);
   if (options.command === 'help') return console.log(help);

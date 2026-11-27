@@ -856,5 +856,5 @@ export class Workflow extends EventEmitter {
       } catch { return {...session,model:null,reasoningEffort:null,metadataState:'unavailable'}; }
     }))};
   }
-  list() { return this.db.all('delivery').reverse().map(d=>({id:d.id,title:d.title,project:d.project,stage:d.stage,...presentation(d),state:this.isStarting(d)?'ready':d.state,summary:d.summary,error:d.error,revision:d.revision,sourceChanged:d.sourceChanged,...(!canExecute(d)?{readOnly:true,executionMode:d.executionMode,compatibilityError:compatibilityError().message}:{})})); }
+  list() { return this.db.all('delivery').reverse().map(d=>({id:d.id,title:d.title,project:d.project,stage:d.stage,...presentation(d),state:this.isStarting(d)?'ready':d.state,summary:d.summary,error:d.error,revision:d.revision,sourceChanged:d.sourceChanged,...(d.executionMode?{executionMode:d.executionMode}:{}),...(d.roomId?{roomId:d.roomId}:{}),...(!canExecute(d)?{readOnly:true,executionMode:d.executionMode,compatibilityError:compatibilityError().message}:{})})); }
 }

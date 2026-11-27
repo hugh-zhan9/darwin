@@ -1,0 +1,404 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { parse as parseYaml } from 'yaml';
+import { PiMcp } from './agents/pi-mcp.mjs';
+
+export function loadDarwinSkills({ cwd, homeDir = homedir() }) {
+  const skills = new Map();
+  const bytes = Buffer.alloc(16 * 1024);
+  for (const [scope, directory, folder] of [
+    ['user', homeDir, '.agents'],
+    ['user', homeDir, '.darwin'],
+    ['project', cwd, '.agents'],
+    ['project', cwd, '.darwin'],
+  ]) {
+    const root = resolve(directory, folder, 'skills');
+    let entries;
+    try { entries = readdirSync(root); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    for (const entry of entries.sort()) {
+      const path = join(root, entry, 'SKILL.md');
+      let fd;
+      try { fd = openSync(path, 'r'); }
+      catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error.code)) continue; throw error; }
+      let source;
+      try {
+        const length = readSync(fd, bytes);
+        source = new TextDecoder().decode(bytes.subarray(0, length), { stream: length === bytes.length });
+      } finally { closeSync(fd); }
+      const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(source);
+      let metadata = null;
+      if (frontmatter?.index === 0) {
+        try { metadata = parseYaml(frontmatter[1]); } catch { metadata = null; }
+      }
+      const body = frontmatter?.index === 0 ? source.slice(frontmatter[0].length) : source;
+      const name = metadata?.name ?? entry;
+      const description = metadata?.description ?? body.split(/\r?\n/).find(line => line.trim())?.trim() ?? '';
+      skills.set(name, { name, description, path, body, scope });
+    }
+  }
+  return [...skills.values()];
+}
+
+export function formatSkillsSystemPrompt(skills) {
+  if (!skills.length) return '';
+  return ['## Darwin skills', 'Use the relevant skill when it applies. Read its SKILL.md at the listed path before following its instructions.',
+    ...skills.map(({ name, description, path }) => `- ${name}: ${String(description).replace(/\s+/g, ' ').trim()} (${path})`)].join('\n');
+}
+
+export function formatSkillsForDisplay(skills, query = '') {
+  if (!skills.length) return '当前未发现可用技能（可放在 ~/.agents/skills 或 ~/.darwin/skills）。';
+  const scopes = { project: '项目技能', user: '用户技能' };
+  query = query.trim();
+  if (query) {
+    const keyword = query.toLowerCase();
+    const exact = skills.find(({ name }) => String(name).toLowerCase() === keyword);
+    if (exact) {
+      const { name, scope, path, description, body } = exact;
+      return `## 技能：${name}\n\n来源：${scopes[scope]}\n路径：${path}\n调用：/${name} <你的要求>（重名时可用 /skill ${name} <你的要求>）\n\n简介：${description}\n\n### 正文预览\n${[...body].slice(0, 600).join('')}`;
+    }
+    skills = skills.filter(({ name, description }) => [name, description].some(text => String(text).toLowerCase().includes(keyword)));
+    if (!skills.length) return `未找到匹配「${query}」的技能。`;
+  }
+
+  const lines = [`已加载技能（共 ${skills.length} 个）· 直接输入 /<技能名> <要求> 调用，/skills <名称> 查看详情`];
+  for (const [scope, heading] of Object.entries(scopes)) {
+    const group = skills.filter(skill => skill.scope === scope);
+    if (!group.length) continue;
+    lines.push('', `### ${heading}`);
+    for (const { name, description } of group) {
+      const summary = [...String(description).replace(/\s+/g, ' ').trim()];
+      lines.push(`- ${String(name).replace(/\s+/g, ' ').trim()} — ${summary.length > 48 ? summary.slice(0, 47).join('') + '…' : summary.join('')}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function expandSkillPrompt(skills, input, reserved = new Set()) {
+  const trimmed = String(input ?? '').trim();
+  if (!trimmed.startsWith('/')) return null;
+  const [command, rest = ''] = trimmed.split(/\s+(.+)/s, 2);
+  let target, userRequest;
+  if (command === '/skill') {
+    const [name = '', body = ''] = rest.trim().split(/\s+(.+)/s, 2);
+    if (!name) return null;
+    target = name;
+    userRequest = body.trim();
+  } else {
+    if (reserved.has(command)) return null;
+    target = command.slice(1);
+    userRequest = rest.trim();
+  }
+  const lowered = target.toLowerCase();
+  const skill = skills.find(({ name }) => String(name).toLowerCase() === lowered);
+  if (!skill) return null;
+  return {
+    skill,
+    prompt: [
+      `请严格按照技能「${skill.name}」（${skill.path}）的说明执行本次任务。`,
+      `<skill name="${skill.name}" path="${skill.path}">\n${skill.body.trim()}\n</skill>`,
+      `用户请求：${userRequest || '请按该技能说明开始。'}`,
+    ].join('\n\n'),
+  };
+}
+
+export async function openDarwinMcp(config) {
+  const servers = config?.mcpServers;
+  const serverNames = servers && typeof servers === 'object' && !Array.isArray(servers) ? Object.keys(servers) : [];
+  if (!serverNames.length) return { tools: [], close: async () => {}, serverNames };
+  const allowed = Array.isArray(config.mcpTools) && config.mcpTools.length
+    ? config.mcpTools : serverNames.map(name => `mcp__${name}__*`);
+  try {
+    const mcp = new PiMcp(servers, allowed);
+    await mcp.open();
+    const tools = mcp.definitions.map(({ name, description, inputSchema }) => ({
+      name, label: name, description, parameters: inputSchema,
+      async execute(_id, args, signal) {
+        const { content, structuredContent, isError } = await mcp.call(name, args, signal);
+        const blocks = content.map(block => block.type === 'text' || block.type === 'image'
+          ? block : { type: 'text', text: JSON.stringify(block) });
+        if (!blocks.length && structuredContent !== undefined) blocks.push({ type: 'text', text: JSON.stringify(structuredContent) });
+        return { content: blocks, details: { structuredContent, isError } };
+      },
+    }));
+    return { tools, close: () => mcp.close(), serverNames };
+  } catch (error) {
+    console.warn(`Darwin MCP 已停用：${error.message}`);
+    return { tools: [], close: async () => {}, serverNames, error };
+  }
+}
+
+const workbenchOffline = '本机 Darwin 工作台未运行，请先执行 `darwin start`';
+
+export function createWorkbenchClient(stateDir, { fetchImpl = fetch } = {}) {
+  let origin, session;
+
+  async function send(url, options) {
+    try { return await fetchImpl(url, { ...options, redirect: 'error' }); }
+    catch (error) { throw new Error(workbenchOffline, { cause: error }); }
+  }
+
+  async function pair() {
+    let descriptor;
+    try { descriptor = JSON.parse(readFileSync(join(stateDir, 'workbench.json'), 'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') throw new Error(workbenchOffline); throw error; }
+    const url = new URL(descriptor.origin);
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.href !== `${url.origin}/`
+      || typeof descriptor.bootstrap !== 'string' || !descriptor.bootstrap) throw new Error('本机工作台入口描述无效。');
+
+    const ticketResponse = await send(`${url.origin}/api/tickets`, {
+      method: 'POST', headers: { Authorization: `Bearer ${descriptor.bootstrap}` }, signal: AbortSignal.timeout(5000),
+    });
+    if (!ticketResponse.ok) throw new Error(`本机工作台配对失败（HTTP ${ticketResponse.status}）。`);
+    const paired = new URL((await ticketResponse.json()).url);
+    const ticket = new URLSearchParams(paired.hash.slice(1)).get('ticket');
+    if (paired.origin !== url.origin || !ticket) throw new Error('本机工作台配对回执无效。');
+
+    const response = await send(`${url.origin}/api/pair`, {
+      method: 'POST', headers: { Origin: url.origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticket }), signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error(`本机工作台配对失败（HTTP ${response.status}）。`);
+    const { csrf } = await response.json();
+    const cookie = response.headers.get('set-cookie')?.split(';')[0];
+    if (!cookie?.startsWith('god_workbench=') || !csrf) throw new Error('本机工作台配对回执无效。');
+    origin = url.origin;
+    return { cookie, csrf };
+  }
+
+  async function request(method, path, body) {
+    const { cookie, csrf } = await (session ??= pair().catch(error => { session = undefined; throw error; }));
+    const url = new URL(path, origin);
+    if (url.origin !== origin || !url.pathname.startsWith('/api/')) throw new Error('工作台 API 路径无效。');
+    const response = await send(url.href, {
+      method, signal: AbortSignal.timeout(120_000),
+      headers: method === 'GET' ? { Cookie: cookie }
+        : { Cookie: cookie, Origin: origin, 'X-God-Csrf': csrf, 'Content-Type': 'application/json' },
+      body: method === 'POST' ? JSON.stringify(body) : undefined,
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error?.message ?? `工作台请求失败（HTTP ${response.status}）。`);
+    return result;
+  }
+
+  return { get origin() { return origin; }, get: path => request('GET', path), post: (path, body) => request('POST', path, body) };
+}
+
+const string = { type: 'string', minLength: 1 };
+const strings = { type: 'array', items: string };
+const boolean = { type: 'boolean' };
+const subagentTask = {
+  role: string, task: string, mode: { type: 'string', enum: ['read', 'write'] }, model: string,
+  agent: { type: 'string', enum: ['darwin', 'codex', 'claude', 'agy'] }, profile: string,
+  reasoningEffort: string, serviceTier: string, sessionId: string,
+};
+const runFile = promisify(execFile);
+
+function result(details, text = typeof details === 'string' ? details : JSON.stringify(details, null, 2)) {
+  return { content: [{ type: 'text', text }], details };
+}
+
+export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hindsight, runTea, runSubagent, notifyMain,
+  runGh = async (args, options) => (await runFile('gh', args, options)).stdout,
+  workbenchClient = createWorkbenchClient(stateDir),
+}) {
+  return [
+    {
+      name: 'darwin_tea', label: 'Darwin 茶话', description: '在当前代码库发起双视角只读探讨。',
+      parameters: { type: 'object', properties: { question: string, perspectives: strings }, required: ['question'] },
+      async execute(_id, { question, perspectives }, signal) {
+        if (!runTea) return result('当前会话未接入 Darwin 茶话。');
+        const tea = await runTea({ cwd, projectId, question, perspectives, signal });
+        return result(tea, tea.markdown);
+      },
+    },
+    ...(runSubagent ? [{
+      name: 'darwin_subagent', label: 'Darwin 子代理',
+      description: '派发 1 到 6 个持久子代理进行只读调研或写入分治，可选本机 codex、claude、agy 或预设 profile（如 codex-sol、codex-astra）。connect 或 spawn 可传入已有 sessionId 并双向通信。支持 background 后台执行、send 续聊、list/status 查询、wait 汇总和 abort 中止。',
+      parameters: { type: 'object', properties: {
+        ...subagentTask,
+        action: { type: 'string', enum: ['spawn', 'connect', 'send', 'list', 'status', 'wait', 'abort'] },
+        background: boolean, agentId: string, agentIds: strings, message: string, wait: boolean,
+        tasks: { type: 'array', minItems: 1, maxItems: 6,
+          items: { type: 'object', properties: subagentTask, required: ['task'] } },
+      } },
+      async execute(_id, args, signal) {
+        const out = await runSubagent({ ...args, cwd, signal });
+        return result(out, out.markdown ?? JSON.stringify(out, null, 2));
+      },
+    }] : []),
+    ...(notifyMain ? [{
+      name: 'notify_main', label: '汇报给主线程', description: '向主线程实时发送重要进展、关键发现或请示。',
+      parameters: { type: 'object', required: ['message'], properties: { message: string } },
+      execute(_id, { message }) {
+        notifyMain(message);
+        return result({ delivered: true }, '已发送给主线程。');
+      },
+    }] : []),
+    {
+      name: 'darwin_history', label: '未发生的历史', description: '读取、记录、重开或采纳当前项目未选中的方案。',
+      parameters: { type: 'object', required: ['action'], properties: {
+        action: { type: 'string', enum: ['list', 'record', 'reopen', 'adopt'] },
+        topic: string, chosen: string, alternative: string, reason: string, reopenWhen: string, files: strings,
+        id: string, note: string, query: string,
+      } },
+      async execute(_id, { action, topic, chosen, alternative, reason, reopenWhen, files, id, note, query }) {
+        const { defaultHistoryPath, listAlternatives, recordAlternative, updateAlternative,
+          findRelevantAlternatives, formatAlternativesMarkdown } = await import('./darwin-history.mjs');
+        const store = { storePath: defaultHistoryPath({ stateDir, cwd }), project: projectId ?? '' };
+        switch (action) {
+          case 'list': {
+            const items = query ? findRelevantAlternatives({ ...store, query }) : listAlternatives(store);
+            return result(items, formatAlternativesMarkdown(items) || '没有匹配的未发生的历史记录。');
+          }
+          case 'record': return result(recordAlternative({ ...store, topic, chosen, alternative, reason, reopenWhen, files, hindsight }));
+          case 'reopen':
+          case 'adopt':
+            if (!id) throw new Error('重开或采纳方案时必须提供 id。');
+            if (!listAlternatives(store).some(item => item.id === id)) throw new Error(`当前项目找不到未发生的历史记录：${id}`);
+            return result(updateAlternative({ storePath: store.storePath, id, status: action === 'reopen' ? 'reopened' : 'adopted', note }));
+        }
+      },
+    },
+    {
+      name: 'darwin_memory', label: 'Darwin 项目记忆', description: '召回、保存项目记忆或查看 Hindsight 状态。',
+      parameters: { type: 'object', required: ['action'], properties: {
+        action: { type: 'string', enum: ['recall', 'retain', 'status'] },
+        query: string, title: string, content: string, kind: string, tags: strings, limit: { type: 'integer', minimum: 0 },
+      } },
+      async execute(_id, { action, query, title, content, kind, tags, limit }) {
+        if (!hindsight) return result('当前会话未配置 Hindsight 项目记忆。');
+        if (action === 'recall' && !query?.trim()) throw new Error('召回记忆需要 query。');
+        if (action === 'retain' && (!title?.trim() || !content?.trim())) throw new Error('保存记忆需要 title 和 content。');
+        try {
+          switch (action) {
+            case 'recall': return result(await hindsight.recall({ projectId, query, tags, limit }));
+            case 'retain': return result(await hindsight.retain({ projectId, title, content, kind, tags }));
+            case 'status': {
+              const status = await hindsight.status();
+              return status.online === false ? result(status, 'Hindsight 当前离线。') : result(status);
+            }
+          }
+        } catch (error) { return result(`Hindsight 暂不可用：${error.message}`); }
+      },
+    },
+    {
+      name: 'darwin_delivery', label: 'Darwin 研发交付', description: '列出、查看或发起交付，或对待决事项提交拍板。',
+      parameters: { type: 'object', required: ['action'], properties: {
+        action: { type: 'string', enum: ['list', 'status', 'start', 'decide'] },
+        deliveryId: string, title: string, body: { type: 'string' }, acceptance: { type: 'string' }, approve: boolean, note: string,
+      } },
+      async execute(_id, { action, deliveryId, title, body, acceptance, approve, note }) {
+        if (action === 'list') return result(await workbenchClient.get('/api/deliveries'));
+        if (action === 'start') {
+          if (!projectId || !title?.trim()) throw new Error('发起交付需要已配置的项目和 title。');
+          const source = await workbenchClient.post('/api/sources/local', { project: projectId, title, body, acceptance });
+          const input = { projectId, sourceId: source.sourceId, objectId: source.id, type: 'requirement' };
+          const { snapshotId, mappingRevision, integrationDigest, prepareHash } = await workbenchClient.post('/api/requirements/prepare', input);
+          const { id } = await workbenchClient.post('/api/deliveries', {
+            ...input, snapshotId, mappingRevision, integrationDigest, prepareHash, requestKey: randomUUID(),
+          });
+          const url = `${workbenchClient.origin ?? ''}/?delivery=${encodeURIComponent(id)}`;
+          return result({ deliveryId: id, url }, `交付已发起：${id}\n工作台：${url}`);
+        }
+        if (!deliveryId) throw new Error('查看或拍板时必须提供 deliveryId。');
+        const path = `/api/deliveries/${encodeURIComponent(deliveryId)}`;
+        if (action === 'status') return result(await workbenchClient.get(path));
+        if (!note?.trim()) throw new Error('提交拍板需要 note。');
+        const { revision } = await workbenchClient.get(path);
+        return result(await workbenchClient.post(`${path}/actions`, {
+          action: 'decide', expectedRevision: revision, note, requestKey: randomUUID(),
+          ...(approve === undefined ? {} : { approveImplementation: approve, reviseDesign: !approve }),
+        }));
+      },
+    },
+    {
+      name: 'darwin_room', label: 'Darwin 小黑屋', description: '列出、查看模板、查询状态、发起或向本机小黑屋多 Agent 协作室发消息。',
+      parameters: { type: 'object', required: ['action'], properties: {
+        action: { type: 'string', enum: ['list', 'templates', 'status', 'start', 'message'] },
+        deliveryId: string, title: string, body: { type: 'string' }, acceptance: { type: 'string' }, templateId: string, text: string,
+      } },
+      async execute(_id, { action, deliveryId, title, body, acceptance, templateId, text }) {
+        if (action === 'list') {
+          const { deliveries } = await workbenchClient.get('/api/deliveries');
+          return result(deliveries.filter(row => row.executionMode === 'room/v1').map(({ id, roomId, title, project, stage, state }) => ({
+            id, roomId, title, project, stage, state, url: `${workbenchClient.origin}/?delivery=${encodeURIComponent(id)}`,
+          })));
+        }
+        if (action === 'templates') return result((await workbenchClient.get('/api/room-templates')).items);
+        if (action === 'start') {
+          if (!projectId || !title?.trim()) throw new Error('发起小黑屋需要已配置的项目和 title。');
+          const source = await workbenchClient.post('/api/sources/local', { project: projectId, title, body, acceptance });
+          const { items } = await workbenchClient.get('/api/room-templates');
+          const tpl = templateId ? items.find(item => item.id === templateId) : items[0];
+          if (!tpl) throw new Error(templateId ? `找不到小黑屋团队模板：${templateId}` : '没有可用的小黑屋团队模板。');
+          const input = { projectId, objectId: source.id, type: 'requirement', sourceId: source.sourceId,
+            templateId: tpl.id, templateRevision: tpl.revision, directoryMode: true, directory: cwd };
+          const prepared = await workbenchClient.post('/api/rooms/prepare', input);
+          if (!prepared.canStart) throw new Error(prepared.unavailableReason || '小黑屋团队配置不完整，无法启动。');
+          const started = await workbenchClient.post('/api/rooms/start', {
+            ...input, integrationDigest: prepared.integrationDigest, prepareHash: prepared.prepareHash, requestKey: randomUUID(),
+          });
+          const url = `${workbenchClient.origin}/?delivery=${encodeURIComponent(started.deliveryId)}`;
+          return result({ deliveryId: started.deliveryId, roomId: started.roomId, state: started.state, url },
+            `小黑屋已发起：${title}（${started.deliveryId}）\n工作台：${url}`);
+        }
+        if (!deliveryId) throw new Error('查看小黑屋或发消息时必须提供 deliveryId。');
+        const path = `/api/deliveries/${encodeURIComponent(deliveryId)}/room`;
+        if (action === 'status') {
+          const [room, firstPage] = await Promise.all([workbenchClient.get(path), workbenchClient.get(`${path}/messages`)]);
+          let messages = firstPage.messages;
+          for (let page = firstPage; page.nextCursor;) {
+            page = await workbenchClient.get(`${path}/messages?afterSeq=${page.nextCursor}`);
+            messages = [...messages, ...page.messages].slice(-50);
+          }
+          return result({ room, messages });
+        }
+        if (!text?.trim()) throw new Error('向小黑屋发消息需要 text。');
+        const { revision } = await workbenchClient.get(path);
+        return result(await workbenchClient.post(`${path}/messages`, { text, expectedRevision: revision, requestKey: randomUUID() }));
+      },
+    },
+    {
+      name: 'darwin_issues', label: 'GitHub Issues', description: '查看 GitHub Issue，或生成定时巡检与快修任务模板。',
+      parameters: { type: 'object', required: ['action'], properties: {
+        action: { type: 'string', enum: ['list', 'view', 'watch_task'] }, repo: string,
+        number: { type: 'integer', minimum: 1 }, query: string,
+        state: { type: 'string', enum: ['open', 'closed', 'all'] }, schedule: string, overwrite: boolean,
+      } },
+      async execute(_id, { action, repo, number, query, state, schedule = '0 9 * * *', overwrite }, signal) {
+        if (action === 'watch_task') {
+          if (!projectId) throw new Error('生成定时任务需要已配置的项目。');
+          const { parseCron } = await import('./scheduler.mjs');
+          parseCron(schedule);
+          const slug = (repo ?? projectId).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 52);
+          const id = `issue-watch-${slug}`;
+          const directory = resolve(cwd, config.tasksDir ?? 'tasks');
+          const path = join(directory, `${id}.mjs`);
+          const selection = [repo && `仓库 ${repo}`, query && `搜索 ${query}`, `状态 ${state ?? 'open'}`].filter(Boolean).join('，');
+          const prompt = `用 gh 巡检 GitHub Issues（${selection}）。按影响整理新问题，对范围明确、改动小且可验证的问题做最小修复并运行相关测试。不要提交、推送或修改 Issue。报告 Issue 链接、修复与验证结果，以及需人工处理的事项。`;
+          mkdirSync(directory, { recursive: true });
+          try {
+            writeFileSync(path, `export default {\n  id: ${JSON.stringify(id)},\n  project: ${JSON.stringify(projectId)},\n  agent: ${JSON.stringify(config.defaultAgent ?? 'codex')},\n  schedule: ${JSON.stringify(schedule)},\n  prompt() { return ${JSON.stringify(prompt)}; },\n};\n`, { flag: overwrite ? 'w' : 'wx' });
+          } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+            return result({ path, written: false }, `任务已存在，未覆盖：${path}`);
+          }
+          return result({ path, id, written: true }, `已生成 ${path}。请在工作台「自动化」页点击重新加载。`);
+        }
+        if (action === 'view' && !number) throw new Error('查看 Issue 需要 number。');
+        const args = action === 'list'
+          ? ['issue', 'list', '--json', 'number,title,state,labels,url,updatedAt']
+          : ['issue', 'view', String(number), '--json', 'number,title,body,comments,labels,state,url'];
+        if (repo) args.push('--repo', repo);
+        if (action === 'list' && query) args.push('--search', query);
+        if (action === 'list' && state) args.push('--state', state);
+        return result(JSON.parse(await runGh(args, { cwd, signal })));
+      },
+    },
+  ];
+}

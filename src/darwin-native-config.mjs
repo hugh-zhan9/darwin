@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -60,6 +61,63 @@ export function readDarwinNativeConfig(input,{requireOwner=false,requirePrivate=
     return config;
   } finally{fs.closeSync(fd);}
 }
+const PROVIDER=/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+const MODEL=/^[A-Za-z0-9][A-Za-z0-9_./:@-]{0,159}$/;
+const KEY=/^[\x21-\x7e]{1,8192}$/;
+const ENV=/^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const EFFORT=/^[a-z][a-z0-9_-]{0,23}$/;
+const reject=()=>{throw new Error('Darwin 模型配置无效或未授权凭据环境变量。');};
+function endpoint(raw,allowLocal) {
+  if(typeof raw!=='string'||raw.length>2048||/[\s\\?#\u0000-\u001f\u007f]/.test(raw))reject();
+  let url;
+  try{url=new URL(raw);}catch{reject();}
+  const literalLocal=/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:\/|$)/.test(raw);
+  if(!url.hostname||url.username||url.password||
+     !(raw.startsWith('https://')&&url.protocol==='https:'||literalLocal&&url.protocol==='http:'&&allowLocal===true))
+    reject();
+  url.pathname=url.pathname.replace(/\/+$/,'');
+  if(!url.pathname.endsWith('/chat/completions'))url.pathname=url.pathname.replace(/\/$/,'')+'/chat/completions';
+  return url;
+}
+function catalog(providers){
+  if(!record(providers)||Object.keys(providers).length<1||Object.keys(providers).length>32)reject();
+  const models=[];
+  for(const [id,p] of Object.entries(providers)){
+    if(!PROVIDER.test(id)||!record(p)||!Array.isArray(p.models)||!p.models.length||p.models.length>64)reject();
+    const seen=new Set();
+    for(const item of p.models){
+      if(!record(item)||typeof item.id!=='string'||!MODEL.test(item.id)||seen.has(item.id))reject();
+      seen.add(item.id);
+      const levels=item.efforts??item.effort??[];
+      if(!Array.isArray(levels)||levels.length>16||new Set(levels).size!==levels.length||levels.some(x=>typeof x!=='string'||!EFFORT.test(x)))
+        reject();
+      models.push({provider:id,id:item.id,levels:[...levels]});
+    }
+  }
+  return models;
+}
+function resolveModel(config){
+  if(!record(config))reject();
+  const providers=config.modelProviders, models=catalog(providers), selected=config.selectedModel??config.defaultModel;
+  if(!record(selected)||typeof selected.provider!=='string'||typeof selected.id!=='string')reject();
+  const chosen=models.find(x=>x.provider===selected.provider&&x.id===selected.id);
+  if(!chosen)reject();
+  const provider=providers[chosen.provider], target=endpoint(provider.baseUrl,provider.allowLocal);
+  const remote=target.protocol==='https:';
+  const inline=own(provider,'apiKey'), envRef=own(provider,'apiKeyEnv');
+  if(inline&&(envRef||config[PRIVATE_INLINE_AUTH]!==true||typeof provider.apiKey!=='string'||!KEY.test(provider.apiKey)||
+    target.href.includes(provider.apiKey)||(chosen.provider.includes(provider.apiKey)||chosen.id.includes(provider.apiKey)))||
+    !inline&&(remote||envRef)&&(typeof provider.apiKeyEnv!=='string'||!ENV.test(provider.apiKeyEnv)))
+    reject();
+  const selection=Object.freeze({provider:chosen.provider,id:chosen.id});
+  const binding=createHash('sha256').update(JSON.stringify(['darwin-direct/v1',target.href,selection.provider,selection.id])).digest('hex');
+  return {target,selection,binding};
+}
+export function describeDarwinModel(config){
+  const {target,selection,binding}=resolveModel(config);
+  return {selection,destination:target.href,binding};
+}
+
 export function nativeModelFields(config){
   return {modelProviders:config.modelProviders,defaultModel:config.defaultModel,trustedChatRecipient:config.trustedChatRecipient,[PRIVATE_INLINE_AUTH]:config[PRIVATE_INLINE_AUTH]===true};
 }

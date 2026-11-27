@@ -1,0 +1,1342 @@
+import { spawnSync } from 'node:child_process';
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline/promises';
+import { createAgentSessionFromServices, createAgentSessionServices, ModelRegistry, SessionManager } from '@earendil-works/pi-coding-agent';
+import { parse as splitArgs } from 'shell-quote';
+import { HindsightMemory } from '../packages/god-integrations/hindsight.mjs';
+import { inspectDarwinDiff } from './darwin-chat-diff.mjs';
+import { defaultHistoryPath, findRelevantAlternatives, formatAlternativesMarkdown, listAlternatives, recordAlternative, updateAlternative } from './darwin-history.mjs';
+import { PRIVATE_INLINE_AUTH, readDarwinNativeConfig } from './darwin-native-config.mjs';
+import { SubagentManager } from './darwin-subagent.mjs';
+import { createExternalAgentSession, EXTERNAL_AGENTS, resolveSubagentProfile } from './darwin-external-agent.mjs';
+import { runTea } from './darwin-tea.mjs';
+import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
+import { createDarwinTools, expandSkillPrompt, formatSkillsForDisplay, formatSkillsSystemPrompt, loadDarwinSkills, openDarwinMcp } from './darwin-workflow-bridge.mjs';
+
+export const PERMISSIONS = ['plan', 'ask', 'auto-edit', 'full-auto'];
+export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const SPEED_TIERS = ['default', 'flex', 'fast', 'ultrafast', 'priority'];
+const modeLabels = { plan: 'Plan', ask: 'Ask', 'auto-edit': 'Auto-edit', 'full-auto': 'Full-auto' };
+const modeDescriptions = { plan: '只读查看和规划', ask: '执行修改时询问', 'auto-edit': '自动编辑文件，其他操作仍询问', 'full-auto': '自动执行所有工具' };
+const thinkingDescriptions = { off: '关闭推理', minimal: '极简思考', low: '轻量思考', medium: '均衡思考',
+  high: '深度思考', xhigh: '超深思考', max: '最大深度思考' };
+const speedDescriptions = {
+  default: '默认，不附加 service_tier', flex: '低优先经济档位',
+  fast: '快速模式，官方 OpenAI/Codex 映射为 priority，自定义网关发送 fast 或按 speedMap 映射',
+  ultrafast: '极速模式，发送 ultrafast 或按 speedMap 映射', priority: '高优先加速，发送 priority',
+};
+const readTools = ['read', 'grep', 'find', 'ls'];
+const readActions = {
+  darwin_history: ['list'], darwin_memory: ['recall', 'status'],
+  darwin_issues: ['list', 'view'], darwin_delivery: ['list', 'status'],
+  darwin_room: ['list', 'templates', 'status'],
+};
+export const commands = [
+  { name: '/help', description: '查看命令与快捷键', takesArg: false },
+  { name: '/tea', description: '双视角只读茶话', takesArg: true },
+  { name: '/alt', description: '管理未发生的历史', takesArg: true },
+  { name: '/deliver', description: '发起全流程研发交付', takesArg: true },
+  { name: '/room', description: '查看或发起小黑屋多 Agent 协作', takesArg: true },
+  { name: '/agents', description: '查看或切换主线程与子代理会话', takesArg: false },
+  { name: '/connect', description: '连接本机 codex/claude/agy 或已有外部会话（/connect 目标 [sessionId]）', takesArg: false },
+  { name: '/fix', description: '按 Issue 或描述快修', takesArg: true },
+  { name: '/skills', description: '查看或搜索已加载技能', takesArg: false },
+  { name: '/diff', description: '查看当前 Git 变更摘要', takesArg: false },
+  { name: '/mcp', description: '查看已连接的 MCP 工具', takesArg: false },
+  { name: '/mode', description: '切换权限模式（plan/ask/auto-edit/full-auto）', takesArg: false },
+  { name: '/model', description: '列出或切换当前模型', takesArg: false },
+  { name: '/thinking', description: '查看或切换思考深度（off/low/medium/high/xhigh/max）', takesArg: false },
+  { name: '/fast', description: '开关 Fast 快速模式（再次输入恢复默认）', takesArg: false },
+  { name: '/ultrafast', description: '开关 Ultrafast 极速模式（再次输入恢复默认）', takesArg: false },
+  { name: '/speed', description: '查看或切换速度档位（default/flex/fast/ultrafast/priority）', takesArg: false },
+  { name: '/compact', description: '压缩当前会话上下文', takesArg: false },
+  { name: '/resume', description: '查看或恢复历史会话', takesArg: false },
+  { name: '/clear', description: '清空画面并开启新会话', takesArg: false },
+  { name: '/exit', description: '退出 Darwin', takesArg: false },
+];
+const darwinVersion = (() => {
+  try { return JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../package.json'), 'utf8')).version ?? '0.1.0'; }
+  catch { return '0.1.0'; }
+})();
+const noModels = '没有可用模型。请运行 darwin setup，或设置 ANTHROPIC_API_KEY / OPENAI_API_KEY 等模型环境变量。';
+
+export function parseCliArgs(args) {
+  const options = {};
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    switch (arg) {
+      case '--plain': options.plain = true; break;
+      case '--yolo':
+      case '--dangerously-skip-permissions': options.mode = 'full-auto'; break;
+      case '-c':
+      case '--continue': options.continueLast = true; break;
+      case '--mode':
+      case '--model':
+      case '--thinking':
+      case '--speed':
+      case '--resume':
+      case '--config':
+      case '-p':
+      case '--print': {
+        const key = { '--mode': 'mode', '--model': 'modelSpec', '--resume': 'resumeId',
+          '--thinking': 'thinkingLevel', '--speed': 'speed',
+          '--config': 'configPath', '-p': 'prompt', '--print': 'prompt' }[arg];
+        const value = args[++i];
+        if (value === undefined || key !== 'prompt' && (!value || value.startsWith('-'))) {
+          throw new Error(`${arg} 缺少参数。`);
+        }
+        if (key === 'mode' && !PERMISSIONS.includes(value)) throw new Error(`权限模式须为 ${PERMISSIONS.join(' / ')}。`);
+        if (key === 'modelSpec' && !/^[^/]+\/.+$/.test(value)) throw new Error('--model 需要 provider/id。');
+        if (key === 'thinkingLevel' && !THINKING_LEVELS.includes(value)) throw new Error(`思考深度须为 ${THINKING_LEVELS.join(' / ')}。`);
+        if (key === 'speed' && !SPEED_TIERS.includes(value)) throw new Error(`速度档位须为 ${SPEED_TIERS.join(' / ')}。`);
+        options[key] = value;
+        break;
+      }
+      default: throw new Error(`未知参数 ${arg}，请使用 darwin --help 查看用法。`);
+    }
+  }
+  if (options.resumeId && options.continueLast) throw new Error('--resume 和 --continue 只能选一个。');
+  return options;
+}
+
+function expandPath(path, base) {
+  return path.startsWith('~/') ? join(homedir(), path.slice(2)) : resolve(base, path);
+}
+
+const magpieLoopback = /^http:\/\/(?:127\.0\.0\.1|\[::1\]|localhost)(?::\d+)?(?:[/?#]|$)/;
+
+function readMagpieOverlay(path) {
+  let fd;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+      throw new Error(`${basename(path)} 必须是普通文件且不超过 4 MiB。`);
+    }
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset);
+      if (!count) break;
+      offset += count;
+    }
+    const text = bytes.toString('utf8', 0, offset).trim();
+    if (!text) return;
+    try { return JSON.parse(text); }
+    catch { throw new Error(`${basename(path)} 不是有效 JSON。`); }
+  } finally { closeSync(fd); }
+}
+
+export function loadRuntimeConfig(configPath, cwd = process.cwd()) {
+  let config = {};
+  if (configPath) {
+    configPath = expandPath(configPath, process.cwd());
+    try { config = readDarwinNativeConfig(configPath); }
+    catch (error) {
+      // The native reader already accepts Git worktree configs without inline keys.
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  const base = configPath ? dirname(configPath) : cwd;
+  if (configPath) {
+    const inlineAuth = Object.getOwnPropertyDescriptor(config, PRIVATE_INLINE_AUTH);
+    config = { ...config };
+    if (inlineAuth) Object.defineProperty(config, PRIVATE_INLINE_AUTH, inlineAuth);
+    // These internal fields come only from the Magpie overlays.
+    delete config.magpieProviders;
+    delete config.magpieDefaultModel;
+
+    const catalog = readMagpieOverlay(join(base, 'magpie-models.json'));
+    const magpie = catalog?.providers?.magpie ?? catalog?.['providers.magpie'];
+    if (magpie && typeof magpie === 'object' && !Array.isArray(magpie)
+      && typeof magpie.baseUrl === 'string' && URL.canParse(magpie.baseUrl)
+      && (magpie.baseUrl.startsWith('https://') || magpieLoopback.test(magpie.baseUrl))
+      && Array.isArray(magpie.models) && magpie.models.length) {
+      config.magpieProviders = { magpie };
+    }
+    const { defaultProvider, defaultModel } = readMagpieOverlay(join(base, 'magpie-startup.json')) ?? {};
+    if (typeof defaultProvider === 'string' && defaultProvider.trim() && typeof defaultModel === 'string' && defaultModel.trim()) {
+      config.magpieDefaultModel = { provider: defaultProvider, id: defaultModel };
+    }
+  }
+  const stateDir = expandPath(config.stateDir ?? '~/.local/state/darwin', base);
+  const projectId = Object.entries(config.projects ?? {}).find(([, path]) => expandPath(path, base) === resolve(cwd))?.[0]
+    ?? basename(cwd);
+  return { config, stateDir, projectId };
+}
+
+export function registerDarwinProviders(modelRegistry, config, env = process.env) {
+  for (const [name, provider] of Object.entries(config.modelProviders ?? {})) {
+    const { baseUrl, api, apiKeyEnv, models } = provider;
+    if (Object.hasOwn(provider, 'apiKey') && (config[PRIVATE_INLINE_AUTH] !== true || apiKeyEnv !== undefined)) {
+      throw new Error(`模型供应商 ${name} 的内联密钥须来自私有配置，且不能与 apiKeyEnv 同时使用。`);
+    }
+    const key = provider.apiKey ?? (apiKeyEnv !== undefined && Object.hasOwn(env, apiKeyEnv) ? env[apiKeyEnv] : undefined);
+    modelRegistry.registerProvider(name, {
+      baseUrl, api: api ?? 'openai-completions',
+      // Pi interprets a leading ! and dollar references as config directives.
+      apiKey: key?.replace(/\$|^!/g, char => '$' + char)
+        ?? (apiKeyEnv === undefined && provider.allowLocal === true && /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/.test(baseUrl)
+          ? 'darwin-local' : undefined),
+      ...(provider.compat ? { compat: provider.compat } : {}),
+      models: models.map(model => {
+        const registered = {
+          name: model.id, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 128_000, maxTokens: 16_384, ...model, reasoning: model.reasoning !== false,
+        };
+        if (registered.reasoning && !Object.hasOwn(model, 'thinkingLevelMap')) {
+          registered.thinkingLevelMap = Array.isArray(model.efforts) && model.efforts.length
+            ? Object.fromEntries(THINKING_LEVELS.slice(1).map(level => [level, model.efforts.includes(level) ? level : null]))
+            : { xhigh: 'xhigh', max: 'max' };
+        }
+        return registered;
+      }),
+    });
+  }
+  for (const [name, provider] of Object.entries(config.magpieProviders ?? {})) {
+    const { baseUrl, api, apiKey, compat, models } = provider;
+    modelRegistry.registerProvider(name, {
+      baseUrl, api: api ?? 'openai-completions',
+      apiKey: typeof apiKey === 'string' && apiKey.trim() ? apiKey.replace(/\$|^!/g, char => '$' + char)
+        : magpieLoopback.test(baseUrl) ? 'darwin-local' : undefined,
+      ...(compat ? { compat } : {}),
+      models: models.map(model => ({
+        name: model.id, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128_000, maxTokens: 16_384, ...model, reasoning: Boolean(model.reasoning),
+      })),
+    });
+  }
+}
+
+export function resolveServiceTier({ speed, model, config }) {
+  if (!speed || speed === 'default') return undefined;
+  const provider = config?.modelProviders?.[model?.provider];
+  const configuredModel = provider?.models?.find(item => item.id === model.id);
+  for (const speedMap of [configuredModel?.speedMap, provider?.speedMap]) {
+    const tier = speedMap?.[speed];
+    if (typeof tier === 'string' && tier) return tier;
+  }
+  if (speed === 'fast' && ['openai', 'openai-codex'].includes(model?.provider)
+    && !Object.hasOwn(config?.modelProviders ?? {}, model.provider)) return 'priority';
+  return speed;
+}
+
+export function buildDarwinSystemPrompt({ cwd, stateDir, config, projectId = basename(cwd), skills = loadDarwinSkills({ cwd }) }) {
+  const sections = [
+    `你是 Darwin（达尔文），本机研发 Agent。当前工作目录：${cwd}。`,
+    '你的职责是协助用户阅读与检索代码、定位修复问题、编辑文件、运行命令与测试，以及推进研发全流程。回复简洁直白，提及文件时标出准确路径。',
+    '工具使用原则：优先用 read / grep / find / ls / edit / write / bash 完成探索、修改和验证；用 darwin_history 管理方案取舍，darwin_memory 查询项目记忆，darwin_delivery 发起或跟进交付，darwin_issues 查看和监控 Issue。重大方案取舍后，主动建议或记录「未发生的历史」，说明放弃原因与重开条件。',
+    '多 Agent 协作有三档：darwin_tea 用两个只读视角碰撞观点；darwin_subagent 并行派发持久子代理调研或分治编码；darwin_room 为复杂需求发起多角色持久协作的小黑屋。',
+    'darwin_subagent 支持 background: true 后台并发，使用 send 给指定子代理续聊、wait 汇总、list 查询。子代理可调用 notify_main 向主线程汇报，用户也可随时切换到子代理视图。',
+    "darwin_subagent 可指定 agent: 'codex' | 'claude' | 'agy' 或 profile 启动外部子代理，通过 connect 或 spawn 传入 sessionId 可直接挂载并与已有外部会话通信。",
+  ];
+  const profiles = Object.entries(config?.subagentProfiles ?? {});
+  if (profiles.length) {
+    sections.push(`可用子代理预设：${profiles.map(([name, { agent = 'darwin', model, reasoningEffort, serviceTier, mode = 'read' }]) =>
+      `${name} (${[agent, model, reasoningEffort, serviceTier, mode].filter(Boolean).join(' · ')})`).join('、')}`);
+  }
+  const budget = Buffer.alloc(16 * 1024);
+  let used = 0;
+  for (const name of ['DARWIN.md', 'AGENTS.md', 'CLAUDE.md']) {
+    if (used === budget.length) break;
+    let fd;
+    try { fd = openSync(join(cwd, name), 'r'); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    try {
+      const bytes = readSync(fd, budget, used, budget.length - used);
+      const text = new TextDecoder().decode(budget.subarray(used, used + bytes), { stream: used + bytes === budget.length });
+      if (text) sections.push(`## ${name}\n${text}`);
+      used += bytes;
+    } finally { closeSync(fd); }
+  }
+  sections.push(formatSkillsSystemPrompt(skills));
+  const alternatives = findRelevantAlternatives({ storePath: defaultHistoryPath({ stateDir, cwd }), project: projectId, limit: 5 });
+  if (alternatives.length) sections.push(`## 未发生的历史（当前项目暂搁）\n${formatAlternativesMarkdown(alternatives)}`);
+  return sections.filter(Boolean).join('\n\n');
+}
+
+export function createPermissionGuard({ getMode, setMode, confirm, config }) {
+  const allowed = new Set();
+  let approvals = Promise.resolve();
+  return ({ toolName, input }) => {
+    const actions = Object.hasOwn(readActions, toolName) ? readActions[toolName] : undefined;
+    if (readTools.includes(toolName) || toolName === 'darwin_tea' || toolName === 'notify_main' || actions?.includes(input.action)) return;
+    if (toolName === 'darwin_subagent') {
+      if (['list', 'status', 'wait', 'abort', 'send'].includes(input.action)) return;
+      const specs = input.action === 'connect' ? [input] : input.tasks ?? [input];
+      if (input.mode !== 'write' && !specs.some(spec => resolveSubagentProfile(spec, config).mode === 'write')) return;
+    }
+    const isEdit = toolName === 'write' || toolName === 'edit';
+    const key = actions ? `${toolName}:${input.action}` : toolName;
+    const check = async () => {
+      const mode = getMode();
+      if (mode === 'plan') return { block: true, reason: '当前为 Plan 只读模式，请切换到 ask / auto-edit / full-auto 后再修改。' };
+      if (mode === 'full-auto' || mode === 'auto-edit' && isEdit || allowed.has(key)) return;
+      switch ((await confirm({ toolName, input }))?.trim().toLowerCase()) {
+        case 'y': return;
+        case 'a':
+          if (isEdit) setMode('auto-edit');
+          else allowed.add(key);
+          return;
+        default: return { block: true, reason: '用户取消了该操作。' };
+      }
+    };
+    // Pi can dispatch multiple tool calls before the first approval is answered.
+    const decision = approvals.then(check);
+    approvals = decision.then(() => {}, () => {});
+    return decision;
+  };
+}
+
+function selectModel(modelRegistry, spec) {
+  const models = modelRegistry.getAvailable();
+  if (!models.length) throw new Error(noModels);
+  if (spec === undefined) return models[0];
+  const label = typeof spec === 'string' ? spec : `${spec.provider}/${spec.id}`;
+  const model = models.find(model => `${model.provider}/${model.id}` === label);
+  if (!model) throw new Error(`模型 ${label} 不可用。请检查模型名称和凭据，或运行 darwin setup。`);
+  return model;
+}
+
+async function runDarwinTea(options, { question, perspectives, signal, onProgress }) {
+  const report = await runTea({
+    question, cwd: options.cwd, signal, onProgress,
+    perspectives: perspectives?.map(name => ({ name, focus: name })),
+    async createSession({ systemPrompt }) {
+      const { session, dispose } = await createDarwinSession({ ...options, readOnly: true, systemPrompt });
+      return { prompt: text => session.prompt(text), getLastAssistantText: () => session.getLastAssistantText(), dispose };
+    },
+  });
+  if (!signal?.aborted && report.perspectives.every(perspective => !perspective.round1)) {
+    throw new Error([...new Set(report.perspectives.map(perspective => perspective.error))].join('\n') || '茶话未收到任何观点。');
+  }
+  return report;
+}
+
+function readSubagentManifest(path) {
+  try {
+    const records = JSON.parse(readFileSync(path, 'utf8'));
+    return Array.isArray(records) ? records : [];
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return [];
+    throw error;
+  }
+}
+
+function writeSubagentManifest(path, records) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(records), { mode: 0o600 });
+}
+
+export async function createDarwinSession({
+  cwd, config, stateDir, projectId, mode, modelSpec, resumeId, continueLast, thinkingLevel, speed,
+  sessionDir: customSessionDir, sessionFile,
+  readOnly = false, allowSubagents = !readOnly, confirm = async () => 'n', onEvent, env = process.env, systemPrompt,
+  notifyMain, onSubagentEvent, onSubagentChange, onSubagentComplete, onSubagentNotifyMain,
+  externalAgentFactory = createExternalAgentSession,
+}) {
+  mode = mode ?? config?.defaultMode ?? 'ask';
+  if (!PERMISSIONS.includes(mode)) throw new Error(`权限模式须为 ${PERMISSIONS.join(' / ')}。`);
+  const getMode = () => readOnly ? 'plan' : mode;
+  const setMode = next => { mode = next; onEvent?.({ type: 'permission_mode_change' }); };
+  const guard = createPermissionGuard({ getMode, setMode, confirm, config });
+  const skills = loadDarwinSkills({ cwd });
+  const basePrompt = buildDarwinSystemPrompt({ cwd, stateDir, config, projectId, skills });
+  let session, currentSpeed, disposing = false;
+  const services = await createAgentSessionServices({
+    cwd, resourceLoaderOptions: {
+      noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true,
+      systemPrompt: basePrompt,
+      appendSystemPrompt: systemPrompt ? [systemPrompt] : [],
+      extensionFactories: [pi => {
+        pi.on('tool_call', guard);
+        pi.on('before_provider_request', event => {
+          const tier = resolveServiceTier({ speed: currentSpeed, model: session?.model, config });
+          if (tier && event.payload && Object.getPrototypeOf(event.payload) === Object.prototype) {
+            return { ...event.payload, service_tier: tier };
+          }
+        });
+        pi.on('before_agent_start', () => {
+          const activeModel = session?.model ? `${session.model.provider}/${session.model.id}` : '未指定';
+          const extra = [systemPrompt, `当前运行时：Darwin（达尔文） · 当前模型：${activeModel} · 权限模式：${getMode()}`].filter(Boolean).join('\n\n');
+          return { systemPrompt: `${basePrompt}\n\n${extra}` };
+        });
+      }],
+    },
+  });
+  const modelRegistry = new ModelRegistry(services.modelRuntime);
+  registerDarwinProviders(modelRegistry, config, env);
+  await modelRegistry.refresh({ allowNetwork: false });
+  const magpieDefault = config.magpieDefaultModel;
+  const overlayModel = modelSpec === undefined && magpieDefault
+    ? modelRegistry.getAvailable().find(item => item.provider === magpieDefault.provider && item.id === magpieDefault.id)
+    : undefined;
+  const model = overlayModel ?? selectModel(modelRegistry, modelSpec ?? config.defaultModel);
+  const isMagpie = Object.hasOwn(config.magpieProviders ?? {}, model.provider);
+  const configuredModel = isMagpie ? undefined : config.modelProviders?.[model.provider]?.models?.find(item => item.id === model.id);
+  const configuredThinking = thinkingLevel ?? configuredModel?.defaultThinking ?? config?.defaultThinking;
+  if (configuredThinking !== undefined && !THINKING_LEVELS.includes(configuredThinking)) {
+    throw new Error(`思考深度须为 ${THINKING_LEVELS.join(' / ')}。`);
+  }
+  currentSpeed = speed ?? configuredModel?.defaultSpeed ?? configuredModel?.serviceTier ?? config?.defaultSpeed ?? 'default';
+  if (!SPEED_TIERS.includes(currentSpeed)) throw new Error(`速度档位须为 ${SPEED_TIERS.join(' / ')}。`);
+  const getSpeed = () => currentSpeed;
+  const setSpeed = next => {
+    if (!SPEED_TIERS.includes(next)) throw new Error(`速度档位须为 ${SPEED_TIERS.join(' / ')}。`);
+    currentSpeed = next;
+    onEvent?.({ type: 'speed_change' });
+  };
+
+  const sessionDir = join(stateDir, 'cli-sessions');
+  let previous;
+  if (resumeId || continueLast) {
+    const sessions = await SessionManager.list(cwd, sessionDir);
+    previous = resumeId ? sessions.find(item => item.id === resumeId) : sessions[0];
+    if (resumeId && !previous) throw new Error(`当前目录找不到会话 ${resumeId}。`);
+  }
+  const hasSessionFile = sessionFile && existsSync(sessionFile);
+  const initialThinking = configuredThinking ?? (!previous && !hasSessionFile && !isMagpie && Object.hasOwn(config.modelProviders ?? {}, model.provider) ? 'off' : undefined);
+  const sessionManager = hasSessionFile ? SessionManager.open(sessionFile, customSessionDir ?? sessionDir)
+    : customSessionDir ? SessionManager.create(cwd, customSessionDir)
+      : readOnly ? SessionManager.inMemory(cwd) : previous
+        ? SessionManager.open(previous.path, sessionDir) : SessionManager.create(cwd, sessionDir);
+  const runTea = readOnly ? undefined : args => runDarwinTea({ cwd, config, stateDir, projectId, env,
+    modelSpec: `${session.model.provider}/${session.model.id}` }, args);
+  const persistSubagents = () => {
+    if (!disposing && allowSubagents && !readOnly && session?.sessionId) {
+      writeSubagentManifest(join(stateDir, 'cli-subagents', `${session.sessionId}.json`), subagents.exportRecords());
+    }
+  };
+  const subagents = allowSubagents ? new SubagentManager({
+    cwd, onEvent: onSubagentEvent, onComplete: onSubagentComplete, onNotifyMain: onSubagentNotifyMain,
+    onChange(...args) {
+      persistSubagents();
+      onSubagentChange?.(...args);
+    },
+    async createSession({ cwd, agent, mode, readOnly, modelSpec, reasoningEffort, serviceTier, sessionId, sessionFile, systemPrompt, onEvent, notifyMain }) {
+      if (agent && agent !== 'darwin') {
+        return externalAgentFactory({ agent, cwd, mode, model: modelSpec, reasoningEffort, serviceTier, sessionId,
+          bin: config?.[`${agent}Bin`], env, onEvent });
+      }
+      const currentModel = `${session.model.provider}/${session.model.id}`;
+      const child = await createDarwinSession({ cwd, config, stateDir, projectId, env, readOnly,
+        mode: readOnly ? 'plan' : 'full-auto', modelSpec: modelSpec ?? currentModel, allowSubagents: false, systemPrompt,
+        thinkingLevel: reasoningEffort ?? session.thinkingLevel, speed: serviceTier ?? currentSpeed, onEvent, notifyMain,
+        sessionDir: join(stateDir, 'cli-subagents', session.sessionId), sessionFile });
+      return {
+        prompt: text => child.session.prompt(text, { expandPromptTemplates: false }),
+        steer: text => child.session.prompt(text, { streamingBehavior: 'steer', expandPromptTemplates: false }),
+        abort: () => child.session.abort(), getLastAssistantText: () => child.session.getLastAssistantText(),
+        get sessionFile() { return child.session.sessionFile; },
+        get isStreaming() { return child.session.isStreaming; }, dispose: () => child.dispose(),
+      };
+    },
+  }) : undefined;
+  const runSubagent = subagents ? async args => {
+    const { agentId, message, background, signal, wait } = args;
+    const action = args.action ?? (agentId && message ? 'send' : 'spawn');
+    switch (action) {
+      case 'spawn': {
+        const specs = args.tasks ? { tasks: args.tasks.map(spec => resolveSubagentProfile(spec, config)) } : resolveSubagentProfile(args, config);
+        const out = await subagents.spawn(specs, { background, signal });
+        if (background) onSubagentChange?.(out.agents);
+        return out;
+      }
+      case 'connect': {
+        const resolved = resolveSubagentProfile(args, config);
+        let agent = await subagents.attach(resolved, { cwd: args.cwd ?? cwd });
+        if (args.task || message) agent = await subagents.send(agent.id, args.task || message, { wait: wait !== false });
+        return { agent, markdown: [`已连接 ${agent.agent} 会话（${[agent.id, agent.externalSessionId].filter(Boolean).join(' · ')}）。`,
+          agent.error || agent.lastOutput].filter(Boolean).join('\n\n') };
+      }
+      case 'send': {
+        const agent = await subagents.send(agentId, message, { wait });
+        return { agent, markdown: [`已向子代理 ${agent.role}（${agent.id}）发送消息。`,
+          wait && agent.status !== 'running' ? agent.error || agent.lastOutput : ''].filter(Boolean).join('\n\n') };
+      }
+      case 'list': {
+        const agents = subagents.list();
+        return { agents, markdown: agents.map(a => '- ' + [a.id, a.role, a.agent, a.externalSessionId, a.status].filter(Boolean).join(' · ')).join('\n') || '当前没有子代理。' };
+      }
+      case 'wait': return subagents.wait(args.agentIds ?? (agentId ? [agentId] : undefined), { signal });
+      case 'status':
+      case 'abort': {
+        const agent = subagents.get(agentId);
+        if (!agent) throw new Error(`找不到唯一的子代理：${agentId}`);
+        if (action === 'status') return { agent, markdown: `${[agent.id, agent.role, agent.agent, agent.externalSessionId, agent.status].filter(Boolean).join(' · ')}\n${agent.error || agent.lastOutput}` };
+        await subagents.abort(agent.id);
+        return { agent: subagents.get(agent.id), markdown: `已请求中止子代理 ${agent.role}（${agent.id}）。` };
+      }
+    }
+  } : undefined;
+  const hindsight = new HindsightMemory({ config, env });
+  const customTools = createDarwinTools({ cwd, config, stateDir, projectId, hindsight, runTea, runSubagent, notifyMain });
+  const mcp = await openDarwinMcp(config);
+  try {
+    const darwinTools = [...customTools, ...mcp.tools];
+    ({ session } = await createAgentSessionFromServices({
+      services, sessionManager, model, thinkingLevel: initialThinking, customTools: darwinTools,
+      tools: [...readTools, ...(readOnly ? [] : ['write', 'edit', 'bash']), ...darwinTools.map(tool => tool.name)],
+      sessionStartEvent: { type: 'session_start', reason: previous || hasSessionFile ? 'resume' : 'startup' },
+    }));
+    await session.bindExtensions({});
+    if (onEvent) session.subscribe(onEvent);
+    if (previous && subagents) {
+      const records = readSubagentManifest(join(stateDir, 'cli-subagents', `${session.sessionId}.json`));
+      if (records.length) subagents.restore(records);
+    }
+    return {
+      session, modelRegistry, mcp, subagents, skillCount: skills.length, getMode, setMode, getSpeed, setSpeed, guard, runTea,
+      async dispose() {
+        disposing = true;
+        try { await subagents?.disposeAll(); }
+        finally { try { session.dispose(); } finally { await mcp.close(); } }
+      },
+    };
+  } catch (error) {
+    session?.dispose();
+    await mcp.close();
+    throw error;
+  }
+}
+
+const altUsage = '用法：alt [list [关键词] | add <主题> <未选方案> | reopen <id> [备注] | adopt <id> [备注]]';
+function alt(args, { cwd, config, stateDir, projectId, env }) {
+  const [action = 'list', ...values] = args;
+  const store = { storePath: defaultHistoryPath({ stateDir, cwd }), project: projectId };
+  let items;
+  switch (action) {
+    case 'list':
+      items = listAlternatives({ ...store, query: values.join(' ') });
+      break;
+    case 'add':
+      if (values.length !== 2) throw new Error(altUsage);
+      items = [recordAlternative({ ...store, topic: values[0], alternative: values[1], hindsight: new HindsightMemory({ config, env }) })];
+      break;
+    case 'reopen':
+    case 'adopt': {
+      const [id, ...note] = values;
+      if (!id) throw new Error(altUsage);
+      if (!listAlternatives(store).some(item => item.id === id)) throw new Error(`当前项目找不到未发生的历史记录：${id}`);
+      items = [updateAlternative({ storePath: store.storePath, id, status: action === 'reopen' ? 'reopened' : 'adopted',
+        note: note.length ? note.join(' ') : undefined })];
+      break;
+    }
+    default: throw new Error(altUsage);
+  }
+  return formatAlternativesMarkdown(items) || '没有匹配的未发生的历史记录。';
+}
+
+export function runStandaloneAltCli(args, configPath, cwd) {
+  console.log(alt(args, { cwd, ...loadRuntimeConfig(configPath, cwd) }));
+}
+
+export async function runStandaloneTeaCli(args, configPath, cwd) {
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  process.once('SIGINT', interrupt);
+  try {
+    const report = await runDarwinTea({ cwd, ...loadRuntimeConfig(configPath, cwd) }, {
+      question: args.join(' '), signal: controller.signal,
+    });
+    console.log(report.markdown);
+  } finally { process.off('SIGINT', interrupt); }
+}
+
+export function fixPrompt(target) {
+  if (!target.trim()) throw new Error('用法：darwin fix <#编号或描述>');
+  return `快修目标：${target}。若为 Issue 编号，先用 darwin_issues 查看详情。核对现状，做最小修复，运行相关验证并报告结果。不要提交、推送或修改 Issue。`;
+}
+
+export function formatSessionTime(value, now = new Date()) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const year = date.getFullYear();
+  const time = [date.getHours(), date.getMinutes()].map(part => String(part).padStart(2, '0')).join(':');
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const day = new Date(year, date.getMonth(), date.getDate());
+  const days = Math.round((today - day) / 86_400_000);
+  if (days === 0) return `今天 ${time}`;
+  if (days === 1) return `昨天 ${time}`;
+  const monthDay = [date.getMonth() + 1, date.getDate()].map(part => String(part).padStart(2, '0')).join('-');
+  return `${year === now.getFullYear() ? '' : String(year).padStart(4, '0') + '-'}${monthDay} ${time}`;
+}
+
+export function formatResumeSession(info, { currentId, now = new Date() } = {}) {
+  const id = info?.id ?? '';
+  const shortId = id.slice(0, 8);
+  const title = String(info?.name || info?.firstMessage || '').replace(/\s+/g, ' ').trim() || shortId || '未命名会话';
+  const time = formatSessionTime(info?.modified ?? info?.created, now);
+  const count = Number.isFinite(info?.messageCount) && info.messageCount > 0 ? `${info.messageCount} 条` : '';
+  const description = [time, count, shortId].filter(Boolean).join(' · ');
+  const badge = currentId && id === currentId ? '当前' : undefined;
+  return { value: id, label: title, description, badge, searchText: id };
+}
+
+export function listProjectFiles(cwd) {
+  const git = spawnSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+    { cwd, encoding: 'utf8', timeout: 1500 });
+  if (git.status === 0) return git.stdout.split('\0', 2000).filter(Boolean);
+
+  const paths = [];
+  function walk(dir, depth) {
+    for (const entry of readdirSync(join(cwd, dir), { withFileTypes: true })) {
+      if (paths.length === 2000) return;
+      if (['.git', 'node_modules', 'dist'].includes(entry.name)) continue;
+      const path = join(dir, entry.name);
+      if (entry.isFile()) paths.push(path);
+      else if (entry.isDirectory() && depth < 4) walk(path, depth + 1);
+    }
+  }
+  walk('', 1);
+  return paths;
+}
+
+export function formatApprovalPreview(toolName, args, config) {
+  const path = args.path ?? args.file_path;
+  switch (toolName) {
+    case 'bash': return `$ ${args.command}`;
+    case 'edit': {
+      const edits = args.edits ?? [args];
+      const before = edits.flatMap(edit => edit.oldText.split(/\r?\n/));
+      const after = edits.flatMap(edit => edit.newText.split(/\r?\n/));
+      return [path, ...before.slice(0, 2).map(line => `- ${line}`), ...after.slice(0, 2).map(line => `+ ${line}`),
+        ...(before.length > 2 || after.length > 2 ? ['…'] : [])].join('\n');
+    }
+    case 'write': {
+      const lines = args.content ? args.content.replace(/\r?\n$/, '').split(/\r?\n/) : [];
+      return [path, `${lines.length} 行`, ...lines.slice(0, 3), ...(lines.length > 3 ? ['…'] : [])].join('\n');
+    }
+    case 'darwin_subagent': {
+      const action = args.action ?? (args.agentId && args.message ? 'send' : 'spawn');
+      if (action === 'connect') {
+        const spec = config ? resolveSubagentProfile(args, config) : args;
+        return [action, spec.profile, spec.agent, spec.mode, spec.sessionId, args.task || args.message].filter(Boolean).join(' · ').slice(0, 500);
+      }
+      if (action !== 'spawn') return [action, args.agentId ?? args.agentIds?.join(', '), args.message].filter(Boolean).join(' · ').slice(0, 500);
+      return (args.tasks ?? [args]).map((spec, index) => {
+        const { role, profile, agent, mode = profile ? undefined : 'read', sessionId, task } = config ? resolveSubagentProfile(spec, config) : spec;
+        const summary = (task ?? '').replace(/\s+/g, ' ').trim();
+        return [`${role ?? `子代理 #${index + 1}`}${mode ? ` (${mode})` : ''}`, profile, agent === 'darwin' ? '' : agent, sessionId,
+          summary.length > 80 ? summary.slice(0, 79) + '…' : summary].filter(Boolean).join(' · ');
+      }).join('\n');
+    }
+    case 'darwin_room': {
+      const preview = [args.action, args.title ?? args.deliveryId, args.templateId, args.body, args.acceptance, args.text].filter(Boolean).join(' · ');
+      return preview.length > 500 ? preview.slice(0, 499) + '…' : preview;
+    }
+    default: {
+      const preview = Object.entries(args).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(' · ');
+      return preview.length > 500 ? preview.slice(0, 499) + '…' : preview;
+    }
+  }
+}
+
+function summarizeToolArgs(toolName, args) {
+  let value;
+  switch (toolName) {
+    case 'read':
+    case 'write':
+    case 'edit': value = args.path ?? args.file_path; break;
+    case 'bash': value = args.command; break;
+    case 'grep':
+    case 'find': value = args.pattern; break;
+    case 'darwin_subagent': {
+      const action = args.action ?? (args.agentId && args.message ? 'send' : 'spawn');
+      const tasks = args.tasks ?? [args];
+      value = action === 'spawn' ? [args.background ? '后台' : '', `${tasks.length} 个子代理`,
+        ...tasks.flatMap(({ role, profile, agent, sessionId }) => [role, profile, agent, sessionId])].filter(Boolean).join(' · ')
+        : formatApprovalPreview(toolName, args);
+      break;
+    }
+    case 'darwin_room': value = [args.action, args.title ?? args.deliveryId].filter(Boolean).join(' · '); break;
+    default:
+      if (toolName.startsWith('darwin_')) value = args.question ?? args.title ?? [args.action, args.number].join(' ');
+  }
+  const summary = [...String(value ?? '').replace(/\s+/g, ' ').trim()];
+  return summary.length > 60 ? summary.slice(0, 59).join('') + '…' : summary.join('');
+}
+
+export function extractReplayEntries(messages = []) {
+  const entries = [];
+  for (const message of messages) {
+    if (message.role === 'user') {
+      const text = typeof message.content === 'string'
+        ? message.content
+        : (message.content ?? []).filter(part => part.type === 'text').map(part => part.text).join('\n');
+      const cleaned = text.trim();
+      if (!cleaned) continue;
+      const skillMatch = /^请严格按照技能「([^」]+)」[\s\S]*?\n\n用户请求：([\s\S]*)$/.exec(cleaned);
+      entries.push({ tone: 'user', text: skillMatch ? `/${skillMatch[1]} ${skillMatch[2].trim()}`.trim() : cleaned });
+    } else if (message.role === 'assistant') {
+      const blocks = Array.isArray(message.content) ? message.content : [{ type: 'text', text: String(message.content ?? '') }];
+      for (const part of blocks) {
+        if (part.type === 'toolCall' && part.name) {
+          const summary = summarizeToolArgs(part.name, part.arguments ?? {});
+          entries.push({ tone: 'tool', text: `✓ ${part.name}${summary ? '  ' + summary : ''}`, details: [JSON.stringify(part.arguments ?? {}, null, 2)] });
+        }
+      }
+      const reply = blocks.filter(part => part.type === 'text').map(part => part.text).join('').trim();
+      if (reply) entries.push({ tone: 'assistant', text: reply });
+    }
+  }
+  return entries;
+}
+
+export async function runDarwinCli({
+  configPath, cwd = process.cwd(), mode, modelSpec, prompt, resumeId, continueLast, plain, thinkingLevel, speed,
+  input = process.stdin, output = process.stdout, env = process.env, externalAgentFactory,
+} = {}) {
+  const interactive = prompt === undefined && input.isTTY === true;
+  if (!interactive && prompt === undefined) {
+    const chunks = [];
+    for await (const chunk of input) chunks.push(Buffer.from(chunk));
+    prompt = Buffer.concat(chunks).toString('utf8');
+  }
+  if (!interactive && !prompt.trim()) throw new Error('请输入提示词，使用 -p <prompt> 或通过 stdin 传入。');
+
+  const options = { cwd, env, modelSpec, externalAgentFactory, ...loadRuntimeConfig(configPath, cwd) };
+  const sessionDir = join(options.stateDir, 'cli-sessions');
+  const inputEnded = new AbortController();
+  const toolSummaries = new Map();
+  const subToolSummaries = new Map();
+  const backgroundPending = new Set();
+  const busyCommands = new Set();
+  const queuedPrompts = [];
+  const syncQueued = () => ui?.setHeader({ queued: queuedPrompts.map(item => item.display).filter(Boolean) });
+  let active, ui, rl, turn, closed = false, wroteText = false;
+  let activeView = 'main', wakeMain;
+  let pendingAfterTurn;
+  let pickQueue = Promise.resolve();
+  const pick = opts => (pickQueue = pickQueue.catch(() => {}).then(() => ui.pick(opts)));
+  const show = (text, opts) => ui ? ui.append(text, opts) : output.write(text + '\n');
+  const showError = error => ui ? show(error.message) : process.stderr.write(error.message + '\n');
+
+  function updateHeader() {
+    if (!ui) return;
+    const { session } = active;
+    const { provider, id } = session.model;
+    const percent = session.getContextUsage()?.percent;
+    const tags = [session.thinkingLevel && session.thinkingLevel !== 'off' ? session.thinkingLevel : '',
+      active.getSpeed() !== 'default' ? active.getSpeed() : ''].filter(Boolean);
+    ui.setHeader({ version: darwinVersion, cwd, sessionId: session.sessionId,
+      model: `${provider}/${id}${tags.length ? ` (${tags.join(' · ')})` : ''}`, mode: modeLabels[active.getMode()],
+      canCyclePermission: true, context: percent == null ? '' : `ctx ${Math.round(percent)}%`,
+      metaSummary: `${active.skillCount} 个技能 · ${active.mcp.tools.length} 个 MCP` });
+  }
+
+  function syncAgents(background = []) {
+    for (const agent of background) backgroundPending.add(agent.id);
+    const list = active?.subagents?.list() ?? [];
+    if (!list.length) {
+      activeView = 'main';
+      ui?.setActiveView('main');
+      ui?.setHeader({ agents: [], activeAgentId: 'main' });
+      return;
+    }
+    const agents = [{ id: 'main', label: 'main', status: turn ? 'running' : 'idle' }, ...list.map(agent => ({
+      id: agent.id, label: agent.agent && agent.agent !== 'darwin' ? `[${agent.agent}] ${agent.role}` : agent.role,
+      meta: `${agent.mode === 'write' ? '可写' : '只读'} · ${(agent.durationMs / 1000).toFixed(1)}s`,
+      status: agent.status === 'idle' ? 'done' : agent.status, startedAt: agent.startedAt, finishedAt: agent.finishedAt,
+    }))];
+    ui?.setHeader({ agents, activeAgentId: activeView });
+  }
+
+  function selectAgent(id) {
+    activeView = id;
+    ui?.setActiveView(id);
+    syncAgents();
+  }
+
+  function onSubagentEvent(view, event) {
+    if (!ui) return;
+    switch (event.type) {
+      case 'user_message': ui.append(event.text, { tone: 'user', view }); break;
+      case 'notify_main': ui.append(`[汇报主线程] ${event.message}`, { tone: 'notice', view }); break;
+      case 'message_update':
+        if (event.assistantMessageEvent?.type === 'text_delta') ui.streamDelta(event.assistantMessageEvent.delta, { view });
+        break;
+      case 'message_end': ui.streamEnd({ view }); break;
+      case 'tool_execution_start':
+      case 'tool_execution_end': {
+        const { toolCallId, toolName } = event;
+        const key = `${view}:${toolCallId}`;
+        const started = event.type === 'tool_execution_start';
+        const summary = started ? summarizeToolArgs(toolName, event.args) : subToolSummaries.get(key);
+        if (started) subToolSummaries.set(key, summary);
+        else subToolSummaries.delete(key);
+        ui.upsertTool(toolCallId, { status: started ? 'running' : event.isError ? 'error' : 'done', label: toolName,
+          summary, details: [JSON.stringify(started ? event.args : event.result, null, 2)], view });
+        break;
+      }
+    }
+  }
+
+  function notifyMainSession(prompt) {
+    if (active.session.isStreaming) {
+      void active.session.prompt(prompt, { streamingBehavior: 'steer', expandPromptTemplates: false }).catch(showError);
+    } else {
+      queuedPrompts.push({ display: '', prompt });
+      syncQueued();
+      wakeMain?.();
+    }
+  }
+
+  function onSubagentNotifyMain({ agentId, role, message }) {
+    show(`[子代理 ${role} (${agentId})] ${message}`, { view: 'main' });
+    if (active.session.isStreaming || wakeMain) notifyMainSession(`[来自子代理 ${role} (${agentId}) 的消息]\n${message}`);
+  }
+
+  function onSubagentComplete(snapshot) {
+    syncAgents();
+    const failed = snapshot.status === 'error';
+    show(`${failed ? '✗' : '✓'} 子代理「${snapshot.role}」${failed ? '失败' : '完成'} · ${(snapshot.durationMs / 1000).toFixed(1)}s`, { view: 'main' });
+    if (backgroundPending.delete(snapshot.id) || snapshot.background) {
+      notifyMainSession(`[子代理 ${snapshot.role} (${snapshot.id}) 已${failed ? '失败' : '完成'}]\n${snapshot.lastOutput || snapshot.error || ''}`);
+    }
+  }
+
+  function onEvent(event) {
+    switch (event.type) {
+      case 'turn_start':
+        if (toolSummaries.size === 0) {
+          ui?.setHeader({ modelPending: true, thinking: false, streaming: false, state: 'Running…' });
+        }
+        break;
+      case 'message_update':
+        if (event.assistantMessageEvent?.type === 'thinking_delta') {
+          ui?.setHeader({ modelPending: false, thinking: true, state: 'Thinking…' });
+        } else if (event.assistantMessageEvent?.type === 'text_delta') {
+          const { delta } = event.assistantMessageEvent;
+          if (ui) {
+            ui.setHeader({ modelPending: false, thinking: false, streaming: true, state: 'Running…' });
+            ui.streamDelta(delta);
+          }
+          else { output.write(delta); wroteText = interactive; }
+        }
+        break;
+      case 'message_end':
+        if (event.message.role === 'assistant') {
+          ui?.streamEnd();
+          ui?.setHeader({ modelPending: false, thinking: false, streaming: false,
+            state: event.message.stopReason === 'toolUse' ? 'Running…' : '' });
+          if (wroteText) { output.write('\n'); wroteText = false; }
+        }
+        break;
+      case 'tool_execution_start':
+      case 'tool_execution_end': {
+        const started = event.type === 'tool_execution_start';
+        const { toolName, toolCallId } = event;
+        const summary = started ? summarizeToolArgs(toolName, event.args) : toolSummaries.get(toolCallId);
+        if (started) toolSummaries.set(toolCallId, summary);
+        else toolSummaries.delete(toolCallId);
+        if (ui) ui.upsertTool(toolCallId, { status: started ? 'running' : event.isError ? 'error' : 'done',
+          label: toolName, summary, details: [JSON.stringify(started ? event.args : event.result, null, 2)] });
+        else process.stderr.write(`${started ? '▶' : event.isError ? '✗' : '✓'} ${toolName}${summary ? '  ' + summary : ''}\n`);
+        if (started || toolSummaries.size === 0) {
+          ui?.setHeader({ modelPending: !started, thinking: false, streaming: false, state: 'Running…' });
+        }
+        break;
+      }
+      case 'compaction_start':
+        if (interactive) show('正在压缩上下文…');
+        break;
+      case 'compaction_end':
+        if (interactive) show(event.errorMessage ?? (event.aborted ? '已取消压缩。' : '上下文压缩完成。'));
+        updateHeader();
+        break;
+      case 'agent_settled':
+        ui?.streamEnd();
+        ui?.setHeader({ modelPending: false, thinking: false, streaming: false, state: '' });
+        updateHeader();
+        break;
+      case 'permission_mode_change':
+      case 'speed_change':
+        updateHeader();
+        break;
+    }
+  }
+
+  async function question(text, kind, signal = inputEnded.signal) {
+    if (ui) return ui.question(text, { kind, signal });
+    if (closed || !rl || signal?.aborted) return null;
+    try { return await rl.question(text, { signal }); }
+    catch (error) { if (closed || signal?.aborted) return null; throw error; }
+  }
+
+  const confirm = async ({ toolName, input: args }) => {
+    if (!interactive) return 'n';
+    if (ui) {
+      const isEdit = toolName === 'write' || toolName === 'edit';
+      return pick({ title: `允许执行 ${toolName}？`, searchable: false, preview: formatApprovalPreview(toolName, args, options.config),
+        signal: turn.signal, items: [
+          { value: 'y', key: 'y', label: '允许一次', badge: 'y', description: '仅放行本次操作' },
+          { value: 'a', key: 'a', label: isEdit ? '本会话自动编辑' : '本会话允许此类工具', badge: 'a',
+            description: isEdit ? '切换为 Auto-edit 模式' : `本会话不再询问 ${toolName}` },
+          { value: 'n', key: 'n', label: '拒绝', badge: 'n', description: '取消该操作，继续对话' },
+        ] });
+    }
+    const detail = JSON.stringify(args);
+    const title = `允许 ${toolName}？[y/a/n]（本次 / 此会话 / 取消）`;
+    return question(`${toolName} ${detail}\n${title} `, 'approval', turn.signal);
+  };
+  const start = selection => createDarwinSession({ ...options, confirm, onEvent, onSubagentEvent,
+    onSubagentChange: syncAgents, onSubagentComplete, onSubagentNotifyMain, ...selection });
+  active = await start({ mode, resumeId, continueLast, thinkingLevel, speed });
+
+  async function switchSession(next) {
+    const previousAgents = active.subagents?.list() ?? [];
+    await active.dispose();
+    active = next;
+    activeView = 'main';
+    backgroundPending.clear();
+    subToolSummaries.clear();
+    if (ui) {
+      ui.setActiveView('main');
+      for (const { id } of previousAgents) ui.removeView(id);
+      ui.clear();
+    } else if (output.isTTY) output.write('\x1b[2J\x1b[H');
+    updateHeader();
+    syncAgents();
+  }
+
+  function abortTurn() {
+    turn?.abort();
+    void active.session.abort().catch(showError);
+  }
+
+  function eof() {
+    closed = true;
+    inputEnded.abort();
+    if (turn) abortTurn();
+  }
+
+  function interrupt() {
+    if (turn) abortTurn();
+    else { eof(); rl?.close(); }
+  }
+
+  async function sendPrompt(text) {
+    ui?.setHeader({ modelPending: true, thinking: false, streaming: false, state: 'Running…' });
+    await active.session.prompt(text, { expandPromptTemplates: false });
+    const last = active.session.messages.findLast(message => message.role === 'assistant');
+    if (!turn.signal.aborted && last?.stopReason === 'error') throw new Error(last.errorMessage);
+  }
+
+  try {
+    const reservedCommands = new Set([...commands.map(c => c.name), '/quit', '/skill']);
+    if (!interactive) {
+      turn = new AbortController();
+      process.once('SIGINT', abortTurn);
+      const expanded = expandSkillPrompt(loadDarwinSkills({ cwd }), prompt, reservedCommands);
+      await sendPrompt(expanded ? expanded.prompt : prompt);
+      return;
+    }
+
+    if (!plain && canUseDarwinTui({ input, output, env })) {
+      let paths, expiresAt = 0;
+      const skillCommands = loadDarwinSkills({ cwd })
+        .filter(({ name }) => /^[\w.-]{1,40}$/.test(name) && !reservedCommands.has(`/${name}`))
+        .map(({ name, description }) => {
+          const short = [...String(description).replace(/\s+/g, ' ').trim()];
+          return { name: `/${name}`, description: `[技能] ${short.length > 36 ? short.slice(0, 35).join('') + '…' : short.join('')}`, takesArg: true };
+        });
+      ui = createDarwinTui({ input, output, env, commands: [
+        ...commands,
+        { name: '/skill', description: '显式调用指定技能（/skill 名称 要求）', takesArg: true },
+        { name: '/quit', description: '退出 Darwin', takesArg: false },
+        ...skillCommands,
+      ], files: () => {
+        if (Date.now() >= expiresAt) {
+          paths = listProjectFiles(cwd);
+          expiresAt = Date.now() + 10_000;
+        }
+        return paths;
+      } });
+      ui.onSteer(text => {
+        const trimmed = text.trim();
+        if (activeView !== 'main' && !trimmed.startsWith('/')) {
+          if (trimmed) void active.subagents.send(activeView, trimmed).catch(showError);
+          return;
+        }
+        if (text === '') {
+          if (!queuedPrompts.length || !active.session.isStreaming) return;
+          const items = queuedPrompts.splice(0);
+          syncQueued();
+          for (const item of items) {
+            show(item.display, { tone: 'user' });
+            if (item.notice) show(item.notice);
+            void active.session.prompt(item.prompt, { streamingBehavior: 'steer', expandPromptTemplates: false }).catch(showError);
+          }
+          return;
+        }
+        if (trimmed.startsWith('/')) {
+          const expanded = expandSkillPrompt(loadDarwinSkills({ cwd }), trimmed, reservedCommands);
+          if (expanded) {
+            queuedPrompts.push({ display: trimmed, prompt: expanded.prompt, notice: `已调用技能：${expanded.skill.name}` });
+            syncQueued();
+            return;
+          }
+          show(trimmed, { tone: 'user', view: activeView });
+          const running = runCommand(trimmed, { busy: true }).catch(showError).finally(() => busyCommands.delete(running));
+          busyCommands.add(running);
+          return;
+        }
+        queuedPrompts.push({ display: trimmed, prompt: trimmed });
+        syncQueued();
+      }, { echo: false });
+      ui.onInterrupt(interrupt);
+      ui.onEof(eof);
+      ui.onSelectAgent(selectAgent);
+      ui.onCyclePermission(() => active.setMode(PERMISSIONS[(PERMISSIONS.indexOf(active.getMode()) + 1) % PERMISSIONS.length]));
+      updateHeader();
+      syncAgents();
+    } else {
+      rl = createInterface({ input, output });
+      rl.on('SIGINT', interrupt);
+      rl.once('close', eof);
+    }
+
+    const replaySubagents = () => {
+      if (!ui) return;
+      for (const agent of active.subagents?.list() ?? []) {
+        if (agent.sessionFile && existsSync(agent.sessionFile)) {
+          const { messages } = SessionManager.open(agent.sessionFile).buildSessionContext();
+          for (const { text, tone, details } of extractReplayEntries(messages)) show(text, { tone, details, view: agent.id });
+        } else if (agent.lastOutput || agent.error) {
+          const label = [agent.agent, agent.externalSessionId].filter(Boolean).join(' · ');
+          show(`已恢复子代理会话（${label}）\n${agent.lastOutput || agent.error}`, { view: agent.id });
+        }
+      }
+    };
+    const replayHistory = () => {
+      const entries = extractReplayEntries(active.session.messages);
+      for (const entry of entries) show(entry.text, { tone: entry.tone, details: entry.details });
+      replaySubagents();
+      return entries.length;
+    };
+    if (resumeId || continueLast) {
+      replayHistory();
+      if (active.session.messages.length || active.subagents?.list().length) show(`已恢复会话 ${active.session.sessionId}`);
+    }
+
+    async function runCommand(text, { busy = false } = {}) {
+      const signal = busy ? inputEnded.signal : turn.signal;
+      const [command, value = ''] = text.split(/\s+(.+)/s, 2);
+      switch (command) {
+        case '/help': {
+          const lines = commands.map(({ name, description }) => `- ${name} — ${description}`);
+          show(['### 常用对话与特色', ...lines.slice(0, 10), '', '### 会话与系统', ...lines.slice(10), '',
+            '### 快捷键：Shift+Tab 切权限 · Ctrl+O 展开工具详情 · Ctrl+J 换行 · ↑/↓ 历史 · PgUp/PgDn/滚轮翻页 · Esc 中断',
+          ].join('\n'));
+          break;
+        }
+        case '/mode': {
+          let selected = value;
+          if (ui && !value) {
+            const current = active.getMode();
+            selected = await pick({ title: '权限模式', searchable: false, signal,
+              items: PERMISSIONS.map(mode => ({ value: mode, label: mode, description: modeDescriptions[mode],
+                badge: mode === current ? '当前' : undefined })) });
+            if (selected === null) break;
+          }
+          if (selected) {
+            if (!PERMISSIONS.includes(selected)) throw new Error(`权限模式须为 ${PERMISSIONS.join(' / ')}。`);
+            active.setMode(selected);
+          }
+          show(`权限模式 ${active.getMode()}`);
+          break;
+        }
+        case '/model': {
+          let selected = value;
+          if (!value) {
+            const models = active.modelRegistry.getAvailable().map(({ provider, id }) => `${provider}/${id}`);
+            if (ui) {
+              const { provider, id } = active.session.model;
+              const current = `${provider}/${id}`;
+              selected = await pick({ title: '选择模型', searchable: true, signal,
+                items: models.map(model => ({ value: model, label: model, badge: model === current ? '当前' : undefined })) });
+            } else show(models.join('\n'));
+          }
+          if (selected) { await active.session.setModel(selectModel(active.modelRegistry, selected)); updateHeader(); }
+          break;
+        }
+        case '/thinking': {
+          const levels = active.session.getAvailableThinkingLevels();
+          const current = active.session.thinkingLevel;
+          let selected = value;
+          if (!value) {
+            if (ui) selected = await pick({ title: '思考深度', searchable: false, signal,
+              items: levels.map(level => ({ value: level, label: level, description: thinkingDescriptions[level],
+                badge: level === current ? '当前' : undefined })) });
+            else show(`当前思考深度：${current}\n可选：${levels.join(' / ')}`);
+          }
+          if (selected) {
+            if (!THINKING_LEVELS.includes(selected)) throw new Error(`思考深度须为 ${THINKING_LEVELS.join(' / ')}。`);
+            if (!levels.includes(selected)) throw new Error(`当前模型支持的思考深度：${levels.join(' / ')}`);
+            active.session.setThinkingLevel(selected);
+            updateHeader();
+            show(`思考深度：${active.session.thinkingLevel}`);
+          }
+          break;
+        }
+        case '/fast':
+        case '/ultrafast': {
+          if (value && value !== 'on' && value !== 'off') throw new Error(`用法：${command} [on|off]`);
+          const target = command.slice(1);
+          const next = value === 'off' || (!value && active.getSpeed() === target) ? 'default' : target;
+          active.setSpeed(next);
+          updateHeader();
+          show(`速度档位：${active.getSpeed()}`);
+          break;
+        }
+        case '/speed': {
+          const current = active.getSpeed();
+          let selected = value;
+          if (!value) {
+            if (ui) selected = await pick({ title: '速度档位', searchable: false, signal,
+              items: SPEED_TIERS.map(tier => ({ value: tier, label: tier, description: speedDescriptions[tier],
+                badge: tier === current ? '当前' : undefined })) });
+            else show(`当前速度档位：${current}\n可选：${SPEED_TIERS.join(' / ')}`);
+          }
+          if (selected) {
+            active.setSpeed(selected);
+            updateHeader();
+            show(`速度档位：${active.getSpeed()}`);
+          }
+          break;
+        }
+        case '/compact': {
+          const compact = async () => { await active.session.compact(); updateHeader(); };
+          if (busy) {
+            pendingAfterTurn = { run: compact };
+            show('已排入队列，当前任务完成后自动压缩上下文。');
+          } else await compact();
+          break;
+        }
+        case '/diff': show(inspectDarwinDiff(cwd), { tone: 'diff' }); break;
+        case '/tea':
+          if (!busy) ui?.setHeader({ state: 'Working…' });
+          show((await active.runTea({ question: value, signal,
+            onProgress: ({ round }) => show(`茶话 · 第 ${round} 轮`),
+          })).markdown);
+          break;
+        case '/alt': {
+          const args = splitArgs(value);
+          if (args.some(arg => typeof arg !== 'string')) throw new Error(altUsage);
+          show(alt(args, options));
+          break;
+        }
+        case '/deliver': {
+          if (!value) throw new Error('用法：/deliver <目标>');
+          const toolName = 'darwin_delivery';
+          const args = { action: 'start', title: value };
+          const decision = await active.guard({ toolName, input: args });
+          if (decision?.block) show(decision.reason);
+          else {
+            const tool = active.session.getToolDefinition(toolName);
+            show((await tool.execute('/deliver', args, signal)).content[0].text);
+          }
+          break;
+        }
+        case '/room': {
+          const toolName = 'darwin_room';
+          const tool = active.session.getToolDefinition(toolName);
+          if (value) {
+            const args = { action: 'start', title: value };
+            const decision = await active.guard({ toolName, input: args });
+            if (decision?.block) show(decision.reason);
+            else show((await tool.execute('/room', args, signal)).content[0].text);
+            break;
+          }
+          const { details: rooms } = await tool.execute('/room', { action: 'list' }, signal);
+          show(rooms.length ? rooms.map(({ title, project, stage, state, url }) =>
+            `- ${title} · ${project} · ${stage}/${state} · ${url}`).join('\n') : '暂无小黑屋。');
+          const ongoing = rooms.filter(({ state }) => !['completed', 'failed', 'interrupted', 'cancelled'].includes(state));
+          if (ui && ongoing.length) {
+            const deliveryId = await pick({ title: '查看进行中的小黑屋', searchable: true, signal,
+              items: ongoing.map(({ id, title, project, stage, state }) => ({
+                value: id, label: title, description: `${project} · ${stage}/${state}`,
+              })) });
+            if (deliveryId !== null) show((await tool.execute('/room', { action: 'status', deliveryId }, signal)).content[0].text);
+          }
+          break;
+        }
+        case '/agents': {
+          const list = active.subagents?.list() ?? [];
+          const items = [{ value: 'main', label: 'main' }, ...list.map(agent => ({
+            value: agent.id, label: agent.role, description: [agent.id, agent.agent, agent.externalSessionId?.slice(0, 8),
+              agent.mode === 'write' ? '可写' : '只读', agent.status].filter(Boolean).join(' · '),
+          }))];
+          if (value) {
+            if (!items.some(item => item.value === value)) throw new Error(`找不到代理：${value}`);
+            selectAgent(value);
+          } else if (!list.length) show('当前没有活跃子代理。');
+          else if (ui) {
+            const id = await pick({ title: '切换代理会话', searchable: true, signal,
+              items: items.map(item => ({ ...item, badge: item.value === activeView ? '当前' : undefined })) });
+            if (id !== null) selectAgent(id);
+          } else show(items.map(({ label, description }) => [label, description].filter(Boolean).join(' · ')).join('\n'));
+          break;
+        }
+        case '/connect': {
+          const usage = '用法：/connect 目标 [sessionId]';
+          const profiles = options.config?.subagentProfiles ?? {};
+          let [target, sid, extra] = value.split(/\s+/);
+          if (extra) throw new Error(usage);
+          if (!target) {
+            if (!ui) { show(usage); break; }
+            target = await pick({ title: '连接子代理', searchable: true, signal, items: [
+              ...Object.entries(profiles).map(([name, { agent = 'darwin', model, reasoningEffort, mode = 'read' }]) => ({
+                value: name, label: name, description: [agent, model, reasoningEffort, mode].filter(Boolean).join(' · '),
+              })),
+              ...EXTERNAL_AGENTS.map(agent => ({ value: agent, label: agent, description: '直接连接本机 Agent' })),
+            ] });
+            if (target === null) break;
+          }
+          const role = sid ? `${target} (${sid.slice(0, 8)})` : target;
+          const hasProfile = Object.hasOwn(profiles, target);
+          if (!hasProfile && !EXTERNAL_AGENTS.includes(target)) throw new Error(`找不到外部代理或预设：${target}`);
+          const spec = hasProfile
+            ? resolveSubagentProfile({ profile: target, sessionId: sid, role }, options.config)
+            : { agent: target, sessionId: sid, mode: active.getMode() === 'plan' ? 'read' : 'write', role };
+          const snap = await active.subagents.attach(spec, { cwd });
+          selectAgent(snap.id);
+          show(`已连接 ${snap.agent} 会话（${snap.id}${snap.externalSessionId ? ` · ${snap.externalSessionId}` : ''}），可直接输入对话或按 ↓ 切回 main。`, { view: snap.id });
+          break;
+        }
+        case '/fix':
+          if (busy) await active.session.prompt(fixPrompt(value), { streamingBehavior: 'steer', expandPromptTemplates: false });
+          else await sendPrompt(fixPrompt(value));
+          break;
+        case '/skills': {
+          const skills = loadDarwinSkills({ cwd });
+          if (ui && !value && skills.length) {
+            const picked = await pick({ title: `技能列表（共 ${skills.length} 个）`, searchable: true,
+              signal, items: skills.map(({ name, description, scope }) => ({
+                value: name, label: name, description, badge: scope === 'project' ? '项目' : undefined,
+              })) });
+            if (picked !== null) show(formatSkillsForDisplay(skills, picked));
+          } else show(formatSkillsForDisplay(skills, value));
+          break;
+        }
+        case '/mcp': {
+          const { serverNames, tools, error } = active.mcp;
+          if (!serverNames.length) show('尚未配置 MCP 服务器，可在 config.json 中配置 mcpServers。');
+          else if (error) show('已连接 0 个 MCP 服务器。连接失败，请检查 config.json 中的 mcpServers 配置。');
+          else show([`已连接 ${serverNames.length} 个 MCP 服务器 · ${tools.length} 个工具`,
+            ...tools.map(tool => `- ${tool.name}`)].join('\n'));
+          break;
+        }
+        case '/resume': {
+          let selected = value;
+          if (!value) {
+            const sessions = await SessionManager.list(cwd, sessionDir);
+            if (ui && sessions.length) selected = await pick({ title: `恢复会话（共 ${sessions.length} 条）`, searchable: true,
+              signal, items: sessions.map(info => formatResumeSession(info, { currentId: active.session.sessionId })) });
+            else show(sessions.map(info => {
+              const item = formatResumeSession(info, { currentId: active.session.sessionId });
+              return `${item.description}  ${item.label}${item.badge ? ` [${item.badge}]` : ''}`;
+            }).join('\n') || '当前目录没有已保存会话。');
+          }
+          if (selected && selected !== active.session.sessionId) {
+            const resume = async () => {
+              const next = await start({ mode: active.getMode(), resumeId: selected, speed: active.getSpeed() });
+              await switchSession(next);
+              replayHistory();
+              show(`已恢复会话 ${active.session.sessionId}`);
+            };
+            if (busy) {
+              pendingAfterTurn = { run: resume, switchesSession: true };
+              abortTurn();
+            } else await resume();
+          }
+          break;
+        }
+        case '/clear': {
+          const clear = async () => {
+            const next = await start({ mode: active.getMode(), thinkingLevel: active.session.thinkingLevel, speed: active.getSpeed() });
+            await switchSession(next);
+            show(`已开启新会话 ${active.session.sessionId}`);
+          };
+          if (busy) {
+            pendingAfterTurn = { run: clear, switchesSession: true };
+            abortTurn();
+          } else await clear();
+          break;
+        }
+        case '/exit':
+        case '/quit':
+          if (busy) { eof(); break; }
+          return 'exit';
+        default: {
+          const expanded = busy ? null : expandSkillPrompt(loadDarwinSkills({ cwd }), text, reservedCommands);
+          if (expanded) {
+            show(`已调用技能：${expanded.skill.name}`);
+            await sendPrompt(expanded.prompt);
+          } else if (command === '/skill') {
+            show('用法：/skill <技能名> [要求]，使用 /skills 查看可用技能。');
+          } else show('未知命令。使用 /help 查看可用命令。');
+        }
+      }
+    }
+
+    while (!closed) {
+      const afterTurn = pendingAfterTurn;
+      pendingAfterTurn = undefined;
+      const queued = afterTurn ? undefined : queuedPrompts.shift();
+      let text = '';
+      if (!afterTurn && !queued) {
+        const wake = new AbortController();
+        wakeMain = () => wake.abort();
+        try { text = (await question('darwin> ', 'compose', AbortSignal.any([inputEnded.signal, wake.signal])))?.trim(); }
+        finally { wakeMain = undefined; }
+        if (text === undefined && wake.signal.aborted && !closed) continue;
+      }
+      if (text === undefined) break;
+      if (!text && !afterTurn && !queued) continue;
+      turn = new AbortController();
+      if (active.subagents?.list().length) syncAgents();
+      try {
+        if (afterTurn) {
+          queuedPrompts.length = 0;
+          syncQueued();
+          await afterTurn.run();
+        } else if (queued) {
+          syncQueued();
+          if (queued.display) show(queued.display, { tone: 'user' });
+          if (queued.notice) show(queued.notice);
+          await sendPrompt(queued.prompt);
+        } else if (!text.startsWith('/')) {
+          if (activeView !== 'main') void active.subagents.send(activeView, text).catch(showError);
+          else await sendPrompt(text);
+        } else if (await runCommand(text) === 'exit') break;
+      } catch (error) {
+        if (!turn.signal.aborted) showError(error);
+      } finally {
+        // Busy commands can still be waiting for a picker when the model finishes.
+        while (busyCommands.size) await Promise.all(busyCommands);
+        if (turn.signal.aborted && !pendingAfterTurn?.switchesSession && queuedPrompts.length) {
+          const dropped = queuedPrompts.length;
+          queuedPrompts.length = 0;
+          syncQueued();
+          show(`已取消 ${dropped} 条排队消息。`);
+        }
+        turn = undefined;
+        ui?.setHeader({ modelPending: false, thinking: false, streaming: false, state: '' });
+        if (active.subagents?.list().length) syncAgents();
+      }
+    }
+  } finally {
+    process.off('SIGINT', abortTurn);
+    rl?.close();
+    ui?.close();
+    await active.dispose();
+  }
+}

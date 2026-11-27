@@ -55,7 +55,7 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
     else {
       const { Transport } = await import('./feishu/transport.ts');
       const transport = new Transport(config);
-      try { await transport.execute('health', {}, AbortSignal.timeout(5000)); } finally { transport.close(); }
+      try { await transport.execute('health', {}, AbortSignal.timeout(15000)); } finally { transport.close(); }
     }
     add('飞书认证', 'ok', '应用凭据有效；未发送消息');
   } catch { add('飞书认证', 'error', '认证或网络检查失败，请检查应用凭据和网络'); }

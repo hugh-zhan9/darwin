@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
+import { homedir } from 'node:os';
 import { setTimeout as wait } from 'node:timers/promises';
 import { canUseDarwinTui, createDarwinTui, renderDarwinFrame } from '../src/darwin-tui.mjs';
 
@@ -18,9 +19,9 @@ class Output extends EventEmitter {
   isTTY=true; columns=88; rows=24; writes=[];
   write(data){this.writes.push(data);}
 }
-function fixture(t,env={}){
+function fixture(t,env={},commands=['/help','/model','/mcp'],files){
   const input=new Input(),output=new Output();
-  const tui=createDarwinTui({input,output,commands:['/help','/model','/mcp'],env});
+  const tui=createDarwinTui({input,output,commands,files,env});
   t.after(()=>tui.close());
   return {input,output,tui};
 }
@@ -56,35 +57,41 @@ function screen(output){
 
 test('absolute viewport paints a tight header, middle transcript and physical footer through resize',async t=>{
   const {input,output,tui}=fixture(t);
-  tui.setHeader({project:'demo',cwd:'/project/demo',model:'grok/fixture',mode:'Read only',effort:'high',version:'0.1'});
+  tui.setHeader({cwd:'/Users/demo/project/demo',model:'grok/fixture',mode:'Read only',version:'0.1',metaSummary:'45 个技能 · 0 个 MCP'});
   const answer=tui.question('Your goal',{kind:'compose'});
   const initial=screen(output);
-  assert.match(initial[0],/^Darwin ·|^Darwin {2}·/);
-  assert.match(initial[19],/^─+$/);
-  assert.equal(initial[20],'› Type a task…');
-  assert.match(initial[21],/^─+$/);
-  assert.equal(initial[22],'grok/fixture  ·  /project/demo');
-  assert.equal(initial[23],'Read only');
-  assert.ok(initial.slice(1,19).every(row=>!row));
+  assert.equal(initial[0],'');
+  assert.deepEqual(initial.slice(1,6).map(row=>row.slice(17)),['Darwin CLI 0.1','grok/fixture · 45 个技能 · 0 个 MCP',
+    '~/project/demo','● Read only · Shift+Tab 切换权限','/tea 茶话 · /deliver 交付 · /fix 快修 · /help 命令']);
+  assert.equal(initial[20],'─'.repeat(87));
+  assert.equal(initial[21],'❯ 输入任务或 / 查看命令…');
+  assert.equal(initial[22],initial[20]);
+  assert.match(initial[23],/^● Read only  ·  grok\/fixture  ·  ~\/project\/demo  +Ctrl\+O 详情$/);
+  assert.ok(initial.slice(6,20).every(row=>!row));
   assert.doesNotMatch(initial.join('\n'),/Your goal|Ctrl-J|PgUp/);
-  assert.match(output.writes.join(''),/\x1b\[2;90m› Type a task…\x1b\[0m/);
+  const writes=output.writes.join('');
+  assert.match(writes,/\x1b\[38;5;245m❯ 输入任务或 \/ 查看命令…\x1b\[0m/);
+  assert.match(writes,/\x1b\[1;38;5;111mDarwin CLI 0\.1\x1b\[0m/);
+  for(const rgb of ['8;25;46','235;98;27','198;64;16','245;224;201','11;26;45','251;152;62','205;99;32'])
+    assert.match(writes,new RegExp(`(?:38|48);2;${rgb}(?:;|m)`));
   tui.append('one-role-body\x1b[2J',{tone:'assistant'});
   tui.append('two-tool-body',{tone:'tool'});
+  tui.append('three-tool-body',{tone:'tool'});
   const active=screen(output);
-  assert.match(active[1],/one-role-body�\[2J/);
-  assert.match(active[2],/two-tool-body/);
-  assert.equal(active[20],initial[20]);
+  assert.deepEqual(active.slice(0,5),['◆ Darwin · ~/project/demo','◆ one-role-body�[2J','','  two-tool-body','  three-tool-body']);
+  assert.doesNotMatch(active.join('\n'),/Darwin CLI|[▀▄█]/);
+  assert.equal(active[21],initial[21]);
   assert.equal(active[23],initial[23]);
   input.send('你好');
-  assert.match(output.writes.at(-1),/› 你好/);
-  assert.doesNotMatch(output.writes.at(-1),/\x1b\[2;90m› 你好/);
-  assert.doesNotMatch(screen(output).join('\n'),/Type a task…/);
+  assert.match(output.writes.at(-1),/❯ 你好/);
+  assert.doesNotMatch(output.writes.at(-1),/\x1b\[38;5;245m❯ 你好/);
+  assert.doesNotMatch(screen(output).join('\n'),/输入任务或/);
   input.send('\n');input.send('保留第二行');
   for (const [columns,rows] of [[48,12],[32,8],[110,30]]) {
     output.columns=columns;output.rows=rows;output.emit('resize');
     const frame=screen(output);
-     assert.match(frame.at(-2),/grok\/fixture/);
-    assert.match(frame.at(-1),/Read only/);
+    assert.match(frame.at(-1),/Read only.*grok\/fixture/);
+    assert.equal(frame.at(-2),'─'.repeat(columns-1));
     assert.match(frame.join('\n'),/保留第二行/);
   }
   input.send('\r');
@@ -98,6 +105,20 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
   assert.equal(input.isRaw,false);
   assert.equal(input.paused,true);
   assert.deepEqual(input.transitions,[true,false]);
+});
+
+test('five 12-cell logo rows fit at 12 rows, compact the home path and fall back at 11 rows',()=>{
+  const header={cwd:homedir()+'/projects/demo',mode:'Ask'};
+  const compact=renderDarwinFrame({columns:48,rows:12,header});
+  assert.equal(compact.lines.length,12);
+  assert.equal(compact.lines[0],'');
+  assert.ok(compact.lines.slice(1,6).every(row=>/^ {2}[▀▄█ ]{12} {3}/.test(row)));
+  assert.deepEqual(compact.lines.slice(1,5).map(row=>row.slice(17)),['Darwin CLI 0.1.0','未选择模型','~/projects/demo','● Ask · Shift+Tab 切换权限']);
+  assert.doesNotMatch(compact.lines.join('\n'),/\x1b/);
+  assert.equal(compact.lines[compact.row-1],'❯ 输入任务或 / 查看命令…');
+  const short=renderDarwinFrame({columns:48,rows:11,header});
+  assert.equal(short.lines[0],'◆ Darwin · ~/projects/demo');
+  assert.doesNotMatch(short.lines.join('\n'),/[▀▄█]|Darwin CLI/);
 });
 
 test('approval can scroll all exact details without moving footer or clipping long content',async t=>{
@@ -118,17 +139,162 @@ test('approval can scroll all exact details without moving footer or clipping lo
 });
 
 test('command menu and grapheme-width-aware cursor share the active footer',async t=>{
-  const commands=['/model','/mcp'];
-  assert.deepEqual(renderDarwinFrame({draft:['/','m'],commands}).suggestions,commands);
+  const commands=[{name:'/model',description:'选择模型'},['/mcp','查看工具'],'/mode','/tea','/deliver','/fix','/help'];
+  assert.deepEqual(renderDarwinFrame({draft:['/','m'],commands}).suggestions,['/model','/mcp','/mode']);
+  const panel=renderDarwinFrame({draft:'/',commands});
+  assert.deepEqual(panel.suggestions,['/model','/mcp','/mode','/tea','/deliver','/fix']);
+  const hint='  ↑↓ 选择 · Tab 补全 · Esc 收起';
+  const menu=panel.lines.slice(panel.lines.indexOf(hint)-6,panel.lines.indexOf(hint));
+  assert.equal(menu[0].indexOf('选择模型'),menu[1].indexOf('查看工具'));
+  assert.match(menu[2],/查看或切换权限模式/);
+  assert.ok(panel.lines.includes(hint));
+  assert.equal(panel.lines[panel.row-1],'❯ /');
+  const minimal=renderDarwinFrame({rows:12,columns:48,header:{model:'local',mode:'Ask'},draft:'/',commands});
+  assert.equal(minimal.lines.length,12);
+  assert.equal(minimal.lines[minimal.row-1],'❯ /');
+  assert.ok(minimal.lines.includes(hint));
+  const narrow=renderDarwinFrame({rows:8,draft:'/m',commands});
+  assert.deepEqual(narrow.lines.filter(row=>row.includes('Tab')),['❯ /model  ·  1/3  ·  ↑↓ · Tab · Esc']);
   const unicode=renderDarwinFrame({columns:20,draft:['你','e\u0301','🐦'],caret:3});
   assert.equal(unicode.column,8);
-  const {input,output,tui}=fixture(t);
+  const {input,output,tui}=fixture(t,{},commands);
   const answer=tui.question('');
-  input.send('/mo');
-  assert.match(output.writes.at(-1),/Tab \/model/);
+  input.send('/mod');
+  assert.match(output.writes.at(-1),/\x1b\[1;38;5;111m❯ \/model\x1b\[0m\x1b\[38;5;245m +选择模型/);
   input.send('\t');
   input.send('\r');
   assert.equal(await answer,'/model ');
+});
+
+test('slash menu arrows select without recalling history and Enter respects takesArg',async t=>{
+  const commands=['/help',{name:'/tea',description:'输入主题',takesArg:true},{name:'/test',description:'查看测试',takesArg:false}];
+  const {input,output,tui}=fixture(t,{},commands);
+  const past=tui.question('',{echo:false});
+  input.send('previous prompt\r');assert.equal(await past,'previous prompt');
+  const first=tui.question('');
+  input.send('/\x1b[B');
+  assert.match(screen(output).join('\n'),/^❯ \/tea +输入主题$/m);
+  input.send('\x1b[A\x1b[B\x1b[B\r');
+  assert.equal(await first,'/test');
+
+  let submitted=false;
+  const second=tui.question('').then(value=>{submitted=true;return value;});
+  input.send('/\x1b[B\x1b[Bt');
+  assert.match(screen(output).join('\n'),/^❯ \/tea +输入主题$/m);
+  input.send('\r');await Promise.resolve();
+  assert.equal(submitted,false);
+  assert.match(screen(output).join('\n'),/^❯ \/tea $/m);
+  input.send('主题\r');assert.equal(await second,'/tea 主题');
+
+  const third=tui.question('');
+  input.send('/t\x1b[B\t\r');assert.equal(await third,'/test ');
+  const legacy=tui.question('');
+  input.send('/h\r');assert.equal(await legacy,'/help');
+});
+
+test('file menu fuzzily completes the token at the caret without submitting the draft',async t=>{
+  const {input,output,tui}=fixture(t,{},[],()=>['src/darwin-tui.mjs','src/darwin-runtime.mjs','docs/readme.md']);
+  let submitted=false;
+  const answer=tui.question('').then(value=>{submitted=true;return value;});
+  input.send('查看 @sdrm 尾部\x1b[D\x1b[D\x1b[D');
+  assert.match(screen(output).join('\n'),/^❯ src\/darwin-tui\.mjs$/m);
+  input.send('\x1b[B\r');await Promise.resolve();
+  assert.equal(submitted,false);
+  assert.match(screen(output).join('\n'),/^❯ 查看 @src\/darwin-runtime\.mjs 尾部$/m);
+  input.send('\r');assert.equal(await answer,'查看 @src/darwin-runtime.mjs 尾部');
+
+  const fromLineStart=tui.question('');
+  input.send('@docs/rme\t\r');assert.equal(await fromLineStart,'@docs/readme.md ');
+  const notAToken=tui.question('');
+  input.send('name@rdme\r');assert.equal(await notAToken,'name@rdme');
+});
+
+test('picker keeps history visible, paints a bounded diff preview and scrolls the option list',async t=>{
+  const {input,output,tui}=fixture(t);
+  tui.append('prior work',{tone:'assistant'});
+  const items=Array.from({length:10},(_,i)=>({value:`v${i}`,label:`Option ${i}`,description:`Choice ${i}`,badge:i===0?'local':undefined}));
+  const answer=tui.pick({title:'Choose an option',items,preview:['git diff','+new','-old','four','five','six','never shown']});
+  const lines=screen(output);
+  assert.match(lines.join('\n'),/^◆ prior work$/m);
+  assert.match(output.writes.at(-1),/\x1b\[1;38;5;111mChoose an option\x1b\[0m/);
+  assert.match(output.writes.at(-1),/\x1b\[38;5;78m  \+new\x1b\[0m/);
+  assert.match(output.writes.at(-1),/\x1b\[38;5;203m  -old\x1b\[0m/);
+  assert.doesNotMatch(lines.join('\n'),/never shown|输入任务或/);
+  assert.match(lines.join('\n'),/^❯ Option 0  \[local\] +Choice 0$/m);
+  assert.equal(lines.find(row=>row.includes('Choice 0')).indexOf('Choice'),lines.find(row=>row.includes('Choice 1')).indexOf('Choice'));
+  assert.equal(lines.filter(row=>/^[❯ ] Option /.test(row)).length,8);
+  assert.match(lines.join('\n'),/1–8\/10/);
+  input.send('\x1b[B'.repeat(9));
+  assert.match(screen(output).join('\n'),/^❯ Option 9/m);
+  assert.match(screen(output).join('\n'),/3–10\/10/);
+  input.send('\x1b[A\r');assert.equal(await answer,'v8');
+});
+
+test('picker filters labels and descriptions, supports Backspace and cancels locally',async t=>{
+  const {input,output,tui}=fixture(t);
+  const items=[{value:'one',label:'Alpha'},{value:'two',label:'Beta',description:'Repository'}];
+  const answer=tui.pick({title:'Search',items,preview:'preview line'});
+  input.send('rpyz');assert.match(screen(output).join('\n'),/无匹配选项/);
+  input.send('\x7f');
+  assert.match(screen(output).join('\n'),/^筛选: rpy\n\n❯ Beta +Repository\n\n  ↑↓ 选择/m);
+  assert.equal(screen(output).at(-2),'─'.repeat(output.columns-1));
+  assert.doesNotMatch(screen(output).join('\n'),/Alpha/);
+  input.send('\r');assert.equal(await answer,'two');
+
+  const escaped=tui.pick({title:'Search',items});
+  input.send('apa');assert.match(screen(output).join('\n'),/^❯ Alpha$/m);
+  input.send('\x1b');await wait(60);assert.equal(await escaped,null);
+  const interrupted=tui.pick({title:'Cancel',items});
+  let interrupts=0;tui.onInterrupt(()=>interrupts++);
+  input.send('\x03');assert.equal(await interrupted,null);assert.equal(interrupts,0);
+  const controller=new AbortController();
+  const aborted=tui.pick({title:'Cancel',items,signal:controller.signal});
+  controller.abort();assert.equal(await aborted,null);
+});
+
+test('non-searchable picker accepts case-insensitive single keys immediately, but not pasted keys',async t=>{
+  const {input,output,tui}=fixture(t);
+  const items=[{key:'y',value:'yes',label:'Yes'},{key:'a',value:'always',label:'Always'},{key:'n',value:'no',label:'No'}];
+  for(const [key,value] of [['Y','yes'],['a','always'],['N','no']]){
+    const answer=tui.pick({title:'Permit?',items,searchable:false});
+    assert.match(screen(output).join('\n'),/y\/a\/n 直选/);
+    assert.doesNotMatch(screen(output).join('\n'),/筛选:/);
+    input.send('\x1b[200~n\x1b[201~\r');
+    assert.match(screen(output).join('\n'),/Permit\?/);
+    input.send(key);assert.equal(await answer,value);
+  }
+  const steered=[];
+  tui.onSteer(text=>steered.push(text));
+  tui.setHeader({state:'Running'});
+  input.send('unsent draft');
+  const answer=tui.pick({title:'Permit?',items,searchable:false});
+  input.send('y\r');assert.equal(await answer,'yes');
+  assert.deepEqual(steered,[]);
+  assert.match(screen(output).join('\n'),/^❯ unsent draft$/m);
+});
+
+test('picker mutes both descriptions, fits long labels with badges and filters by searchText',async t=>{
+  const {input,output,tui}=fixture(t,{COLORFGBG:'15;0'});
+  const id='de189fb2-bae6-45b7-b907-651b9bc52202', longLabel='一条很长的会话标题'.repeat(3);
+  const answer=tui.pick({title:'恢复会话',items:[
+    {value:'recent',label:'近期会话',description:'2026-11-26 08:00'},
+    {value:id,label:longLabel,badge:'当前',description:'2026-11-25 18:30',searchText:id},
+  ]});
+  const painted=output.writes.at(-1);
+  assert.match(painted,/\x1b\[1;38;5;111m❯ 近期会话\x1b\[0m\x1b\[38;5;245m +2026-11-26 08:00\x1b\[0m/);
+  assert.ok(painted.includes(`  ${longLabel}  [当前]\x1b[38;5;245m  2026-11-25 18:30\x1b[0m`));
+
+  output.columns=48;output.emit('resize');
+  const narrow=screen(output).join('\n');
+  assert.match(narrow,/^  一条很长的会话标题…  \[当前\] +2026-11-25 18:30$/m);
+  assert.ok(!narrow.includes(longLabel));
+
+  input.send(id);
+  const filtered=screen(output).join('\n');
+  assert.ok(filtered.includes(`筛选: ${id}`));
+  assert.match(filtered,/^❯ .*\[当前\].*2026-11-25 18:30$/m);
+  assert.doesNotMatch(filtered,/近期会话/);
+  input.send('\r');assert.equal(await answer,id);
 });
 
 test('bracketed multiline paste cannot send a goal or approve even when split across chunks',async t=>{
@@ -193,7 +359,7 @@ try:
     while time.monotonic() < deadline:
         if select.select([master], [], [], .05)[0]:
             observed += os.read(master, 65536)
-            if not wrote and '› Type a task…'.encode() in observed:
+            if not wrote and '❯ 输入任务或 / 查看命令…'.encode() in observed:
                 assert not termios.tcgetattr(slave)[3] & termios.ICANON, 'not raw while waiting'
                 os.write(master, payload)
                 wrote = True
@@ -205,6 +371,7 @@ try:
     assert node.poll() == 0, 'terminal did not exit after close'
     assert termios.tcgetattr(slave) == initial, 'tty mode not restored'
     assert b'\x1b[?2004h' in observed and b'\x1b[?2004l' in observed, 'bracketed paste not restored'
+    assert b'\x1b[?1000h\x1b[?1006h' in observed and b'\x1b[?1006l\x1b[?1000l' in observed, 'mouse modes not restored'
     assert observed.endswith(b'\x1b[?25h'), 'cursor not visible after exit'
     assert b'\x1b[?1049h' in observed and b'\x1b[?1049l' in observed, 'alternate buffer not restored'
 finally:
@@ -258,11 +425,43 @@ test('unsent proposal can opt out of history echo until the adapter commits cons
 
 test('NO_COLOR disables composer ANSI tones without changing geometry or edit behavior',async t=>{
   const {input,output,tui}=fixture(t,{NO_COLOR:'1'});
+  tui.setHeader({cwd:'/Users/demo/projects/darwin'});
   const result=tui.question('Ignored heading');
-  assert.doesNotMatch(output.writes.join(''),/\x1b\[2;90m/);
-  assert.equal(screen(output).at(-2),'› Type a task…');
+  assert.doesNotMatch(output.writes.join(''),/\x1b\[[\d;]*m/);
+  const visible=screen(output);
+  assert.match(visible[1],/^ {2}[▀▄█ ]{12} {3}Darwin CLI 0\.1\.0$/);
+  assert.equal(visible[3].slice(17),'~/projects/darwin');
+  assert.equal(visible.at(-3),'❯ 输入任务或 / 查看命令…');
   input.send('内容\r');
   assert.equal(await result,'内容');
+});
+
+test('slash commands and skill names use the theme accent in drafts and user messages',async t=>{
+  for(const [env,blue,bg,fg] of [
+    [{COLORFGBG:'0;15'},62,254,234],
+    [{COLORFGBG:'15;0'},111,237,255],
+    [{NO_COLOR:'1'}],
+  ]){
+    const {input,output,tui}=fixture(t,env,[]);
+    const reset='\x1b[0m', shade=`48;5;${bg};38;5;${fg}m`, accent=`1;38;5;${blue}m`;
+    for(const [token,tail] of [['/clarify',' 帮我梳理'],['/skill clarify',' 帮我梳理'],['','普通文字 /clarify']]){
+      const text=token+tail, prompt='❯ '+text;
+      const answer=tui.question('');
+      input.send(text);
+      const draft=blue&&token?`❯ \x1b[${accent}${token}${reset}${tail}`:prompt;
+      assert.ok(output.writes.at(-1).includes(draft+'\x1b[K'),draft);
+      assert.equal(screen(output).at(-3),prompt);
+
+      const beforeSubmit=output.writes.length;
+      input.send('\r');
+      assert.equal(await answer,text);
+      const bubble=blue&&token?`\x1b[${shade}❯ \x1b[48;5;${bg};${accent}${token}\x1b[22;${shade}${tail}`:
+        blue?`\x1b[${shade}${prompt}`:prompt;
+      assert.ok(output.writes.slice(beforeSubmit).join('').includes(bubble),bubble);
+      assert.ok(screen(output).some(row=>row.trimEnd()===prompt));
+    }
+    if(env.NO_COLOR)assert.doesNotMatch(output.writes.join(''),/\x1b\[[\d;]*m/);
+  }
 });
 
 test('elevated scope and active confirmation still have a contextual permission row',async t=>{
@@ -281,15 +480,14 @@ test('elevated scope and active confirmation still have a contextual permission 
   assert.equal(await approval,'no');
 });
 
-test('footer keeps a genuine complete session UUID before compacting directory and model',()=>{
+test('footer omits the session UUID and drops shortcuts before compacting the directory on narrow screens',()=>{
   const sessionId='de189fb2-bae6-45b7-b907-651b9bc52202';
-  const header={model:'fixture/local-with-a-long-model-name',cwd:'/workspace/projects/a-long-repository',sessionId};
+  const header={mode:'Ask',model:'fixture/local',context:'ctx 18%',cwd:'/Users/demo/workspace/projects/demo',canCyclePermission:true,sessionId};
   const wide=renderDarwinFrame({columns:132,rows:30,header});
-  assert.equal(wide.lines.at(-1),header.model+'  ·  '+header.cwd+'  ·  '+sessionId);
-  for(const columns of [37,40,48,55])
-    assert.ok(renderDarwinFrame({columns,rows:25,header}).lines.at(-1).endsWith(sessionId));
+  assert.match(wide.lines.at(-1),/^● Ask  ·  fixture\/local  ·  ctx 18%  ·  ~\/workspace\/projects\/demo  +Shift\+Tab 模式  ·  Ctrl\+O 详情$/);
+  assert.ok(!wide.lines.join('\n').includes(sessionId));
+  assert.equal(renderDarwinFrame({columns:55,rows:25,header}).lines.at(-1),'● Ask  ·  fixture/local  ·  ctx 18%  ·  ~/…/demo');
   assert.ok(!renderDarwinFrame({columns:26,rows:14,header}).lines.at(-1).includes(sessionId.slice(0,8)));
-  assert.ok(!renderDarwinFrame({columns:112,rows:30,header:{...header,sessionId:''}}).lines.at(-1).includes(sessionId));
 });
 
 test('transcript visually separates user, model, tools and non-persistent pending state',t=>{
@@ -298,19 +496,18 @@ test('transcript visually separates user, model, tools and non-persistent pendin
   tui.append('用户提问',{tone:'user'});
   tui.setHeader({modelPending:true});
   let visible=screen(output).join('\n');
-  assert.match(visible,/^› 用户提问/m);
+  assert.match(visible,/^❯ 用户提问/m);
   assert.match(visible,/Pondering…/);
-  assert.doesNotMatch(visible,/^● /m);
-  assert.match(output.writes.join(''),/\x1b\[48;5;254;38;5;235m› /);
+  assert.doesNotMatch(visible,/^◆ (?!Darwin)/m);
+  assert.match(output.writes.join(''),/\x1b\[48;5;254;38;5;234m❯ /);
   tui.setHeader({modelPending:false});
   tui.append('读取返回摘要',{tone:'tool'});
   tui.append('模型答复',{tone:'assistant'});
   visible=screen(output).join('\n');
   assert.doesNotMatch(visible,/Pondering…|工具  |你  |Darwin Darwin/);
   assert.match(visible,/^  读取返回摘要/m);
-  assert.match(visible,/^● 模型答复/m);
-  assert.equal(screen(output).at(-2),'fixture/local  ·  /repo/demo');
-  assert.match(screen(output).at(-1),/Chat only/);
+  assert.match(visible,/^◆ 模型答复/m);
+  assert.match(screen(output).at(-1),/^● Chat only  ·  fixture\/local  ·  \/repo\/demo/);
 });
 
 
@@ -334,10 +531,11 @@ test('Shift+Tab works only on the composer; Escape dismisses slash suggestions w
   const compose=tui.question('');
   assert.match(screen(output).at(-1),/Read only.*Shift\+Tab/);
   input.send('/mo');
+  assert.ok(screen(output).includes('  ↑↓ 选择 · Tab 补全 · Esc 收起'));
   input.send('\x1b[Z');assert.equal(cycles,0);
   input.send('\x1b');await wait(60);
-  assert.match(screen(output).join('\n'),/› \/mo/);
-  assert.doesNotMatch(screen(output).join('\n'),/Tab \/model/);
+  assert.match(screen(output).join('\n'),/❯ \/mo/);
+  assert.doesNotMatch(screen(output).join('\n'),/Tab 补全/);
   input.send('\x1b[Z');assert.equal(cycles,1);
   input.send('\r');assert.equal(await compose,'/mo');
   const approval=tui.question('Exact approval',{kind:'approval'});
@@ -345,4 +543,383 @@ test('Shift+Tab works only on the composer; Escape dismisses slash suggestions w
   input.send('\x1b');await wait(60);assert.equal(await approval,null);
   assert.equal(stopped,undefined);
   input.send('\x1b');await wait(60);assert.equal(stopped,'escape');
+});
+
+test('stream paints its prefix immediately, batches deltas and flushes the final frame',async t=>{
+  const {tui,output}=fixture(t);
+  tui.setHeader({modelPending:true,context:'ctx 18%',mode:'Ask'});
+  tui.streamStart({prefix:'Draft:\r'});
+  assert.equal(screen(output)[1],'◆ Draft:');
+  assert.match(screen(output).at(-1),/^● Ask  ·  ctx 18% +[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] \d+\.\ds$/);
+  assert.match(screen(output).join('\n'),/^Streaming  ·  Esc to interrupt$/m);
+  assert.doesNotMatch(screen(output).join('\n'),/Pondering…/);
+  const before=output.writes.length;
+  for(const delta of ['\n# Ti','tle\n','~~~diff\n+new\n','-old\n~~~'])tui.streamDelta(delta);
+  assert.equal(output.writes.length,before);
+  await wait(35);
+  assert.equal(output.writes.length,before+1);
+  assert.equal(screen(output)[2],'  # Title');
+  assert.match(output.writes.at(-1),/\x1b\[1;38;5;117m  # Title\x1b\[0m/);
+  assert.match(output.writes.at(-1),/\x1b\[38;5;78m  │ \+new\x1b\[0m/);
+  assert.match(output.writes.at(-1),/\x1b\[38;5;203m  │ -old\x1b\[0m/);
+  tui.streamDelta('\nfinal\x1b[2J');
+  tui.streamEnd();
+  assert.match(screen(output).join('\n'),/final�\[2J/);
+  assert.doesNotMatch(screen(output).join('\n'),/Streaming/);
+
+  tui.streamDelta('implicit stream');
+  tui.streamEnd();
+  assert.match(screen(output).join('\n'),/^◆ implicit stream$/m);
+  assert.equal(screen(output).filter(row=>row.startsWith('◆ ')&&!row.startsWith('◆ Darwin')).length,2);
+});
+
+test('markdown, standalone diffs and tools use the appropriate light and dark ANSI palettes',t=>{
+  const entries=[['assistant','# Heading\n- outside code\n```sh\necho ok\n```'],
+    ['notice','## Notice\n### 小标题\n- 事项'],['diff','--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new'],
+    ['tool','▶ Started\n✓ Done\n✗ Failed\n+ new tool diff\n- old tool diff']];
+  const render=(env)=>{
+    const {tui,output}=fixture(t,env);
+    for(const [tone,value] of entries)tui.append(value,{tone});
+    return output;
+  };
+  const light=render({COLORFGBG:'0;15'}), dark=render({COLORFGBG:'15;0'}), plain=render({NO_COLOR:'1'});
+  function check(output,[accent,heading,activity,added,danger,rule,code]){
+    const styled=output.writes.join('');
+    for(const [sgr,rows] of [[accent,['◆ Darwin']],[heading,['◆ # Heading','  ## Notice','  ### 小标题','  --- old','  +++ new','  @@ -1 +1 @@']],
+      [activity,['  ▶ Started']],[added,['  ✓ Done','  + new tool diff','  +new']],
+      [danger,['  ✗ Failed','  - old tool diff','  -old']],[rule,['─'.repeat(87)]],[code,['  │ echo ok']]])
+      for(const row of rows)assert.ok(styled.includes(`\x1b[${sgr}m${row}\x1b[0m`),row);
+  }
+  check(light,['1;38;5;62','1;38;5;25','38;5;31','38;5;28','38;5;160','38;5;250','38;5;24']);
+  check(dark,['1;38;5;111','1;38;5;117','38;5;81','38;5;78','38;5;203','38;5;239','38;5;152']);
+  assert.doesNotMatch(plain.writes.join(''),/\x1b\[[\d;]*m/);
+  assert.match(screen(plain).join('\n'),/^  • outside code\n  │ echo ok\n\n  ## Notice\n  ### 小标题\n  • 事项$/m);
+  assert.doesNotMatch(screen(plain).join('\n'),/```/);
+  assert.deepEqual(screen(plain),screen(light));
+  assert.deepEqual(screen(plain),screen(dark));
+});
+
+test('inline markdown styles only assistant and notice prose and keeps the pure and NO_COLOR text intact',t=>{
+  const text='A **bold** and `code` with **unfinished and \x1b[2J';
+  const frame=renderDarwinFrame({entries:[{tone:'assistant',text}]});
+  assert.ok(frame.lines.includes('◆ A **bold** and `code` with **unfinished and �[2J'));
+  const colored=fixture(t,{COLORFGBG:'15;0'}), plain=fixture(t,{NO_COLOR:'1'});
+  for(const {tui} of [colored,plain]){
+    tui.append(text+'\n```\n**fenced** `literal`\n```',{tone:'assistant'});
+    tui.append('**notice** and `noted`',{tone:'notice'});
+    tui.append('**tool** and `untouched`',{tone:'tool'});
+  }
+  const writes=colored.output.writes.join('');
+  assert.match(writes,/A \x1b\[1mbold\x1b\[0m and \x1b\[38;5;152mcode\x1b\[0m with \*\*unfinished and �\[2J/);
+  assert.match(writes,/\x1b\[1mnotice\x1b\[0m and \x1b\[38;5;152mnoted\x1b\[0m/);
+  assert.match(writes,/\x1b\[38;5;152m  │ \*\*fenced\*\* `literal`\x1b\[0m/);
+  assert.match(screen(colored.output).join('\n'),/\*\*tool\*\* and `untouched`/);
+  assert.doesNotMatch(plain.output.writes.join(''),/\x1b\[[\d;]*m/);
+  assert.ok(screen(plain.output).includes('◆ A **bold** and `code` with **unfinished and �[2J'));
+});
+
+test('tool upserts animate in place, preserve order and clear the spinner when idle or closed',t=>{
+  t.mock.timers.enable({apis:['setInterval','Date'],now:1000});
+  const started=t.mock.method(globalThis,'setInterval'), stopped=t.mock.method(globalThis,'clearInterval');
+  const {input,output,tui}=fixture(t,{COLORFGBG:'15;0'});
+  tui.upsertTool('read',{label:'Read repo',details:['old detail']});
+  assert.match(output.writes.at(-1),/\x1b\[38;5;81m  ⠋ Read repo  0\.0s\x1b\[0m/);
+  assert.equal(started.mock.calls[0].arguments[1],80);
+  tui.append('Between tools',{tone:'notice'});
+  t.mock.timers.tick(160);
+  assert.match(screen(output).join('\n'),/⠹ Read repo  0\.2s/);
+  tui.upsertTool('read',{status:'done',label:'Read repo',summary:'2 files',details:['new detail']});
+  assert.match(output.writes.at(-1),/\x1b\[38;5;78m  ✓ Read repo  2 files  \(0\.2s\)\x1b\[0m/);
+  assert.equal(stopped.mock.calls.at(-1).arguments[0],started.mock.calls[0].result);
+  const done=screen(output);
+  assert.equal(done.filter(row=>row.includes('Read repo')).length,1);
+  assert.equal(done[1],'  ✓ Read repo  2 files  (0.2s)');
+  assert.equal(done[3],'  Between tools');
+  input.send('\x0f');
+  assert.match(screen(output).join('\n'),/new detail/);
+  assert.doesNotMatch(screen(output).join('\n'),/old detail/);
+  const idleWrites=output.writes.length;
+  t.mock.timers.tick(240);
+  assert.equal(output.writes.length,idleWrites);
+
+  tui.upsertTool('read',{status:'error',label:'Read repo',summary:'denied'});
+  assert.match(output.writes.at(-1),/\x1b\[38;5;203m  ✗ Read repo  denied  \(0\.2s\)\x1b\[0m/);
+  tui.setHeader({thinking:true,modelPending:true});
+  assert.match(screen(output).join('\n'),/^Pondering…  ·  Esc to interrupt$/m);
+  assert.match(screen(output).at(-1),/⠋ 0\.0s$/);
+  tui.setHeader({thinking:false});
+  const pendingWrites=output.writes.length;
+  t.mock.timers.tick(80);
+  assert.equal(output.writes.length,pendingWrites+1);
+  assert.match(screen(output).at(-1),/⠙ 0\.1s$/);
+  tui.setHeader({modelPending:false});
+  assert.equal(stopped.mock.calls.at(-1).arguments[0],started.mock.calls[1].result);
+  tui.upsertTool('another',{label:'Next tool'});
+  tui.close();
+  assert.equal(stopped.mock.calls.at(-1).arguments[0],started.mock.calls[2].result);
+  started.mock.restore();stopped.mock.restore();
+});
+
+test('Up and Down keep at most 100 distinct adjacent submissions and restore the draft and caret',async t=>{
+  const {tui,input,output}=fixture(t);
+  for(let i=0;i<103;i++){
+    const pending=tui.question('',{echo:false});
+    const value='sent-'+Math.min(i,101);
+    input.send(value+'\r');
+    assert.equal(await pending,value);
+  }
+  const pending=tui.question('');
+  const composer=()=>screen(output).at(-3);
+  input.send('abc\x1b[D\x1b[A');
+  assert.equal(composer(),'❯ sent-101');
+  input.send('\x1b[A');
+  assert.equal(composer(),'❯ sent-100');
+  input.send('\x1b[A'.repeat(100));
+  assert.equal(composer(),'❯ sent-2');
+  input.send('\x1b[B'.repeat(100)+'!\r');
+  assert.equal(await pending,'ab!c');
+});
+
+test('multiline arrows and Ctrl+W/U/K edit the draft at the caret',async t=>{
+  const {tui,input}=fixture(t);
+  const past=tui.question('');
+  input.send('old entry\r');
+  await past;
+  const pending=tui.question('');
+  input.send('你 bcde\nX yz\nfoo bar  ');
+  input.send('\x17'); // Delete the word and its trailing spaces.
+  input.send('\x1b[A\x1b[A\x1b[A\x15'); // Stay in the draft at the top.
+  input.send('ok\x1b[B\x0b'); // Kill to end of the middle line.
+  input.send('\r');
+  assert.equal(await pending,'okde\nX \nfoo ');
+});
+
+test('split SGR wheel events scroll exactly three lines without moving the composer',async t=>{
+  const {tui,input,output}=fixture(t);
+  const pending=tui.question('');
+  tui.setHeader({context:'ctx 18%'});
+  tui.streamStart({tone:'notice',prefix:Array.from({length:35},(_,i)=>'row '+i).join('\n')});
+  input.send('draft');
+  const latest=screen(output);
+  assert.equal(latest[1],'  row 17');
+  input.send('\x1b[<64;4');input.send(';5M');
+  const scrolled=screen(output);
+  assert.equal(scrolled[1],'  row 14');
+  assert.equal(scrolled.at(-3),'❯ draft');
+  input.send('\x1b[<65;4;5M');
+  assert.deepEqual(screen(output).slice(0,-1),latest.slice(0,-1));
+  input.send('\x1b[<64;4;5M');
+  tui.streamDelta('\nrow 35\nrow 36');
+  tui.streamEnd();
+  const ended=screen(output);
+  assert.equal(ended[2],scrolled[1]); // The cleared streaming hint frees one more history row.
+  tui.append('next event',{tone:'tool'});
+  assert.equal(screen(output)[1],ended[1]);
+  input.send('\r');
+  assert.equal(await pending,'draft');
+});
+
+test('busy composer completes commands and files, and Escape only closes the menu',async t=>{
+  const commands=['/mode',{name:'/tea',takesArg:true}];
+  const {tui,input,output}=fixture(t,{},commands,()=>['src/one.mjs','src/two.mjs']);
+  const steered=[],interrupted=[];
+  tui.onSteer(text=>steered.push(text));
+  tui.onInterrupt(reason=>interrupted.push(reason));
+  tui.setHeader({state:'Running'});
+
+  input.send('/mo');
+  assert.match(screen(output).join('\n'),/^❯ \/mode +查看或切换权限模式$/m);
+  input.send('\x1b');await wait(60);
+  assert.doesNotMatch(screen(output).join('\n'),/Tab 补全/);
+  assert.equal(screen(output).at(-3),'❯ /mo');
+  assert.deepEqual(interrupted,[]);
+  input.send('\x15/mo\r');
+  assert.deepEqual(steered,['/mode']);
+
+  input.send('/te\r');
+  assert.equal(screen(output).at(-3),'❯ /tea ');
+  assert.deepEqual(steered,['/mode']);
+  input.send('主题\r');
+  assert.deepEqual(steered,['/mode','/tea 主题']);
+
+  input.send('@src/\x1b[B\t');
+  assert.equal(screen(output).at(-3),'❯ @src/two.mjs ');
+  assert.deepEqual(steered,['/mode','/tea 主题']);
+});
+
+test('busy composer shows queued messages and requests immediate steering on empty Enter',t=>{
+  const {tui,input,output}=fixture(t);
+  const steered=[];
+  tui.onSteer(text=>steered.push(text),{echo:false});
+  tui.setHeader({state:'Running',queued:[]});
+  input.send('\r');
+  assert.deepEqual(steered,[]);
+  input.send('不自动回显\r');
+  assert.deepEqual(steered,['不自动回显']);
+  assert.doesNotMatch(screen(output).join('\n'),/不自动回显/);
+
+  tui.setHeader({queued:['第一条']});
+  assert.equal(screen(output).at(-5),'  ▸ 第一条  (再按回车立即插队)');
+  tui.setHeader({queued:['第一条','第二条']});
+  assert.equal(screen(output).at(-5),'  ▸ 第二条  (共 2 条排队 · 再按回车立即插队)');
+  input.send('\r');
+  assert.deepEqual(steered,['不自动回显','']);
+
+  output.rows=6;output.emit('resize');
+  assert.equal(screen(output).at(-5),'  ▸ 第二条  (共 2 条排队 · 再按回车立即插队)');
+  assert.equal(screen(output).at(-3),'❯ ');
+  tui.setHeader({queued:[]});
+  assert.doesNotMatch(screen(output).join('\n'),/再按回车立即插队/);
+  input.send('\r');
+  assert.deepEqual(steered,['不自动回显','']);
+});
+
+test('busy composer accepts editing and paste, sends steering and clears draft before interrupting',async t=>{
+  const {tui,input,output}=fixture(t);
+  const steered=[],interrupted=[];
+  const off=tui.onSteer(text=>steered.push(text));
+  tui.onInterrupt(reason=>interrupted.push(reason));
+  tui.setHeader({state:'Running'});
+  input.send('first  trash\x17\x1b[200~line\r\nsecond\x1b[201~\r');
+  assert.deepEqual(steered,[]);
+  assert.match(screen(output).join('\n'),/❯ first  line\n  second/);
+  input.send('\r');
+  assert.deepEqual(steered,['first  line\nsecond']);
+  assert.equal(screen(output).filter(row=>row.startsWith('❯ first  line')).length,1);
+  assert.equal(screen(output).at(-3),'❯ ');
+
+  input.send('clear me\x1b');await wait(60);
+  assert.deepEqual(interrupted,[]);
+  input.send('\x03');
+  assert.deepEqual(interrupted,[]);
+  assert.doesNotMatch(screen(output).join('\n'),/clear me/);
+  input.send('\x1b');await wait(60);
+  assert.deepEqual(interrupted,['escape']);
+
+  off();
+  input.send('next turn\r');
+  const approval=tui.question('Exact approval',{kind:'approval'});
+  assert.doesNotMatch(screen(output).join('\n'),/next turn/);
+  input.send('yes\r');
+  assert.equal(await approval,'yes');
+  const next=tui.question('');
+  assert.match(screen(output).at(-3),/❯ next turn/);
+  input.send('\r');
+  assert.equal(await next,'next turn');
+  assert.equal(steered.length,1);
+});
+
+test('narrow footer fits mode and context next to the truncated model during streaming',()=>{
+  for(const mode of ['Plan','Ask','Auto-edit','Full-auto']){
+    const header={mode,context:'ctx 18%',streaming:true,model:'fixture/model',cwd:'/demo'};
+    if(mode==='Plan')header.permissions='Plan · Explore without edits';
+    const frame=renderDarwinFrame({columns:32,rows:8,header,kind:'busy',draft:'编辑中'});
+    assert.ok(frame.lines.at(-1).startsWith('● '+mode+'  ·  f…'));
+    assert.ok(frame.lines.at(-1).endsWith('  ·  ctx 18%'));
+    assert.equal(frame.lines[frame.row-3],'Streaming  ·  Ctrl+C to clear');
+    assert.equal(frame.lines.at(-2),'─'.repeat(31));
+    assert.equal(frame.lines[frame.row-1],'❯ 编辑中');
+  }
+});
+
+test('footer colors the mode separately from context and shortcuts',t=>{
+  const {tui,output}=fixture(t,{COLORFGBG:'15;0'});
+  tui.setHeader({canCyclePermission:true,model:'fixture/local',context:'ctx 18%'});
+  for(const [mode,color] of [['Plan',81],['Ask',245],['Auto-edit',78],['Full-auto',203],['Bypass permissions',203]]){
+    tui.setHeader({mode});
+    const footer=screen(output).at(-1);
+    assert.ok(footer.startsWith(`● ${mode}  ·  fixture/local  ·  ctx 18%  `));
+    assert.ok(footer.endsWith('Shift+Tab 模式  ·  Ctrl+O 详情'));
+    assert.equal(footer.length+4,output.columns-1); // The four Han characters each occupy two cells.
+    assert.ok(output.writes.at(-1).includes(`\x1b[38;5;${color}m● ${mode}${color===245?'  ·  ':'\x1b[0m'}`));
+  }
+  tui.append('用户',{tone:'user'});
+  assert.match(output.writes.at(-1),/\x1b\[48;5;237;38;5;255m❯ 用户/);
+});
+
+test('agent footer shows statuses and supports navigation without interrupting the task',async t=>{
+  t.mock.timers.enable({apis:['setInterval','Date'],now:1000});
+  const {input,output,tui}=fixture(t);
+  const selected=[],interrupted=[];
+  tui.onSelectAgent(id=>{selected.push(id);tui.setActiveView(id);});
+  tui.onInterrupt(reason=>interrupted.push(reason));
+  tui.setHeader({state:'Running',agents:[
+    {id:'main',label:'main'},
+    {id:'sub-1',label:'Demo A',status:'running',startedAt:1000,meta:'只读'},
+    {id:'sub-2',label:'Demo B',status:'done',startedAt:0,finishedAt:3200},
+  ]});
+  assert.match(screen(output).at(-4),/↓ 子代理$/);
+  assert.deepEqual(screen(output).slice(-3),['  ● main','  ⠋ Demo A  只读','  ✓ Demo B  3.2s']);
+  t.mock.timers.tick(80);
+  assert.equal(screen(output).at(-2),'  ⠙ Demo A  只读');
+
+  input.send('\x1b[B');
+  assert.equal(screen(output).at(-3),'❯ ● main');
+  input.send('\x1b[B');
+  assert.match(output.writes.at(-1),/\x1b\[1;38;5;111m❯ \x1b\[0m\x1b\[38;5;81m⠙\x1b\[0m.*\x1b\[38;5;245m  只读/);
+  input.send('\r');
+  assert.deepEqual(selected,['sub-1']);
+  assert.equal(screen(output)[0],'◆ Darwin · 子代理：Demo A · ↓ 切回 main');
+
+  input.send('\x1b[B');
+  input.send('\x1b');await wait(60);
+  assert.deepEqual(interrupted,[]);
+  assert.equal(screen(output).at(-2),'  ⠙ Demo A  只读');
+
+  tui.setActiveView('main');
+  input.send('\x1b[B\x1b[A');
+  assert.equal(screen(output).at(-3),'  ● main');
+  input.send('\x1b[B继续');
+  assert.equal(screen(output).at(-3),'  ● main');
+  assert.ok(screen(output).includes('❯ 继续'));
+
+  tui.setHeader({agents:[
+    {id:'main',label:'main'},
+    {id:'sub-1',label:'Demo A',status:'done',startedAt:1000,finishedAt:4000,meta:'只读'},
+    {id:'sub-2',label:'Demo B',status:'done',startedAt:0,finishedAt:3200},
+  ]});
+  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|↓ 子代理/);
+
+  tui.setActiveView('sub-1');
+  assert.deepEqual(screen(output).slice(-3),['  ○ main','  ● Demo A  只读','  ✓ Demo B  3.2s']);
+  tui.setActiveView('main');
+  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|↓ 子代理/);
+  input.send('\x03\x1b[B');
+  assert.equal(screen(output).at(-3),'❯ ● main');
+  input.send('\x1b');await wait(60);
+  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|↓ 子代理/);
+});
+
+test('interleaved streams and tools keep separate transcripts across view switches',t=>{
+  t.mock.timers.enable({apis:['setInterval','Date'],now:1000});
+  const {output,tui}=fixture(t);
+  tui.streamStart({prefix:'Primary\r'});
+  tui.streamStart({view:'sub-1',prefix:'Worker\r'});
+  tui.streamDelta('\nprimary delta');
+  tui.streamDelta('\nworker delta',{view:'sub-1'});
+  tui.setActiveView('sub-1');
+  assert.match(screen(output).join('\n'),/^◆ Worker\n  worker delta$/m);
+  assert.doesNotMatch(screen(output).join('\n'),/Primary|primary delta/);
+
+  tui.upsertTool('scan',{label:'Primary scan',status:'done'});
+  tui.upsertTool('scan',{view:'sub-1',label:'Worker scan'});
+  tui.streamDelta(' final',{view:'sub-1'});
+  tui.streamEnd({view:'sub-1'});
+  assert.match(screen(output).join('\n'),/worker delta final.*\n.*\n  ⠋ Worker scan/);
+  assert.doesNotMatch(screen(output).join('\n'),/Primary scan/);
+
+  tui.setActiveView('main');
+  tui.streamDelta(' final');
+  tui.streamEnd();
+  assert.match(screen(output).join('\n'),/^◆ Primary\n  primary delta final\n\n  ✓ Primary scan/m);
+  assert.doesNotMatch(screen(output).join('\n'),/Worker|worker delta/);
+  const before=output.writes.length;
+  t.mock.timers.tick(80);
+  assert.equal(output.writes.length,before+1);
+
+  tui.clear({view:'sub-1'});
+  tui.setActiveView('sub-1');
+  assert.doesNotMatch(screen(output).join('\n'),/Worker|Primary/);
+  tui.removeView('sub-1');
+  assert.match(screen(output).join('\n'),/primary delta final/);
 });

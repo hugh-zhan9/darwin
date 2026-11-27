@@ -140,7 +140,7 @@ export function installationEnvironment(current, previous, home, root) {
   return { ...serviceEnvironment(current, previous, home), GOD_DATA_DIR: root };
 }
 
-export async function installApp({ sourceRoot = repository, bundle = join(repository, 'dist/Darwin.app'), home = homedir(), label = LABEL, timeoutMs = 30000, projectMove } = {}) {
+export async function installApp({ sourceRoot = repository, bundle = join(repository, 'dist/Darwin.app'), home = homedir(), label = LABEL, timeoutMs = 60000, projectMove } = {}) {
   if (process.platform !== 'darwin') throw new Error('应用安装仅支持 macOS。');
   sourceRoot = realpathSync(sourceRoot); bundle = realpathSync(bundle);
   if(projectMove&&(projectMove.from!==sourceRoot||!projectMove.to.startsWith(dirname(sourceRoot)+'/')||projectMove.to===sourceRoot||present(projectMove.to)))throw new Error('工程迁移目标无效或已占用。');

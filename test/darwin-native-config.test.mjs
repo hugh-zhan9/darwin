@@ -4,8 +4,7 @@ import * as fs from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {describeDarwinModel} from '../src/darwin-chat-http.mjs';
-import {readDarwinNativeConfig,nativeModelFields,readDarwinModelPreview} from '../src/darwin-native-config.mjs';
+import {describeDarwinModel,readDarwinNativeConfig,nativeModelFields,readDarwinModelPreview} from '../src/darwin-native-config.mjs';
 import {loadConfig} from '../src/config.mjs';
 
 const token='synthetic-private-file-0f4ba';

@@ -3,8 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { readDarwinNativeConfig } from './darwin-native-config.mjs';
-import { describeDarwinModel } from './darwin-chat-http.mjs';
+import { describeDarwinModel, readDarwinNativeConfig } from './darwin-native-config.mjs';
 
 const usage='darwin agent setup [--config PATH] [--allow-local | --trust-default]';
 const providerPattern=/^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -161,10 +160,10 @@ export async function runAgentSetup(args,defaultConfig,{input=process.stdin,outp
       catch{die('默认模型或私有配置无法确认；未授予直接发送权限。');}
       const {selection:{provider,id},destination,binding}=description;
       print('仅信任此默认模型：'+JSON.stringify({provider,id,destination}));
-      const text='允许裸 darwin 按 Enter 直接把主动键入的文字发给上述地址？同一窗口仅延续不涉及工具的纯聊天；项目文件、历史工具结果及新地址仍另行确认。不测试连接。[输入 yes] ';
+      const text='保存此模型的旧版信任记录？新版 Pi 会话不读取此记录。不测试连接。[输入 yes] ';
       if((await ask(text))?.trim()!=='yes'||controller.signal.aborted){print('未保存。');return;}
       save(path,initial,{...initial.config,trustedChatRecipient:{provider,id,binding}});
-      print('已保存此模型和地址的直接输入确认。未发送请求。');
+      print('已保存旧版信任记录。未发送请求。');
       return {provider,id};
     }
     const fields=['供应商简称（例如 openai）：','模型 ID：','OpenAI 兼容 Base URL（例如 https://api.openai.com/v1，不含密钥）：','密钥所在环境变量名（例如 OPENAI_API_KEY，勿输入值；无密钥的本机回环可留空）：'];
