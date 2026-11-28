@@ -55,6 +55,10 @@ export function formatTraceDisplay(path, { limit = 20 } = {}) {
           + (event.serviceTier ? ` · tier=${event.serviceTier}` : '')
           + (event.thinkingLevel ? ` · thinking=${event.thinkingLevel}` : '') + view);
         break;
+      case 'provider_response':
+        lines.push(`${time}  [响应] ${event.provider}/${event.model} · HTTP ${event.status}`
+          + (event.retryAfter ? ` · retry-after=${event.retryAfter}` : '') + view);
+        break;
       case 'tool_guard':
         lines.push(`${time}  [拦截] ${event.toolName} · ${event.reason} · ${event.argsPreview}`);
         break;
@@ -64,9 +68,18 @@ export function formatTraceDisplay(path, { limit = 20 } = {}) {
       case 'tool_end':
         lines.push(`${time}  [工具${event.isError ? '✗' : '✓'} ${event.durationMs}ms] ${event.toolName}  ${event.resultPreview}${view}`);
         break;
-      case 'assistant_turn':
-        lines.push(`${time}  [回复] ${event.model} · stop=${event.stopReason} · 工具调用=${event.toolCallCount} 次（${event.toolNames.join(', ') || '无'}）· 正文=${event.textLength}字`
-          + (event.errorMessage ? ` · 错误=${event.errorMessage}` : '') + view);
+      case 'assistant_turn': {
+        const stop = event.rawStopReason && event.rawStopReason !== event.stopReason ? `${event.stopReason} (${event.rawStopReason})` : event.stopReason;
+        lines.push(`${time}  [回复] ${event.model} · stop=${stop} · 工具调用=${event.toolCallCount} 次（${event.toolNames.join(', ') || '无'}）· 正文=${event.textLength}字`
+          + (event.errorMessage ? ` · 错误=${event.errorMessage}` : '')
+          + (event.diagnostics?.length ? ` · 诊断=${event.diagnostics.join('; ')}` : '') + view);
+        break;
+      }
+      case 'diagnostic':
+        lines.push(`${time}  [诊断/${event.level}] ${event.message}${view}`);
+        break;
+      case 'turn_aborted':
+        lines.push(`${time}  [中断] 本轮已中止${view}`);
         break;
     }
   }

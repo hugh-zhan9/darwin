@@ -613,8 +613,39 @@ test('native workflows send their prompts and /exec restores execution mode afte
   }
 });
 
-test('traces tool calls, Plan blocks and text-only replies, and warns in TUI about tool-free action claims', { timeout: 5000 }, async t => {
-  const { cwd, configPath, config, stateDir } = fixture(t);
+test('formats trace responses, assistant diagnostics and abort events', t => {
+  const { dir } = fixture(t);
+  const path = join(dir, 'trace.jsonl');
+  assert.equal(formatTraceDisplay(path), `当前会话尚未记录调用日志（日志路径：${path}）。`);
+  const assistant = { type: 'assistant_turn', model: 'fixture', stopReason: 'toolUse', toolCallCount: 1, toolNames: ['read'], textLength: 0 };
+  const events = [
+    { type: 'provider_response', provider: 'fixture', model: 'fixture', status: 429, retryAfter: '4' },
+    { ...assistant, rawStopReason: 'tool_calls', diagnostics: ['stream: invalid chunk', 'retry'] },
+    { ...assistant, stopReason: 'stop', rawStopReason: 'stop', toolCallCount: 0, toolNames: [] },
+    { type: 'diagnostic', level: 'error', message: 'Fixture startup error' },
+    { type: 'turn_aborted' },
+  ];
+  writeFileSync(path, events.map(event => JSON.stringify({ ts: '2026-03-09T08:05:00.000Z', view: 'main', ...event })).join('\n') + '\n');
+  const trace = formatTraceDisplay(path);
+  assert.match(trace, /\[响应\] fixture\/fixture · HTTP 429 · retry-after=4/);
+  assert.match(trace, /stop=toolUse \(tool_calls\)[^\n]* · 诊断=stream: invalid chunk; retry/);
+  assert.match(trace, /stop=stop · 工具调用=0 次/);
+  assert.match(trace, /\[诊断\/error\] Fixture startup error/);
+  assert.match(trace, /\[中断\] 本轮已中止/);
+});
+
+test('traces retries, tool calls and Plan blocks, and shows SDK and tool-free claim warnings in TUI', { timeout: 5000 }, async t => {
+  const { cwd, dir, configPath, config, stateDir } = fixture(t);
+  const piDir = join(dir, 'pi');
+  mkdirSync(piDir);
+  writeFileSync(join(piDir, 'settings.json'), JSON.stringify({ retry: { provider: { maxRetries: 1 } } }));
+  writeFileSync(join(piDir, 'models.json'), '{');
+  const oldPiDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = piDir;
+  t.after(() => {
+    if (oldPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldPiDir;
+  });
   const providerKey = 'fixture-provider-value';
   const password = 'fixture-password-value';
   const token = 'fixture-bearer-value';
@@ -622,8 +653,15 @@ test('traces tool calls, Plan blocks and text-only replies, and warns in TUI abo
   const requestHeld = Promise.withResolvers();
   const releaseReply = Promise.withResolvers();
   let requests = 0;
+  let rateLimited = false;
   const server = createServer(async (req, res) => {
     for await (const _ of req) { /* Drain the request before replying. */ }
+    if (!rateLimited) {
+      rateLimited = true;
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0', 'X-Fixture-Key': providerKey });
+      res.end(JSON.stringify({ error: { message: 'Try again' } }));
+      return;
+    }
     const index = requests++;
     if (index === 4) {
       requestHeld.resolve();
@@ -650,11 +688,16 @@ test('traces tool calls, Plan blocks and text-only replies, and warns in TUI abo
   writeFileSync(configPath, JSON.stringify(config));
   writeFileSync(join(cwd, 'fixture.txt'), `Readable fixture\n${providerKey}\nBearer ${token}`);
 
-  const active = await createDarwinSession({ cwd, config, stateDir, env, mode: 'plan', speed: 'fast' });
+  let nativeToolDuration;
+  const active = await createDarwinSession({ cwd, config, stateDir, env, mode: 'plan', speed: 'fast', onEvent(event) {
+    if (event.type === 'tool_execution_end' && event.toolName === 'read') nativeToolDuration = event.durationMs;
+  } });
   t.after(() => active.dispose());
   const { tracePath } = active;
   assert.equal(tracePath, join(stateDir, 'cli-logs', `${active.session.sessionId}.jsonl`));
-  assert.equal(formatTraceDisplay(tracePath), `当前会话尚未记录调用日志（日志路径：${tracePath}）。`);
+  assert.ok(Array.isArray(active.diagnostics));
+  assert.ok(active.diagnostics.some(d => d.type === 'warning' && d.message.includes('models.json error:')));
+  assert.match(formatTraceDisplay(tracePath), /\[诊断\/warning\] models\.json error:/);
   await active.session.prompt('Read the fixture');
   await active.session.prompt('Attempt a write');
 
@@ -667,13 +710,20 @@ test('traces tool calls, Plan blocks and text-only replies, and warns in TUI abo
   assert.equal(request.model, 'fixture');
   assert.equal(request.serviceTier, 'fast');
   assert.ok(request.toolCount > 0);
+  const responses = events.filter(event => event.type === 'provider_response');
+  assert.deepEqual(responses.map(({ status }) => status), [429, 200, 200, 200, 200]);
+  assert.equal(responses[0].retryAfter, '0');
+  assert.match(formatTraceDisplay(tracePath), /\[响应\] fixture\/fixture · HTTP 429 · retry-after=0[\s\S]*\[响应\] fixture\/fixture · HTTP 200/);
   assert.match(events.find(event => event.type === 'tool_start' && event.toolName === 'read').argsPreview, /fixture\.txt/);
   const end = events.find(event => event.type === 'tool_end' && event.toolName === 'read');
   assert.equal(end.isError, false);
   assert.ok(Number.isInteger(end.durationMs) && end.durationMs >= 0);
+  assert.equal(end.durationMs, Math.round(nativeToolDuration));
   assert.match(end.resultPreview, /Readable fixture[\s\S]*\[redacted\]/);
   assert.deepEqual(events.filter(event => event.type === 'assistant_turn').map(({ toolCallCount, toolNames, textLength }) =>
     [toolCallCount, toolNames, textLength]), [[1, ['read'], 0], [0, [], 11], [1, ['write'], 0], [0, [], 11]]);
+  assert.equal(events.find(event => event.type === 'assistant_turn').rawStopReason, 'tool_calls');
+  assert.match(formatTraceDisplay(tracePath), /stop=toolUse \(tool_calls\)/);
   const guards = events.filter(event => event.type === 'tool_guard');
   assert.equal(guards.length, 1);
   assert.equal(guards[0].toolName, 'write');
@@ -690,9 +740,12 @@ test('traces tool calls, Plan blocks and text-only replies, and warns in TUI abo
   output.columns = 180;
   output.rows = 40;
   const ready = visible(output, /已恢复会话/);
+  const sdkWarning = /⚠ models\.json error:/;
+  const startupWarning = visible(output, sdkWarning);
   const done = runDarwinCli({ cwd, configPath, input, output, env, resumeId: active.session.sessionId });
   try {
     await ready;
+    await startupWarning;
     const pathShown = visible(output, new RegExp(`${active.session.sessionId}\\.jsonl`));
     input.write('/trace path\r');
     assert.ok((await pathShown).includes(tracePath));
@@ -722,9 +775,14 @@ test('traces tool calls, Plan blocks and text-only replies, and warns in TUI abo
 
     const claim = visible(output, /已调用 darwin_subagent 派发任务/);
     const warned = visible(output, warning);
+    const idleAfterClaim = visible(output, /Shift\+Tab 模式/);
     input.write('Dispatch a fixture task\r');
     await claim;
     await warned;
+    await idleAfterClaim;
+    const refreshedWarning = visible(output, sdkWarning);
+    input.write('/clear\r');
+    await refreshedWarning;
   } finally {
     releaseReply.resolve();
     input.end();
@@ -1387,6 +1445,7 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
     await interrupted.promise;
     assert.notEqual(newSession, previous.id);
     assert.equal(requests.length, 4);
+    assert.match(formatTraceDisplay(join(stateDir, 'cli-logs', `${previous.id}.jsonl`)), /\[中断\] 本轮已中止/);
   } finally {
     input.end();
     for (const round of rounds) round.reply.resolve();

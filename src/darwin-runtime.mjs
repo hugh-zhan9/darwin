@@ -391,7 +391,7 @@ export async function createDarwinSession({
       toolStarts.set(key, now);
       trace.record({ type: 'tool_start', view, toolName, argsPreview: clipTrace(event.args, 240, traceSecrets) });
     } else {
-      const durationMs = Math.round(now - (toolStarts.get(key) ?? now));
+      const durationMs = typeof event.durationMs === 'number' ? Math.round(event.durationMs) : Math.round(now - (toolStarts.get(key) ?? now));
       toolStarts.delete(key);
       trace.record({ type: 'tool_end', view, toolName, durationMs, isError: Boolean(event.isError),
         resultPreview: clipTrace(event.result, 240, traceSecrets) });
@@ -419,6 +419,11 @@ export async function createDarwinSession({
             toolCount: Array.isArray(event.payload?.tools) ? event.payload.tools.length : 0 });
           return payload;
         });
+        pi.on('after_provider_response', event => {
+          const retryAfter = event.headers['retry-after'];
+          trace?.record({ type: 'provider_response', view: 'main', provider: session?.model?.provider, model: session?.model?.id,
+            status: event.status, retryAfter: retryAfter && clipTrace(retryAfter, 120, traceSecrets) });
+        });
         pi.on('before_agent_start', () => {
           const activeModel = session?.model ? `${session.model.provider}/${session.model.id}` : '未指定';
           const current = getMode();
@@ -433,6 +438,7 @@ export async function createDarwinSession({
       }],
     },
   });
+  const diagnostics = services.diagnostics ?? [];
   const modelRegistry = new ModelRegistry(services.modelRuntime);
   registerDarwinProviders(modelRegistry, config, env);
   await modelRegistry.refresh({ allowNetwork: false });
@@ -566,13 +572,21 @@ export async function createDarwinSession({
         const key = provider.apiKey ?? env[provider.apiKeyEnv];
         if (key && key.length >= 6) traceSecrets.add(key);
       }
+      for (const d of diagnostics) {
+        if (d.type === 'warning' || d.type === 'error') trace.record({ type: 'diagnostic', view: 'main', level: d.type,
+          message: clipTrace(d.message, 300, traceSecrets) });
+      }
       session.subscribe(event => {
         recordToolEvent('main', event);
+        if (event.type === 'agent_settled' && event.aborted) trace.record({ type: 'turn_aborted', view: 'main' });
         if (event.type !== 'message_end' || event.message?.role !== 'assistant') return;
-        const { content = [], model, stopReason, errorMessage, usage } = event.message;
+        const { content = [], model, stopReason, rawStopReason, errorMessage, usage, diagnostics } = event.message;
         const toolNames = content.filter(block => block.type === 'toolCall').map(block => clipTrace(block.name, 400, traceSecrets));
         const textLength = content.reduce((length, block) => length + (block.type === 'text' ? block.text.length : 0), 0);
+        const diagnosticMessages = Array.isArray(diagnostics) && diagnostics.length
+          ? diagnostics.map(({ type, error }) => clipTrace(error?.message ? `${type}: ${error.message}` : type, 300, traceSecrets)) : undefined;
         trace.record({ type: 'assistant_turn', view: 'main', model, stopReason, usage, textLength,
+          rawStopReason: rawStopReason && clipTrace(rawStopReason, 120, traceSecrets), diagnostics: diagnosticMessages,
           toolCallCount: toolNames.length, toolNames, errorMessage: errorMessage && clipTrace(errorMessage, 400, traceSecrets) });
       });
     }
@@ -583,7 +597,7 @@ export async function createDarwinSession({
     }
     return {
       session, modelRegistry, mcp, subagents, skillCount: skills.length, getMode, setMode, getSpeed, setSpeed, guard, runTea,
-      tracePath: trace?.path, trace, planPath,
+      tracePath: trace?.path, trace, planPath, diagnostics,
       async dispose() {
         disposing = true;
         try { await subagents?.disposeAll(); }
@@ -1100,6 +1114,12 @@ export async function runDarwinCli({
   let lastExecutionMode = active.getMode() !== 'plan' ? active.getMode()
     : options.config.defaultMode === 'full-auto' ? 'full-auto' : 'auto-edit';
 
+  function showDiagnostics() {
+    for (const d of active.diagnostics) {
+      if (d.type === 'warning' || d.type === 'error') show(`⚠ ${d.message}`, { view: 'main' });
+    }
+  }
+
   async function switchSession(next) {
     const previousAgents = active.subagents?.list() ?? [];
     await active.dispose();
@@ -1117,6 +1137,7 @@ export async function runDarwinCli({
     commandRuns.clear();
     updateHeader();
     syncAgents();
+    showDiagnostics();
   }
 
   function abortTurn() {
@@ -1249,6 +1270,7 @@ export async function runDarwinCli({
       replayHistory();
       if (active.session.messages.length || active.subagents?.list().length) show(`已恢复会话 ${active.session.sessionId}`);
     }
+    showDiagnostics();
 
     async function runCommand(text, { busy = false } = {}) {
       const signal = busy ? inputEnded.signal : turn.signal;
