@@ -26,6 +26,64 @@ static NSString *RunCLI(NSArray<NSString *> *arguments) {
   return [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
+static NSImage *DarwinStatusBarIcon(void) {
+  NSImage *image = [NSImage imageWithSize:NSMakeSize(18.0, 18.0) flipped:YES drawingHandler:^BOOL(NSRect rect) {
+    [NSGraphicsContext saveGraphicsState];
+    NSAffineTransform *tx = [NSAffineTransform transform];
+    [tx translateXBy:rect.origin.x yBy:rect.origin.y];
+    [tx scaleXBy:rect.size.width / 18.0 yBy:rect.size.height / 18.0];
+    [tx concat];
+
+    NSBezierPath *body = [NSBezierPath bezierPath];
+    [body moveToPoint:NSMakePoint(11.3, 2.1)];
+    [body curveToPoint:NSMakePoint(14.3, 4.15) controlPoint1:NSMakePoint(13.0, 2.1) controlPoint2:NSMakePoint(14.0, 3.0)];
+    [body lineToPoint:NSMakePoint(17.35, 5.5)];
+    [body curveToPoint:NSMakePoint(14.35, 7.05) controlPoint1:NSMakePoint(16.35, 6.45) controlPoint2:NSMakePoint(15.2, 6.95)];
+    [body curveToPoint:NSMakePoint(13.3, 11.45) controlPoint1:NSMakePoint(13.95, 8.6) controlPoint2:NSMakePoint(14.1, 10.1)];
+    [body curveToPoint:NSMakePoint(8.6, 13.55) controlPoint1:NSMakePoint(12.3, 13.05) controlPoint2:NSMakePoint(10.55, 13.65)];
+    [body curveToPoint:NSMakePoint(5.2, 12.9) controlPoint1:NSMakePoint(7.25, 13.45) controlPoint2:NSMakePoint(6.1, 13.15)];
+    [body lineToPoint:NSMakePoint(1.45, 14.2)];
+    [body curveToPoint:NSMakePoint(1.25, 13.55) controlPoint1:NSMakePoint(1.05, 14.3) controlPoint2:NSMakePoint(0.95, 13.9)];
+    [body lineToPoint:NSMakePoint(4.8, 10.75)];
+    [body curveToPoint:NSMakePoint(8.15, 4.55) controlPoint1:NSMakePoint(6.0, 8.65) controlPoint2:NSMakePoint(6.9, 6.35)];
+    [body curveToPoint:NSMakePoint(11.3, 2.1) controlPoint1:NSMakePoint(9.05, 2.95) controlPoint2:NSMakePoint(10.05, 2.1)];
+    [body closePath];
+
+    NSBezierPath *legs = [NSBezierPath bezierPath];
+    legs.lineWidth = 1.15;
+    legs.lineCapStyle = NSLineCapStyleRound;
+    legs.lineJoinStyle = NSLineJoinStyleRound;
+    [legs moveToPoint:NSMakePoint(7.7, 13.0)];
+    [legs lineToPoint:NSMakePoint(8.35, 15.8)];
+    [legs moveToPoint:NSMakePoint(6.95, 15.8)];
+    [legs lineToPoint:NSMakePoint(9.2, 15.8)];
+    [legs moveToPoint:NSMakePoint(10.55, 12.95)];
+    [legs lineToPoint:NSMakePoint(11.45, 15.8)];
+    [legs moveToPoint:NSMakePoint(10.65, 15.8)];
+    [legs lineToPoint:NSMakePoint(12.9, 15.8)];
+
+    [[NSColor blackColor] setFill];
+    [[NSColor blackColor] setStroke];
+    [body fill];
+    [legs stroke];
+
+    NSGraphicsContext.currentContext.compositingOperation = NSCompositingOperationClear;
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(11.55, 4.15, 1.5, 1.5)] fill];
+    NSBezierPath *wing = [NSBezierPath bezierPath];
+    wing.lineWidth = 1.05;
+    wing.lineCapStyle = NSLineCapStyleRound;
+    [wing moveToPoint:NSMakePoint(10.8, 7.25)];
+    [wing curveToPoint:NSMakePoint(4.55, 11.25) controlPoint1:NSMakePoint(10.0, 9.65) controlPoint2:NSMakePoint(7.35, 11.35)];
+    [wing stroke];
+
+    [NSGraphicsContext restoreGraphicsState];
+    return YES;
+  }];
+  image.template = YES;
+  image.accessibilityDescription = @"Darwin";
+  return image;
+}
+
 @interface GodDesktop : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, UNUserNotificationCenterDelegate>
 @property(nonatomic,strong) NSWindow *window;
 @property(nonatomic,strong) WKWebView *web;
@@ -56,7 +114,10 @@ static NSString *RunCLI(NSArray<NSString *> *arguments) {
   editRoot.submenu = edit; [menu addItem:editRoot];
   NSMenuItem *windowRoot = [[NSMenuItem alloc] initWithTitle:@"窗口" action:nil keyEquivalent:@""]; NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"窗口"];
   NSMenuItem *closeItem = [windowMenu addItemWithTitle:@"关闭窗口（后台继续）" action:@selector(closeWindow:) keyEquivalent:@"w"]; closeItem.target = self; windowRoot.submenu = windowMenu; [menu addItem:windowRoot];
-  self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength]; self.statusItem.button.title = @"Darwin";
+  self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
+  self.statusItem.button.image = DarwinStatusBarIcon();
+  self.statusItem.button.imagePosition = NSImageOnly;
+  self.statusItem.button.toolTip = @"Darwin";
   NSMenu *tray = [NSMenu new]; NSMenuItem *show = [tray addItemWithTitle:@"打开工作台" action:@selector(openWorkbench:) keyEquivalent:@""]; show.target = self;
   NSMenuItem *browser = [tray addItemWithTitle:@"在浏览器打开" action:@selector(openBrowser:) keyEquivalent:@""]; browser.target = self;
   [tray addItem:NSMenuItem.separatorItem]; [tray addItemWithTitle:@"退出桌面界面（后台继续）" action:@selector(terminate:) keyEquivalent:@""]; self.statusItem.menu = tray;
