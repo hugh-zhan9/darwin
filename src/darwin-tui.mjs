@@ -8,8 +8,8 @@ const lightStyle={accent:'1;38;5;62m',heading:'1;38;5;25m',added:'38;5;28m',dang
   warn:'38;5;130m',activity:'38;5;31m',muted:'38;5;243m',rule:'38;5;250m',code:'38;5;24m',user:'48;5;254;38;5;234m'};
 const darkStyle={accent:'1;38;5;111m',heading:'1;38;5;117m',added:'38;5;78m',danger:'38;5;203m',
   warn:'38;5;214m',activity:'38;5;81m',muted:'38;5;245m',rule:'38;5;239m',code:'38;5;152m',user:'48;5;237;38;5;255m'};
-const START=CSI+'?1049h'+CSI+'?7l'+CSI+'?2004h'+CSI+'?1000h'+CSI+'?1006h';
-const STOP=CSI+'?1006l'+CSI+'?1000l'+CSI+'?2004l'+CSI+'?7h'+CSI+'?1049l'+CSI+'?25h';
+const START=CSI+'?1049h'+CSI+'?7l'+CSI+'?2004h';
+const STOP=CSI+'?2004l'+CSI+'?7h'+CSI+'?1049l'+CSI+'?25h';
 const pasteStart=CSI+'200~',pasteEnd=CSI+'201~';
 const spinner='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', spinnerMs=80;
 const spinnerAt=ms=>spinner[Math.floor(ms/spinnerMs)%spinner.length];
@@ -266,10 +266,10 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
       row,column:Math.min(w,col),maxOffset:0,suggestions};
   }
   const frameBox=h>=6, rule=['─'.repeat(contentWidth),'rule'];
-  const location=subagent?'子代理：'+line(agents.find(agent=>agent.id===activeAgentId)?.label??activeAgentId)+' · ↓ 切回 main':cwd;
+  const location=subagent?'子代理：'+line(agents.find(agent=>agent.id===activeAgentId)?.label??activeAgentId)+' · Esc 返回选择':cwd;
   let top=h<5?[]:[[[brand,location].filter(Boolean).join(' · '),'accent',brand.length]];
   const approvalHint='Type to confirm · Esc decline · PgUp details';
-  const contextual=frameBox&&(kind==='approval'?approvalHint:kind==='select'?'Esc back':runtime?[runtime,
+  const contextual=frameBox&&(agentNav>=0?'↑/↓ 选择代理 · Enter 切换 · Esc 退出':kind==='approval'?approvalHint:kind==='select'?'Esc back':runtime?[runtime,
     kind==='busy'&&draftUnits.length?'Ctrl+C to clear':'Esc to interrupt'].join(sep):'');
   const footer=[
     ...(frameBox&&!picker?[rule]:[]),
@@ -626,6 +626,12 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(token==='\x1b'){
       if(agentNav>=0){agentNav=-1;return;}
       if(composing&&menu){suggestionsHidden=true;return;}
+      if(composing&&activeView!=='main'&&!draft.length&&Array.isArray(header.agents)&&header.agents.length>1){
+        const index=header.agents.findIndex(agent=>agent.id===activeView);
+        for(const select of selectAgents)select('main');
+        agentNav=index>=0?Math.min(index,header.agents.length-1):0;
+        return;
+      }
       if(pending&&pending.kind!=='compose')settle(null);
       else if(pending?.kind==='compose'){suggestionsHidden=true;}
       else if(!draft.length)for(const call of interrupts)call('escape');

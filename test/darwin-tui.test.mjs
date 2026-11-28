@@ -371,7 +371,7 @@ try:
     assert node.poll() == 0, 'terminal did not exit after close'
     assert termios.tcgetattr(slave) == initial, 'tty mode not restored'
     assert b'\x1b[?2004h' in observed and b'\x1b[?2004l' in observed, 'bracketed paste not restored'
-    assert b'\x1b[?1000h\x1b[?1006h' in observed and b'\x1b[?1006l\x1b[?1000l' in observed, 'mouse modes not restored'
+    assert b'\x1b[?1000h' not in observed, 'mouse capture should stay off so native terminal selection and copy work'
     assert observed.endswith(b'\x1b[?25h'), 'cursor not visible after exit'
     assert b'\x1b[?1049h' in observed and b'\x1b[?1049l' in observed, 'alternate buffer not restored'
 finally:
@@ -859,12 +859,20 @@ test('agent footer shows statuses and supports navigation without interrupting t
   assert.match(output.writes.at(-1),/\x1b\[1;38;5;111m❯ \x1b\[0m\x1b\[38;5;81m⠙\x1b\[0m.*\x1b\[38;5;245m  只读/);
   input.send('\r');
   assert.deepEqual(selected,['sub-1']);
-  assert.equal(screen(output)[0],'◆ Darwin · 子代理：Demo A · ↓ 切回 main');
+  assert.equal(screen(output)[0],'◆ Darwin · 子代理：Demo A · Esc 返回选择');
 
   input.send('\x1b[B');
   input.send('\x1b');await wait(60);
   assert.deepEqual(interrupted,[]);
   assert.equal(screen(output).at(-2),'  ⠙ Demo A  只读');
+
+  input.send('\x1b');await wait(60);
+  assert.deepEqual(interrupted,[]);
+  assert.deepEqual(selected,['sub-1','main']);
+  assert.equal(screen(output).at(-2),'❯ ⠙ Demo A  只读');
+  input.send('\x1b[B\r');
+  assert.deepEqual(selected,['sub-1','main','sub-2']);
+  assert.equal(screen(output)[0],'◆ Darwin · 子代理：Demo B · Esc 返回选择');
 
   tui.setActiveView('main');
   input.send('\x1b[B\x1b[A');
