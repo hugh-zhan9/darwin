@@ -100,6 +100,9 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
   if (config.defaultAgent !== undefined && !['codex', 'claude', 'pi', 'agy'].includes(config.defaultAgent)) {
     throw new Error('defaultAgent 必须为 codex、claude、pi 或 agy。');
   }
+  if (config.defaultMode !== undefined && !['auto-edit', 'full-auto', 'plan'].includes(config.defaultMode)) {
+    throw new Error('defaultMode 必须为 auto-edit、full-auto 或 plan。');
+  }
   for (const [key, fallback] of Object.entries({ retentionDays: 7, cacheMaxBytes: 1073741824, maxConcurrentRuns: 2, maxQueuedRuns: 20 })) {
     config[key] ??= fallback;
     if (!Number.isSafeInteger(config[key]) || config[key] < (key === 'maxQueuedRuns' ? 0 : 1)) throw new Error(`${key} 必须是有效整数。`);

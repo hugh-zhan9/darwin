@@ -17,11 +17,10 @@ import { clipTrace, createTraceLogger, formatTraceDisplay, hasUnverifiedActionCl
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
 import { createDarwinTools, expandSkillPrompt, formatSkillsForDisplay, formatSkillsSystemPrompt, loadDarwinSkills, openDarwinMcp } from './darwin-workflow-bridge.mjs';
 
-export const PERMISSIONS = ['plan', 'ask', 'auto-edit', 'full-auto'];
+export const PERMISSIONS = ['plan', 'auto-edit', 'full-auto'];
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const SPEED_TIERS = ['default', 'flex', 'fast', 'ultrafast', 'priority'];
-const modeLabels = { plan: 'Plan', ask: 'Ask', 'auto-edit': 'Auto-edit', 'full-auto': 'Full-auto' };
-const modeDescriptions = { plan: '只读查看和规划', ask: '执行修改时询问', 'auto-edit': '自动编辑文件，其他操作仍询问', 'full-auto': '自动执行所有工具' };
+const modeLabels = { plan: 'Plan', 'auto-edit': 'Auto-edit', 'full-auto': 'Full-auto' };
 const thinkingDescriptions = { off: '关闭推理', minimal: '极简思考', low: '轻量思考', medium: '均衡思考',
   high: '深度思考', xhigh: '超深思考', max: '最大深度思考' };
 const speedDescriptions = {
@@ -37,6 +36,7 @@ const readActions = {
 };
 export const commands = [
   { name: '/help', description: '查看命令与快捷键', takesArg: false },
+  { name: '/plan', description: '开关 Plan 只读规划模式，或直接附带规划需求（/plan [on|off|需求]）', takesArg: false },
   { name: '/tea', description: '双视角只读茶话', takesArg: true },
   { name: '/alt', description: '管理未发生的历史', takesArg: true },
   { name: '/deliver', description: '发起全流程研发交付', takesArg: true },
@@ -48,7 +48,6 @@ export const commands = [
   { name: '/diff', description: '查看当前 Git 变更摘要', takesArg: false },
   { name: '/mcp', description: '查看已连接的 MCP 工具', takesArg: false },
   { name: '/trace', description: '查看当前会话的模型与工具调用排查日志（/trace [条数|path]）', takesArg: false },
-  { name: '/mode', description: '切换权限模式（plan/ask/auto-edit/full-auto）', takesArg: false },
   { name: '/model', description: '列出或切换当前模型', takesArg: false },
   { name: '/thinking', description: '查看或切换思考深度（off/low/medium/high/xhigh/max）', takesArg: false },
   { name: '/fast', description: '开关 Fast 快速模式（再次输入恢复默认）', takesArg: false },
@@ -142,6 +141,9 @@ export function loadRuntimeConfig(configPath, cwd = process.cwd()) {
       // The native reader already accepts Git worktree configs without inline keys.
       if (error.code !== 'ENOENT') throw error;
     }
+  }
+  if (config.defaultMode !== undefined && !PERMISSIONS.includes(config.defaultMode)) {
+    throw new Error('defaultMode 必须为 auto-edit、full-auto 或 plan。');
   }
   const base = configPath ? dirname(configPath) : cwd;
   if (configPath) {
@@ -262,7 +264,7 @@ export function buildDarwinSystemPrompt({ cwd, stateDir, config, projectId = bas
   return sections.filter(Boolean).join('\n\n');
 }
 
-export function createPermissionGuard({ getMode, setMode, confirm, config }) {
+export function createPermissionGuard({ getMode, confirm, config }) {
   const allowed = new Set();
   let approvals = Promise.resolve();
   return ({ toolName, input }) => {
@@ -270,20 +272,19 @@ export function createPermissionGuard({ getMode, setMode, confirm, config }) {
     if (readTools.includes(toolName) || toolName === 'darwin_tea' || toolName === 'notify_main' || actions?.includes(input.action)) return;
     if (toolName === 'darwin_subagent') {
       if (['list', 'status', 'wait', 'abort', 'send'].includes(input.action)) return;
-      const specs = input.action === 'connect' ? [input] : input.tasks ?? [input];
-      if (input.mode !== 'write' && !specs.some(spec => resolveSubagentProfile(spec, config).mode === 'write')) return;
+      const specs = input.action === 'connect' ? [input] : input.tasks?.map(spec => ({ ...input, ...spec })) ?? [input];
+      if (!specs.some(spec => resolveSubagentProfile(spec, config).mode === 'write')) return;
     }
     const isEdit = toolName === 'write' || toolName === 'edit';
     const key = actions ? `${toolName}:${input.action}` : toolName;
     const check = async () => {
       const mode = getMode();
-      if (mode === 'plan') return { block: true, reason: '当前为 Plan 只读模式，请切换到 ask / auto-edit / full-auto 后再修改。' };
+      if (mode === 'plan') return { block: true, reason: '当前为 Plan 只读规划模式，输入 /plan 或按 Shift+Tab 退出后再修改。' };
       if (mode === 'full-auto' || mode === 'auto-edit' && isEdit || allowed.has(key)) return;
       switch ((await confirm({ toolName, input }))?.trim().toLowerCase()) {
         case 'y': return;
         case 'a':
-          if (isEdit) setMode('auto-edit');
-          else allowed.add(key);
+          allowed.add(key);
           return;
         default: return { block: true, reason: '用户取消了该操作。' };
       }
@@ -342,11 +343,11 @@ export async function createDarwinSession({
   notifyMain, onSubagentEvent, onSubagentChange, onSubagentComplete, onSubagentNotifyMain,
   externalAgentFactory = createExternalAgentSession,
 }) {
-  mode = mode ?? config?.defaultMode ?? 'ask';
+  mode = mode ?? config?.defaultMode ?? 'auto-edit';
   if (!PERMISSIONS.includes(mode)) throw new Error(`权限模式须为 ${PERMISSIONS.join(' / ')}。`);
   const getMode = () => readOnly ? 'plan' : mode;
   const setMode = next => { mode = next; onEvent?.({ type: 'permission_mode_change' }); };
-  const guard = createPermissionGuard({ getMode, setMode, confirm, config });
+  const guard = createPermissionGuard({ getMode, confirm, config });
   const skills = loadDarwinSkills({ cwd });
   const basePrompt = buildDarwinSystemPrompt({ cwd, stateDir, config, projectId, skills });
   let session, trace, currentSpeed, disposing = false;
@@ -474,7 +475,8 @@ export async function createDarwinSession({
     const action = args.action ?? (agentId && message ? 'send' : 'spawn');
     switch (action) {
       case 'spawn': {
-        const specs = args.tasks ? { tasks: args.tasks.map(spec => resolveSubagentProfile(spec, config)) } : resolveSubagentProfile(args, config);
+        const { tasks, action: _a, background: _b, signal: _s, wait: _w, task: _t, ...shared } = args;
+        const specs = tasks ? { tasks: tasks.map(spec => resolveSubagentProfile({ ...shared, ...spec }, config)) } : resolveSubagentProfile(args, config);
         const out = await subagents.spawn(specs, { background, signal });
         if (background) onSubagentChange?.(out.agents);
         return out;
@@ -675,7 +677,7 @@ export function formatApprovalPreview(toolName, args, config) {
         return [action, spec.profile, spec.agent, spec.mode, spec.sessionId, args.task || args.message].filter(Boolean).join(' · ').slice(0, 500);
       }
       if (action !== 'spawn') return [action, args.agentId ?? args.agentIds?.join(', '), args.message].filter(Boolean).join(' · ').slice(0, 500);
-      return (args.tasks ?? [args]).map((spec, index) => {
+      return (args.tasks?.map(spec => ({ ...args, ...spec })) ?? [args]).map((spec, index) => {
         const { role, profile, agent, mode = profile ? undefined : 'read', sessionId, task } = config ? resolveSubagentProfile(spec, config) : spec;
         const summary = (task ?? '').replace(/\s+/g, ' ').trim();
         return [`${role ?? `子代理 #${index + 1}`}${mode ? ` (${mode})` : ''}`, profile, agent === 'darwin' ? '' : agent, sessionId,
@@ -770,7 +772,7 @@ export async function runDarwinCli({
   let pendingAfterTurn;
   let pickQueue = Promise.resolve();
   const pick = opts => (pickQueue = pickQueue.catch(() => {}).then(() => ui.pick(opts)));
-  const show = (text, opts) => ui ? ui.append(text, opts) : output.write(text + '\n');
+  const show = (text, opts) => ui ? ui.append(text, { view: activeView, ...opts }) : output.write(text + '\n');
   const showError = error => ui ? show(error.message) : process.stderr.write(error.message + '\n');
 
   function updateHeader() {
@@ -900,10 +902,10 @@ export async function runDarwinCli({
         break;
       }
       case 'compaction_start':
-        if (interactive) show('正在压缩上下文…');
+        if (interactive) show('正在压缩上下文…', { view: 'main' });
         break;
       case 'compaction_end':
-        if (interactive) show(event.errorMessage ?? (event.aborted ? '已取消压缩。' : '上下文压缩完成。'));
+        if (interactive) show(event.errorMessage ?? (event.aborted ? '已取消压缩。' : '上下文压缩完成。'), { view: 'main' });
         updateHeader();
         break;
       case 'agent_settled':
@@ -928,12 +930,10 @@ export async function runDarwinCli({
   const confirm = async ({ toolName, input: args }) => {
     if (!interactive) return 'n';
     if (ui) {
-      const isEdit = toolName === 'write' || toolName === 'edit';
       return pick({ title: `允许执行 ${toolName}？`, searchable: false, preview: formatApprovalPreview(toolName, args, options.config),
         signal: turn.signal, items: [
           { value: 'y', key: 'y', label: '允许一次', badge: 'y', description: '仅放行本次操作' },
-          { value: 'a', key: 'a', label: isEdit ? '本会话自动编辑' : '本会话允许此类工具', badge: 'a',
-            description: isEdit ? '切换为 Auto-edit 模式' : `本会话不再询问 ${toolName}` },
+          { value: 'a', key: 'a', label: '本会话允许此类工具', badge: 'a', description: `本会话不再询问 ${toolName}` },
           { value: 'n', key: 'n', label: '拒绝', badge: 'n', description: '取消该操作，继续对话' },
         ] });
     }
@@ -944,11 +944,14 @@ export async function runDarwinCli({
   const start = selection => createDarwinSession({ ...options, confirm, onEvent, onSubagentEvent,
     onSubagentChange: syncAgents, onSubagentComplete, onSubagentNotifyMain, ...selection });
   active = await start({ mode, resumeId, continueLast, thinkingLevel, speed });
+  let lastExecutionMode = active.getMode() !== 'plan' ? active.getMode()
+    : options.config.defaultMode === 'full-auto' ? 'full-auto' : 'auto-edit';
 
   async function switchSession(next) {
     const previousAgents = active.subagents?.list() ?? [];
     await active.dispose();
     active = next;
+    if (active.getMode() !== 'plan') lastExecutionMode = active.getMode();
     activeView = 'main';
     backgroundPending.clear();
     subToolSummaries.clear();
@@ -1030,8 +1033,8 @@ export async function runDarwinCli({
           const items = queuedPrompts.splice(0);
           syncQueued();
           for (const item of items) {
-            show(item.display, { tone: 'user' });
-            if (item.notice) show(item.notice);
+            show(item.display, { tone: 'user', view: 'main' });
+            if (item.notice) show(item.notice, { view: 'main' });
             void active.session.prompt(item.prompt, { streamingBehavior: 'steer', expandPromptTemplates: false }).catch(showError);
           }
           return;
@@ -1054,7 +1057,11 @@ export async function runDarwinCli({
       ui.onInterrupt(interrupt);
       ui.onEof(eof);
       ui.onSelectAgent(selectAgent);
-      ui.onCyclePermission(() => active.setMode(PERMISSIONS[(PERMISSIONS.indexOf(active.getMode()) + 1) % PERMISSIONS.length]));
+      ui.onCyclePermission(() => {
+        const current = active.getMode();
+        if (current !== 'plan') lastExecutionMode = current === 'auto-edit' ? 'full-auto' : 'auto-edit';
+        active.setMode(lastExecutionMode);
+      });
       updateHeader();
       syncAgents();
     } else {
@@ -1092,25 +1099,28 @@ export async function runDarwinCli({
       switch (command) {
         case '/help': {
           const lines = commands.map(({ name, description }) => `- ${name} — ${description}`);
-          show(['### 常用对话与特色', ...lines.slice(0, 10), '', '### 会话与系统', ...lines.slice(10), '',
+          show(['### 常用对话与特色', ...lines.slice(0, 11), '', '### 会话与系统', ...lines.slice(11), '',
             '### 快捷键：Shift+Tab 切权限 · Ctrl+O 展开工具详情 · Ctrl+J 换行 · ↑/↓ 历史 · PgUp/PgDn/滚轮翻页 · Esc 中断',
           ].join('\n'));
           break;
         }
-        case '/mode': {
-          let selected = value;
-          if (ui && !value) {
-            const current = active.getMode();
-            selected = await pick({ title: '权限模式', searchable: false, signal,
-              items: PERMISSIONS.map(mode => ({ value: mode, label: mode, description: modeDescriptions[mode],
-                badge: mode === current ? '当前' : undefined })) });
-            if (selected === null) break;
+        case '/plan': {
+          const current = active.getMode();
+          if (value === 'off' || !value && current === 'plan') {
+            if (current === 'plan') {
+              active.setMode(lastExecutionMode);
+              show(`已退出 Plan 模式，${value === 'off' ? '当前为' : '恢复为'} ${active.getMode()}`);
+            }
+            break;
           }
-          if (selected) {
-            if (!PERMISSIONS.includes(selected)) throw new Error(`权限模式须为 ${PERMISSIONS.join(' / ')}。`);
-            active.setMode(selected);
+          if (current !== 'plan') {
+            lastExecutionMode = current;
+            active.setMode('plan');
+            show('已进入 Plan 只读规划模式（再次输入 /plan 或按 Shift+Tab 退出）');
           }
-          show(`权限模式 ${active.getMode()}`);
+          if (!value || value === 'on') break;
+          if (busy) await active.session.prompt(value, { streamingBehavior: 'steer', expandPromptTemplates: false });
+          else await sendPrompt(value);
           break;
         }
         case '/model': {
@@ -1268,7 +1278,7 @@ export async function runDarwinCli({
             : { agent: target, sessionId: sid, mode: active.getMode() === 'plan' ? 'read' : 'write', role };
           const snap = await active.subagents.attach(spec, { cwd });
           selectAgent(snap.id);
-          show(`已连接 ${snap.agent} 会话（${snap.id}${snap.externalSessionId ? ` · ${snap.externalSessionId}` : ''}），可直接输入对话或按 ↓ 切回 main。`, { view: snap.id });
+          show(`已连接 ${snap.agent} 会话（${snap.id}${snap.externalSessionId ? ` · ${snap.externalSessionId}` : ''}），可直接输入对话或按 Esc 选择会话。`, { view: snap.id });
           break;
         }
         case '/fix':
@@ -1381,8 +1391,8 @@ export async function runDarwinCli({
           await afterTurn.run();
         } else if (queued) {
           syncQueued();
-          if (queued.display) show(queued.display, { tone: 'user' });
-          if (queued.notice) show(queued.notice);
+          if (queued.display) show(queued.display, { tone: 'user', view: 'main' });
+          if (queued.notice) show(queued.notice, { view: 'main' });
           await sendPrompt(queued.prompt);
         } else if (!text.startsWith('/')) {
           if (activeView !== 'main') void active.subagents.send(activeView, text).catch(showError);
@@ -1397,7 +1407,7 @@ export async function runDarwinCli({
           const dropped = queuedPrompts.length;
           queuedPrompts.length = 0;
           syncQueued();
-          show(`已取消 ${dropped} 条排队消息。`);
+          show(`已取消 ${dropped} 条排队消息。`, { view: 'main' });
         }
         turn = undefined;
         ui?.setHeader({ modelPending: false, thinking: false, streaming: false, state: '' });

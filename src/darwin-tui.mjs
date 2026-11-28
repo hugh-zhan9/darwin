@@ -161,8 +161,8 @@ const logo=Array.from({length:pixels.length/2},(_,i)=>{
   return {plain,colored};
 });
 const logoGutter=2+pixels[0].length+3;
-const modeTones={Plan:'activity',Ask:'muted','Auto-edit':'added','Full-auto':'danger','Bypass permissions':'danger'};
-const commandDescriptions={'/help':'全部命令','/mode':'查看或切换权限模式','/model':'查看或切换模型',
+const modeTones={Plan:'activity','Auto-edit':'added','Full-auto':'danger','Bypass permissions':'danger'};
+const commandDescriptions={'/help':'全部命令','/plan':'开关 Plan 只读规划模式','/model':'查看或切换模型',
   '/compact':'压缩会话上下文','/diff':'查看工作区差异','/tea':'双视角只读茶话','/alt':'管理备选方案',
   '/deliver':'发起研发交付','/fix':'按编号快修 Issue','/skills':'查看可用技能','/mcp':'查看 MCP 工具',
   '/resume':'查看或恢复会话','/clear':'开启新会话','/exit':'退出 Darwin','/quit':'退出 Darwin'};
@@ -243,8 +243,8 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const elapsed=Math.max(0,now-activitySince);
   let right=streaming||thinking?`${spinnerAt(elapsed)} ${(elapsed/1000).toFixed(1)}s`:
     composing?[...(normal&&header.canCyclePermission===true?['Shift+Tab 模式']:[]),'Ctrl+O 详情'].join(sep):'';
-  if(agents.length&&composing&&!streaming&&!thinking){
-    const withNavigation=[right,'↓ 子代理'].filter(Boolean).join(sep);
+  if(agents.length&&agentNav<0&&composing&&!streaming&&!thinking){
+    const withNavigation=[right,subagent?'Esc 选择代理':'↓ 子代理'].filter(Boolean).join(sep);
     if(cells(left)+cells(withNavigation)+(left?2:0)<=contentWidth)right=withNavigation;
   }
   const rightWidth=right&&cells(left)+cells(right)+(left?2:0)<=contentWidth?cells(right):0;
@@ -266,10 +266,11 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
       row,column:Math.min(w,col),maxOffset:0,suggestions};
   }
   const frameBox=h>=6, rule=['─'.repeat(contentWidth),'rule'];
-  const location=subagent?'子代理：'+line(agents.find(agent=>agent.id===activeAgentId)?.label??activeAgentId)+' · Esc 返回选择':cwd;
+  const location=subagent?'子代理：'+line(agents.find(agent=>agent.id===activeAgentId)?.label??activeAgentId)+
+    (agentNav<0?' · Esc 返回选择':''):cwd;
   let top=h<5?[]:[[[brand,location].filter(Boolean).join(' · '),'accent',brand.length]];
   const approvalHint='Type to confirm · Esc decline · PgUp details';
-  const contextual=frameBox&&(agentNav>=0?'↑/↓ 选择代理 · Enter 切换 · Esc 退出':kind==='approval'?approvalHint:kind==='select'?'Esc back':runtime?[runtime,
+  const contextual=frameBox&&(agentNav>=0?'↑/↓ 选择代理 · Enter 切换 · Esc 取消':kind==='approval'?approvalHint:kind==='select'?'Esc back':runtime?[runtime,
     kind==='busy'&&draftUnits.length?'Ctrl+C to clear':'Esc to interrupt'].join(sep):'');
   const footer=[
     ...(frameBox&&!picker?[rule]:[]),
@@ -403,11 +404,10 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   const views=new Map();
   let activeView='main',agentNav=-1;
   function getView(id){
-    if(!views.has(id))views.set(id,{entries:[],entryLength:0,stream:null,streamText:'',streamCR:false,offset:0});
+    if(!views.has(id))views.set(id,{entries:[],entryLength:0,stream:null,streamText:'',streamCR:false,offset:0,history:[]});
     return views.get(id);
   }
   const main=getView('main');
-  const history=[];
   let historyIndex=-1,historyDraft;
   let buffered='',pasting=false,pasted='',discardPaste=false,frame,escapeTimer,geometry='';
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
@@ -450,8 +450,10 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const previous=frame, currentGeometry=output.columns+'x'+output.rows;
     const resized=geometry!==currentGeometry;
     geometry=currentGeometry;
-    const view=views.get(activeView);
-    frame=renderDarwinFrame({columns:output.columns,rows:output.rows,header,entries:view.entries,offset:view.offset,showDetails,
+    const shownViewId=agentNav>=0?header.agents?.[agentNav]?.id??activeView:activeView;
+    const view=getView(shownViewId);
+    frame=renderDarwinFrame({columns:output.columns,rows:output.rows,
+      header:shownViewId===activeView?header:{...header,activeAgentId:shownViewId},entries:view.entries,offset:view.offset,showDetails,
       kind:inputKind(),draft,caret,menu,suggestionIndex,activitySince,agentNav,picker:pending?.kind==='pick'?pending:undefined});
     view.offset=Math.min(view.offset,frame.maxOffset);
     const ansi=(row,col)=>CSI+row+';'+col+'H';
@@ -556,9 +558,11 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   function setActiveView(viewId){
     getView(viewId);
     activeView=viewId;header.activeAgentId=viewId;agentNav=-1;
+    historyIndex=-1;historyDraft=undefined;
     paint();
   }
   function remember(text){
+    const {history}=views.get(activeView);
     if(!text.trim()||history.at(-1)===text)return;
     history.push(text);
     if(history.length>100)history.shift();
@@ -601,6 +605,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       caret=Math.min(lineEnd(),caret+column);
       return;
     }
+    const {history}=views.get(activeView);
     const index=historyIndex<0?history.length:historyIndex;
     const next=index+direction;
     if(next<0||next>history.length||(historyIndex<0&&draft.includes('\n')))return;
@@ -627,9 +632,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       if(agentNav>=0){agentNav=-1;return;}
       if(composing&&menu){suggestionsHidden=true;return;}
       if(composing&&activeView!=='main'&&!draft.length&&Array.isArray(header.agents)&&header.agents.length>1){
-        const index=header.agents.findIndex(agent=>agent.id===activeView);
-        for(const select of selectAgents)select('main');
-        agentNav=index>=0?Math.min(index,header.agents.length-1):0;
+        agentNav=Math.max(0,header.agents.findIndex(agent=>agent.id===activeView));
         return;
       }
       if(pending&&pending.kind!=='compose')settle(null);
@@ -677,14 +680,15 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
           for(const select of selectAgents)select(target.id);
           return;
         }
-      }else if(token===CSI+'B'&&!menu&&!draft.length&&historyIndex<0&&Array.isArray(header.agents)&&header.agents.length>1){
+      }else if(token===CSI+'B'&&activeView==='main'&&!menu&&!draft.length&&historyIndex<0&&Array.isArray(header.agents)&&header.agents.length>1){
         agentNav=Math.max(0,header.agents.findIndex(agent=>agent.id===(header.activeAgentId||'main')));
         return;
       }
       if(menu&&(token===CSI+'A'||token===CSI+'B')){
         suggestionIndex=Math.max(0,Math.min(suggestionIndex+(token===CSI+'A'?-1:1),menu.matches.length-1));return;
       }
-      if(menu&&(token==='\t'||token==='\r')){
+      // Submit the removed /mode as typed instead of turning it into /model.
+      if(menu&&(token==='\t'||token==='\r'&&draft.join('')!=='/mode')){
         const choice=menu.matches[suggestionIndex];
         if(menu.replace){
           draft.splice(caret-menu.replace,menu.replace+(draft[caret]===' '?1:0));caret-=menu.replace;

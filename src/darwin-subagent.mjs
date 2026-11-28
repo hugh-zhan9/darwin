@@ -1,6 +1,6 @@
 import { EXTERNAL_AGENTS } from './darwin-external-agent.mjs';
 
-export function normalizeSubagentTasks(input) {
+export function normalizeSubagentTasks(input, startIndex = 0) {
   const { tasks = [input] } = input ?? {};
   if (!Array.isArray(tasks) || tasks.length < 1 || tasks.length > 6) {
     throw new Error('子代理任务数必须为 1 至 6 条。');
@@ -9,7 +9,7 @@ export function normalizeSubagentTasks(input) {
   return Array.from(tasks, (spec, index) => {
     const task = spec?.task;
     if (typeof task !== 'string' || !task.trim()) throw new Error(`第 ${index + 1} 条任务不能为空。`);
-    return { ...normalizeSubagentOptions(spec, index), task };
+    return { ...normalizeSubagentOptions(spec, startIndex + index), task };
   });
 }
 
@@ -92,7 +92,7 @@ export class SubagentManager {
   }
 
   async spawn(input, { cwd = this.#options.cwd, background = false, signal } = {}) {
-    const specs = normalizeSubagentTasks(input);
+    const specs = normalizeSubagentTasks(input, this.#nextId);
     if (signal?.aborted) throw signal.reason ?? new Error('已取消。');
     const agents = [];
     const pending = specs.map(({ task, ...options }) => {
@@ -112,7 +112,7 @@ export class SubagentManager {
   }
 
   async attach(spec = {}, { cwd = this.#options.cwd } = {}) {
-    const options = normalizeSubagentOptions(spec);
+    const options = normalizeSubagentOptions(spec, this.#nextId);
     const id = `sub-${++this.#nextId}`;
     const agent = { id, ...options, cwd, background: false, startedAt: Date.now(), lastOutput: '' };
     agent.session = await this.#openSession(agent, cwd);

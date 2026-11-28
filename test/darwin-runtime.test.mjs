@@ -66,7 +66,7 @@ test('marks only argument-taking slash commands for composer completion', () => 
   assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
     ['/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
-    ['/help', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/mode', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
+    ['/help', '/plan', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
 });
 
 test('lists shallow project files outside Git and respects Git tracking and excludes inside it', t => {
@@ -118,6 +118,7 @@ test('parses the Agent flags without changing the gateway parser', () => {
   assert.deepEqual(parseCliArgs(['--dangerously-skip-permissions', '--continue']), { mode: 'full-auto', continueLast: true });
   assert.deepEqual(parseCliArgs(['--thinking', 'xhigh', '--speed', 'ultrafast']), { thinkingLevel: 'xhigh', speed: 'ultrafast' });
   assert.throws(() => parseCliArgs(['--mode', 'invalid']), /权限模式/);
+  assert.throws(() => parseCliArgs(['--mode', 'ask']), /权限模式须为 plan \/ auto-edit \/ full-auto/);
   assert.throws(() => parseCliArgs(['--model', 'id']), /provider\/id/);
   assert.throws(() => parseCliArgs(['--thinking', 'extreme']), /思考深度须为 off \/ minimal \/ low \/ medium \/ high \/ xhigh \/ max/);
   assert.throws(() => parseCliArgs(['--speed', 'slow']), /速度档位须为 default \/ flex \/ fast \/ ultrafast \/ priority/);
@@ -144,14 +145,14 @@ test('resolves service tier from speed with model and provider overrides', () =>
   assert.equal(resolveServiceTier({ speed: 'flex', model, config }), 'economy');
 });
 
-test('all four modes allow read tools and read actions without confirming', async () => {
+test('all three modes allow read tools and read actions without confirming', async () => {
   const reads = {
     read: [''], grep: [''], find: [''], ls: [''], darwin_tea: [''],
     darwin_history: ['list'], darwin_memory: ['recall', 'status'],
     darwin_issues: ['list', 'view'], darwin_delivery: ['list', 'status'],
     darwin_room: ['list', 'templates', 'status'],
   };
-  for (const mode of ['plan', 'ask', 'auto-edit', 'full-auto']) {
+  for (const mode of ['plan', 'auto-edit', 'full-auto']) {
     const guard = createPermissionGuard({ getMode: () => mode, confirm: () => assert.fail('read should not ask') });
     for (const [toolName, actions] of Object.entries(reads)) {
       for (const action of actions) assert.equal(await guard({ toolName, input: { action } }), undefined);
@@ -162,11 +163,13 @@ test('all four modes allow read tools and read actions without confirming', asyn
 test('subagent permissions use resolved modes for both spawns and connections', async t => {
   const config = { subagentProfiles: { writer: { agent: 'codex', mode: 'write' }, reader: { agent: 'claude', mode: 'read' } } };
   const reads = [{ task: 'Inspect' }, { task: 'Inspect', mode: 'read' }, { tasks: [{ task: 'Inspect' }, { task: 'Review', mode: 'read' }] },
+    { profile: 'writer', tasks: [{ task: 'Inspect', mode: 'read' }] },
     { action: 'connect', profile: 'reader' }, { action: 'connect', agent: 'codex', sessionId: 'existing' }];
   const writes = [{ task: 'Edit', mode: 'write' }, { task: 'Edit', profile: 'writer' },
+    { profile: 'writer', tasks: [{ task: 'Edit' }] },
     { action: 'spawn', tasks: [{ task: 'Inspect' }, { task: 'Edit', profile: 'writer' }] },
     { action: 'connect', profile: 'writer' }, { action: 'connect', agent: 'codex', mode: 'write' }];
-  for (const mode of ['plan', 'ask', 'auto-edit', 'full-auto']) {
+  for (const mode of ['plan', 'auto-edit', 'full-auto']) {
     const confirm = t.mock.fn(async () => 'y');
     const guard = createPermissionGuard({ getMode: () => mode, confirm, config });
     for (const input of reads) assert.equal(await guard({ toolName: 'darwin_subagent', input }), undefined);
@@ -179,22 +182,20 @@ test('subagent permissions use resolved modes for both spawns and connections', 
       const decision = await guard({ toolName: 'darwin_subagent', input });
       assert.equal(decision?.block, mode === 'plan' ? true : undefined);
     }
-    assert.deepEqual(confirm.mock.calls.map(call => call.arguments[0]), mode === 'ask' || mode === 'auto-edit'
+    assert.deepEqual(confirm.mock.calls.map(call => call.arguments[0]), mode === 'auto-edit'
       ? writes.map(input => ({ toolName: 'darwin_subagent', input })) : []);
   }
 });
 
-test('room start and message require separate approvals in Ask and Auto-edit', async t => {
-  for (const mode of ['ask', 'auto-edit']) {
-    const confirm = t.mock.fn(async ({ input }) => input.action === 'start' ? 'a' : 'n');
-    const guard = createPermissionGuard({ getMode: () => mode, confirm });
-    const start = { toolName: 'darwin_room', input: { action: 'start', title: 'Local requirement' } };
-    const message = { toolName: 'darwin_room', input: { action: 'message', deliveryId: 'delivery-1', text: 'Proceed' } };
-    assert.equal(await guard(start), undefined);
-    assert.equal(await guard(start), undefined);
-    assert.deepEqual(await guard(message), { block: true, reason: '用户取消了该操作。' });
-    assert.deepEqual(confirm.mock.calls.map(call => call.arguments[0]), [start, message]);
-  }
+test('room start and message require separate approvals in Auto-edit', async t => {
+  const confirm = t.mock.fn(async ({ input }) => input.action === 'start' ? 'a' : 'n');
+  const guard = createPermissionGuard({ getMode: () => 'auto-edit', confirm });
+  const start = { toolName: 'darwin_room', input: { action: 'start', title: 'Local requirement' } };
+  const message = { toolName: 'darwin_room', input: { action: 'message', deliveryId: 'delivery-1', text: 'Proceed' } };
+  assert.equal(await guard(start), undefined);
+  assert.equal(await guard(start), undefined);
+  assert.deepEqual(await guard(message), { block: true, reason: '用户取消了该操作。' });
+  assert.deepEqual(confirm.mock.calls.map(call => call.arguments[0]), [start, message]);
 });
 
 test('Plan blocks edits, shell, and external changes while Full-auto permits them', async () => {
@@ -207,38 +208,48 @@ test('Plan blocks edits, shell, and external changes while Full-auto permits the
     ]) {
       const result = await guard({ toolName, input: { action } });
       if (mode === 'plan') assert.deepEqual(result, {
-        block: true, reason: '当前为 Plan 只读模式，请切换到 ask / auto-edit / full-auto 后再修改。',
+        block: true, reason: '当前为 Plan 只读规划模式，输入 /plan 或按 Shift+Tab 退出后再修改。',
       });
       else assert.equal(result, undefined);
     }
   }
 });
 
-test('Ask accepts once, promotes edits, remembers tool approvals, and blocks declines', async () => {
-  let mode = 'ask';
-  const answers = ['y', 'a', 'a', 'a', 'n', null];
+test('Auto-edit skips file approvals, accepts once, remembers tool approvals, and blocks declines', async () => {
+  let mode = 'auto-edit';
+  const answers = ['y', 'a', 'a', 'n', null];
   const calls = [];
   const guard = createPermissionGuard({
-    getMode: () => mode, setMode: next => { mode = next; },
+    getMode: () => mode,
     confirm: async request => { calls.push(request); return answers.shift(); },
   });
   const check = (toolName, input = {}) => guard({ toolName, input });
   assert.equal(await check('write', { path: 'new.txt' }), undefined);
-  assert.equal(mode, 'ask');
   assert.equal(await check('edit'), undefined);
-  assert.equal(mode, 'auto-edit');
-  assert.equal(await check('write'), undefined);
-  assert.equal(await check('edit'), undefined);
+  assert.equal(await check('bash'), undefined);
   assert.equal(await check('bash'), undefined);
   assert.equal(await check('bash'), undefined);
   assert.equal(await check('darwin_delivery', { action: 'start' }), undefined);
   assert.equal(await check('darwin_delivery', { action: 'start' }), undefined);
   assert.deepEqual(await check('darwin_delivery', { action: 'decide' }), { block: true, reason: '用户取消了该操作。' });
   assert.deepEqual(await check('mcp__server__tool'), { block: true, reason: '用户取消了该操作。' });
-  assert.deepEqual(calls.map(call => call.toolName), ['write', 'edit', 'bash', 'darwin_delivery', 'darwin_delivery', 'mcp__server__tool']);
-  assert.deepEqual(calls[0].input, { path: 'new.txt' });
+  assert.deepEqual(calls.map(call => call.toolName), ['bash', 'bash', 'darwin_delivery', 'darwin_delivery', 'mcp__server__tool']);
   mode = 'plan';
   assert.equal((await check('bash')).block, true);
+});
+
+test('defaults native sessions to Auto-edit and honors the configured defaultMode', async t => {
+  const { cwd, configPath, config } = fixture(t);
+  config.defaultModel = 'fixture/local';
+  config.modelProviders = { fixture: { baseUrl: 'http://127.0.0.1:1234/v1', allowLocal: true, models: [{ id: 'local' }] } };
+  for (const [defaultMode, expected] of [[undefined, 'auto-edit'], ['full-auto', 'full-auto']]) {
+    writeFileSync(configPath, JSON.stringify({ ...config, defaultMode }));
+    const active = await createDarwinSession({ cwd, ...loadRuntimeConfig(configPath, cwd), env: {} });
+    try { assert.equal(active.getMode(), expected); }
+    finally { await active.dispose(); }
+  }
+  writeFileSync(configPath, JSON.stringify({ ...config, defaultMode: 'ask' }));
+  assert.throws(() => loadRuntimeConfig(configPath, cwd), /defaultMode 必须为 auto-edit、full-auto 或 plan。/);
 });
 
 test('loads missing and development configs, registers providers, and protects inline credentials', t => {
@@ -407,7 +418,7 @@ test('bin serves help, handles the two setup routes, and lists and updates alter
     return result.stdout;
   };
   const help = cli('--help');
-  assert.match(help, /--mode plan\|ask\|auto-edit\|full-auto/);
+  assert.match(help, /--mode auto-edit\|full-auto\|plan  权限模式（默认 auto-edit，可在 config\.json 配置 defaultMode）/);
   assert.match(help, /--thinking off\|minimal\|low\|medium\|high\|xhigh\|max/);
   assert.match(help, /--speed default\|flex\|fast\|ultrafast\|priority/);
   assert.match(cli('setup', '--help'), /darwin agent setup/);
@@ -481,7 +492,7 @@ test('traces tool calls, Plan blocks and text-only replies, and warns in TUI abo
   assert.equal(guards.length, 1);
   assert.equal(guards[0].toolName, 'write');
   assert.equal(guards[0].blocked, true);
-  assert.match(guards[0].reason, /Plan 只读模式/);
+  assert.match(guards[0].reason, /Plan 只读规划模式/);
   assert.equal(existsSync(join(cwd, 'blocked.txt')), false);
   assert.match(formatTraceDisplay(tracePath), /日志路径：[\s\S]*\[调工具\] read[\s\S]*\[拦截\] write[\s\S]*工具调用=0 次/);
   assert.equal(formatTraceDisplay(tracePath, { limit: 1 }).split('\n').length, 2);
@@ -550,8 +561,9 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
     const tools = [
       { index: 0, id: 'call_read', type: 'function',
         function: { name: 'read', arguments: JSON.stringify({ path: 'DARWIN.md' }) } },
-      { index: 1, id: 'call_write', type: 'function',
-        function: { name: 'write', arguments: JSON.stringify({ path: tuiRun ? 'needs-approval.txt' : path, content: 'blocked' }) } },
+      { index: 1, id: 'call_change', type: 'function', function: tuiRun
+        ? { name: 'bash', arguments: JSON.stringify({ command: 'touch needs-approval.txt' }) }
+        : { name: 'write', arguments: JSON.stringify({ path, content: 'blocked' }) } },
     ];
     const first = requests.length === 1 || tuiRun;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -604,7 +616,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   assert.match(requests[0].data.messages[0].content, /Darwin（达尔文）/);
   assert.match(requests[0].data.messages[0].content, /当前模型：fixture\/fixture/);
   assert.doesNotMatch(requests[0].data.messages[0].content, /operating inside pi|Pi documentation/i);
-  assert.match(JSON.stringify(requests[1].data.messages), /当前为 Plan 只读模式/);
+  assert.match(JSON.stringify(requests[1].data.messages), /当前为 Plan 只读规划模式/);
   const sessions = await SessionManager.list(cwd, join(stateDir, 'cli-sessions'));
   assert.equal(sessions.length, 1);
   for (const [resume, model] of [[['-c'], 'fixture'], [['--resume', sessions[0].id, '--model', 'fixture/other'], 'other']]) {
@@ -644,23 +656,23 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   await resumedComposer;
 
   const thinking = visible(output, /Pondering…/);
-  const approval = visible(output, /允许执行 write？/);
+  const approval = visible(output, /允许执行 bash？/);
   input.write('TUI tool fixture\r');
   assert.doesNotMatch(await thinking, /Fixture private reasoning/);
   const card = await approval;
-  assert.match(card, /允许一次[\s\S]*本会话自动编辑[\s\S]*拒绝/);
-  assert.match(card, /needs-approval\.txt[\s\S]*1 行[\s\S]*blocked/);
+  assert.match(card, /允许一次[\s\S]*本会话允许此类工具[\s\S]*本会话不再询问 bash[\s\S]*拒绝/);
+  assert.match(card, /touch needs-approval\.txt/);
   const answer = visible(output, /SDK stream/);
   const compose = visible(output, /Shift\+Tab 模式/);
   input.write('n');
   await answer;
   await compose;
   assert.equal(existsSync(join(cwd, 'needs-approval.txt')), false);
-  const repaint = visible(output, /✗ write  needs-approval\.txt/);
+  const repaint = visible(output, /✗ bash  touch needs-approval\.txt/);
   output.rows++;
   output.emit('resize');
   const finalFrame = await repaint;
-  assert.equal([...finalFrame.matchAll(/write  needs-approval\.txt/g)].length, 1);
+  assert.equal([...finalFrame.matchAll(/bash  touch needs-approval\.txt/g)].length, 1);
   assert.match(finalFrame, /✓ read  DARWIN\.md/);
   assert.doesNotMatch(finalFrame, /Pondering…|Fixture private reasoning/);
   input.write('\x04');
@@ -900,7 +912,7 @@ test('CLI integrates external subagent profiles and existing sessions', { timeou
     requests.push(messages);
     const user = JSON.stringify(messages.findLast(message => message.role === 'user').content);
     const spawn = user.includes('Spawn profile fixture');
-    const args = spawn ? { profile: 'codex-sol', task: 'Inspect fixture' }
+    const args = spawn ? { agent: 'codex', profile: 'codex-sol', tasks: [{ task: 'Inspect fixture', reasoningEffort: 'high' }] }
       : { action: 'connect', agent: 'codex', sessionId: 'ext-uuid-1', message: 'ping' };
     const callTool = messages.at(-1).role === 'user';
     const delta = callTool ? { role: 'assistant', tool_calls: [{ index: 0, id: `external_${requests.length}`, type: 'function',
@@ -953,7 +965,7 @@ test('CLI integrates external subagent profiles and existing sessions', { timeou
     env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
   try {
     await ready;
-    await t.test('profile spawn requires approval and forwards settings and the captured external ID', async () => {
+    await t.test('batch spawn inherits the external profile, respects task overrides and requires approval', async () => {
       const approval = visible(output, /允许执行 darwin_subagent？/);
       const reply = visible(output, /Main received spawn result/);
       const idle = visible(output, /Shift\+Tab 模式/);
@@ -965,7 +977,7 @@ test('CLI integrates external subagent profiles and existing sessions', { timeou
       await idle;
       const { agent, model, reasoningEffort, serviceTier, mode, bin } = sessions[0].options;
       assert.deepEqual({ agent, model, reasoningEffort, serviceTier, mode, bin },
-        { ...config.subagentProfiles['codex-sol'], bin: config.codexBin });
+        { ...config.subagentProfiles['codex-sol'], reasoningEffort: 'high', bin: config.codexBin });
       assert.deepEqual(sessions[0].prompts, ['Inspect fixture']);
       assert.match(requests[0][0].content, /codex-sol \(codex · gpt-6\.2-sol · xhigh · ultrafast · write\)/);
       assert.match(requests.at(-1).at(-1).content, /外部会话 ID：`ext-spawned`/);
@@ -992,6 +1004,13 @@ test('CLI integrates external subagent profiles and existing sessions', { timeou
       output.rows++;
       output.emit('resize');
       assert.match(await frame, /Darwin · 子代理：\[codex\] codex \(ext-uuid\)[\s\S]*● \[codex\] codex \(ext-uuid\)/);
+
+      const trace = visible(output, /cli-logs\/[\da-f-]+\.jsonl/);
+      input.write('/trace path\r');
+      await trace;
+      const usage = visible(output, /用法：\/trace/);
+      input.write('/trace 0\r');
+      await usage;
 
       const requestCount = requests.length;
       const reply = visible(output, /External reply ext-uuid-2: TUI follow-up/);
@@ -1056,13 +1075,13 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
   try {
     await ready;
-    input.write('Run two tool rounds\r');
+    input.write('/plan Run two tool rounds\r');
     const composer = visible(output, /Shift\+Tab 模式/);
     const completed = visible(output, /Tool rounds complete/);
     const timer = /[\u2800-\u28ff] \d+\.\d+s/;
     for (const [index, round] of rounds.entries()) {
       await round.requested.promise;
-      assert.equal(requests.at(-1).messages.at(-1).role, 'tool');
+      assert.equal(requests.at(-1).messages.at(-1).role, index === 0 ? 'tool' : 'user');
       const repaint = visible(output, /\x1b\[2J/);
       output.rows++;
       output.emit('resize');
@@ -1074,11 +1093,14 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
         input.write('/ultrafast\r');
         await speedChanged;
         const modeChanged = visible(output, /Auto-edit\s+·\s+fixture\/fixture \(ultrafast\)/);
-        input.write('/mode auto-edit\r');
+        input.write('/plan off\r');
         await modeChanged;
         const unknown = visible(output, /未知命令。使用 \/help 查看可用命令。/);
-        input.write('/permission\r');
+        input.write('/mode\r');
         await unknown;
+        const planning = visible(output, /Plan\s+·\s+fixture\/fixture \(ultrafast\)/);
+        input.write('/plan Refine the plan\r');
+        await planning;
       } else {
         const picker = visible(output, /恢复会话（共 1 条）/);
         input.write('/resume\r');
@@ -1091,8 +1113,11 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
     await composer;
     assert.equal(requests.length, 3);
     assert.equal(requests[2].service_tier, 'ultrafast');
+    assert.match(requests[0].messages[0].content, /权限模式：plan/);
+    assert.match(JSON.stringify(requests[0].messages.at(-1).content), /Run two tool rounds/);
+    assert.match(JSON.stringify(requests[2].messages.at(-1).content), /Refine the plan/);
     const userMessages = requests.flatMap(({ messages }) => messages.filter(({ role }) => role === 'user'));
-    assert.doesNotMatch(JSON.stringify(userMessages), /\/(?:ultrafast|mode|permission|resume)/);
+    assert.doesNotMatch(JSON.stringify(userMessages), /\/(?:ultrafast|plan|mode|resume)/);
 
     input.write('/re');
     const repaint = visible(output, /\x1b\[2J/);
@@ -1253,7 +1278,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
     input.isRaw = false;
     output.columns = 140;
     output.rows = 32;
-    const ready = visible(output, plain ? /darwin> / : /Ask\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab 模式/);
+    const ready = visible(output, plain ? /darwin> / : /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab 模式/);
     const welcome = plain ? undefined : visible(output, /1 个技能 · 0 个 MCP/);
     const done = runDarwinCli({ cwd, configPath, plain, input, output,
       env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
@@ -1269,9 +1294,22 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
         input.write(`/${tier}\r`);
         await restored;
       }
-      const cycled = visible(output, /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%/);
-      input.write('\x1b[Z');
-      await cycled;
+      for (const [keys, pattern] of [
+        ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
+        ['/plan\r', /已进入 Plan 只读规划模式/],
+        ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
+        ['\x1b[Z', /Auto-edit\s+·\s+fixture\/chat/],
+        ['/plan\r', /已进入 Plan 只读规划模式/],
+        ['/plan\r', /已退出 Plan 模式，恢复为 auto-edit/],
+        ['/plan on\r', /已进入 Plan 只读规划模式/],
+        ['/plan off\r', /已退出 Plan 模式，当前为 auto-edit/],
+      ]) {
+        const changed = visible(output, pattern);
+        const composer = keys.startsWith('/') ? visible(output, /Shift\+Tab 模式/) : undefined;
+        input.write(keys);
+        await changed;
+        await composer;
+      }
       const fileCompletion = visible(output, /display-fixture\/SKILL\.md/);
       input.write('@SKILL');
       await fileCompletion;
@@ -1287,7 +1325,8 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const helpShown = visible(output, /Esc 中断/);
       input.write('/help\r');
       const help = await helpShown;
-      assert.match(help, /### 常用对话与特色[\s\S]*\/skills — 查看或搜索已加载技能[\s\S]*### 会话与系统[\s\S]*\/mode — 切换权限模式/);
+      assert.match(help, /### 常用对话与特色[\s\S]*\/plan — 开关 Plan 只读规划模式[\s\S]*\/skills — 查看或搜索已加载技能[\s\S]*### 会话与系统[\s\S]*\/mcp — 查看已连接的 MCP 工具/);
+      assert.doesNotMatch(help, /\/mode —/);
       assert.match(help, /\/room — 查看或发起小黑屋多 Agent 协作/);
       assert.match(help, /### 快捷键：Shift\+Tab 切权限 · Ctrl\+O 展开工具详情 · Ctrl\+J 换行 · ↑\/↓ 历史 · PgUp\/PgDn\/滚轮翻页 · Esc 中断/);
       const mcpShown = visible(output, /尚未配置 MCP 服务器/);
@@ -1321,13 +1360,6 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const speedChanged = visible(output, /fixture\/other \(high · ultrafast\)/);
       input.write('\x1b[B'.repeat(3) + '\r');
       await speedChanged;
-
-      const modeMenu = visible(output, /auto-edit  \[当前\]/);
-      input.write('/mode\r');
-      assert.match(await modeMenu, /权限模式[\s\S]*auto-edit  \[当前\][\s\S]*full-auto/);
-      const changedMode = visible(output, /权限模式 ask/);
-      input.write('\x1b[B\r');
-      await changedMode;
 
       const rooms = visible(output, /查看进行中的小黑屋/);
       input.write('/room \r');

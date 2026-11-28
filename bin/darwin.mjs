@@ -19,7 +19,7 @@ const help = `Darwin（达尔文）— 本机研发 Agent 与飞书网关
 用法：darwin [命令] [选项]
   darwin       打开 Agent，非终端时从 stdin 读取提示词
                --plain  使用纯文本界面
-               --mode plan|ask|auto-edit|full-auto  权限模式（默认 ask）
+               --mode auto-edit|full-auto|plan  权限模式（默认 auto-edit，可在 config.json 配置 defaultMode）
                --yolo / --dangerously-skip-permissions  使用 full-auto 模式
                --model provider/id  选择模型
                --thinking off|minimal|low|medium|high|xhigh|max  思考深度

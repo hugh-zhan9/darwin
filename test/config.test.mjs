@@ -6,6 +6,16 @@ import { join } from 'node:path';
 import { loadConfig } from '../src/config.mjs';
 import { Store } from '../src/store.mjs';
 
+test('defaultMode accepts only the three native permission modes', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'god-config-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'config.json');
+  const raw = { appId: 'cli_1234567890abcdef', ownerOpenId: 'ou_owner', botOpenId: 'ou_bot', projects: { demo: dir } };
+  const read = defaultMode => { writeFileSync(path, JSON.stringify({ ...raw, defaultMode })); return loadConfig(path, {}, false); };
+  assert.equal(read().defaultMode, undefined);
+  for (const mode of ['auto-edit', 'full-auto', 'plan']) assert.equal(read(mode).defaultMode, mode);
+  for (const mode of ['ask', '', null, 1]) assert.throws(() => read(mode), /defaultMode 必须为 auto-edit、full-auto 或 plan。/);
+});
+
 test('hardening limits have explicit defaults, reject invalid boundaries and preserve existing identity scope', t => {
   const dir = mkdtempSync(join(tmpdir(), 'god-config-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'config.json'), raw = { appId: 'cli_1234567890abcdef', ownerOpenId: 'ou_owner', botOpenId: 'ou_bot', projects: { demo: dir }, stateDir: dir };

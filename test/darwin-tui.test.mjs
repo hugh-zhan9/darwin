@@ -108,12 +108,12 @@ test('absolute viewport paints a tight header, middle transcript and physical fo
 });
 
 test('five 12-cell logo rows fit at 12 rows, compact the home path and fall back at 11 rows',()=>{
-  const header={cwd:homedir()+'/projects/demo',mode:'Ask'};
+  const header={cwd:homedir()+'/projects/demo',mode:'Plan'};
   const compact=renderDarwinFrame({columns:48,rows:12,header});
   assert.equal(compact.lines.length,12);
   assert.equal(compact.lines[0],'');
   assert.ok(compact.lines.slice(1,6).every(row=>/^ {2}[▀▄█ ]{12} {3}/.test(row)));
-  assert.deepEqual(compact.lines.slice(1,5).map(row=>row.slice(17)),['Darwin CLI 0.1.0','未选择模型','~/projects/demo','● Ask · Shift+Tab 切换权限']);
+  assert.deepEqual(compact.lines.slice(1,5).map(row=>row.slice(17)),['Darwin CLI 0.1.0','未选择模型','~/projects/demo','● Plan · Shift+Tab 切换权限']);
   assert.doesNotMatch(compact.lines.join('\n'),/\x1b/);
   assert.equal(compact.lines[compact.row-1],'❯ 输入任务或 / 查看命令…');
   const short=renderDarwinFrame({columns:48,rows:11,header});
@@ -139,27 +139,27 @@ test('approval can scroll all exact details without moving footer or clipping lo
 });
 
 test('command menu and grapheme-width-aware cursor share the active footer',async t=>{
-  const commands=[{name:'/model',description:'选择模型'},['/mcp','查看工具'],'/mode','/tea','/deliver','/fix','/help'];
-  assert.deepEqual(renderDarwinFrame({draft:['/','m'],commands}).suggestions,['/model','/mcp','/mode']);
+  const commands=[{name:'/model',description:'选择模型'},['/mcp','查看工具'],'/plan','/tea','/deliver','/fix','/help'];
+  assert.deepEqual(renderDarwinFrame({draft:['/','m'],commands}).suggestions,['/model','/mcp']);
   const panel=renderDarwinFrame({draft:'/',commands});
-  assert.deepEqual(panel.suggestions,['/model','/mcp','/mode','/tea','/deliver','/fix']);
+  assert.deepEqual(panel.suggestions,['/model','/mcp','/plan','/tea','/deliver','/fix']);
   const hint='  ↑↓ 选择 · Tab 补全 · Esc 收起';
   const menu=panel.lines.slice(panel.lines.indexOf(hint)-6,panel.lines.indexOf(hint));
   assert.equal(menu[0].indexOf('选择模型'),menu[1].indexOf('查看工具'));
-  assert.match(menu[2],/查看或切换权限模式/);
+  assert.match(menu[2],/开关 Plan 只读规划模式/);
   assert.ok(panel.lines.includes(hint));
   assert.equal(panel.lines[panel.row-1],'❯ /');
-  const minimal=renderDarwinFrame({rows:12,columns:48,header:{model:'local',mode:'Ask'},draft:'/',commands});
+  const minimal=renderDarwinFrame({rows:12,columns:48,header:{model:'local',mode:'Plan'},draft:'/',commands});
   assert.equal(minimal.lines.length,12);
   assert.equal(minimal.lines[minimal.row-1],'❯ /');
   assert.ok(minimal.lines.includes(hint));
   const narrow=renderDarwinFrame({rows:8,draft:'/m',commands});
-  assert.deepEqual(narrow.lines.filter(row=>row.includes('Tab')),['❯ /model  ·  1/3  ·  ↑↓ · Tab · Esc']);
+  assert.deepEqual(narrow.lines.filter(row=>row.includes('Tab')),['❯ /model  ·  1/2  ·  ↑↓ · Tab · Esc']);
   const unicode=renderDarwinFrame({columns:20,draft:['你','e\u0301','🐦'],caret:3});
   assert.equal(unicode.column,8);
   const {input,output,tui}=fixture(t,{},commands);
   const answer=tui.question('');
-  input.send('/mod');
+  input.send('/mode');
   assert.match(output.writes.at(-1),/\x1b\[1;38;5;111m❯ \/model\x1b\[0m\x1b\[38;5;245m +选择模型/);
   input.send('\t');
   input.send('\r');
@@ -482,11 +482,11 @@ test('elevated scope and active confirmation still have a contextual permission 
 
 test('footer omits the session UUID and drops shortcuts before compacting the directory on narrow screens',()=>{
   const sessionId='de189fb2-bae6-45b7-b907-651b9bc52202';
-  const header={mode:'Ask',model:'fixture/local',context:'ctx 18%',cwd:'/Users/demo/workspace/projects/demo',canCyclePermission:true,sessionId};
+  const header={mode:'Plan',model:'fixture/local',context:'ctx 18%',cwd:'/Users/demo/workspace/projects/demo',canCyclePermission:true,sessionId};
   const wide=renderDarwinFrame({columns:132,rows:30,header});
-  assert.match(wide.lines.at(-1),/^● Ask  ·  fixture\/local  ·  ctx 18%  ·  ~\/workspace\/projects\/demo  +Shift\+Tab 模式  ·  Ctrl\+O 详情$/);
+  assert.match(wide.lines.at(-1),/^● Plan  ·  fixture\/local  ·  ctx 18%  ·  ~\/workspace\/projects\/demo  +Shift\+Tab 模式  ·  Ctrl\+O 详情$/);
   assert.ok(!wide.lines.join('\n').includes(sessionId));
-  assert.equal(renderDarwinFrame({columns:55,rows:25,header}).lines.at(-1),'● Ask  ·  fixture/local  ·  ctx 18%  ·  ~/…/demo');
+  assert.equal(renderDarwinFrame({columns:55,rows:25,header}).lines.at(-1),'● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/…/demo');
   assert.ok(!renderDarwinFrame({columns:26,rows:14,header}).lines.at(-1).includes(sessionId.slice(0,8)));
 });
 
@@ -547,10 +547,10 @@ test('Shift+Tab works only on the composer; Escape dismisses slash suggestions w
 
 test('stream paints its prefix immediately, batches deltas and flushes the final frame',async t=>{
   const {tui,output}=fixture(t);
-  tui.setHeader({modelPending:true,context:'ctx 18%',mode:'Ask'});
+  tui.setHeader({modelPending:true,context:'ctx 18%',mode:'Plan'});
   tui.streamStart({prefix:'Draft:\r'});
   assert.equal(screen(output)[1],'◆ Draft:');
-  assert.match(screen(output).at(-1),/^● Ask  ·  ctx 18% +[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] \d+\.\ds$/);
+  assert.match(screen(output).at(-1),/^● Plan  ·  ctx 18% +[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] \d+\.\ds$/);
   assert.match(screen(output).join('\n'),/^Streaming  ·  Esc to interrupt$/m);
   assert.doesNotMatch(screen(output).join('\n'),/Pondering…/);
   const before=output.writes.length;
@@ -680,6 +680,35 @@ test('Up and Down keep at most 100 distinct adjacent submissions and restore the
   assert.equal(await pending,'ab!c');
 });
 
+test('Up and Down recall only the active view’s own submissions',async t=>{
+  const {tui,input,output}=fixture(t);
+  const composer=()=>screen(output).at(-3);
+  for(const [view,text] of [['main','Main first'],['main','Main second'],['sub-1','Worker first'],['sub-2','Other worker']]){
+    tui.setActiveView(view);
+    const pending=tui.question('',{echo:false});
+    if(view!=='main'){
+      input.send('\x1b[A');
+      assert.equal(composer(),'❯ 输入任务或 / 查看命令…');
+    }
+    input.send(text+'\r');
+    assert.equal(await pending,text);
+  }
+  tui.setActiveView('main');
+  const pending=tui.question('',{echo:false});
+  input.send('\x1b[A\x1b[A');
+  assert.equal(composer(),'❯ Main first');
+  tui.setActiveView('sub-1');
+  input.send('\x15\x1b[A');
+  assert.equal(composer(),'❯ Worker first');
+  input.send('\x1b[A');
+  assert.equal(composer(),'❯ Worker first');
+  input.send('\x1b[B');
+  assert.equal(composer(),'❯ 输入任务或 / 查看命令…');
+  tui.setActiveView('sub-2');
+  input.send('\x1b[A\r');
+  assert.equal(await pending,'Other worker');
+});
+
 test('multiline arrows and Ctrl+W/U/K edit the draft at the caret',async t=>{
   const {tui,input}=fixture(t);
   const past=tui.question('');
@@ -720,31 +749,31 @@ test('split SGR wheel events scroll exactly three lines without moving the compo
 });
 
 test('busy composer completes commands and files, and Escape only closes the menu',async t=>{
-  const commands=['/mode',{name:'/tea',takesArg:true}];
+  const commands=['/plan',{name:'/tea',takesArg:true}];
   const {tui,input,output}=fixture(t,{},commands,()=>['src/one.mjs','src/two.mjs']);
   const steered=[],interrupted=[];
   tui.onSteer(text=>steered.push(text));
   tui.onInterrupt(reason=>interrupted.push(reason));
   tui.setHeader({state:'Running'});
 
-  input.send('/mo');
-  assert.match(screen(output).join('\n'),/^❯ \/mode +查看或切换权限模式$/m);
+  input.send('/pl');
+  assert.match(screen(output).join('\n'),/^❯ \/plan +开关 Plan 只读规划模式$/m);
   input.send('\x1b');await wait(60);
   assert.doesNotMatch(screen(output).join('\n'),/Tab 补全/);
-  assert.equal(screen(output).at(-3),'❯ /mo');
+  assert.equal(screen(output).at(-3),'❯ /pl');
   assert.deepEqual(interrupted,[]);
-  input.send('\x15/mo\r');
-  assert.deepEqual(steered,['/mode']);
+  input.send('\x15/pl\r');
+  assert.deepEqual(steered,['/plan']);
 
   input.send('/te\r');
   assert.equal(screen(output).at(-3),'❯ /tea ');
-  assert.deepEqual(steered,['/mode']);
+  assert.deepEqual(steered,['/plan']);
   input.send('主题\r');
-  assert.deepEqual(steered,['/mode','/tea 主题']);
+  assert.deepEqual(steered,['/plan','/tea 主题']);
 
   input.send('@src/\x1b[B\t');
   assert.equal(screen(output).at(-3),'❯ @src/two.mjs ');
-  assert.deepEqual(steered,['/mode','/tea 主题']);
+  assert.deepEqual(steered,['/plan','/tea 主题']);
 });
 
 test('busy composer shows queued messages and requests immediate steering on empty Enter',t=>{
@@ -810,7 +839,7 @@ test('busy composer accepts editing and paste, sends steering and clears draft b
 });
 
 test('narrow footer fits mode and context next to the truncated model during streaming',()=>{
-  for(const mode of ['Plan','Ask','Auto-edit','Full-auto']){
+  for(const mode of ['Plan','Auto-edit','Full-auto']){
     const header={mode,context:'ctx 18%',streaming:true,model:'fixture/model',cwd:'/demo'};
     if(mode==='Plan')header.permissions='Plan · Explore without edits';
     const frame=renderDarwinFrame({columns:32,rows:8,header,kind:'busy',draft:'编辑中'});
@@ -825,13 +854,13 @@ test('narrow footer fits mode and context next to the truncated model during str
 test('footer colors the mode separately from context and shortcuts',t=>{
   const {tui,output}=fixture(t,{COLORFGBG:'15;0'});
   tui.setHeader({canCyclePermission:true,model:'fixture/local',context:'ctx 18%'});
-  for(const [mode,color] of [['Plan',81],['Ask',245],['Auto-edit',78],['Full-auto',203],['Bypass permissions',203]]){
+  for(const [mode,color] of [['Plan',81],['Auto-edit',78],['Full-auto',203],['Bypass permissions',203]]){
     tui.setHeader({mode});
     const footer=screen(output).at(-1);
     assert.ok(footer.startsWith(`● ${mode}  ·  fixture/local  ·  ctx 18%  `));
     assert.ok(footer.endsWith('Shift+Tab 模式  ·  Ctrl+O 详情'));
     assert.equal(footer.length+4,output.columns-1); // The four Han characters each occupy two cells.
-    assert.ok(output.writes.at(-1).includes(`\x1b[38;5;${color}m● ${mode}${color===245?'  ·  ':'\x1b[0m'}`));
+    assert.ok(output.writes.at(-1).includes(`\x1b[38;5;${color}m● ${mode}\x1b[0m`));
   }
   tui.append('用户',{tone:'user'});
   assert.match(output.writes.at(-1),/\x1b\[48;5;237;38;5;255m❯ 用户/);
@@ -843,6 +872,9 @@ test('agent footer shows statuses and supports navigation without interrupting t
   const selected=[],interrupted=[];
   tui.onSelectAgent(id=>{selected.push(id);tui.setActiveView(id);});
   tui.onInterrupt(reason=>interrupted.push(reason));
+  tui.append('Main transcript');
+  tui.append('Alpha transcript',{view:'sub-1'});
+  tui.append('Beta transcript',{view:'sub-2'});
   tui.setHeader({state:'Running',agents:[
     {id:'main',label:'main'},
     {id:'sub-1',label:'Demo A',status:'running',startedAt:1000,meta:'只读'},
@@ -857,21 +889,36 @@ test('agent footer shows statuses and supports navigation without interrupting t
   assert.equal(screen(output).at(-3),'❯ ● main');
   input.send('\x1b[B');
   assert.match(output.writes.at(-1),/\x1b\[1;38;5;111m❯ \x1b\[0m\x1b\[38;5;81m⠙\x1b\[0m.*\x1b\[38;5;245m  只读/);
+  assert.match(screen(output).join('\n'),/Darwin · 子代理：Demo A[\s\S]*Alpha transcript/);
+  assert.doesNotMatch(screen(output).join('\n'),/Main transcript|Beta transcript/);
+  assert.deepEqual(selected,[]);
   input.send('\r');
   assert.deepEqual(selected,['sub-1']);
   assert.equal(screen(output)[0],'◆ Darwin · 子代理：Demo A · Esc 返回选择');
 
   input.send('\x1b[B');
-  input.send('\x1b');await wait(60);
-  assert.deepEqual(interrupted,[]);
   assert.equal(screen(output).at(-2),'  ⠙ Demo A  只读');
+  assert.match(screen(output).at(-4),/Esc 选择代理$/);
 
   input.send('\x1b');await wait(60);
   assert.deepEqual(interrupted,[]);
-  assert.deepEqual(selected,['sub-1','main']);
+  assert.deepEqual(selected,['sub-1']);
   assert.equal(screen(output).at(-2),'❯ ⠙ Demo A  只读');
-  input.send('\x1b[B\r');
-  assert.deepEqual(selected,['sub-1','main','sub-2']);
+  assert.match(screen(output).join('\n'),/Darwin · 子代理：Demo A[\s\S]*Alpha transcript/);
+  input.send('\x1b[A');
+  assert.match(screen(output).join('\n'),/Main transcript/);
+  assert.doesNotMatch(screen(output).join('\n'),/Alpha transcript/);
+  input.send('\x1b');await wait(60);
+  assert.match(screen(output).join('\n'),/Darwin · 子代理：Demo A[\s\S]*Alpha transcript/);
+  assert.equal(screen(output).at(-2),'  ⠙ Demo A  只读');
+
+  input.send('\x1b');await wait(60);
+  input.send('\x1b[B');
+  assert.match(screen(output).join('\n'),/Darwin · 子代理：Demo B[\s\S]*Beta transcript/);
+  assert.equal(screen(output).at(-1),'❯ ● Demo B  3.2s');
+  assert.deepEqual(selected,['sub-1']);
+  input.send('\r');
+  assert.deepEqual(selected,['sub-1','sub-2']);
   assert.equal(screen(output)[0],'◆ Darwin · 子代理：Demo B · Esc 返回选择');
 
   tui.setActiveView('main');

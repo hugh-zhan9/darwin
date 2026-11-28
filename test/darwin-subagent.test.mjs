@@ -447,5 +447,6 @@ test('lazily reconnects a restored session once and advances the spawn ID', asyn
 
   const { agents: [spawned] } = await manager.spawn({ task: 'New task' });
   assert.equal(spawned.id, 'sub-10');
+  assert.equal(spawned.role, '子代理 #10');
   assert.equal(spawned.cwd, '/current');
 });
