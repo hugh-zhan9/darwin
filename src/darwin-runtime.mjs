@@ -13,6 +13,7 @@ import { PRIVATE_INLINE_AUTH, readDarwinNativeConfig } from './darwin-native-con
 import { SubagentManager } from './darwin-subagent.mjs';
 import { createExternalAgentSession, EXTERNAL_AGENTS, resolveSubagentProfile } from './darwin-external-agent.mjs';
 import { runTea } from './darwin-tea.mjs';
+import { clipTrace, createTraceLogger, formatTraceDisplay } from './darwin-trace.mjs';
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
 import { createDarwinTools, expandSkillPrompt, formatSkillsForDisplay, formatSkillsSystemPrompt, loadDarwinSkills, openDarwinMcp } from './darwin-workflow-bridge.mjs';
 
@@ -46,6 +47,7 @@ export const commands = [
   { name: '/skills', description: '查看或搜索已加载技能', takesArg: false },
   { name: '/diff', description: '查看当前 Git 变更摘要', takesArg: false },
   { name: '/mcp', description: '查看已连接的 MCP 工具', takesArg: false },
+  { name: '/trace', description: '查看当前会话的模型与工具调用排查日志（/trace [条数|path]）', takesArg: false },
   { name: '/mode', description: '切换权限模式（plan/ask/auto-edit/full-auto）', takesArg: false },
   { name: '/model', description: '列出或切换当前模型', takesArg: false },
   { name: '/thinking', description: '查看或切换思考深度（off/low/medium/high/xhigh/max）', takesArg: false },
@@ -346,19 +348,45 @@ export async function createDarwinSession({
   const guard = createPermissionGuard({ getMode, setMode, confirm, config });
   const skills = loadDarwinSkills({ cwd });
   const basePrompt = buildDarwinSystemPrompt({ cwd, stateDir, config, projectId, skills });
-  let session, currentSpeed, disposing = false;
+  let session, trace, currentSpeed, disposing = false;
+  const traceSecrets = new Set();
+  const toolStarts = new Map();
+  function recordToolEvent(view, event) {
+    if (!trace || !['tool_execution_start', 'tool_execution_end'].includes(event.type)) return;
+    const key = `${view}:${event.toolCallId}`;
+    const now = performance.now();
+    const toolName = clipTrace(event.toolName, 400, traceSecrets);
+    if (event.type === 'tool_execution_start') {
+      toolStarts.set(key, now);
+      trace.record({ type: 'tool_start', view, toolName, argsPreview: clipTrace(event.args, 240, traceSecrets) });
+    } else {
+      const durationMs = Math.round(now - (toolStarts.get(key) ?? now));
+      toolStarts.delete(key);
+      trace.record({ type: 'tool_end', view, toolName, durationMs, isError: Boolean(event.isError),
+        resultPreview: clipTrace(event.result, 240, traceSecrets) });
+    }
+  }
   const services = await createAgentSessionServices({
     cwd, resourceLoaderOptions: {
       noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true,
       systemPrompt: basePrompt,
       appendSystemPrompt: systemPrompt ? [systemPrompt] : [],
       extensionFactories: [pi => {
-        pi.on('tool_call', guard);
+        pi.on('tool_call', async event => {
+          const decision = await guard(event);
+          if (decision?.block) trace?.record({ type: 'tool_guard', view: 'main',
+            toolName: clipTrace(event.toolName, 400, traceSecrets), blocked: true, reason: decision.reason,
+            argsPreview: clipTrace(event.input, 200, traceSecrets) });
+          return decision;
+        });
         pi.on('before_provider_request', event => {
           const tier = resolveServiceTier({ speed: currentSpeed, model: session?.model, config });
-          if (tier && event.payload && Object.getPrototypeOf(event.payload) === Object.prototype) {
-            return { ...event.payload, service_tier: tier };
-          }
+          const payload = tier && event.payload && Object.getPrototypeOf(event.payload) === Object.prototype
+            ? { ...event.payload, service_tier: tier } : undefined;
+          trace?.record({ type: 'provider_request', view: 'main', provider: session?.model?.provider, model: session?.model?.id,
+            thinkingLevel: session?.thinkingLevel, speed: currentSpeed, serviceTier: (payload ?? event.payload)?.service_tier,
+            toolCount: Array.isArray(event.payload?.tools) ? event.payload.tools.length : 0 });
+          return payload;
         });
         pi.on('before_agent_start', () => {
           const activeModel = session?.model ? `${session.model.provider}/${session.model.id}` : '未指定';
@@ -412,7 +440,11 @@ export async function createDarwinSession({
     }
   };
   const subagents = allowSubagents ? new SubagentManager({
-    cwd, onEvent: onSubagentEvent, onComplete: onSubagentComplete, onNotifyMain: onSubagentNotifyMain,
+    cwd, onComplete: onSubagentComplete, onNotifyMain: onSubagentNotifyMain,
+    onEvent(view, event) {
+      recordToolEvent(view, event);
+      onSubagentEvent?.(view, event);
+    },
     onChange(...args) {
       persistSubagents();
       onSubagentChange?.(...args);
@@ -484,6 +516,27 @@ export async function createDarwinSession({
       sessionStartEvent: { type: 'session_start', reason: previous || hasSessionFile ? 'resume' : 'startup' },
     }));
     await session.bindExtensions({});
+    if (!readOnly && session.sessionId) {
+      trace = createTraceLogger({ stateDir, sessionId: session.sessionId });
+      for (const [name, value] of Object.entries(env)) {
+        if (value && value.length >= 6 && /(?:^|_)(?:key|token|secret|password|passwd|credentials?|authorization|cookie)(?:_|$)/i.test(name)) {
+          traceSecrets.add(value);
+        }
+      }
+      for (const provider of [...Object.values(config.modelProviders ?? {}), ...Object.values(config.magpieProviders ?? {})]) {
+        const key = provider.apiKey ?? env[provider.apiKeyEnv];
+        if (key && key.length >= 6) traceSecrets.add(key);
+      }
+      session.subscribe(event => {
+        recordToolEvent('main', event);
+        if (event.type !== 'message_end' || event.message?.role !== 'assistant') return;
+        const { content = [], model, stopReason, errorMessage, usage } = event.message;
+        const toolNames = content.filter(block => block.type === 'toolCall').map(block => clipTrace(block.name, 400, traceSecrets));
+        const textLength = content.reduce((length, block) => length + (block.type === 'text' ? block.text.length : 0), 0);
+        trace.record({ type: 'assistant_turn', view: 'main', model, stopReason, usage, textLength,
+          toolCallCount: toolNames.length, toolNames, errorMessage: errorMessage && clipTrace(errorMessage, 400, traceSecrets) });
+      });
+    }
     if (onEvent) session.subscribe(onEvent);
     if (previous && subagents) {
       const records = readSubagentManifest(join(stateDir, 'cli-subagents', `${session.sessionId}.json`));
@@ -491,6 +544,7 @@ export async function createDarwinSession({
     }
     return {
       session, modelRegistry, mcp, subagents, skillCount: skills.length, getMode, setMode, getSpeed, setSpeed, guard, runTea,
+      tracePath: trace?.path, trace,
       async dispose() {
         disposing = true;
         try { await subagents?.disposeAll(); }
@@ -1232,6 +1286,17 @@ export async function runDarwinCli({
           else if (error) show('已连接 0 个 MCP 服务器。连接失败，请检查 config.json 中的 mcpServers 配置。');
           else show([`已连接 ${serverNames.length} 个 MCP 服务器 · ${tools.length} 个工具`,
             ...tools.map(tool => `- ${tool.name}`)].join('\n'));
+          break;
+        }
+        case '/trace': {
+          const { tracePath } = active;
+          if (value === 'path') {
+            show(tracePath ?? '当前模式未启用会话日志。');
+            break;
+          }
+          const limit = value ? Number(value) : 20;
+          if (value && (!/^\d+$/.test(value) || limit < 1 || limit > 100)) throw new Error('用法：/trace [条数（1–100）|path]');
+          show(tracePath ? formatTraceDisplay(tracePath, { limit }) : '当前模式未启用会话日志。');
           break;
         }
         case '/resume': {

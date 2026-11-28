@@ -14,6 +14,7 @@ import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissio
   listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli } from '../src/darwin-runtime.mjs';
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
+import { formatTraceDisplay } from '../src/darwin-trace.mjs';
 
 const bin = fileURLToPath(new URL('../bin/darwin.mjs', import.meta.url));
 
@@ -65,7 +66,7 @@ test('marks only argument-taking slash commands for composer completion', () => 
   assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
     ['/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
-    ['/help', '/agents', '/connect', '/skills', '/diff', '/mcp', '/mode', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
+    ['/help', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/mode', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
 });
 
 test('lists shallow project files outside Git and respects Git tracking and excludes inside it', t => {
@@ -395,6 +396,105 @@ test('bin serves help, handles the two setup routes, and lists and updates alter
   assert.match(cli('agent', 'setup', '--help'), /darwin agent setup/);
   assert.match(cli('alt', 'list', '--config', configPath), /Fixture choice[\s\S]*Use a smaller design/);
   assert.match(cli('alt', 'reopen', item.id, '--config', configPath), /reopened/);
+});
+
+test('traces tool calls, Plan blocks and text-only replies, and displays them with /trace', { timeout: 5000 }, async t => {
+  const { cwd, configPath, config, stateDir } = fixture(t);
+  const providerKey = 'fixture-provider-value';
+  const password = 'fixture-password-value';
+  const token = 'fixture-bearer-value';
+  const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_AUTH: providerKey };
+  const requestHeld = Promise.withResolvers();
+  const releaseReply = Promise.withResolvers();
+  let requests = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) { /* Drain the request before replying. */ }
+    const index = requests++;
+    if (index === 4) {
+      requestHeld.resolve();
+      await releaseReply.promise;
+    }
+    const tool = index === 0 ? { name: 'read', arguments: JSON.stringify({ path: 'fixture.txt' }) }
+      : index === 2 ? { name: 'write', arguments: JSON.stringify({ path: 'blocked.txt', content: `password=${password}` }) }
+        : undefined;
+    const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: `call_${index}`, type: 'function', function: tool }] }
+      : { role: 'assistant', content: 'Trace reply' };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [chunk, finish_reason] of [[delta, null], [{}, tool ? 'tool_calls' : 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_AUTH',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(join(cwd, 'fixture.txt'), `Readable fixture\n${providerKey}\nBearer ${token}`);
+
+  const active = await createDarwinSession({ cwd, config, stateDir, env, mode: 'plan', speed: 'fast' });
+  t.after(() => active.dispose());
+  const { tracePath } = active;
+  assert.equal(tracePath, join(stateDir, 'cli-logs', `${active.session.sessionId}.jsonl`));
+  assert.equal(formatTraceDisplay(tracePath), `当前会话尚未记录调用日志（日志路径：${tracePath}）。`);
+  await active.session.prompt('Read the fixture');
+  await active.session.prompt('Attempt a write');
+
+  const ndjson = readFileSync(tracePath, 'utf8');
+  for (const secret of [providerKey, password, token]) assert.ok(!ndjson.includes(secret));
+  const events = ndjson.trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.ok(events.every(event => Number.isFinite(Date.parse(event.ts)) && event.view === 'main'));
+  const request = events.find(event => event.type === 'provider_request');
+  assert.equal(request.provider, 'fixture');
+  assert.equal(request.model, 'fixture');
+  assert.equal(request.serviceTier, 'fast');
+  assert.ok(request.toolCount > 0);
+  assert.match(events.find(event => event.type === 'tool_start' && event.toolName === 'read').argsPreview, /fixture\.txt/);
+  const end = events.find(event => event.type === 'tool_end' && event.toolName === 'read');
+  assert.equal(end.isError, false);
+  assert.ok(Number.isInteger(end.durationMs) && end.durationMs >= 0);
+  assert.match(end.resultPreview, /Readable fixture[\s\S]*\[redacted\]/);
+  assert.deepEqual(events.filter(event => event.type === 'assistant_turn').map(({ toolCallCount, toolNames, textLength }) =>
+    [toolCallCount, toolNames, textLength]), [[1, ['read'], 0], [0, [], 11], [1, ['write'], 0], [0, [], 11]]);
+  const guards = events.filter(event => event.type === 'tool_guard');
+  assert.equal(guards.length, 1);
+  assert.equal(guards[0].toolName, 'write');
+  assert.equal(guards[0].blocked, true);
+  assert.match(guards[0].reason, /Plan 只读模式/);
+  assert.equal(existsSync(join(cwd, 'blocked.txt')), false);
+  assert.match(formatTraceDisplay(tracePath), /日志路径：[\s\S]*\[调工具\] read[\s\S]*\[拦截\] write[\s\S]*工具调用=0 次/);
+  assert.equal(formatTraceDisplay(tracePath, { limit: 1 }).split('\n').length, 2);
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 180;
+  output.rows = 40;
+  const ready = visible(output, /已恢复会话/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env, resumeId: active.session.sessionId });
+  try {
+    await ready;
+    const pathShown = visible(output, new RegExp(`${active.session.sessionId}\\.jsonl`));
+    input.write('/trace path\r');
+    assert.ok((await pathShown).includes(tracePath));
+    const invalid = visible(output, /用法：\/trace/);
+    input.write('/trace 101\r');
+    await invalid;
+    input.write('Hold a model request\r');
+    await requestHeld.promise;
+    const shown = visible(output, /工具调用=0 次/);
+    input.write('/trace 20\r');
+    const frame = await shown;
+    assert.ok(frame.includes(tracePath));
+    assert.match(frame, /\[调工具\] read/);
+  } finally {
+    releaseReply.resolve();
+    input.end();
+    await done;
+  }
 });
 
 test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking and in-place tool rows', { timeout: 15_000 }, async t => {
