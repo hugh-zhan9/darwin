@@ -72,3 +72,13 @@ export function formatTraceDisplay(path, { limit = 20 } = {}) {
   }
   return lines.join('\n');
 }
+
+export function hasUnverifiedActionClaim(messages) {
+  if (messages.some(message => message.role === 'toolResult'
+    || (message.role === 'assistant' && message.content.some(block => block.type === 'toolCall')))) return false;
+  const last = messages.findLast(message => message.role === 'assistant');
+  if (last?.stopReason !== 'stop') return false;
+  const text = last.content.filter(block => block.type === 'text').map(block => block.text).join('').replace(/```[\s\S]*?```/g, ' ');
+  return /(?<![未没不无别勿否]|没有|无法|不能|不要|可以(?:直接)?)(?:已(?:调用|派发|派活|启动|执行|运行|修改|编辑|更新|写入|创建|删除|提交|推送|安装|部署|修复|读取|连接|挂载)|正在(?:调用|派发|执行|运行|修改|写入|获取|连接|启动)|(?:已直接让|我直接让|派活给)\s*(?:Codex|Claude|AGY|子代理)|结果已返回)/i.test(text)
+    || /\bI(?:'ve| have)\s+(?:just\s+)?(?:run|executed|updated|modified|edited|written|created|deleted|dispatched|spawned|called|invoked|fixed|committed|pushed|installed|deployed)\b/i.test(text);
+}

@@ -13,7 +13,7 @@ import { PRIVATE_INLINE_AUTH, readDarwinNativeConfig } from './darwin-native-con
 import { SubagentManager } from './darwin-subagent.mjs';
 import { createExternalAgentSession, EXTERNAL_AGENTS, resolveSubagentProfile } from './darwin-external-agent.mjs';
 import { runTea } from './darwin-tea.mjs';
-import { clipTrace, createTraceLogger, formatTraceDisplay } from './darwin-trace.mjs';
+import { clipTrace, createTraceLogger, formatTraceDisplay, hasUnverifiedActionClaim } from './darwin-trace.mjs';
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
 import { createDarwinTools, expandSkillPrompt, formatSkillsForDisplay, formatSkillsSystemPrompt, loadDarwinSkills, openDarwinMcp } from './darwin-workflow-bridge.mjs';
 
@@ -232,6 +232,7 @@ export function buildDarwinSystemPrompt({ cwd, stateDir, config, projectId = bas
     `你是 Darwin（达尔文），本机研发 Agent。当前工作目录：${cwd}。`,
     '你的职责是协助用户阅读与检索代码、定位修复问题、编辑文件、运行命令与测试，以及推进研发全流程。回复简洁直白，提及文件时标出准确路径。',
     '工具使用原则：优先用 read / grep / find / ls / edit / write / bash 完成探索、修改和验证；用 darwin_history 管理方案取舍，darwin_memory 查询项目记忆，darwin_delivery 发起或跟进交付，darwin_issues 查看和监控 Issue。重大方案取舍后，主动建议或记录「未发生的历史」，说明放弃原因与重开条件。',
+    '真实性红线：只有在本轮真实调用了对应工具后，才能宣称已读取、已修改、已执行、已派发或已连接；后台派发（如 darwin_subagent）无需等待最终结果，但必须先真实调用工具拿到派发回执后再如实汇报。严禁纯文本模拟工具执行、编造会话 ID 或结果，也严禁用 bash echo 等空命令伪装成已调用其他工具；未调用工具或能力受限时直接如实说明。',
     '多 Agent 协作有三档：darwin_tea 用两个只读视角碰撞观点；darwin_subagent 并行派发持久子代理调研或分治编码；darwin_room 为复杂需求发起多角色持久协作的小黑屋。',
     'darwin_subagent 支持 background: true 后台并发，使用 send 给指定子代理续聊、wait 汇总、list 查询。子代理可调用 notify_main 向主线程汇报，用户也可随时切换到子代理视图。',
     "darwin_subagent 可指定 agent: 'codex' | 'claude' | 'agy' 或 profile 启动外部子代理，通过 connect 或 spawn 传入 sessionId 可直接挂载并与已有外部会话通信。",
@@ -978,9 +979,14 @@ export async function runDarwinCli({
 
   async function sendPrompt(text) {
     ui?.setHeader({ modelPending: true, thinking: false, streaming: false, state: 'Running…' });
+    const startCount = active.session.messages.length;
     await active.session.prompt(text, { expandPromptTemplates: false });
-    const last = active.session.messages.findLast(message => message.role === 'assistant');
+    const turnMessages = active.session.messages.slice(startCount);
+    const last = turnMessages.findLast(message => message.role === 'assistant');
     if (!turn.signal.aborted && last?.stopReason === 'error') throw new Error(last.errorMessage);
+    if (interactive && !turn.signal.aborted && hasUnverifiedActionClaim(turnMessages)) {
+      show('⚠ 本轮未调用任何工具，输入 /trace 查看详情', { view: 'main' });
+    }
   }
 
   try {

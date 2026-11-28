@@ -14,7 +14,7 @@ import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissio
   listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli } from '../src/darwin-runtime.mjs';
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
-import { formatTraceDisplay } from '../src/darwin-trace.mjs';
+import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
 
 const bin = fileURLToPath(new URL('../bin/darwin.mjs', import.meta.url));
 
@@ -371,12 +371,30 @@ test('system prompt includes bounded root instructions, actual skills and shelve
   recordAlternative({ storePath, project: 'example', topic: 'Queue tradeoff', alternative: 'Use the small queue' });
   recordAlternative({ storePath, project: 'other', topic: 'Other project', alternative: 'Excluded here' });
   const prompt = buildDarwinSystemPrompt({ cwd, stateDir, projectId: 'example' });
+  assert.match(prompt, /工具使用原则：[^\n]*\n\n真实性红线：[^\n]*后台派发[^\n]*拿到派发回执后再如实汇报/);
   for (const text of ['Darwin project instructions', 'Agents project instructions', 'Claude project instructions',
     'darwin_tea', 'darwin_subagent', 'darwin_room',
     'runtime-fixture', 'Runtime skill evidence', join(skill, 'SKILL.md'), '未发生的历史', 'Queue tradeoff', 'Use the small queue']) {
     assert.ok(prompt.includes(text), text);
   }
   assert.doesNotMatch(prompt, /Other project|unread-trailer/);
+});
+
+test('detects action claims only in the final completed assistant reply of a tool-free turn', () => {
+  const assistant = (text, stopReason = 'stop') => ({ role: 'assistant', stopReason, content: [{ type: 'text', text }] });
+  const claim = assistant('已调用 darwin_subagent');
+  for (const text of ['已调用 darwin_subagent', '我直接让 Codex 执行', '正在连接子代理', '结果已返回', 'I have updated the file', "I've just deployed the service"]) {
+    assert.equal(hasUnverifiedActionClaim([assistant(text)]), true, text);
+  }
+  for (const text of ['答案是 42', '没有调用', '尚未派活给 Codex', '没有派活给 Claude', '无法派活给 AGY',
+    '你可以直接运行', '你可以直接派活给子代理', 'I have not updated the file', '示例\n```text\n已调用 darwin_subagent\n```']) {
+    assert.equal(hasUnverifiedActionClaim([assistant(text)]), false, text);
+  }
+  assert.equal(hasUnverifiedActionClaim([{ role: 'assistant', content: [{ type: 'toolCall', name: 'read' }] }, claim]), false);
+  assert.equal(hasUnverifiedActionClaim([{ role: 'toolResult' }, claim]), false);
+  assert.equal(hasUnverifiedActionClaim([claim, assistant('答案是 42')]), false);
+  assert.equal(hasUnverifiedActionClaim([assistant('已调用 darwin_subagent', 'error')]), false);
+  assert.equal(hasUnverifiedActionClaim([{ role: 'user', content: '已调用 darwin_subagent' }]), false);
 });
 
 test('bin serves help, handles the two setup routes, and lists and updates alternatives without a model', t => {
@@ -398,7 +416,7 @@ test('bin serves help, handles the two setup routes, and lists and updates alter
   assert.match(cli('alt', 'reopen', item.id, '--config', configPath), /reopened/);
 });
 
-test('traces tool calls, Plan blocks and text-only replies, and displays them with /trace', { timeout: 5000 }, async t => {
+test('traces tool calls, Plan blocks and text-only replies, and warns in TUI about tool-free action claims', { timeout: 5000 }, async t => {
   const { cwd, configPath, config, stateDir } = fixture(t);
   const providerKey = 'fixture-provider-value';
   const password = 'fixture-password-value';
@@ -414,11 +432,12 @@ test('traces tool calls, Plan blocks and text-only replies, and displays them wi
       requestHeld.resolve();
       await releaseReply.promise;
     }
-    const tool = index === 0 ? { name: 'read', arguments: JSON.stringify({ path: 'fixture.txt' }) }
+    const tool = index === 0 || index === 4 ? { name: 'read', arguments: JSON.stringify({ path: 'fixture.txt' }) }
       : index === 2 ? { name: 'write', arguments: JSON.stringify({ path: 'blocked.txt', content: `password=${password}` }) }
         : undefined;
+    const answer = index === 5 ? '已读取完成' : index === 6 ? '已调用 darwin_subagent 派发任务' : 'Trace reply';
     const delta = tool ? { role: 'assistant', tool_calls: [{ index: 0, id: `call_${index}`, type: 'function', function: tool }] }
-      : { role: 'assistant', content: 'Trace reply' };
+      : { role: 'assistant', content: answer };
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     for (const [chunk, finish_reason] of [[delta, null], [{}, tool ? 'tool_calls' : 'stop']]) {
       res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
@@ -490,6 +509,25 @@ test('traces tool calls, Plan blocks and text-only replies, and displays them wi
     const frame = await shown;
     assert.ok(frame.includes(tracePath));
     assert.match(frame, /\[调工具\] read/);
+
+    const warning = /⚠ 本轮未调用任何工具，输入 \/trace 查看详情/;
+    const readReply = visible(output, /已读取完成/);
+    const idle = visible(output, /Shift\+Tab 模式/);
+    releaseReply.resolve();
+    await readReply;
+    await idle;
+    const readScreen = visible(output, /\x1b\[2J/);
+    output.rows++;
+    output.emit('resize');
+    assert.doesNotMatch(await readScreen, warning);
+    const readEvents = readFileSync(tracePath, 'utf8').trimEnd().split('\n').slice(events.length).map(line => JSON.parse(line));
+    assert.ok(readEvents.some(event => event.type === 'tool_end' && event.toolName === 'read' && !event.isError));
+
+    const claim = visible(output, /已调用 darwin_subagent 派发任务/);
+    const warned = visible(output, warning);
+    input.write('Dispatch a fixture task\r');
+    await claim;
+    await warned;
   } finally {
     releaseReply.resolve();
     input.end();
