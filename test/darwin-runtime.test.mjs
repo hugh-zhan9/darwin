@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -215,6 +215,35 @@ test('Plan blocks edits, shell, and external changes while Full-auto permits the
   }
 });
 
+test('Plan allows only writes and edits to its own plan file', async t => {
+  const { cwd, stateDir } = fixture(t);
+  const planPath = join(stateDir, 'cli-plans', 'session.md');
+  const other = join(cwd, 'project.txt');
+  writeFileSync(other, 'unchanged');
+  const guard = createPermissionGuard({ getMode: () => 'plan', getPlanPath: () => planPath, cwd,
+    confirm: () => assert.fail('Plan should not ask for approval') });
+  const check = (toolName, path) => guard({ toolName, input: { path } });
+  assert.equal(await check('write', planPath), undefined);
+  assert.equal(existsSync(planPath), false);
+  writeFileSync(planPath, 'draft');
+  assert.equal(await check('edit', '../state/cli-plans/session.md'), undefined);
+  const blocked = { block: true,
+    reason: `当前为 Plan 规划模式，仅允许写入计划文件（${planPath}）；输入 /plan 或按 Shift+Tab 退出后再修改其他文件或执行命令。` };
+  assert.deepEqual(await check('write', other), blocked);
+  assert.deepEqual(await check('edit', `${dirname(planPath)}/../../project/project.txt`), blocked);
+  assert.deepEqual(await check('bash', planPath), blocked);
+
+  unlinkSync(planPath);
+  symlinkSync(other, planPath);
+  assert.deepEqual(await check('write', planPath), blocked);
+  unlinkSync(planPath);
+  linkSync(other, planPath);
+  assert.deepEqual(await check('edit', planPath), blocked);
+  rmSync(dirname(planPath), { recursive: true });
+  symlinkSync(cwd, dirname(planPath));
+  assert.deepEqual(await check('write', planPath), blocked);
+});
+
 test('Auto-edit skips file approvals, accepts once, remembers tool approvals, and blocks declines', async () => {
   let mode = 'auto-edit';
   const answers = ['y', 'a', 'a', 'n', null];
@@ -354,10 +383,11 @@ test('session startup prefers the available Magpie model and respects explicit s
 
   const start = selection => createDarwinSession({ cwd, ...loadRuntimeConfig(configPath, cwd), readOnly: true, env: {}, ...selection });
   async function assertSelection(selection, model, level) {
-    const { session, dispose } = await start(selection);
+    const { session, planPath, dispose } = await start(selection);
     try {
       assert.equal(`${session.model.provider}/${session.model.id}`, model);
       assert.equal(session.thinkingLevel, level);
+      assert.equal(planPath, undefined);
     } finally { await dispose(); }
   }
   await assertSelection({}, 'magpie/gateway-model', 'medium');
@@ -427,6 +457,86 @@ test('bin serves help, handles the two setup routes, and lists and updates alter
   assert.match(cli('alt', 'reopen', item.id, '--config', configPath), /reopened/);
 });
 
+test('Plan writes a session plan, shows it in TUI and carries it into execution mode', { timeout: 5000 }, async t => {
+  const { cwd, configPath, config, stateDir } = fixture(t);
+  const requests = [];
+  const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' };
+  const projectFile = join(cwd, 'blocked.txt');
+  const plan = '\nFixture plan deliverable\n';
+  let planPath;
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(parts));
+    requests.push(messages);
+    const last = messages.at(-1);
+    const writing = last.role === 'user' && JSON.stringify(last.content).includes('Prepare fixture plan');
+    const tools = [[planPath, plan], [projectFile, 'not allowed']].map(([path, content], index) => ({
+      index, id: `plan_write_${index}`, type: 'function', function: { name: 'write', arguments: JSON.stringify({ path, content }) },
+    }));
+    const delta = writing ? { role: 'assistant', tool_calls: tools } : { role: 'assistant', content: `Fixture reply ${requests.length}` };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [chunk, finish_reason] of [[delta, null], [{}, writing ? 'tool_calls' : 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+
+  const active = await createDarwinSession({ cwd, config, stateDir, env, mode: 'plan' });
+  const resumeId = active.session.sessionId;
+  try {
+    planPath = active.planPath;
+    assert.equal(planPath, join(stateDir, 'cli-plans', `${resumeId}.md`));
+    await active.session.prompt('Start fixture');
+    assert.match(requests[0][0].content, /当前处于 Plan 规划模式：[\s\S]*分步步骤与验证方式/);
+    assert.ok(requests[0][0].content.includes(planPath));
+    assert.equal(existsSync(planPath), false);
+  } finally { await active.dispose(); }
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 210;
+  output.rows = 40;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env, resumeId });
+  async function command(text, pattern) {
+    const reply = visible(output, pattern);
+    const idle = visible(output, /Shift\+Tab 模式/);
+    input.write(text + '\r');
+    const frame = await reply;
+    await idle;
+    return frame;
+  }
+  try {
+    await ready;
+    assert.ok((await command('/plan path', /cli-plans\/[\da-f-]+\.md/)).includes(planPath));
+    assert.ok((await command('/plan show', /当前会话尚未生成计划文件/)).includes(planPath));
+    assert.equal(requests.length, 1);
+    assert.ok((await command('/plan', /已进入 Plan 规划模式，计划文件：/)).includes(planPath));
+    await command('Prepare fixture plan', /Fixture reply 3/);
+    assert.equal(readFileSync(planPath, 'utf8'), plan);
+    assert.equal(existsSync(projectFile), false);
+    assert.match(JSON.stringify(requests[2].filter(message => message.role === 'tool')), /仅允许写入计划文件/);
+    assert.ok((await command('/plan show', /Fixture plan deliverable/)).includes(`计划文件：${planPath}`));
+    assert.ok((await command('/plan off', /已退出 Plan 模式，当前为 auto-edit；计划文件：/)).includes(planPath));
+    await command('Review fixture plan', /Fixture reply 4/);
+    assert.ok(requests[3][0].content.includes(`本会话已有计划文件：${planPath}`));
+    assert.doesNotMatch(requests[3][0].content, /当前处于 Plan 规划模式/);
+  } finally {
+    input.end();
+    await done;
+  }
+});
+
 test('traces tool calls, Plan blocks and text-only replies, and warns in TUI about tool-free action claims', { timeout: 5000 }, async t => {
   const { cwd, configPath, config, stateDir } = fixture(t);
   const providerKey = 'fixture-provider-value';
@@ -492,7 +602,7 @@ test('traces tool calls, Plan blocks and text-only replies, and warns in TUI abo
   assert.equal(guards.length, 1);
   assert.equal(guards[0].toolName, 'write');
   assert.equal(guards[0].blocked, true);
-  assert.match(guards[0].reason, /Plan 只读规划模式/);
+  assert.match(guards[0].reason, /Plan 规划模式，仅允许写入计划文件/);
   assert.equal(existsSync(join(cwd, 'blocked.txt')), false);
   assert.match(formatTraceDisplay(tracePath), /日志路径：[\s\S]*\[调工具\] read[\s\S]*\[拦截\] write[\s\S]*工具调用=0 次/);
   assert.equal(formatTraceDisplay(tracePath, { limit: 1 }).split('\n').length, 2);
@@ -616,7 +726,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   assert.match(requests[0].data.messages[0].content, /Darwin（达尔文）/);
   assert.match(requests[0].data.messages[0].content, /当前模型：fixture\/fixture/);
   assert.doesNotMatch(requests[0].data.messages[0].content, /operating inside pi|Pi documentation/i);
-  assert.match(JSON.stringify(requests[1].data.messages), /当前为 Plan 只读规划模式/);
+  assert.match(JSON.stringify(requests[1].data.messages), /当前为 Plan 规划模式，仅允许写入计划文件/);
   const sessions = await SessionManager.list(cwd, join(stateDir, 'cli-sessions'));
   assert.equal(sessions.length, 1);
   for (const [resume, model] of [[['-c'], 'fixture'], [['--resume', sessions[0].id, '--model', 'fixture/other'], 'other']]) {
@@ -1296,12 +1406,12 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       }
       for (const [keys, pattern] of [
         ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
-        ['/plan\r', /已进入 Plan 只读规划模式/],
+        ['/plan\r', /已进入 Plan 规划模式，计划文件：/],
         ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
         ['\x1b[Z', /Auto-edit\s+·\s+fixture\/chat/],
-        ['/plan\r', /已进入 Plan 只读规划模式/],
+        ['/plan\r', /已进入 Plan 规划模式，计划文件：/],
         ['/plan\r', /已退出 Plan 模式，恢复为 auto-edit/],
-        ['/plan on\r', /已进入 Plan 只读规划模式/],
+        ['/plan on\r', /已进入 Plan 规划模式，计划文件：/],
         ['/plan off\r', /已退出 Plan 模式，当前为 auto-edit/],
       ]) {
         const changed = visible(output, pattern);
@@ -1325,7 +1435,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const helpShown = visible(output, /Esc 中断/);
       input.write('/help\r');
       const help = await helpShown;
-      assert.match(help, /### 常用对话与特色[\s\S]*\/plan — 开关 Plan 只读规划模式[\s\S]*\/skills — 查看或搜索已加载技能[\s\S]*### 会话与系统[\s\S]*\/mcp — 查看已连接的 MCP 工具/);
+      assert.match(help, /### 常用对话与特色[\s\S]*\/plan — 开关 Plan 规划模式、查看计划或直接发起规划[\s\S]*\/skills — 查看或搜索已加载技能[\s\S]*### 会话与系统[\s\S]*\/mcp — 查看已连接的 MCP 工具/);
       assert.doesNotMatch(help, /\/mode —/);
       assert.match(help, /\/room — 查看或发起小黑屋多 Agent 协作/);
       assert.match(help, /### 快捷键：Shift\+Tab 切权限 · Ctrl\+O 展开工具详情 · Ctrl\+J 换行 · ↑\/↓ 历史 · PgUp\/PgDn\/滚轮翻页 · Esc 中断/);

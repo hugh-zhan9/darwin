@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +36,7 @@ const readActions = {
 };
 export const commands = [
   { name: '/help', description: '查看命令与快捷键', takesArg: false },
-  { name: '/plan', description: '开关 Plan 只读规划模式，或直接附带规划需求（/plan [on|off|需求]）', takesArg: false },
+  { name: '/plan', description: '开关 Plan 规划模式、查看计划或直接发起规划（/plan [on|off|show|path|需求]）', takesArg: false },
   { name: '/tea', description: '双视角只读茶话', takesArg: true },
   { name: '/alt', description: '管理未发生的历史', takesArg: true },
   { name: '/deliver', description: '发起全流程研发交付', takesArg: true },
@@ -264,7 +264,19 @@ export function buildDarwinSystemPrompt({ cwd, stateDir, config, projectId = bas
   return sections.filter(Boolean).join('\n\n');
 }
 
-export function createPermissionGuard({ getMode, confirm, config }) {
+function isPlanFileTarget(toolName, input, planPath, cwd) {
+  if ((toolName !== 'write' && toolName !== 'edit') || !planPath || typeof input?.path !== 'string' || !input.path.trim()) return false;
+  // Pi rewrites these spellings before opening the file, so the checked path might differ.
+  if (/^(?:@|file:\/\/)|[\u00A0\u2000-\u200A\u202F\u205F\u3000]/.test(input.path)) return false;
+  const target = expandPath(input.path, cwd);
+  if (target !== resolve(planPath)) return false;
+  const parent = lstatSync(dirname(target), { throwIfNoEntry: false });
+  if (parent && !parent.isDirectory()) return false;
+  const file = lstatSync(target, { throwIfNoEntry: false });
+  return !file || (file.isFile() && file.nlink === 1);
+}
+
+export function createPermissionGuard({ getMode, confirm, config, getPlanPath, cwd = process.cwd() }) {
   const allowed = new Set();
   let approvals = Promise.resolve();
   return ({ toolName, input }) => {
@@ -279,7 +291,16 @@ export function createPermissionGuard({ getMode, confirm, config }) {
     const key = actions ? `${toolName}:${input.action}` : toolName;
     const check = async () => {
       const mode = getMode();
-      if (mode === 'plan') return { block: true, reason: '当前为 Plan 只读规划模式，输入 /plan 或按 Shift+Tab 退出后再修改。' };
+      if (mode === 'plan') {
+        const planPath = getPlanPath?.();
+        if (isPlanFileTarget(toolName, input, planPath, cwd)) {
+          mkdirSync(dirname(planPath), { recursive: true, mode: 0o700 });
+          return;
+        }
+        return { block: true, reason: planPath
+          ? `当前为 Plan 规划模式，仅允许写入计划文件（${planPath}）；输入 /plan 或按 Shift+Tab 退出后再修改其他文件或执行命令。`
+          : '当前为 Plan 只读规划模式，输入 /plan 或按 Shift+Tab 退出后再修改。' };
+      }
       if (mode === 'full-auto' || mode === 'auto-edit' && isEdit || allowed.has(key)) return;
       switch ((await confirm({ toolName, input }))?.trim().toLowerCase()) {
         case 'y': return;
@@ -347,7 +368,8 @@ export async function createDarwinSession({
   if (!PERMISSIONS.includes(mode)) throw new Error(`权限模式须为 ${PERMISSIONS.join(' / ')}。`);
   const getMode = () => readOnly ? 'plan' : mode;
   const setMode = next => { mode = next; onEvent?.({ type: 'permission_mode_change' }); };
-  const guard = createPermissionGuard({ getMode, confirm, config });
+  let planPath;
+  const guard = createPermissionGuard({ getMode, confirm, config, getPlanPath: () => planPath, cwd });
   const skills = loadDarwinSkills({ cwd });
   const basePrompt = buildDarwinSystemPrompt({ cwd, stateDir, config, projectId, skills });
   let session, trace, currentSpeed, disposing = false;
@@ -392,8 +414,16 @@ export async function createDarwinSession({
         });
         pi.on('before_agent_start', () => {
           const activeModel = session?.model ? `${session.model.provider}/${session.model.id}` : '未指定';
-          const extra = [systemPrompt, `当前运行时：Darwin（达尔文） · 当前模型：${activeModel} · 权限模式：${getMode()}`].filter(Boolean).join('\n\n');
-          return { systemPrompt: `${basePrompt}\n\n${extra}` };
+          const current = getMode();
+          const extra = [systemPrompt, `当前运行时：Darwin（达尔文） · 当前模型：${activeModel} · 权限模式：${current}`];
+          if (planPath) {
+            if (current === 'plan') {
+              extra.push(`当前处于 Plan 规划模式：对业务代码和命令保持只读，禁止修改项目文件或执行有副作用的命令；但允许使用 write / edit 维护本会话专属计划文件：${planPath}。请先只读调研相关代码、如有关键歧义先向用户澄清，再把清晰可执行的实施计划（目标、改动范围、关键设计、分步步骤与验证方式）写入该计划文件，并在回复中给出简明摘要与计划文件路径，等待用户确认后再退出 Plan 模式实施。`);
+            } else if (existsSync(planPath)) {
+              extra.push(`本会话已有计划文件：${planPath}（如需按计划实施可先用 read 核对）。`);
+            }
+          }
+          return { systemPrompt: `${basePrompt}\n\n${extra.filter(Boolean).join('\n\n')}` };
         });
       }],
     },
@@ -520,6 +550,7 @@ export async function createDarwinSession({
     }));
     await session.bindExtensions({});
     if (!readOnly && session.sessionId) {
+      planPath = join(stateDir, 'cli-plans', `${session.sessionId}.md`);
       trace = createTraceLogger({ stateDir, sessionId: session.sessionId });
       for (const [name, value] of Object.entries(env)) {
         if (value && value.length >= 6 && /(?:^|_)(?:key|token|secret|password|passwd|credentials?|authorization|cookie)(?:_|$)/i.test(name)) {
@@ -547,7 +578,7 @@ export async function createDarwinSession({
     }
     return {
       session, modelRegistry, mcp, subagents, skillCount: skills.length, getMode, setMode, getSpeed, setSpeed, guard, runTea,
-      tracePath: trace?.path, trace,
+      tracePath: trace?.path, trace, planPath,
       async dispose() {
         disposing = true;
         try { await subagents?.disposeAll(); }
@@ -1105,18 +1136,28 @@ export async function runDarwinCli({
           break;
         }
         case '/plan': {
+          const { planPath } = active;
+          if (value === 'path') {
+            show(planPath ?? '当前模式未启用计划文件。');
+            break;
+          }
+          if (value === 'show') {
+            show(planPath && existsSync(planPath) ? `计划文件：${planPath}\n\n${readFileSync(planPath, 'utf8').trim()}`
+              : `当前会话尚未生成计划文件（路径：${planPath ?? '未启用'}）。`);
+            break;
+          }
           const current = active.getMode();
           if (value === 'off' || !value && current === 'plan') {
             if (current === 'plan') {
               active.setMode(lastExecutionMode);
-              show(`已退出 Plan 模式，${value === 'off' ? '当前为' : '恢复为'} ${active.getMode()}`);
+              show(`已退出 Plan 模式，${value === 'off' ? '当前为' : '恢复为'} ${active.getMode()}${planPath && existsSync(planPath) ? `；计划文件：${planPath}` : ''}`);
             }
             break;
           }
           if (current !== 'plan') {
             lastExecutionMode = current;
             active.setMode('plan');
-            show('已进入 Plan 只读规划模式（再次输入 /plan 或按 Shift+Tab 退出）');
+            show(`已进入 Plan 规划模式${planPath ? `，计划文件：${planPath}` : ''}（再次输入 /plan 或按 Shift+Tab 退出）`);
           }
           if (!value || value === 'on') break;
           if (busy) await active.session.prompt(value, { streamingBehavior: 'steer', expandPromptTemplates: false });
