@@ -163,6 +163,7 @@ const logo=Array.from({length:pixels.length/2},(_,i)=>{
 const logoGutter=2+pixels[0].length+3;
 const modeTones={Plan:'activity','Auto-edit':'added','Full-auto':'danger','Bypass permissions':'danger'};
 const commandDescriptions={'/help':'全部命令','/plan':'开关 Plan 只读规划模式','/model':'查看或切换模型',
+  '/clarify':'分轮澄清需求','/split':'拆分任务','/spec':'制定技术方案','/exec':'按计划执行',
   '/compact':'压缩会话上下文','/diff':'查看工作区差异','/tea':'双视角只读茶话','/alt':'管理备选方案',
   '/deliver':'发起研发交付','/fix':'按编号快修 Issue','/skills':'查看可用技能','/mcp':'查看 MCP 工具',
   '/resume':'查看或恢复会话','/clear':'开启新会话','/exit':'退出 Darwin','/quit':'退出 Darwin'};

@@ -16,6 +16,7 @@ import { runTea } from './darwin-tea.mjs';
 import { clipTrace, createTraceLogger, formatTraceDisplay, hasUnverifiedActionClaim } from './darwin-trace.mjs';
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
 import { createDarwinTools, expandSkillPrompt, formatSkillsForDisplay, formatSkillsSystemPrompt, loadDarwinSkills, openDarwinMcp } from './darwin-workflow-bridge.mjs';
+import { clarifyPrompt, execPrompt, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from './darwin-workflows.mjs';
 
 export const PERMISSIONS = ['plan', 'auto-edit', 'full-auto'];
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -36,14 +37,18 @@ const readActions = {
 };
 export const commands = [
   { name: '/help', description: '查看命令与快捷键', takesArg: false },
+  { name: '/clarify', description: '分轮澄清需求', takesArg: true },
+  { name: '/split', description: '按可验证交付物拆分任务', takesArg: true },
+  { name: '/spec', description: '基于源码制定技术方案', takesArg: true },
   { name: '/plan', description: '开关 Plan 规划模式、查看计划或直接发起规划（/plan [on|off|show|path|需求]）', takesArg: false },
+  { name: '/exec', description: '按计划调度子代理执行（/exec [计划文件路径] [补充说明]）', takesArg: false },
   { name: '/tea', description: '双视角只读茶话', takesArg: true },
   { name: '/alt', description: '管理未发生的历史', takesArg: true },
   { name: '/deliver', description: '发起全流程研发交付', takesArg: true },
   { name: '/room', description: '查看或发起小黑屋多 Agent 协作', takesArg: true },
+  { name: '/fix', description: '按 Issue 或描述快修', takesArg: true },
   { name: '/agents', description: '查看或切换主线程与子代理会话', takesArg: false },
   { name: '/connect', description: '连接本机 codex/claude/agy 或已有外部会话（/connect 目标 [sessionId]）', takesArg: false },
-  { name: '/fix', description: '按 Issue 或描述快修', takesArg: true },
   { name: '/skills', description: '查看或搜索已加载技能', takesArg: false },
   { name: '/diff', description: '查看当前 Git 变更摘要', takesArg: false },
   { name: '/mcp', description: '查看已连接的 MCP 工具', takesArg: false },
@@ -235,6 +240,7 @@ export function buildDarwinSystemPrompt({ cwd, stateDir, config, projectId = bas
     '你的职责是协助用户阅读与检索代码、定位修复问题、编辑文件、运行命令与测试，以及推进研发全流程。回复简洁直白，提及文件时标出准确路径。',
     '工具使用原则：优先用 read / grep / find / ls / edit / write / bash 完成探索、修改和验证；用 darwin_history 管理方案取舍，darwin_memory 查询项目记忆，darwin_delivery 发起或跟进交付，darwin_issues 查看和监控 Issue。重大方案取舍后，主动建议或记录「未发生的历史」，说明放弃原因与重开条件。',
     '真实性红线：只有在本轮真实调用了对应工具后，才能宣称已读取、已修改、已执行、已派发或已连接；后台派发（如 darwin_subagent）无需等待最终结果，但必须先真实调用工具拿到派发回执后再如实汇报。严禁纯文本模拟工具执行、编造会话 ID 或结果，也严禁用 bash echo 等空命令伪装成已调用其他工具；未调用工具或能力受限时直接如实说明。',
+    '核心研发流支持 /clarify（分轮澄清）、/split（任务拆分）、/spec（技术方案）、/plan（垂直切片计划）与 /exec（按计划调度子代理执行）。',
     '多 Agent 协作有三档：darwin_tea 用两个只读视角碰撞观点；darwin_subagent 并行派发持久子代理调研或分治编码；darwin_room 为复杂需求发起多角色持久协作的小黑屋。',
     'darwin_subagent 支持 background: true 后台并发，使用 send 给指定子代理续聊、wait 汇总、list 查询。子代理可调用 notify_main 向主线程汇报，用户也可随时切换到子代理视图。',
     "darwin_subagent 可指定 agent: 'codex' | 'claude' | 'agy' 或 profile 启动外部子代理，通过 connect 或 spawn 传入 sessionId 可直接挂载并与已有外部会话通信。",
@@ -416,12 +422,10 @@ export async function createDarwinSession({
           const activeModel = session?.model ? `${session.model.provider}/${session.model.id}` : '未指定';
           const current = getMode();
           const extra = [systemPrompt, `当前运行时：Darwin（达尔文） · 当前模型：${activeModel} · 权限模式：${current}`];
-          if (planPath) {
-            if (current === 'plan') {
-              extra.push(`当前处于 Plan 规划模式：对业务代码和命令保持只读，禁止修改项目文件或执行有副作用的命令；但允许使用 write / edit 维护本会话专属计划文件：${planPath}。请先只读调研相关代码、如有关键歧义先向用户澄清，再把清晰可执行的实施计划（目标、改动范围、关键设计、分步步骤与验证方式）写入该计划文件，并在回复中给出简明摘要与计划文件路径，等待用户确认后再退出 Plan 模式实施。`);
-            } else if (existsSync(planPath)) {
-              extra.push(`本会话已有计划文件：${planPath}（如需按计划实施可先用 read 核对）。`);
-            }
+          if (planPath && current === 'plan') {
+            extra.push(planModeGuidance(planPath));
+          } else if (planPath && existsSync(planPath)) {
+            extra.push(`本会话已有计划文件：${planPath}（可直接 read 核对或使用 /exec 按计划执行）。`);
           }
           return { systemPrompt: `${basePrompt}\n\n${extra.filter(Boolean).join('\n\n')}` };
         });
@@ -1135,6 +1139,20 @@ export async function runDarwinCli({
           ].join('\n'));
           break;
         }
+        case '/clarify':
+        case '/split':
+        case '/spec': {
+          const [buildPrompt, usage] = {
+            '/clarify': [clarifyPrompt, '用法：/clarify <需求或问题>'],
+            '/split': [splitPrompt, '用法：/split <大需求或目标>'],
+            '/spec': [specPrompt, '用法：/spec <已明确的需求或主题>'],
+          }[command];
+          if (!value) throw new Error(usage);
+          const prompt = buildPrompt(value);
+          if (busy) await active.session.prompt(prompt, { streamingBehavior: 'steer', expandPromptTemplates: false });
+          else await sendPrompt(prompt);
+          break;
+        }
         case '/plan': {
           const { planPath } = active;
           if (value === 'path') {
@@ -1162,6 +1180,17 @@ export async function runDarwinCli({
           if (!value || value === 'on') break;
           if (busy) await active.session.prompt(value, { streamingBehavior: 'steer', expandPromptTemplates: false });
           else await sendPrompt(value);
+          break;
+        }
+        case '/exec': {
+          const { targetPath, note } = resolveExecTarget({ value, cwd, planPath: active.planPath });
+          if (active.getMode() === 'plan') {
+            active.setMode(lastExecutionMode);
+            show(`已退出 Plan 模式，切换为 ${active.getMode()} 并开始执行计划：${targetPath}`);
+          } else show(`开始执行计划：${targetPath}`);
+          const prompt = execPrompt({ targetPath, note });
+          if (busy) await active.session.prompt(prompt, { streamingBehavior: 'steer', expandPromptTemplates: false });
+          else await sendPrompt(prompt);
           break;
         }
         case '/model': {

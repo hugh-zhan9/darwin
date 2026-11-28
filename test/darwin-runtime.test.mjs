@@ -15,6 +15,7 @@ import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissio
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
 import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
+import { clarifyPrompt, execPrompt, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from '../src/darwin-workflows.mjs';
 
 const bin = fileURLToPath(new URL('../bin/darwin.mjs', import.meta.url));
 
@@ -63,10 +64,43 @@ test('formats resume items with compact display metadata and a full searchable I
 });
 
 test('marks only argument-taking slash commands for composer completion', () => {
+  assert.deepEqual(commands.slice(0, 11).map(command => command.name),
+    ['/help', '/clarify', '/split', '/spec', '/plan', '/exec', '/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
-    ['/tea', '/alt', '/deliver', '/room', '/fix']);
+    ['/clarify', '/split', '/spec', '/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
-    ['/help', '/plan', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
+    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
+});
+
+test('native workflow prompts carry their input and core contracts', () => {
+  for (const [prompt, fragments] of [
+    [clarifyPrompt('Clarify imports'), ['Clarify imports', '不修改代码', '只读工具', '决策树', '主要取舍', '[PENDING]']],
+    [splitPrompt('Split imports'), ['Split imports', '不写实施计划', '不派子代理', '单执行者上下文边界', '集成验证依赖', '集成验收责任人']],
+    [specPrompt('Specify imports'), ['Specify imports', '源码证据', '不修改生产代码', '/clarify', '深模块边界', 'test seams', 'D-*', '回滚']],
+    [planModeGuidance('/state/plan.md'), ['/state/plan.md', 'write / edit', '垂直切片', 'P-001', 'status: pending|in_progress|done|blocked',
+      'depends', 'writes', 'acceptance', 'verify', '最终集成验证', '等待用户确认', '/exec']],
+    [execPrompt({ targetPath: '/state/plan.md', note: 'Skip the network' }), ['/state/plan.md', 'git status', 'depends', 'pending', 'blocked',
+      'darwin_subagent', '禁止它再派子代理', 'background: true', 'writes 互不重叠', '运行 verify', '通过后才在计划文件中标记为 done',
+      '最终集成验证', '不要自行 git commit 或 git push', 'Skip the network']],
+  ]) {
+    for (const fragment of fragments) assert.ok(prompt.includes(fragment), fragment);
+  }
+});
+
+test('resolves /exec to an explicit file or the current session plan with an optional note', t => {
+  const { cwd } = fixture(t);
+  const planPath = join(cwd, 'session.md');
+  const explicit = join(cwd, 'other.md');
+  const options = { cwd, planPath };
+  writeFileSync(explicit, 'Other plan');
+  assert.throws(() => resolveExecTarget(options), /未找到当前会话的计划文件/);
+  assert.throws(() => resolveExecTarget({ ...options, value: 'absent.md 备注' }), /找不到计划文件：absent\.md/);
+  assert.throws(() => resolveExecTarget({ ...options, value: '.' }), /找不到计划文件：\./);
+  writeFileSync(planPath, 'Session plan');
+  assert.deepEqual(resolveExecTarget(options), { targetPath: planPath, note: '' });
+  assert.deepEqual(resolveExecTarget({ ...options, value: '  other.md  先只执行 P-001  ' }), { targetPath: explicit, note: '先只执行 P-001' });
+  assert.deepEqual(resolveExecTarget({ ...options, value: explicit }), { targetPath: explicit, note: '' });
+  assert.deepEqual(resolveExecTarget({ ...options, value: '先验证离线行为' }), { targetPath: planPath, note: '先验证离线行为' });
 });
 
 test('lists shallow project files outside Git and respects Git tracking and excludes inside it', t => {
@@ -413,6 +447,7 @@ test('system prompt includes bounded root instructions, actual skills and shelve
   recordAlternative({ storePath, project: 'other', topic: 'Other project', alternative: 'Excluded here' });
   const prompt = buildDarwinSystemPrompt({ cwd, stateDir, projectId: 'example' });
   assert.match(prompt, /工具使用原则：[^\n]*\n\n真实性红线：[^\n]*后台派发[^\n]*拿到派发回执后再如实汇报/);
+  assert.match(prompt, /核心研发流支持 \/clarify[^\n]*\/split[^\n]*\/spec[^\n]*\/plan[^\n]*\/exec/);
   for (const text of ['Darwin project instructions', 'Agents project instructions', 'Claude project instructions',
     'darwin_tea', 'darwin_subagent', 'darwin_room',
     'runtime-fixture', 'Runtime skill evidence', join(skill, 'SKILL.md'), '未发生的历史', 'Queue tradeoff', 'Use the small queue']) {
@@ -457,7 +492,7 @@ test('bin serves help, handles the two setup routes, and lists and updates alter
   assert.match(cli('alt', 'reopen', item.id, '--config', configPath), /reopened/);
 });
 
-test('Plan writes a session plan, shows it in TUI and carries it into execution mode', { timeout: 5000 }, async t => {
+test('native workflows send their prompts and /exec restores execution mode after Plan', { timeout: 5000 }, async t => {
   const { cwd, configPath, config, stateDir } = fixture(t);
   const requests = [];
   const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' };
@@ -495,7 +530,7 @@ test('Plan writes a session plan, shows it in TUI and carries it into execution 
     planPath = active.planPath;
     assert.equal(planPath, join(stateDir, 'cli-plans', `${resumeId}.md`));
     await active.session.prompt('Start fixture');
-    assert.match(requests[0][0].content, /当前处于 Plan 规划模式：[\s\S]*分步步骤与验证方式/);
+    assert.match(requests[0][0].content, /当前处于 Plan 规划模式：[\s\S]*垂直切片[\s\S]*verify 精确验证命令/);
     assert.ok(requests[0][0].content.includes(planPath));
     assert.equal(existsSync(planPath), false);
   } finally { await active.dispose(); }
@@ -507,7 +542,7 @@ test('Plan writes a session plan, shows it in TUI and carries it into execution 
   output.columns = 210;
   output.rows = 40;
   const ready = visible(output, /Shift\+Tab 模式/);
-  const done = runDarwinCli({ cwd, configPath, input, output, env, resumeId });
+  const done = runDarwinCli({ cwd, configPath, input, output, env, resumeId, mode: 'full-auto' });
   async function command(text, pattern) {
     const reply = visible(output, pattern);
     const idle = visible(output, /Shift\+Tab 模式/);
@@ -527,10 +562,29 @@ test('Plan writes a session plan, shows it in TUI and carries it into execution 
     assert.equal(existsSync(projectFile), false);
     assert.match(JSON.stringify(requests[2].filter(message => message.role === 'tool')), /仅允许写入计划文件/);
     assert.ok((await command('/plan show', /Fixture plan deliverable/)).includes(`计划文件：${planPath}`));
-    assert.ok((await command('/plan off', /已退出 Plan 模式，当前为 auto-edit；计划文件：/)).includes(planPath));
-    await command('Review fixture plan', /Fixture reply 4/);
-    assert.ok(requests[3][0].content.includes(`本会话已有计划文件：${planPath}`));
+    const execNotice = visible(output, /已退出 Plan 模式，切换为 full-auto 并开始执行计划：/);
+    await command('/exec', /Fixture reply 4/);
+    assert.ok((await execNotice).includes(planPath));
+    assert.ok(requests[3][0].content.includes(`本会话已有计划文件：${planPath}（可直接 read 核对或使用 /exec 按计划执行）。`));
+    assert.match(requests[3][0].content, /权限模式：full-auto/);
     assert.doesNotMatch(requests[3][0].content, /当前处于 Plan 规划模式/);
+    const sent = JSON.stringify(requests[3].at(-1).content);
+    assert.ok(sent.includes(planPath));
+    assert.match(sent, /darwin_subagent/);
+    assert.ok((await command('/plan on', /已进入 Plan 规划模式，计划文件：/)).includes(planPath));
+    assert.ok((await command('/plan off', /已退出 Plan 模式，当前为 full-auto；计划文件：/)).includes(planPath));
+
+    for (const [name, request, builder] of [
+      ['/clarify', 'Clarify the contract', clarifyPrompt],
+      ['/split', 'Split the work', splitPrompt],
+      ['/spec', 'Specify the interface', specPrompt],
+    ]) {
+      const count = requests.length;
+      await command(`${name} `, new RegExp(`用法：${name} <`));
+      assert.equal(requests.length, count);
+      await command(`${name} ${request}`, new RegExp(`Fixture reply ${count + 1}`));
+      assert.ok(JSON.stringify(requests.at(-1).at(-1).content).includes(JSON.stringify(builder(request)).slice(1, -1)));
+    }
   } finally {
     input.end();
     await done;
@@ -1387,7 +1441,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
     input.setRawMode = mode => { input.isRaw = mode; };
     input.isRaw = false;
     output.columns = 140;
-    output.rows = 32;
+    output.rows = 40;
     const ready = visible(output, plain ? /darwin> / : /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab 模式/);
     const welcome = plain ? undefined : visible(output, /1 个技能 · 0 个 MCP/);
     const done = runDarwinCli({ cwd, configPath, plain, input, output,
@@ -1435,7 +1489,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const helpShown = visible(output, /Esc 中断/);
       input.write('/help\r');
       const help = await helpShown;
-      assert.match(help, /### 常用对话与特色[\s\S]*\/plan — 开关 Plan 规划模式、查看计划或直接发起规划[\s\S]*\/skills — 查看或搜索已加载技能[\s\S]*### 会话与系统[\s\S]*\/mcp — 查看已连接的 MCP 工具/);
+      assert.match(help, /### 常用对话与特色[\s\S]*\/clarify —[\s\S]*\/split —[\s\S]*\/spec —[\s\S]*\/plan —[\s\S]*\/exec —[\s\S]*\/fix —[\s\S]*### 会话与系统[\s\S]*\/skills —[\s\S]*\/mcp —/);
       assert.doesNotMatch(help, /\/mode —/);
       assert.match(help, /\/room — 查看或发起小黑屋多 Agent 协作/);
       assert.match(help, /### 快捷键：Shift\+Tab 切权限 · Ctrl\+O 展开工具详情 · Ctrl\+J 换行 · ↑\/↓ 历史 · PgUp\/PgDn\/滚轮翻页 · Esc 中断/);
