@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import { Service, plist, LABEL, serviceEnvironment } from '../src/service.mjs';
+import { Service, plist, LABEL, LEGACY_LABEL, serviceEnvironment } from '../src/service.mjs';
 import { mutex } from '../src/instance.mjs';
 import { loadConfig } from '../src/config.mjs';
 
@@ -137,7 +137,7 @@ export function relocatedConfig(value,from,to){
 }
 
 export function installationEnvironment(current, previous, home, root) {
-  return { ...serviceEnvironment(current, previous, home), GOD_DATA_DIR: root };
+  return { ...serviceEnvironment(current, previous, home), DARWIN_DATA_DIR: root };
 }
 
 export async function installApp({ sourceRoot = repository, bundle = join(repository, 'dist/Darwin.app'), home = homedir(), label = LABEL, timeoutMs = 60000, projectMove } = {}) {
@@ -156,7 +156,7 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
   const root = join(home, 'Library/Application Support/darwin');oldDataRoot=root;
   const codeRoot = join(target, 'Contents/Resources/app'), executable = join(target, 'Contents/MacOS/darwin');
   mkdirSync(dirname(target), { recursive: true });
-  const stage = mkdtempSync(join(dirname(target), '.god-install-'));
+  const stage = mkdtempSync(join(dirname(target), '.darwin-install-'));
   const stagedApp = join(stage, 'Darwin.app');
   let release;
   try {
@@ -165,20 +165,24 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     run('/bin/cp', ['-cR', bundle, stagedApp]);
     run('/usr/bin/codesign', ['--verify', '--deep', '--strict', stagedApp]);
     run(join(stagedApp, 'Contents/MacOS/darwin'), ['--version'], { cwd: '/tmp', env: { HOME: home, PATH: '/usr/bin:/bin' } });
-    release = mutex(join(home, '.local/state/god-service-control.sqlite'));
+    release = mutex(join(home, '.local/state/darwin-service-control.sqlite'));
     const descriptorPath = join(home, 'Library/LaunchAgents', `${label}.plist`);
+    const legacyDescriptorPath = join(dirname(descriptorPath), `${LEGACY_LABEL}.plist`);
+    const migratingLabel = label === LABEL && !present(descriptorPath) && present(legacyDescriptorPath);
+    const oldDescriptorPath = migratingLabel ? legacyDescriptorPath : descriptorPath;
+    const oldLabel = migratingLabel ? LEGACY_LABEL : label;
     let oldService, previous;
-    if (existsSync(descriptorPath)) {
-      previous = readFileSync(descriptorPath);
-      const descriptor = JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', descriptorPath]));
-      const oldRoot = descriptor.EnvironmentVariables?.GOD_PROJECT_ROOT;
+    if (present(oldDescriptorPath)) {
+      previous = readFileSync(oldDescriptorPath);
+      const descriptor = JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', oldDescriptorPath]));
+      const oldRoot = descriptor.EnvironmentVariables?.DARWIN_PROJECT_ROOT ?? descriptor.EnvironmentVariables?.GOD_PROJECT_ROOT;
       if (oldRoot === legacyRoot) {
         oldTarget=legacyTarget;oldDataRoot=legacyRoot;
         if(lstatSync(oldTarget).isSymbolicLink()||lstatSync(oldDataRoot).isSymbolicLink())throw new Error('旧应用或数据目录不是独立目录，未迁移。');
-        oldService=new Service({root:legacyRoot,codeRoot:join(legacyTarget,'Contents/Resources/app'),executable:join(legacyTarget,'Contents/MacOS/god'),home,label,timeoutMs});
+        oldService=new Service({root:legacyRoot,codeRoot:join(legacyTarget,'Contents/Resources/app'),executable:join(legacyTarget,'Contents/MacOS/god'),home,label:oldLabel,timeoutMs});
       }
-      else if (oldRoot === root) oldService = new Service({ root, codeRoot, executable, home, label, timeoutMs });
-      else if (oldRoot === sourceRoot) oldService = new Service({ root: sourceRoot, home, label, timeoutMs });
+      else if (oldRoot === root) oldService = new Service({ root, codeRoot, executable, home, label: oldLabel, timeoutMs });
+      else if (oldRoot === sourceRoot) oldService = new Service({ root: sourceRoot, home, label: oldLabel, timeoutMs });
       else throw new Error('已有服务不属于此应用或当前仓库，未覆盖。');
       oldService.descriptor(); oldService.assertLinks();
     }
@@ -192,7 +196,7 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     const previousCapability = packageCompatibility(oldService?.codeRoot ?? sourceRoot);
     assertInstallationCompatible(config.stateDir, manifest.runtimeCompatibility, previousCapability);
     if (!existsSync(join(configRoot, '.env'))) throw new Error('缺少 .env。');
-    const links = ['darwin', '.darwin', 'god', '.god'].map(name => join(home, '.local/bin', name));
+    const links = ['darwin', '.darwin'].map(name => join(home, '.local/bin', name));
     const oldLinks = links.map(path => {
       try {
         if (!lstatSync(path).isSymbolicLink()) throw new Error(`命令入口已被其他文件占用：${path}`);
@@ -204,10 +208,11 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
     const wasRunning = Boolean(oldService?.loaded());
     const serviceEnv = installationEnvironment(process.env, oldService?.descriptor()?.EnvironmentVariables, home, root);
     const codexBin = new Service({ root: configRoot, home, env: serviceEnv }).binary('codex');
-    const backups = join(home, '.local/state/god-app-backups');
+    const backups = join(home, '.local/state/darwin-app-backups');
     mkdirSync(backups, { recursive: true, mode: 0o700 });
     const backup = mkdtempSync(join(backups, new Date().toISOString().replaceAll(':', '-') + '-'));
     chmodSync(backup, 0o700);
+    const removedLegacyLinks = [];
     let newService, swapped = false, savedApp = false, touchedService = false, createdData = false, registrationRecoveryIssue = false,desktopWasRunning=false,projectMoved=false,scopeBefore,scopeAfter,liveStateDir=config.stateDir;
     try {
       await oldService?.stopLoaded();
@@ -249,15 +254,33 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
       mkdirSync(join(root, '.state'), { recursive: true, mode: 0o700 });
       if (existsSync(oldTarget)) { renameSync(oldTarget, join(backup, 'previous.app')); savedApp = true; }
       renameSync(stagedApp, target); swapped = true;
-      if (registerDesktop) run(registrar, ['-f', target]);
+      if (registerDesktop) {
+        run(registrar, ['-f', target]);
+        const magpiePlugin = join(codeRoot, 'magpie-agent');
+        const magpieBin = ['/Applications/magpie.app/Contents/MacOS/magpie', join(home, 'Applications/magpie.app/Contents/MacOS/magpie')].find(p => existsSync(p));
+        if (magpieBin && existsSync(join(magpiePlugin, 'darwin.agent.js'))) {
+          try { spawnSync(magpieBin, ['plugin', 'add', magpiePlugin], { encoding: 'utf8', timeout: 15000, stdio: 'ignore' }); } catch { /* Best-effort Magpie registration. */ }
+        }
+      }
       newService = new Service({ root, codeRoot, executable, home, env: serviceEnv, label, timeoutMs });
       mkdirSync(dirname(descriptorPath), { recursive: true, mode: 0o700 });
       mkdirSync(dirname(links[0]), { recursive: true });
       touchedService = true;
       writeFileSync(descriptorPath, plist({ root, executable, codexBin, env: serviceEnv, label }), { mode: 0o600 });
+      if (migratingLabel) {
+        unlinkSync(oldDescriptorPath);
+        for (const name of ['god', '.god']) {
+          const path = join(home, '.local/bin', name);
+          if (!present(path) || !lstatSync(path).isSymbolicLink()) continue;
+          const value = readlinkSync(path);
+          if (!oldService.ownsEntry(resolve(dirname(path), value))) continue;
+          unlinkSync(path);
+          removedLegacyLinks.push([path, value]);
+        }
+      }
       for (const path of links) { try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw error; } symlinkSync(executable, path); }
       await newService.startLoaded();
-      await verifyAppHealth(newService, () => JSON.parse(run(executable, ['doctor', '--json'], { env: { ...serviceEnv, GOD_DATA_DIR: root } })));
+      await verifyAppHealth(newService, () => JSON.parse(run(executable, ['doctor', '--json'], { env: { ...serviceEnv, DARWIN_DATA_DIR: root } })));
       if(renaming){renameSync(oldDataRoot,join(backup,'previous-data'));symlinkSync(root,oldDataRoot);}
       if(registerDesktop&&desktopWasRunning)run('/usr/bin/open',[target]);
       console.log(`已安装：${target}\n配置：${root}\n备份：${backup}\n构建：${manifest.build.slice(0, 12)}\nPID：${newService.status().pid}；飞书已连接。`);
@@ -274,12 +297,13 @@ export async function installApp({ sourceRoot = repository, bundle = join(reposi
       if (swapped) { if(registerDesktop) {try {run(registrar,['-u',target]);} catch { registrationRecoveryIssue = true; }} renameSync(target, join(stage, 'failed.app')); }
       if (savedApp) { renameSync(join(backup, 'previous.app'), oldTarget); if(registerDesktop){try{run(registrar,['-f',oldTarget]);}catch{registrationRecoveryIssue=true;}} }
       if (touchedService) {
-        if (previous) writeFileSync(descriptorPath, previous, { mode: 0o600 });
-        else rmSync(descriptorPath, { force: true });
+        if (migratingLabel || !previous) rmSync(descriptorPath, { force: true });
+        if (previous) writeFileSync(oldDescriptorPath, previous, { mode: 0o600 });
         for (const [index, path] of links.entries()) {
           try { unlinkSync(path); } catch (e) { if (e.code !== 'ENOENT') throw e; }
           if (oldLinks[index] !== null) symlinkSync(oldLinks[index], path);
         }
+        for (const [path, value] of removedLegacyLinks) symlinkSync(value, path);
       }
       if(projectMoved)rollbackScopeMigration(liveStateDir,scopeBefore,scopeAfter);
       if(projectMoved)rollbackProjectMove(projectMove);

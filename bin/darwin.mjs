@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 
 const codeRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const bundled = typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED;
-const root = bundled ? resolve(process.env.GOD_DATA_DIR ?? join(homedir(), 'Library/Application Support/darwin')) : codeRoot;
+const root = bundled ? resolve(process.env.DARWIN_DATA_DIR ?? process.env.GOD_DATA_DIR ?? join(homedir(), 'Library/Application Support/darwin')) : codeRoot;
 const executable = bundled ? resolve(codeRoot, '../../MacOS/darwin') : undefined;
 // The native terminal agent must not load gateway dependencies just to start.
 async function gatewayService(){

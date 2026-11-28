@@ -40,7 +40,7 @@ function fixture(t) {
     if (bin === '/usr/bin/plutil') return parseFixturePlist(args, options);
     if (bin !== '/bin/launchctl') throw new Error('Unexpected process command');
     calls.push(args);
-    if (args[0] === 'print') return loaded ? { status: 0, stdout: `state = running\npid = ${process.pid}\nGOD_PROJECT_ROOT => ${owner}\n`, stderr: '' } : { status: 113, stdout: '', stderr: 'Could not find service' };
+    if (args[0] === 'print') return loaded ? { status: 0, stdout: `state = running\npid = ${process.pid}\nDARWIN_PROJECT_ROOT => ${owner}\n`, stderr: '' } : { status: 113, stdout: '', stderr: 'Could not find service' };
     if (args[0] === 'bootstrap') {
       if (failing) return { status: 5, stdout: '', stderr: 'fixture launch failed' };
       loaded = true;
@@ -77,6 +77,9 @@ test('plist preserves literal paths and explicitly bounds lifecycle without leak
   const result = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   const parsed = JSON.parse(result.stdout);
+  assert.equal(parsed.Label, 'dev.darwin.gateway');
+  assert.equal(parsed.EnvironmentVariables.DARWIN_PROJECT_ROOT, f.root);
+  assert.equal(parsed.EnvironmentVariables.DARWIN_DATA_DIR, undefined);
   assert.equal(parsed.WorkingDirectory, f.root); assert.equal(parsed.RunAtLoad, true); assert.equal(parsed.KeepAlive, true);
   assert.equal(parsed.ProgramArguments[4], '/path/with space/codex');
   assert.equal(parsed.EnvironmentVariables.FEISHU_APP_SECRET, undefined); assert.equal(parsed.EnvironmentVariables.ANTHROPIC_API_KEY, undefined);
@@ -127,7 +130,7 @@ test('application services separate executable code from writable configuration 
   assert.equal(readlinkSync(service.links[0]), executable);
   const descriptor = service.descriptor();
   assert.deepEqual(descriptor.ProgramArguments.slice(0, 3), [executable, '--run-service', f.root]);
-  assert.equal(descriptor.EnvironmentVariables.GOD_DATA_DIR, f.root);
+  assert.equal(descriptor.EnvironmentVariables.DARWIN_DATA_DIR, f.root);
   assert.equal(descriptor.WorkingDirectory, f.root);
   assert.throws(() => f.service.descriptor(), /其他安装/);
   writeFileSync(service.path, readFileSync(service.path, 'utf8').replace('<string>--run-service</string>', '<string>--foreign</string>'));
@@ -136,6 +139,7 @@ test('application services separate executable code from writable configuration 
 
 test('install is idempotent, links both commands, enables launchd, and never modifies app state or env', { skip: process.platform !== 'darwin' }, async t => {
   const f = fixture(t); const env = readFileSync(join(f.root, '.env'));
+  assert.deepEqual(f.service.links, ['darwin', '.darwin'].map(name => join(f.home, '.local/bin', name)));
   const status = await f.service.mutate('install');
   assert.equal(status.ready, true); assert.equal(readlinkSync(f.service.links[1]), f.service.entry);
   await f.service.mutate('install');

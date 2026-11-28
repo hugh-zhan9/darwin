@@ -59,6 +59,13 @@ try {
   mkdirSync(join(code, 'licenses'));
   copyFileSync(join(root, 'src/feishu/HERMES-LICENSE'), join(code, 'licenses/HERMES-LICENSE'));
   copyFileSync(join(root, 'src/feishu/SOURCE.md'), join(code, 'licenses/HERMES-SOURCE.md'));
+  const magpieAgentSrc = join(root, 'integrations/magpie-agent');
+  if (existsSync(join(magpieAgentSrc, 'darwin.agent.js'))) {
+    mkdirSync(join(code, 'magpie-agent'), { recursive: true });
+    for (const file of ['package.json', 'darwin.agent.js', 'README.md']) {
+      if (existsSync(join(magpieAgentSrc, file))) copyFileSync(join(magpieAgentSrc, file), join(code, 'magpie-agent', file));
+    }
+  }
   copyFileSync(process.execPath, join(resources, 'runtime/node'));
   // The official Node distribution carries notices for Node and bundled libraries.
   const nodeDir = dirname(process.execPath);
@@ -84,13 +91,14 @@ try {
     }
   }
   for(const path of ['src','bin','packages','scripts','assets'])sourceIdentity(path);
+  if (existsSync(join(root, 'integrations/magpie-agent'))) sourceIdentity('integrations/magpie-agent');
   for(const name of ['package.json','package-lock.json'])sourceFiles[name]=createHash('sha256').update(readFileSync(join(root,name))).digest('hex');
-  const manifest = { buildFormat: 2, runtimeCompatibility, sourceDigest:createHash('sha256').update(JSON.stringify(sourceFiles)).digest('hex'), sourceFiles, appId: 'dev.god.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
+  const manifest = { buildFormat: 2, runtimeCompatibility, sourceDigest:createHash('sha256').update(JSON.stringify(sourceFiles)).digest('hex'), sourceFiles, appId: 'dev.darwin.gateway', version: pkg.version, revision, dirty, build: hash.digest('hex'), platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString() };
   writeFileSync(join(code, 'build.json'), JSON.stringify(manifest, null, 2) + '\n');
   writeFileSync(join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>dev.god.gateway</string>
+<key>CFBundleIdentifier</key><string>dev.darwin.gateway</string>
 <key>CFBundleName</key><string>Darwin</string>
 <key>CFBundleDisplayName</key><string>Darwin</string>
 <key>CFBundleExecutable</key><string>darwin</string>
@@ -100,7 +108,7 @@ try {
 <key>CFBundleVersion</key><string>${pkg.version}</string>
 <key>LSUIElement</key><false/>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSExceptionDomains</key><dict><key>127.0.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
-<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.god.gateway</string><key>CFBundleURLSchemes</key><array><string>darwin</string><string>god</string></array></dict></array>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>dev.darwin.gateway</string><key>CFBundleURLSchemes</key><array><string>darwin</string></array></dict></array>
 </dict></plist>\n`);
   run(join(contents, 'MacOS/darwin'), ['--version'], { cwd: '/tmp', env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin' } });
   run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', app]);

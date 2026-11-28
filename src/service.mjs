@@ -8,7 +8,8 @@ import { loadConfig } from './config.mjs';
 import { alive, mutex } from './instance.mjs';
 import { readHealth } from './health.mjs';
 
-export const LABEL = 'dev.god.gateway';
+export const LABEL = 'dev.darwin.gateway';
+export const LEGACY_LABEL = 'dev.god.gateway';
 export function serviceEnvironment(current, previous, home = current.HOME ?? homedir()) {
   const env = { ...current, ...previous, PATH: current.PATH ?? previous?.PATH, HOME: home };
   // An unset installed identity means the default HOME directory, not the upgrader's identity.
@@ -22,8 +23,8 @@ export function servicePath(env, home = env.HOME ?? homedir()) {
 const xml = text => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
 export function plist({ root, nodeBin, codexBin, executable, env, label = LABEL }) {
   const args = executable ? [executable, '--run-service', root, codexBin] : [nodeBin, `--env-file=${join(root, '.env')}`, join(root, 'src/service-runner.mjs'), root, codexBin];
-  const environment = { HOME: env.HOME, PATH: servicePath(env), GOD_PROJECT_ROOT: root };
-  if (executable) environment.GOD_DATA_DIR = root;
+  const environment = { HOME: env.HOME, PATH: servicePath(env), DARWIN_PROJECT_ROOT: root };
+  if (executable) environment.DARWIN_DATA_DIR = root;
   for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'LANG']) if (env[key]) environment[key] = env[key];
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -54,7 +55,7 @@ export class Service {
     this.executable = executable;
     this.domain = `gui/${uid}`; this.target = `${this.domain}/${label}`;
     this.path = join(home, 'Library/LaunchAgents', `${label}.plist`);
-    this.links = ['darwin', '.darwin', 'god', '.god'].map(name => join(home, '.local/bin', name));
+    this.links = ['darwin', '.darwin'].map(name => join(home, '.local/bin', name));
     this.entry = executable ?? join(this.codeRoot, 'bin/darwin.mjs');
     this.cliEntry = join(this.codeRoot, executable ? 'bin/cli.mjs' : 'src/cli.mjs');
     this.log = join(this.root, '.state/gateway.log');
@@ -77,10 +78,13 @@ export class Service {
     if (result.status !== 0) throw new Error('已有 LaunchAgent 无法读取，未覆盖。');
     const data = JSON.parse(result.stdout);
     const args = data.ProgramArguments;
+    const env = data.EnvironmentVariables, legacy = this.label === LEGACY_LABEL;
+    const dataDir = env?.DARWIN_DATA_DIR ?? (legacy ? env?.GOD_DATA_DIR : undefined);
+    const projectRoot = env?.DARWIN_PROJECT_ROOT ?? (legacy ? env?.GOD_PROJECT_ROOT : undefined);
     const ownEntry = this.executable
-      ? args?.length === 4 && args[0] === this.executable && args[1] === '--run-service' && args[2] === this.root && data.EnvironmentVariables?.GOD_DATA_DIR === this.root
+      ? args?.length === 4 && args[0] === this.executable && args[1] === '--run-service' && args[2] === this.root && dataDir === this.root
       : args?.[2] === join(this.root, 'src/service-runner.mjs');
-    if (data.Label !== this.label || data.EnvironmentVariables?.GOD_PROJECT_ROOT !== this.root || !ownEntry) throw new Error('已有 god 服务属于其他安装或已修改启动入口，未覆盖。');
+    if (data.Label !== this.label || projectRoot !== this.root || !ownEntry) throw new Error('已有 Darwin 服务属于其他安装或已修改启动入口，未覆盖。');
     return data;
   }
   config() { return loadConfig(join(this.root, 'config.json'), {}, false); }
@@ -90,7 +94,9 @@ export class Service {
       if (!/could not find service|could not find specified service/i.test(result.stderr)) throw new Error(`无法确认服务状态：${result.stderr.trim()}`);
       return null;
     }
-    if (/^\s*GOD_PROJECT_ROOT => (.+)$/m.exec(result.stdout)?.[1] !== this.root) throw new Error('正在运行的 god 服务不属于本项目，未操作。');
+    const projectRoot = /^\s*DARWIN_PROJECT_ROOT => (.+)$/m.exec(result.stdout)?.[1]
+      ?? (this.label === LEGACY_LABEL ? /^\s*GOD_PROJECT_ROOT => (.+)$/m.exec(result.stdout)?.[1] : undefined);
+    if (projectRoot !== this.root) throw new Error('正在运行的 Darwin 服务不属于本项目，未操作。');
     return parseStatus(result.stdout);
   }
   status() {
@@ -196,7 +202,7 @@ export class Service {
   async mutate(command) {
     this.mac();
     realpathSync(this.root);
-    const release = mutex(join(this.home, '.local/state/god-service-control.sqlite'));
+    const release = mutex(join(this.home, '.local/state/darwin-service-control.sqlite'));
     try {
       const descriptor = this.descriptor(); this.assertLinks();
       if (command === 'install') {

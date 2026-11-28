@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readlinkSync, existsSync, realpathSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readlinkSync, existsSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { Service } from '../../src/service.mjs';
+import { Service, plist, LABEL, LEGACY_LABEL } from '../../src/service.mjs';
 import { runtimeCompatibility } from '../../packages/god-core/runtime-compat.mjs';
 import { Store } from '../../src/store.mjs';
 import { installApp } from '../../scripts/install-app.mjs';
@@ -26,8 +26,8 @@ process.on('SIGTERM',()=>{rmSync(lock,{recursive:true});process.exit(0)});setInt
   new Store(state,JSON.parse(config)).close();
   const bundle = join(dir, 'Broken.app'), contents = join(bundle, 'Contents');
   mkdirSync(join(contents, 'Resources/app'), { recursive: true }); mkdirSync(join(contents, 'MacOS'));
-  writeFileSync(join(contents, 'Resources/app/build.json'), JSON.stringify({ appId: 'dev.god.gateway', platform: process.platform, arch: process.arch, build: 'fixture', runtimeCompatibility }));
-  writeFileSync(join(contents, 'Info.plist'), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.god.gateway</string><key>CFBundleExecutable</key><string>darwin</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>');
+  writeFileSync(join(contents, 'Resources/app/build.json'), JSON.stringify({ appId: 'dev.darwin.gateway', platform: process.platform, arch: process.arch, build: 'fixture', runtimeCompatibility }));
+  writeFileSync(join(contents, 'Info.plist'), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.darwin.gateway</string><key>CFBundleExecutable</key><string>darwin</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>');
   writeFileSync(join(dir, 'fail.c'), '#include <string.h>\nint main(int n,char**v){return n==2 && !strcmp(v[1],"--version") ? 0 : 1;}\n');
   // The failing candidate persists a new task before its failed health check.
   writeFileSync(join(dir,'candidate.mjs'),`import{DatabaseSync}from'node:sqlite';const db=new DatabaseSync(${JSON.stringify(join(state,'gateway.sqlite'))});db.prepare('INSERT OR REPLACE INTO run_records VALUES (?,?)').run('new-task',JSON.stringify({id:'new-task',state:'completed',executionEnded:true,result:'preserve me'}));db.close();process.exit(1);`);
@@ -71,12 +71,56 @@ test('Darwin upgrade failure restores the owned God app, data directory and lega
  for(const name of ['god','.god'])symlinkSync(oldExe,join(home,'.local/bin',name));
  t.after(async()=>{try{await service.mutate('uninstall');}finally{rmSync(dir,{recursive:true,force:true});}});await service.startLoaded();
  const bundle=join(dir,'Darwin.app'),contents=join(bundle,'Contents');mkdirSync(join(contents,'Resources/app'),{recursive:true});mkdirSync(join(contents,'MacOS'));
- writeFileSync(join(contents,'Resources/app/build.json'),JSON.stringify({appId:'dev.god.gateway',platform:process.platform,arch:process.arch,build:'fixture'}));
- writeFileSync(join(contents,'Info.plist'),'<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.god.gateway</string><key>CFBundleExecutable</key><string>darwin</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>');
+ writeFileSync(join(contents,'Resources/app/build.json'),JSON.stringify({appId:'dev.darwin.gateway',platform:process.platform,arch:process.arch,build:'fixture'}));
+ writeFileSync(join(contents,'Info.plist'),'<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.darwin.gateway</string><key>CFBundleExecutable</key><string>darwin</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>');
  writeFileSync(join(dir,'fail.c'),'#include <string.h>\nint main(int n,char**v){return n==2 && !strcmp(v[1],"--version") ? 0 : 1;}\n');
  assert.equal(spawnSync('/usr/bin/clang',[join(dir,'fail.c'),'-o',join(contents,'MacOS/darwin')]).status,0);assert.equal(spawnSync('/usr/bin/codesign',['--force','--sign','-',bundle]).status,0);
  await assert.rejects(installApp({sourceRoot:source,home,bundle,label,timeoutMs:2500,projectMove:{from:source,to:join(dir,'darwin-source')}}),/已恢复原安装/);
  assert.equal(service.status().ready,true);assert.equal(existsSync(source),true);assert.equal(existsSync(join(dir,'darwin-source')),false);new Store(state,beforeConfig).close();assert.equal(readFileSync(join(legacyRoot,'config.json'),'utf8'),config);assert.equal(readFileSync(join(state,'sentinel'),'utf8'),'persistent');
  assert.equal(readlinkSync(join(home,'.local/bin/god')),oldExe);assert.equal(existsSync(join(home,'.local/bin/darwin')),false);
  assert.equal(existsSync(join(home,'Applications/Darwin.app')),false);assert.equal(existsSync(join(home,'Library/Application Support/darwin')),false);assert.equal(existsSync(oldExe),true);
+});
+
+test('upgrading the legacy label replaces its plist and owned links and restores them on failure', { skip: process.platform !== 'darwin' }, async t => {
+  const dir = realpathSync(mkdtempSync('/tmp/darwin-label-upgrade-')), home = join(dir, 'home');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(home, 'Library/Application Support/darwin'), app = join(home, 'Applications/Darwin.app');
+  const bundle = join(dir, 'Darwin.app'), bin = join(home, '.local/bin');
+  const executable = join(app, 'Contents/MacOS/darwin');
+  const descriptor = join(home, 'Library/LaunchAgents', `${LABEL}.plist`), oldPath = join(dirname(descriptor), `${LEGACY_LABEL}.plist`);
+  for (const path of [root, bin, dirname(descriptor), dirname(executable), ...[app, bundle].map(path => join(path, 'Contents/Resources/app')), join(bundle, 'Contents/MacOS')]) mkdirSync(path, { recursive: true });
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ appId: 'cli_fixture', ownerOpenId: 'owner', botOpenId: 'bot', projects: { test: dir }, stateDir: join(dir, 'state') }));
+  writeFileSync(join(root, '.env'), 'FEISHU_APP_SECRET=fixture\n');
+  writeFileSync(executable, 'old application');
+  const oldPlist = plist({ root, executable, codexBin: process.execPath, env: { HOME: home }, label: LEGACY_LABEL }).replaceAll('DARWIN_', 'GOD_');
+  writeFileSync(oldPath, oldPlist);
+  symlinkSync(executable, join(bin, 'god')); symlinkSync(process.execPath, join(bin, '.god'));
+  writeFileSync(join(bundle, 'Contents/Resources/app/build.json'), JSON.stringify({ appId: LABEL, platform: process.platform, arch: process.arch, build: 'fixture', runtimeCompatibility }));
+  writeFileSync(join(bundle, 'Contents/Info.plist'), `<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${LABEL}</string><key>CFBundleExecutable</key><string>darwin</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`);
+  writeFileSync(join(dir, 'app.c'), `#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\nint main(int n,char**v){if(n==2&&!strcmp(v[1],"--version"))return 0;const char* data=getenv("DARWIN_DATA_DIR");if(!data||strcmp(data,${JSON.stringify(root)}))return 1;puts("{\\\"ok\\\":true,\\\"runtime\\\":{\\\"feishu\\\":\\\"connected\\\"}}");return 0;}\n`);
+  assert.equal(spawnSync('/usr/bin/clang', [join(dir, 'app.c'), '-o', join(bundle, 'Contents/MacOS/darwin')]).status, 0);
+  assert.equal(spawnSync('/usr/bin/codesign', ['--force', '--sign', '-', bundle]).status, 0);
+
+  // The production labels are global to the GUI session, so isolate launchctl for this fixture.
+  let running = LEGACY_LABEL, fail = true;
+  t.mock.method(Service.prototype, 'launch', function ([action, target]) {
+    if (action === 'print') return running === this.label
+      ? { status: 0, stdout: `${running === LEGACY_LABEL ? 'GOD' : 'DARWIN'}_PROJECT_ROOT => ${root}\n` }
+      : { status: 113, stderr: 'Could not find service' };
+    if (action === 'bootout') { assert.equal(target, `${this.domain}/${running}`); running = null; }
+    if (action === 'bootstrap') { if (fail && this.label === LABEL) throw new Error('fixture bootstrap failure'); running = this.label; }
+    return { status: 0 };
+  });
+  t.mock.method(Service.prototype, 'status', function () { return { ready: running === this.label, health: { state: 'current', feishu: 'connected' } }; });
+  await assert.rejects(installApp({ sourceRoot: dir, home, bundle }), /已恢复原安装.*fixture bootstrap failure/);
+  assert.equal(running, LEGACY_LABEL); assert.equal(readFileSync(oldPath, 'utf8'), oldPlist); assert.equal(existsSync(descriptor), false);
+  assert.equal(readlinkSync(join(bin, 'god')), executable);
+  fail = false;
+  const { backup } = await installApp({ sourceRoot: dir, home, bundle });
+  assert.equal(running, LABEL); assert.equal(existsSync(oldPath), false);
+  assert.equal(dirname(backup), join(home, '.local/state/darwin-app-backups'));
+  assert.equal(readFileSync(join(backup, 'service.plist'), 'utf8'), oldPlist);
+  assert.doesNotMatch(readFileSync(descriptor, 'utf8'), /GOD_(DATA_DIR|PROJECT_ROOT)/);
+  assert.equal(existsSync(join(bin, 'god')), false); assert.equal(readlinkSync(join(bin, '.god')), process.execPath);
+  for (const name of ['darwin', '.darwin']) assert.equal(readlinkSync(join(bin, name)), executable);
 });

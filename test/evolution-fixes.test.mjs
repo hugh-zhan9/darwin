@@ -203,7 +203,7 @@ test('format 2 build still verifies after both Mach-O executables are signed', {
     assert.notDeepEqual(readFileSync(file), bytes);
   }
   const manifest = join(app, 'build.json');
-  writeFileSync(manifest, JSON.stringify({ buildFormat: 2, appId: 'dev.god.gateway', revision: 'approved', dirty: false,
+  writeFileSync(manifest, JSON.stringify({ buildFormat: 2, appId: 'dev.darwin.gateway', revision: 'approved', dirty: false,
     platform: process.platform, arch: process.arch, build: hash.update(bytes).digest('hex') }));
   assert.equal(verifyGodBuild(manifest, 'approved').buildFormat, 2);
   for (const name of ['darwin', 'darwin-desktop']) execFileSync('/usr/bin/codesign', ['--verify', join(mac, name)]);

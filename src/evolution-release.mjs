@@ -54,7 +54,7 @@ export function executableDigestBytes(file) {
 }
 export function verifyGodBuild(manifestPath, commit) {
   const build = JSON.parse(readFileSync(manifestPath, 'utf8')), root = dirname(manifestPath);
-  if (build.revision !== commit || build.dirty !== false || build.appId !== 'dev.god.gateway' || build.platform !== process.platform || build.arch !== process.arch || !/^[a-f0-9]{64}$/.test(build.build)) throw new Error('god 构建身份与已审查提交不一致。');
+  if (build.revision !== commit || build.dirty !== false || build.appId !== 'dev.darwin.gateway' || build.platform !== process.platform || build.arch !== process.arch || !/^[a-f0-9]{64}$/.test(build.build)) throw new Error('god 构建身份与已审查提交不一致。');
   const hash = createHash('sha256'), entries = readdirSync(join(root, 'bin')).sort();
   if (!entries.length) throw new Error('god 运行包缺少代码。');
   for (const entry of entries) {

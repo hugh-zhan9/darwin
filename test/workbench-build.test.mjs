@@ -15,7 +15,7 @@ test('format 2 build attests the bundled UI and desktop executable, rejecting ta
   writeFileSync(join(mac, 'darwin'), 'launcher'); hash.update('launcher');
   for (const file of ['index.html', 'app.js', 'app.css']) { writeFileSync(join(app, 'ui', file), file); hash.update(file).update(file); }
   writeFileSync(join(mac, 'darwin-desktop'), 'desktop'); hash.update('desktop');
-  const manifest = { buildFormat: 2, appId: 'dev.god.gateway', revision: 'approved', dirty: false, platform: process.platform, arch: process.arch, build: hash.digest('hex') }, path = join(app, 'build.json');
+  const manifest = { buildFormat: 2, appId: 'dev.darwin.gateway', revision: 'approved', dirty: false, platform: process.platform, arch: process.arch, build: hash.digest('hex') }, path = join(app, 'build.json');
   writeFileSync(path, JSON.stringify(manifest)); assert.equal(verifyGodBuild(path, 'approved').buildFormat, 2);
   for (const [file, original] of [[join(app, 'ui/app.js'), 'app.js'], [join(mac, 'darwin-desktop'), 'desktop']]) { writeFileSync(file, 'changed'); assert.throws(() => verifyGodBuild(path, 'approved'), /哈希/); writeFileSync(file, original); }
   writeFileSync(path, JSON.stringify({ ...manifest, buildFormat: 3 })); assert.throws(() => verifyGodBuild(path, 'approved'), /构建格式/);

@@ -16,6 +16,7 @@ test('application upgrade refreshes PATH while preserving the installed backend 
   const previous = { PATH: '/old/node/bin', HOME: '/owner', CODEX_HOME: '/owner/codex', CLAUDE_CONFIG_DIR: '/owner/claude', LANG: 'zh_CN.UTF-8' };
   const current = { PATH: '/new/node/bin', HOME: '/other', CODEX_HOME: '/other/codex', CLAUDE_CONFIG_DIR: '/other/claude', LANG: 'en_US.UTF-8' };
   const env = installationEnvironment(current, previous, '/owner', '/owner/god');
+  assert.equal(env.DARWIN_DATA_DIR, '/owner/god');
   assert.equal(env.PATH, current.PATH);
   assert.equal(env.HOME, '/owner');
   assert.equal(env.CODEX_HOME, previous.CODEX_HOME);

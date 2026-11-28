@@ -77,7 +77,7 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
     if (!statSync(cwd).isDirectory()) throw new Error(`项目 ${name} 不是目录。`);
     return [name, cwd];
   }));
-  for (const [key, fallback] of Object.entries({ socketPath: '~/.codex/app-server-control/app-server-control.sock', stateDir: '~/.local/state/feishu-codex-gateway' })) {
+  for (const [key, fallback] of Object.entries({ socketPath: '~/.codex/app-server-control/app-server-control.sock', stateDir: '~/.local/state/darwin' })) {
     config[key] = expandPath(config[key] ?? fallback);
     if (!isAbsolute(config[key])) throw new Error(`${key} 必须是绝对路径。`);
   }

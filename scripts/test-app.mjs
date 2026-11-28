@@ -28,7 +28,7 @@ try {
   const icon = readFileSync(join(app, 'Contents/Resources', iconName));
   assert.equal(icon.toString('ascii', 0, 4), 'icns');
   assert.equal(icon.readUInt32BE(4), icon.length);
-  const env = { HOME: stage, PATH: '/usr/bin:/bin', GOD_DATA_DIR: join(stage, 'not-configured') };
+  const env = { HOME: stage, PATH: '/usr/bin:/bin', DARWIN_DATA_DIR: join(stage, 'not-configured') };
   for (const file of ['index.html','app.js','app.css']) assert.ok(existsSync(join(code,'ui',file)),file);
   const desktop=join(app,'Contents/MacOS/darwin-desktop');
   run(desktop,['--check-url','http://127.0.0.1:1234/','http://127.0.0.1:1234/?delivery=test']);
@@ -44,7 +44,7 @@ try {
   }
   inspect(app);
   assert.equal(godApplicationDigest(app), godApplicationDigest(artifact), 'Relocated application bytes, runtime, dependencies and links');
-  assert.equal(JSON.parse(readFileSync(join(code, 'build.json'))).appId, 'dev.god.gateway');
+  assert.equal(JSON.parse(readFileSync(join(code, 'build.json'))).appId, 'dev.darwin.gateway');
   // Compile existing behavioral tests with the same settings, beside the shipped workers.
   // Only the temporary copy receives tests; the signed artifact remains untouched.
   const tests = ['test/optional-integrations.test.mjs', 'test/optional-methods.test.mjs', 'test/optional-tools.test.mjs', 'test/command-release.test.mjs', 'test/optional-release.test.mjs', 'test/optional-acceptance.test.mjs', 'test/optional-http.test.mjs', 'test/optional-matrix.test.mjs', 'test/dark-room-compat.test.mjs', 'test/dark-room-prompt.test.mjs', 'test/dark-room-protocol.test.mjs', 'test/dark-room-http.test.mjs', 'test/dark-room-runner.test.mjs', 'test/dark-room-messages.test.mjs', 'test/dark-room-recovery.test.mjs', 'test/dark-room-retry-input.test.mjs', 'test/dark-room-reviews.test.mjs', 'test/dark-room-delivery.test.mjs', 'test/dark-room-integrations.test.mjs', 'test/workbench-stage-sessions.test.mjs', 'test/workbench-query-root.test.mjs', 'test/workbench-test-merge.test.mjs', 'test/workbench-test-delivery.test.mjs', 'test/loopx-execution.test.mjs', 'test/loopx-control.test.mjs', 'test/workbench-loopx.test.mjs', 'test/workbench-feishu-decisions.test.mjs', 'test/workbench-submit-wait.test.mjs', 'test/workbench-review-group.test.mjs', 'test/workbench-acceptance.test.mjs', 'test/source-cli.test.mjs', 'test/github-source.test.mjs', 'test/meegle-source.test.mjs', 'test/meegle-context.test.mjs', 'test/meegle-link.test.mjs', 'test/personal-schedules.test.mjs', 'test/workbench-catalog.test.mjs', 'test/health.test.mjs', 'test/attachments.test.mjs', 'test/integration/claude.test.mjs', 'test/integration/pi.test.mjs', 'test/integration/pi-mcp.test.mjs', 'test/evolution-bundled.test.mjs', 'test/usage.test.mjs', 'test/workbench-http.test.mjs', 'test/workbench-workflow.test.mjs', 'test/workbench-source-policy.test.mjs', 'test/collaboration-foundation.test.mjs', 'test/workbench-build-budget.test.mjs', 'test/lark-documents.test.mjs', 'test/workbench-documents.test.mjs', 'test/workbench-notices.test.mjs', 'test/workbench-directory.test.mjs', 'test/workbench-e2e.test.mjs'];
