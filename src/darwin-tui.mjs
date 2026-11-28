@@ -60,6 +60,7 @@ const wrappedCache=new WeakMap();
 const diffTone=text=>/^(?:\+\+\+|---|@@)/.test(text)?'heading':text.startsWith('+')?'added':text.startsWith('-')?'danger':'plain';
 function rowsFor(entry,width,now=Date.now()){
   const toolState=entry.tool;
+  const preview=toolState?.status==='running'?'':toolState?.preview;
   let display=entry.text;
   if(toolState){
     const running=toolState.status==='running';
@@ -68,7 +69,7 @@ function rowsFor(entry,width,now=Date.now()){
       `${toolState.status==='error'?'✗':'✓'} ${display}  (${elapsed})`;
   }
   let cached=wrappedCache.get(entry);
-  if(cached?.width===width&&cached.text===display&&cached.tone===entry.tone)return cached.rows;
+  if(cached?.width===width&&cached.text===display&&cached.tone===entry.tone&&cached.preview===preview)return cached.rows;
   const prefix=Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'  ';
   const columns=cells(prefix);
   const rows=[];
@@ -100,7 +101,8 @@ function rowsFor(entry,width,now=Date.now()){
     for(const part of wrap(text,Math.max(1,width-columns-gutter.length)))
       rows.push([(rows.length?' '.repeat(columns):prefix)+gutter+part,style]);
   }
-  wrappedCache.set(entry,{width,text:display,tone:entry.tone,rows});
+  if(preview)rows.push(['    └ '+clip(preview,Math.max(1,width-6)),toolState.status==='error'?'danger':'muted']);
+  wrappedCache.set(entry,{width,text:display,tone:entry.tone,preview,rows});
   return rows;
 }
 function clipPath(text,max){
@@ -205,7 +207,7 @@ const visibleAgents=(header,agentNav=-1)=>{
 
 // Returns the text plane, style metadata, and cursor without control sequences.
 export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offset=0,showDetails=false,
-  kind='compose',draft=[],caret=draft.length,commands=[],menu,suggestionIndex=0,picker,agentNav=-1,now=Date.now(),activitySince=now}={}){
+  kind='compose',draft=[],caret=draft.length,commands=[],menu,suggestionIndex=0,picker,agentNav=-1,now=Date.now(),activitySince=now,activity}={}){
   const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
   const contentWidth=w-1;
   const normal=kind==='compose', composing=normal||kind==='busy', dq=composing?'❯ ':'? ';
@@ -233,6 +235,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const agents=picker?[]:visibleAgents(header,agentNav);
   const activeAgentId=header.activeAgentId||'main';
   const subagent=agents.length>0&&activeAgentId!=='main';
+  const activeAgent=agents.find(agent=>agent.id===activeAgentId);
   const state=line(header.state), access=line(header.mode), model=line(header.model), cwd=compactHome(header.cwd);
   const agentMode=Object.hasOwn(modeTones,access);
   const accessLabel=kind==='approval'||!agentMode?line(header.permissions)||access:access;
@@ -267,7 +270,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
       row,column:Math.min(w,col),maxOffset:0,suggestions};
   }
   const frameBox=h>=6, rule=['─'.repeat(contentWidth),'rule'];
-  const location=subagent?'子代理：'+line(agents.find(agent=>agent.id===activeAgentId)?.label??activeAgentId)+
+  const location=subagent?(activeAgent?.kind==='command'?'命令：':'子代理：')+line(activeAgent?.label??activeAgentId)+
     (agentNav<0?' · Esc 返回选择':''):cwd;
   let top=h<5?[]:[[[brand,location].filter(Boolean).join(' · '),'accent',brand.length]];
   const approvalHint='Type to confirm · Esc decline · PgUp details';
@@ -282,10 +285,30 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   const queued=Array.isArray(header.queued)?header.queued.map(line).filter(Boolean):[];
   const showQueued=!picker&&!suggestions.length&&frameBox&&queued.length>0;
   const hintRows=suggestions.length?2:Number(Boolean(contextual))+Number(showQueued);
+  const selected=agentNav>=0?agentNav:Math.max(0,agents.findIndex(agent=>agent.id===activeAgentId));
+  const available=h-top.length-footer.length-hintRows-1;
+  let limit=Math.max(0,Math.min(5,available)), start=Math.max(0,selected-limit+1);
+  if(activity&&!picker&&frameBox&&h>=10&&!agents.slice(start,start+limit).some(agent=>agent.id===activity.viewId)){
+    const {status,ts,startedAt,finishedAt}=activity;
+    const running=status==='running', failed=status==='error';
+    const duration=startedAt==null?'':(Math.max(0,(running?now:finishedAt??startedAt)-startedAt)/1000).toFixed(1)+'s';
+    const state=[running?'running':failed?'failed':'',duration].filter(Boolean).join(' ');
+    const right=cells(state)+16<=contentWidth?state:'';
+    const clock=ts??startedAt;
+    const command=line(activity.command), label=line(activity.label);
+    const head=[clock==null?'':`[${new Date(clock).toTimeString().slice(0,8)}]`,label==='bash'&&command?'':label,command].filter(Boolean).join(' ');
+    const budget=contentWidth-4-(right?cells(right)+2:0);
+    const arrow='  →  ', preview=line(activity.preview);
+    const result=!running&&preview&&budget>=16?clip(preview,budget-arrow.length-Math.min(cells(head),Math.floor(budget*2/3))):'';
+    const body=result?clip(head,budget-arrow.length-cells(result))+arrow+result:clip(head,budget);
+    const left=`  ${running?'●':failed?'✗':'✓'} ${body}`;
+    const activityRow=[right?left+' '.repeat(contentWidth-cells(left)-cells(right))+right:left,'muted',left.length,
+      running?'warn':failed?'danger':'added'];
+    footer.splice(-1,0,activityRow,rule);
+    limit=Math.max(0,Math.min(5,available-2));
+    start=Math.max(0,selected-limit+1);
+  }
   if(h>=10&&agents.length){
-    const limit=Math.min(5,h-top.length-footer.length-hintRows-1);
-    const selected=agentNav>=0?agentNav:Math.max(0,agents.findIndex(agent=>agent.id===activeAgentId));
-    const start=Math.max(0,selected-limit+1);
     for(const [i,agent] of agents.slice(start,start+limit).entries()){
       const running=agent.status==='running', current=agent.id===activeAgentId, focused=agentNav===start+i;
       const duration=Math.max(0,(running?now:agent.finishedAt??now)-(agent.startedAt??now));
@@ -405,7 +428,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   const views=new Map();
   let activeView='main',agentNav=-1;
   function getView(id){
-    if(!views.has(id))views.set(id,{entries:[],entryLength:0,stream:null,streamText:'',streamCR:false,offset:0,history:[]});
+    if(!views.has(id))views.set(id,{entries:[],entryLength:0,stream:null,streamText:'',streamCR:false,offset:0,history:[],activity:null});
     return views.get(id);
   }
   const main=getView('main');
@@ -444,7 +467,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(active)activitySince??=Date.now();
     else activitySince=undefined;
     const runningAgent=Array.isArray(header.agents)&&header.agents.some(agent=>agent.status==='running');
-    if(active||runningAgent||[...views.values()].some(view=>view.entries.some(entry=>entry.tool?.status==='running'))){
+    if(active||runningAgent||[...views.values()].some(view=>view.activity?.status==='running'||view.entries.some(entry=>entry.tool?.status==='running'))){
       spinnerTimer??=setInterval(paint,spinnerMs).unref();
     }else if(spinnerTimer){clearInterval(spinnerTimer);spinnerTimer=undefined;}
     refreshMenu();
@@ -455,7 +478,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const view=getView(shownViewId);
     frame=renderDarwinFrame({columns:output.columns,rows:output.rows,
       header:shownViewId===activeView?header:{...header,activeAgentId:shownViewId},entries:view.entries,offset:view.offset,showDetails,
-      kind:inputKind(),draft,caret,menu,suggestionIndex,activitySince,agentNav,picker:pending?.kind==='pick'?pending:undefined});
+      kind:inputKind(),draft,caret,menu,suggestionIndex,activitySince,agentNav,activity:view.activity,picker:pending?.kind==='pick'?pending:undefined});
     view.offset=Math.min(view.offset,frame.maxOffset);
     const ansi=(row,col)=>CSI+row+';'+col+'H';
     const plane=frame.lines.map((text,i)=>{
@@ -518,9 +541,13 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     trimEntries(transcript);
     paint();
   }
-  function upsertTool(id,{status='running',label,summary='',details=[],view='main'}){
+  function upsertTool(id,{status='running',label,summary='',preview='',details=[],view='main'}){
     const now=Date.now();
-    append(line(label)+(summary?'  '+line(summary):''),{tone:'tool',details,view},{id,status,startedAt:now,finishedAt:now});
+    append(line(label)+(summary?'  '+line(summary):''),{tone:'tool',details,view},{id,status,preview:line(preview),startedAt:now,finishedAt:now});
+  }
+  function setActivity(activity,{view='main'}={}){
+    getView(view).activity=activity;
+    paint();
   }
   function trimEntries(view){
     const {entries}=view;
@@ -808,7 +835,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       agentNav=Array.isArray(header.agents)&&header.agents.length>1?Math.min(agentNav,header.agents.length-1):-1;
       paint();
     },
-    append,upsertTool,toggleDetails,streamStart,streamDelta,streamEnd,
+    append,upsertTool,setActivity,toggleDetails,streamStart,streamDelta,streamEnd,
     setActiveView,
     removeView(viewId){
       if(viewId==='main'||!views.delete(viewId))return;
@@ -818,6 +845,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     clear({view='main'}={}){
       const transcript=getView(view);
       transcript.entries.length=0;transcript.entryLength=0;transcript.offset=0;transcript.stream=null;
+      transcript.activity=null;
       if(view===activeView)showDetails=false;
       streamEnd({view});
     },

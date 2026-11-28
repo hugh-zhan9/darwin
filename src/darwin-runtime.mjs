@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
+import { inspect, stripVTControlCharacters } from 'node:util';
 import { createAgentSessionFromServices, createAgentSessionServices, ModelRegistry, SessionManager } from '@earendil-works/pi-coding-agent';
 import { parse as splitArgs } from 'shell-quote';
 import { HindsightMemory } from '../packages/god-integrations/hindsight.mjs';
@@ -730,6 +731,13 @@ export function formatApprovalPreview(toolName, args, config) {
   }
 }
 
+const formatClock = time => new Date(time).toTimeString().slice(0, 8);
+
+function clipInline(text, limit) {
+  const chars = [...text.replace(/\s+/g, ' ').trim()];
+  return chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : chars.join('');
+}
+
 function summarizeToolArgs(toolName, args) {
   let value;
   switch (toolName) {
@@ -751,8 +759,41 @@ function summarizeToolArgs(toolName, args) {
     default:
       if (toolName.startsWith('darwin_')) value = args.question ?? args.title ?? [args.action, args.number].join(' ');
   }
-  const summary = [...String(value ?? '').replace(/\s+/g, ' ').trim()];
-  return summary.length > 60 ? summary.slice(0, 59).join('') + '…' : summary.join('');
+  return clipInline(String(value ?? ''), 60);
+}
+
+function formatToolCommand(toolName, args) {
+  if (toolName === 'bash') return String(args.command ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 240);
+  if (['read', 'write', 'edit'].includes(toolName)) return String(args.path ?? args.file_path ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+  return summarizeToolArgs(toolName, args);
+}
+
+function extractToolResultText(result) {
+  if (result == null) return '';
+  if (typeof result === 'string') return result;
+  if (Array.isArray(result.content)) return result.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+  if (typeof result.text === 'string') return result.text;
+  return inspect(result, { depth: 2 });
+}
+
+export function summarizeToolResult(toolName, result, isError) {
+  const text = stripVTControlCharacters(extractToolResultText(result)).replace(/\r\n?/g, '\n').trimEnd();
+  const lines = text.split('\n');
+  const nonempty = lines.map(line => line.trim()).filter(Boolean);
+  if (!nonempty.length) return { preview: '（无输出）', details: [] };
+  let summary = nonempty[0], suffix = '';
+  if (isError) {
+    summary = nonempty.find(line => /\b(?:error|failed|fatal|denied|not found|timed out|aborted|exited with code)\b|错误|失败|拒绝|取消|超时/i.test(line)) ?? summary;
+  } else if (toolName === 'bash') {
+    if (nonempty.length > 2) {
+      summary = nonempty.at(-1);
+      suffix = `（共 ${nonempty.length} 行）`;
+    } else summary = nonempty.join(' · ');
+  } else if (['grep', 'find', 'ls'].includes(toolName)) summary = `${nonempty.length} 条 · ${summary}`;
+  const chars = [...summary.replace(/\s+/g, ' ')];
+  const max = 120 - suffix.length;
+  const preview = (chars.length > max ? chars.slice(0, max - 1).join('') + '…' : chars.join('')) + suffix;
+  return { preview, details: [lines.slice(0, 24).join('\n')] };
 }
 
 export function extractReplayEntries(messages = []) {
@@ -798,6 +839,7 @@ export async function runDarwinCli({
   const inputEnded = new AbortController();
   const toolSummaries = new Map();
   const subToolSummaries = new Map();
+  const commandRuns = new Map();
   const backgroundPending = new Set();
   const busyCommands = new Set();
   const queuedPrompts = [];
@@ -809,6 +851,7 @@ export async function runDarwinCli({
   const pick = opts => (pickQueue = pickQueue.catch(() => {}).then(() => ui.pick(opts)));
   const show = (text, opts) => ui ? ui.append(text, { view: activeView, ...opts }) : output.write(text + '\n');
   const showError = error => ui ? show(error.message) : process.stderr.write(error.message + '\n');
+  const commandReadOnly = '命令输出视图为只读，按 Esc 选择 main 或子代理继续对话。';
 
   function updateHeader() {
     if (!ui) return;
@@ -826,7 +869,7 @@ export async function runDarwinCli({
   function syncAgents(background = []) {
     for (const agent of background) backgroundPending.add(agent.id);
     const list = active?.subagents?.list() ?? [];
-    if (!list.length) {
+    if (!list.length && !commandRuns.size) {
       activeView = 'main';
       ui?.setActiveView('main');
       ui?.setHeader({ agents: [], activeAgentId: 'main' });
@@ -836,6 +879,10 @@ export async function runDarwinCli({
       id: agent.id, label: agent.agent && agent.agent !== 'darwin' ? `[${agent.agent}] ${agent.role}` : agent.role,
       meta: `${agent.mode === 'write' ? '可写' : '只读'} · ${(agent.durationMs / 1000).toFixed(1)}s`,
       status: agent.status === 'idle' ? 'done' : agent.status, startedAt: agent.startedAt, finishedAt: agent.finishedAt,
+    })), ...[...commandRuns.values()].map(run => ({
+      id: run.id, kind: 'command', label: `[${formatClock(run.startedAt)}] ${clipInline(run.command, 48)}`,
+      meta: run.status === 'running' ? 'running' : run.preview || (run.status === 'error' ? 'failed' : 'done'),
+      status: run.status, startedAt: run.startedAt, finishedAt: run.finishedAt,
     }))];
     ui?.setHeader({ agents, activeAgentId: activeView });
   }
@@ -844,6 +891,76 @@ export async function runDarwinCli({
     activeView = id;
     ui?.setActiveView(id);
     syncAgents();
+  }
+
+  function streamCommandOutput(run, text) {
+    const view = run.id;
+    if (!text.startsWith(run.output)) {
+      ui.clear({ view });
+      ui.append(`$ ${run.command}`, { tone: 'user', view });
+      run.output = '';
+    }
+    const delta = text.slice(run.output.length);
+    if (delta) {
+      if (!run.output) ui.streamStart({ tone: 'plain', view });
+      ui.streamDelta(delta, { view });
+    }
+    run.output = text;
+  }
+
+  function setCommandActivity(run) {
+    const { id, status, preview, startedAt, finishedAt } = run;
+    ui.setActivity({ status, label: 'bash', command: formatToolCommand('bash', run), preview,
+      ts: startedAt, startedAt, finishedAt, viewId: id }, { view: 'main' });
+  }
+
+  function updateTool(view, event, tools, key = event.toolCallId) {
+    const { toolCallId, toolName } = event;
+    const started = event.type === 'tool_execution_start';
+    const now = Date.now();
+    const args = event.args ?? {};
+    const tool = (!started && tools.get(key)) || {
+      summary: summarizeToolArgs(toolName, args), command: formatToolCommand(toolName, args), startedAt: now,
+    };
+    if (started) tools.set(key, tool);
+    else tools.delete(key);
+    const { summary, command, startedAt } = tool;
+    if (ui) {
+      const status = started ? 'running' : event.isError ? 'error' : 'done';
+      const { preview, details } = started ? { preview: '', details: [] } : summarizeToolResult(toolName, event.result, event.isError);
+      if (command) details.unshift(toolName === 'bash' ? `$ ${command}` : `${toolName} ${command}`);
+      ui.upsertTool(toolCallId, { status, label: toolName, summary, preview, details, view });
+      if (view === 'main' && toolName === 'bash') {
+        const id = `cmd:${toolCallId}`;
+        let run = commandRuns.get(id), evicted;
+        if (started) {
+          run = { id, command: String(args.command ?? ''), startedAt, status, output: '', preview };
+          commandRuns.set(id, run);
+          ui.append(`$ ${run.command}`, { tone: 'user', view: id });
+        } else if (run) {
+          const finalText = stripVTControlCharacters(extractToolResultText(event.result));
+          if (!run.output && (!finalText || finalText === '(no output)')) streamCommandOutput(run, '（无输出）');
+          else if (finalText) streamCommandOutput(run, finalText);
+          ui.streamEnd({ view: id });
+          ui.append(`${event.isError ? '✗ 命令失败' : '✓ 命令完成'} · ${((now - run.startedAt) / 1000).toFixed(1)}s`, { tone: 'notice', view: id });
+          Object.assign(run, { status, finishedAt: now, preview });
+          const finished = [...commandRuns.values()].filter(item => item.status !== 'running');
+          if (finished.length > 6) {
+            [evicted] = finished.sort((a, b) => a.finishedAt - b.finishedAt);
+            commandRuns.delete(evicted.id);
+            if (activeView === evicted.id) activeView = 'main';
+          }
+        }
+        if (run) {
+          syncAgents();
+          if (evicted) ui.removeView(evicted.id);
+          setCommandActivity(run);
+          return summary;
+        }
+      }
+      ui.setActivity({ status, label: toolName, command, preview, ts: startedAt, startedAt, finishedAt: started ? undefined : now }, { view });
+    }
+    return summary;
   }
 
   function onSubagentEvent(view, event) {
@@ -856,17 +973,9 @@ export async function runDarwinCli({
         break;
       case 'message_end': ui.streamEnd({ view }); break;
       case 'tool_execution_start':
-      case 'tool_execution_end': {
-        const { toolCallId, toolName } = event;
-        const key = `${view}:${toolCallId}`;
-        const started = event.type === 'tool_execution_start';
-        const summary = started ? summarizeToolArgs(toolName, event.args) : subToolSummaries.get(key);
-        if (started) subToolSummaries.set(key, summary);
-        else subToolSummaries.delete(key);
-        ui.upsertTool(toolCallId, { status: started ? 'running' : event.isError ? 'error' : 'done', label: toolName,
-          summary, details: [JSON.stringify(started ? event.args : event.result, null, 2)], view });
+      case 'tool_execution_end':
+        updateTool(view, event, subToolSummaries, `${view}:${event.toolCallId}`);
         break;
-      }
     }
   }
 
@@ -921,16 +1030,25 @@ export async function runDarwinCli({
           if (wroteText) { output.write('\n'); wroteText = false; }
         }
         break;
+      case 'tool_execution_update': {
+        if (event.toolName !== 'bash') break;
+        const run = commandRuns.get(`cmd:${event.toolCallId}`);
+        if (!run) break;
+        const nextText = stripVTControlCharacters(extractToolResultText(event.partialResult));
+        streamCommandOutput(run, nextText);
+        const preview = clipInline(nextText.trimEnd().split(/[\r\n]/).at(-1), 120);
+        if (preview !== run.preview) {
+          run.preview = preview;
+          syncAgents();
+        }
+        setCommandActivity(run);
+        break;
+      }
       case 'tool_execution_start':
       case 'tool_execution_end': {
         const started = event.type === 'tool_execution_start';
-        const { toolName, toolCallId } = event;
-        const summary = started ? summarizeToolArgs(toolName, event.args) : toolSummaries.get(toolCallId);
-        if (started) toolSummaries.set(toolCallId, summary);
-        else toolSummaries.delete(toolCallId);
-        if (ui) ui.upsertTool(toolCallId, { status: started ? 'running' : event.isError ? 'error' : 'done',
-          label: toolName, summary, details: [JSON.stringify(started ? event.args : event.result, null, 2)] });
-        else process.stderr.write(`${started ? '▶' : event.isError ? '✗' : '✓'} ${toolName}${summary ? '  ' + summary : ''}\n`);
+        const summary = updateTool('main', event, toolSummaries);
+        if (!ui) process.stderr.write(`${started ? '▶' : event.isError ? '✗' : '✓'} ${event.toolName}${summary ? '  ' + summary : ''}\n`);
         if (started || toolSummaries.size === 0) {
           ui?.setHeader({ modelPending: !started, thinking: false, streaming: false, state: 'Running…' });
         }
@@ -993,8 +1111,10 @@ export async function runDarwinCli({
     if (ui) {
       ui.setActiveView('main');
       for (const { id } of previousAgents) ui.removeView(id);
+      for (const id of commandRuns.keys()) ui.removeView(id);
       ui.clear();
     } else if (output.isTTY) output.write('\x1b[2J\x1b[H');
+    commandRuns.clear();
     updateHeader();
     syncAgents();
   }
@@ -1016,6 +1136,7 @@ export async function runDarwinCli({
   }
 
   async function sendPrompt(text) {
+    ui?.setActivity(null, { view: 'main' });
     ui?.setHeader({ modelPending: true, thinking: false, streaming: false, state: 'Running…' });
     const startCount = active.session.messages.length;
     await active.session.prompt(text, { expandPromptTemplates: false });
@@ -1060,7 +1181,8 @@ export async function runDarwinCli({
       ui.onSteer(text => {
         const trimmed = text.trim();
         if (activeView !== 'main' && !trimmed.startsWith('/')) {
-          if (trimmed) void active.subagents.send(activeView, trimmed).catch(showError);
+          if (trimmed && activeView.startsWith('cmd:')) show(commandReadOnly, { view: activeView });
+          else if (trimmed) void active.subagents.send(activeView, trimmed).catch(showError);
           return;
         }
         if (text === '') {
@@ -1453,7 +1575,7 @@ export async function runDarwinCli({
       if (text === undefined) break;
       if (!text && !afterTurn && !queued) continue;
       turn = new AbortController();
-      if (active.subagents?.list().length) syncAgents();
+      if (active.subagents?.list().length || commandRuns.size) syncAgents();
       try {
         if (afterTurn) {
           queuedPrompts.length = 0;
@@ -1465,7 +1587,8 @@ export async function runDarwinCli({
           if (queued.notice) show(queued.notice, { view: 'main' });
           await sendPrompt(queued.prompt);
         } else if (!text.startsWith('/')) {
-          if (activeView !== 'main') void active.subagents.send(activeView, text).catch(showError);
+          if (activeView.startsWith('cmd:')) show(commandReadOnly, { view: activeView });
+          else if (activeView !== 'main') void active.subagents.send(activeView, text).catch(showError);
           else await sendPrompt(text);
         } else if (await runCommand(text) === 'exit') break;
       } catch (error) {
@@ -1481,7 +1604,7 @@ export async function runDarwinCli({
         }
         turn = undefined;
         ui?.setHeader({ modelPending: false, thinking: false, streaming: false, state: '' });
-        if (active.subagents?.list().length) syncAgents();
+        if (active.subagents?.list().length || commandRuns.size) syncAgents();
       }
     }
   } finally {

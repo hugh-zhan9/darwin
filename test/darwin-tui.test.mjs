@@ -660,6 +660,89 @@ test('tool upserts animate in place, preserve order and clear the spinner when i
   started.mock.restore();stopped.mock.restore();
 });
 
+test('activity renders under the composer with elapsed status and stays isolated by view',t=>{
+  const startedAt=new Date(2026,2,9,8,5,6).getTime();
+  t.mock.timers.enable({apis:['setInterval','Date'],now:startedAt});
+  const {output,tui}=fixture(t,{COLORFGBG:'15;0'});
+  output.columns=140;
+  tui.question('');
+  const command='git status --short -- '+ 'a'.repeat(62) + '/project';
+  const running={status:'running',label:'bash',command,ts:startedAt,startedAt};
+  tui.setActivity(running);
+  let [draft,upper,bar,lower]=screen(output).slice(-5);
+  assert.match(draft,/^❯ /);
+  assert.equal(upper,'─'.repeat(139));
+  assert.equal(lower,upper);
+  assert.ok(bar.startsWith(`  ● [08:05:06] ${command}`));
+  assert.ok(bar.endsWith('running 0.0s'));
+  assert.equal(bar.length,139);
+  assert.match(output.writes.at(-1),/\x1b\[38;5;214m●/);
+  t.mock.timers.tick(1120);
+  assert.ok(screen(output).at(-3).endsWith('running 1.1s'));
+  assert.doesNotMatch(renderDarwinFrame({rows:8,activity:running}).lines.join('\n'),/git status/);
+
+  tui.upsertTool('bash',{status:'done',label:'bash',summary:'git status',preview:'worktree clean'});
+  assert.match(screen(output).join('\n'),/✓ bash  git status[^\n]*\n    └ worktree clean/);
+  tui.upsertTool('bash',{status:'done',label:'bash',summary:'git status',preview:'updated preview'});
+  assert.match(screen(output).join('\n'),/└ updated preview/);
+  tui.setActivity({...running,status:'done',finishedAt:Date.now(),preview:'worktree clean'});
+  bar=screen(output).at(-3);
+  assert.ok(bar.startsWith(`  ✓ [08:05:06] ${command}  →  worktree clean`));
+  assert.ok(bar.endsWith('1.1s'));
+  assert.match(output.writes.at(-1),/\x1b\[38;5;78m✓/);
+
+  tui.setActivity({status:'error',label:'read',command:'worker.txt',preview:'missing',startedAt,finishedAt:Date.now()},{view:'sub-1'});
+  assert.equal(screen(output).at(-3),bar);
+  tui.setActiveView('sub-1');
+  assert.match(screen(output).at(-3),/^  ✗ \[08:05:06\] read worker\.txt  →  missing +failed 1\.1s$/);
+  assert.match(output.writes.at(-1),/\x1b\[38;5;203m✗/);
+  tui.clear({view:'sub-1'});
+  assert.doesNotMatch(screen(output).join('\n'),/worker\.txt|git status/);
+  tui.setActiveView('main');
+  assert.equal(screen(output).at(-3),bar);
+  tui.setActivity(null);
+  assert.doesNotMatch(screen(output).join('\n'),/\[08:05:06\]/);
+});
+
+test('command views share agent navigation and show only one footer row for the same run',async t=>{
+  const {input,output,tui}=fixture(t);
+  const view='cmd:example', command='printf demo', startedAt=Date.now();
+  const label=`[${new Date(startedAt).toTimeString().slice(0,8)}] ${command}`;
+  const main={id:'main',label:'main'};
+  const run={id:view,kind:'command',label,status:'running',meta:'running',startedAt};
+  const activity={viewId:view,status:'running',label:'bash',command,startedAt};
+  const selected=[];
+  tui.question('');
+  tui.onSelectAgent(id=>{selected.push(id);tui.setActiveView(id);});
+  tui.append('Main transcript');
+  tui.append(`$ ${command}`,{tone:'user',view});
+  tui.streamStart({tone:'plain',view});
+  tui.streamDelta('Live output',{view});
+  tui.setActivity(activity);
+  tui.setHeader({agents:[main,run]});
+  assert.equal(screen(output).filter(row=>row.includes(label)).length,1);
+  assert.match(screen(output).at(-1),/printf demo  running$/);
+
+  input.send('\x1b[B\x1b[B\r');
+  assert.deepEqual(selected,[view]);
+  assert.equal(screen(output)[0],`◆ Darwin · 命令：${label} · Esc 返回选择`);
+  assert.match(screen(output).join('\n'),/\$ printf demo[\s\S]*Live output/);
+  assert.doesNotMatch(screen(output).join('\n'),/Main transcript/);
+  input.send('\x1b');await wait(60);
+  input.send('\x1b[A\r');
+  assert.deepEqual(selected,[view,'main']);
+  assert.match(screen(output).join('\n'),/Main transcript/);
+
+  const done={...run,status:'done',meta:'Live output',finishedAt:Date.now()};
+  tui.setHeader({agents:[main,done]});
+  tui.setActivity({...activity,status:'done',preview:'Live output',finishedAt:done.finishedAt});
+  assert.match(screen(output).at(-3),/✓ .*printf demo  →  Live output/);
+  const others=Array.from({length:5},(_,i)=>({id:`sub-${i}`,label:`Worker ${i}`,status:'done'}));
+  const frame=renderDarwinFrame({header:{agents:[main,...others,run]},activity});
+  assert.equal(frame.lines.filter(row=>row.includes(label)).length,1);
+  assert.match(frame.lines.find(row=>row.includes(label)),/● .*running/);
+});
+
 test('Up and Down keep at most 100 distinct adjacent submissions and restore the draft and caret',async t=>{
   const {tui,input,output}=fixture(t);
   for(let i=0;i<103;i++){

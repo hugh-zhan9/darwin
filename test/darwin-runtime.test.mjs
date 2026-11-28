@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { parse } from '../bin/darwin.mjs';
 import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissionGuard, formatApprovalPreview, formatResumeSession, formatSessionTime,
-  listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli } from '../src/darwin-runtime.mjs';
+  listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli, summarizeToolResult } from '../src/darwin-runtime.mjs';
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
 import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
@@ -115,6 +115,28 @@ test('lists shallow project files outside Git and respects Git tracking and excl
   writeFileSync(join(cwd, '.gitignore'), 'node_modules/\ndist/\n');
   assert.equal(spawnSync('git', ['add', 'main.mjs'], { cwd }).status, 0);
   assert.deepEqual(listProjectFiles(cwd).sort(), ['.gitignore', 'a/b/c/d/hidden', 'a/b/c/visible', 'main.mjs', '文件 名.md']);
+});
+
+test('summarizes tool results and keeps bounded, readable output for details', () => {
+  const result = text => ({ content: [{ type: 'text', text }], details: { internal: true } });
+  assert.deepEqual(summarizeToolResult('bash', result('first\n\n  second\nlast\n'), false), {
+    preview: 'last（共 3 行）', details: ['first\n\n  second\nlast'],
+  });
+  assert.equal(summarizeToolResult('bash', 'first\nsecond', false).preview, 'first · second');
+  assert.deepEqual(summarizeToolResult('bash', result('\n '), false), { preview: '（无输出）', details: [] });
+  assert.deepEqual(summarizeToolResult('bash', result('build started\n\x1b[31mError: missing file\x1b[0m\nCommand exited with code 1'), true), {
+    preview: 'Error: missing file', details: ['build started\nError: missing file\nCommand exited with code 1'],
+  });
+  assert.deepEqual(summarizeToolResult('read', result('# Heading\nbody'), false), { preview: '# Heading', details: ['# Heading\nbody'] });
+  assert.equal(summarizeToolResult('grep', result('a.js:1:alpha\nb.js:4:beta'), false).preview, '2 条 · a.js:1:alpha');
+  assert.deepEqual(summarizeToolResult('bash', 'external result\nnext line', false), {
+    preview: 'external result · next line', details: ['external result\nnext line'],
+  });
+  assert.equal(summarizeToolResult('custom', { text: 'plain result' }, false).preview, 'plain result');
+  const long = summarizeToolResult('bash', ('line\n').repeat(24) + 'x'.repeat(150), false);
+  assert.equal(long.details[0].split('\n').length, 24);
+  assert.equal(long.preview.length, 120);
+  assert.match(long.preview, /（共 25 行）$/);
 });
 
 test('formats bounded approval previews for bash, edit, and write', () => {
@@ -715,6 +737,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   const requests = [];
   const path = `blocked-${'x'.repeat(60)}.txt`;
   const file = join(cwd, path);
+  const outputCommand = "printf 'compile started\\n'; for i in {1..120}; do [ -f resume-command ] && break; sleep 0.05; done; printf '  warning detail\\ncompile complete\\n'";
   const server = createServer(async (req, res) => {
     const parts = [];
     for await (const chunk of req) parts.push(chunk);
@@ -722,6 +745,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
     requests.push({ url: req.url, auth: req.headers.authorization, data });
     const last = data.messages.at(-1);
     const tuiRun = last.role === 'user' && JSON.stringify(last.content).includes('TUI tool fixture');
+    const outputRun = last.role === 'user' && JSON.stringify(last.content).includes('TUI output fixture');
     const tools = [
       { index: 0, id: 'call_read', type: 'function',
         function: { name: 'read', arguments: JSON.stringify({ path: 'DARWIN.md' }) } },
@@ -729,11 +753,13 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
         ? { name: 'bash', arguments: JSON.stringify({ command: 'touch needs-approval.txt' }) }
         : { name: 'write', arguments: JSON.stringify({ path, content: 'blocked' }) } },
     ];
-    const first = requests.length === 1 || tuiRun;
+    const first = requests.length === 1 || tuiRun || outputRun;
+    const calls = outputRun ? [{ index: 0, id: 'call_output', type: 'function',
+      function: { name: 'bash', arguments: JSON.stringify({ command: outputCommand }) } }] : tools;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     for (const [delta, finish_reason] of [
       ...(tuiRun ? [[{ role: 'assistant', reasoning_content: 'Fixture private reasoning' }, null]] : []),
-      [first ? { role: 'assistant', tool_calls: tools } : { role: 'assistant', content: 'SDK stream' }, null],
+      [first ? { role: 'assistant', tool_calls: calls } : { role: 'assistant', content: 'SDK stream' }, null],
       [{}, first ? 'tool_calls' : 'stop'],
     ]) {
       res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
@@ -796,7 +822,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   const output = new PassThrough();
   input.isTTY = output.isTTY = true;
   input.setRawMode = value => { input.isRaw = value; };
-  output.columns = 140;
+  output.columns = 220;
   output.rows = 32;
   t.after(() => input.end());
   const ready = visible(output, /Shift\+Tab 模式/);
@@ -838,7 +864,64 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   const finalFrame = await repaint;
   assert.equal([...finalFrame.matchAll(/bash  touch needs-approval\.txt/g)].length, 1);
   assert.match(finalFrame, /✓ read  DARWIN\.md/);
+  assert.match(finalFrame, /└ 用户取消了该操作。/);
   assert.doesNotMatch(finalFrame, /Pondering…|Fixture private reasoning/);
+
+  const cleared = visible(output, /已开启新会话/);
+  const clearedIdle = visible(output, /Shift\+Tab 模式/);
+  input.write('/clear\r');
+  await cleared;
+  await clearedIdle;
+  const outputApproval = visible(output, /允许执行 bash？/);
+  input.write('TUI output fixture\r');
+  await outputApproval;
+  const running = visible(output, /\[\d{2}:\d{2}:\d{2}\] printf 'compile started\\n';[^\x1b]*  running\x1b\[K/);
+  input.write('y');
+  await running;
+  const commandView = visible(output, /Darwin · 命令：/);
+  const partial = visible(output, / {2}compile started\x1b\[K/);
+  input.write('\x1b[B\x1b[B\r');
+  assert.ok((await commandView).includes(`$ ${outputCommand}`));
+  await partial;
+  const requestCount = requests.length;
+  const readOnly = visible(output, /命令输出视图为只读/);
+  input.write('Do not send this\r');
+  await readOnly;
+  assert.equal(requests.length, requestCount);
+
+  const commandComplete = visible(output, /✓ 命令完成 · \d+\.\ds/);
+  const outputIdle = visible(output, /Shift\+Tab 模式/);
+  writeFileSync(join(cwd, 'resume-command'), '');
+  await commandComplete;
+  await outputIdle;
+  const commandRepaint = visible(output, /\x1b\[2J/);
+  output.rows++;
+  output.emit('resize');
+  const commandScreen = await commandRepaint;
+  assert.equal([...commandScreen.matchAll(/ {2}compile started\x1b\[K/g)].length, 1);
+  assert.match(commandScreen, / {2}compile complete\x1b\[K/);
+  const idleReadOnly = visible(output, /命令输出视图为只读/);
+  input.write('Still read-only\r');
+  await idleReadOnly;
+  const selecting = visible(output, /↑\/↓ 选择代理 · Enter 切换 · Esc 取消/);
+  input.write('\x1b');
+  await selecting;
+  const mainView = visible(output, /❯ TUI output fixture/);
+  input.write('\x1b[A\r');
+  await mainView;
+  const outputRepaint = visible(output, /\x1b\[2J/);
+  output.rows++;
+  output.emit('resize');
+  const outputFrame = await outputRepaint;
+  assert.ok(outputFrame.includes(outputCommand));
+  assert.match(outputFrame, /✓ \[\d{2}:\d{2}:\d{2}\] printf [^\x1b]*→ +compile complete（共 3 行） +\d+\.\ds/);
+  assert.match(outputFrame, /└ compile complete（共 3 行）/);
+  const expanded = visible(output, / {8}warning detail\x1b\[K/);
+  input.write('\x0f');
+  const details = await expanded;
+  assert.ok(details.includes(`$ ${outputCommand}`));
+  assert.match(details, / {6}compile started[\s\S]* {8}warning detail[\s\S]* {6}compile complete/);
+  assert.doesNotMatch(details, /"content"|"type": "text"/);
   input.write('\x04');
   await done;
 
