@@ -58,9 +58,10 @@ export class ClaudeAgent implements Agent {
   env: NodeJS.ProcessEnv;
   queryFn: typeof query;
   timeoutMs: number;
+  backgroundGraceMs: number;
   discoveryInstance: ReturnType<typeof captureAgentInstance>;
-  constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000, mcpServers = {}, extraTools = [], log = console.error }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number; mcpServers?: Record<string, unknown>; extraTools?: string[]; log?: (line: string) => void }) {
-    this.config = config; this.store = store; this.env = env; this.queryFn = queryFn; this.timeoutMs = timeoutMs;
+  constructor({ config, store, env = claudeEnvironment(), queryFn = query, timeoutMs = 15000, backgroundGraceMs = Math.min(timeoutMs, 3000), mcpServers = {}, extraTools = [], log = console.error }: { config: ClaudeAgent['config']; store: SessionStore; env?: NodeJS.ProcessEnv; queryFn?: typeof query; timeoutMs?: number; backgroundGraceMs?: number; mcpServers?: Record<string, unknown>; extraTools?: string[]; log?: (line: string) => void }) {
+    this.config = config; this.store = store; this.env = env; this.queryFn = queryFn; this.timeoutMs = timeoutMs; this.backgroundGraceMs = backgroundGraceMs;
     this.log = log;
     // Scheduled tasks may declare their own MCP servers and tool patterns; interactive sessions pass none.
     this.mcpServers = mcpServers && typeof mcpServers === 'object' && !Array.isArray(mcpServers) ? mcpServers : {};
@@ -304,7 +305,29 @@ export class ClaudeAgent implements Agent {
       let completed = false;
       try {
         run.query = this.queryFn({ prompt: prompt(), options });
-        for await (const message of run.query) {
+        const iterator = run.query[Symbol.asyncIterator]();
+        let drainDeadline: number | null = null;
+        while (true) {
+          let next;
+          if (drainDeadline !== null) {
+            const remaining = drainDeadline - Date.now();
+            if (remaining <= 0) break;
+            let drainTimer: ReturnType<typeof setTimeout> | undefined;
+            const pendingNext = iterator.next();
+            void pendingNext.catch(() => {});
+            try {
+              const step = await Promise.race([
+                pendingNext,
+                new Promise<'timeout'>(resolve => { drainTimer = setTimeout(() => resolve('timeout'), remaining); }),
+              ]);
+              if (step === 'timeout') break;
+              next = step;
+            } finally { clearTimeout(drainTimer); }
+          } else {
+            next = await iterator.next();
+          }
+          if (next.done) break;
+          const message = next.value;
           if (message.type === 'system' && message.subtype === 'compact_boundary') await this.emit(this.observations.event(this,id,run.runId,this.store.claudeSession(row.id)?.last_model ?? null,{},true));
           if (message.type === 'assistant') (run.contextQueries ??= []).push(this.observeContext(id,run,row.id));
           if (message.type === 'system' && message.subtype === 'init') { if (run.managed && message.session_id !== row.id) { run.evidenceFailed = true; throw new Error('原生会话身份未确认。'); } clearTimeout(timer); this.store.saveClaude({ id: row.id, materialized: 1, state: 'active', run_status: 'inProgress', last_model: message.model ?? null }); onAccepted(run.runId, 'input-accepted'); accept(); }
@@ -316,13 +339,21 @@ export class ClaudeAgent implements Agent {
           else if (message.type === 'system' && (message.subtype === 'task_started' || message.subtype === 'task_notification') && run.managed) {
             if (message.session_id !== row.id || !message.task_id) { run.evidenceFailed = true; throw new Error('后台任务归属无法核实。'); }
             // Level and edge signals are independent: a missing later snapshot must
-            // not erase a known start. An unpaired signal conservatively stays unknown.
+            // not erase a known start, while an authoritative terminal notification
+            // clears that exact task from both edge and snapshot sets.
             if (message.subtype === 'task_notification' && (!['completed','failed','stopped'].includes(message.status) || message.reason === 'worker_restart')) {
               run.evidenceFailed = true; throw new Error('后台任务结束证据不完整。');
             }
             const edges = run.taskEdges ??= new Set<string>();
-            if (message.subtype === 'task_started') edges.add(message.task_id); else edges.delete(message.task_id);
-            this.persistExecution(run, {pendingTaskIds:[...new Set([...(run.taskSnapshot ?? []), ...edges])]});
+            if (message.subtype === 'task_started') edges.add(message.task_id);
+            else {
+              edges.delete(message.task_id);
+              if (run.taskSnapshot) run.taskSnapshot = run.taskSnapshot.filter(taskId => taskId !== message.task_id);
+            }
+            this.persistExecution(run, {
+              pendingTaskIds: [...new Set([...(run.taskSnapshot ?? []), ...edges])],
+              ...(message.subtype === 'task_notification' ? { taskTerminals: { ...(run.evidence?.taskTerminals ?? {}), [message.task_id]: { status: message.status as 'completed' | 'failed' | 'stopped', recordedAt: Date.now() } } } : {}),
+            });
           }
           else if (message.type === 'system' && message.subtype === 'api_retry') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 模型接口暂时不可用，正在重试（${message.attempt}/${message.max_retries}）。` });
           else if (message.type === 'assistant') {
@@ -347,7 +378,6 @@ export class ClaudeAgent implements Agent {
             if (text) { this.store.saveClaude({ id: row.id, last_text: text }); await this.emit({ type: 'message', sessionId: id, runId: run.runId, text }); }
           } else if (message.type === 'tool_progress') await this.emit({ type: 'progress', sessionId: id, runId: run.runId, text: `Claude 正在执行：${message.tool_name}` });
           else if (message.type === 'result') {
-            if(!run.checkpoint){run.inputClosed=true;run.wakeInput?.();}
             if(run.checkpoint){
               const consumed=message.session_id===row.id&&(message.user_message_uuids??[message.user_message_uuid]).includes(run.checkpoint.uuid);
               run.checkpoint.consumed=consumed;
@@ -370,9 +400,15 @@ export class ClaudeAgent implements Agent {
             }
             completed = true;
             if (message.subtype !== 'success' || message.is_error) failure ??= 'Claude 执行失败，请检查本机认证、模型或工具错误。';
-            if(!run.checkpoint)break;
+            if (!run.checkpoint) {
+              if (run.managed && !run.interrupted && run.evidence?.pendingTaskIds.length && this.backgroundGraceMs > 0) {
+                drainDeadline ??= Date.now() + this.backgroundGraceMs;
+              } else {
+                run.inputClosed = true; run.wakeInput?.(); break;
+              }
+            }
           }
-          if(completed&&run.checkpoint&&!run.evidence?.pendingTaskIds.length&&!run.evidence?.pendingToolUseIds.length){run.inputClosed=true;run.wakeInput?.();break;}
+          if (completed && (run.checkpoint || drainDeadline !== null) && !run.evidence?.pendingTaskIds.length && !run.evidence?.pendingToolUseIds.length) { run.inputClosed = true; run.wakeInput?.(); break; }
         }
         if (!completed && !run.interrupted) failure = 'Claude 在返回最终结果前退出；未重发任务。';
       } catch (error) { logEvent(this.log, 'claude.query_failed', { backend: this.id, sessionId: id, turnId: run.runId }, error, [this.config.appSecret, this.env.ANTHROPIC_API_KEY, this.env.ANTHROPIC_AUTH_TOKEN, this.env.CLAUDE_CODE_OAUTH_TOKEN]); failure = 'Claude 执行连接失败；未重发任务，请检查本机环境。'; }

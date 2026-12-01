@@ -43,6 +43,15 @@ export async function assertNativeRegisteredWorkEnded(agent,a,items,{tools=false
 }
 
 
+/** Read-only probe of a recorded process group; never sends a terminating signal.
+ * Only ESRCH proves the group absent; EPERM and missing/invalid IDs stay unverified.
+ */
+export function probeProcessGroup(processGroupId, probe = process.kill.bind(process)) {
+  if (!Number.isSafeInteger(processGroupId) || processGroupId <= 1) return 'missing';
+  try { probe(-processGroupId, 0); return 'alive'; }
+  catch (error) { return error?.code === 'ESRCH' ? 'absent' : error?.code === 'EPERM' ? 'eperm' : 'unknown'; }
+}
+
 /** CLI group absence does not prove detached tools ended; their hook evidence is required.
  * Only ESRCH proves the recorded group absent; EPERM and missing evidence stay unknown.
  * This function never signals a recovered process group with a terminating signal.
@@ -50,9 +59,25 @@ export async function assertNativeRegisteredWorkEnded(agent,a,items,{tools=false
 export function assertProcessGroupEnded(evidence, turnId, probe = process.kill.bind(process)) {
   requireValue(evidence && evidence.turnId === turnId && Number.isSafeInteger(evidence.processGroupId) && evidence.processGroupId > 1 && Array.isArray(evidence.pendingTaskIds) && evidence.pendingTaskIds.length === 0 && Array.isArray(evidence.pendingToolUseIds) && evidence.pendingToolUseIds.length === 0,
     'execution_children_unknown', '执行进程组身份或工具终态未确认。');
-  let absent = false;
-  try { probe(-evidence.processGroupId, 0); } catch (error) { absent = error.code === 'ESRCH'; }
-  requireValue(absent, 'execution_children_unknown', '执行进程组仍活动或无法核实，保留原运行。');
+  requireValue(probeProcessGroup(evidence.processGroupId, probe) === 'absent', 'execution_children_unknown', '执行进程组仍活动或无法核实，保留原运行。');
+}
+
+export function inspectExecutionGroup(evidence, turnId, probe) {
+  const present = !!evidence && typeof evidence === 'object';
+  const turnMatched = present && typeof turnId === 'string' && !!turnId && evidence.turnId === turnId;
+  const processGroupId = present && Number.isSafeInteger(evidence.processGroupId) && evidence.processGroupId > 1 ? evidence.processGroupId : null;
+  return {
+    evidencePresent: present,
+    turnMatched,
+    processGroupId,
+    processGroupState: probeProcessGroup(processGroupId, probe),
+    pendingTaskIds: Array.isArray(evidence?.pendingTaskIds) ? [...evidence.pendingTaskIds] : [],
+    pendingToolUseIds: Array.isArray(evidence?.pendingToolUseIds) ? [...evidence.pendingToolUseIds] : [],
+    settledStatus: evidence?.settledStatus ?? null,
+    exitedStatus: evidence?.exitedStatus ?? null,
+    executionUnknown: evidence?.executionUnknown === true,
+    operatorDisposition: evidence?.operatorDisposition ?? null,
+  };
 }
 
 /** The business result was known but the process group outlived the first
@@ -65,6 +90,35 @@ export function settleExitedExecution(managed, turnId, probe) {
   const result = managed.persist(settled);
   if (result && typeof result.then === 'function') { void Promise.resolve(result).catch(() => {}); throw new Error('执行事实必须同步持久化。'); }
   return settled;
+}
+
+/** Idempotently reconcile an authoritative terminal proof bound to the exact
+ * session, turn and pending background task. Never infers completion without exitedStatus. */
+export function reconcileTaskEvidence(managed, proof, probe) {
+  const evidence = managed?.evidence;
+  requireValue(evidence && typeof evidence === 'object' && typeof managed?.persist === 'function', 'execution_children_unknown', '缺少受管执行记录。');
+  requireValue(typeof proof?.sessionId === 'string' && proof.sessionId && proof.sessionId === proof.expectedSessionId, 'evidence_mismatch', '任务终态证据不属于原会话。');
+  requireValue(typeof proof?.turnId === 'string' && proof.turnId && evidence.turnId === proof.turnId, 'evidence_mismatch', '任务终态证据不属于原轮次。');
+  requireValue(typeof proof?.taskId === 'string' && proof.taskId, 'evidence_mismatch', '缺少后台任务 ID。');
+  requireValue(['completed', 'failed', 'stopped'].includes(proof?.status), 'invalid_evidence', '任务终态证据无效；不能将普通输出文本作为终态凭证。');
+  const pending = Array.isArray(evidence.pendingTaskIds) ? evidence.pendingTaskIds : [];
+  const recorded = evidence.taskTerminals?.[proof.taskId];
+  if (!pending.includes(proof.taskId)) {
+    requireValue(recorded && recorded.status === proof.status, 'evidence_mismatch', '后台任务不属于该轮次待核实列表。');
+    try { return settleExitedExecution(managed, proof.turnId, probe) ?? evidence; } catch { return evidence; }
+  }
+  const nextPending = pending.filter(id => id !== proof.taskId);
+  const next = {
+    ...evidence,
+    pendingTaskIds: nextPending,
+    taskTerminals: { ...(evidence.taskTerminals ?? {}), [proof.taskId]: { status: proof.status, recordedAt: Date.now() } },
+  };
+  if (!next.settledStatus && next.exitedStatus && !nextPending.length && !(next.pendingToolUseIds?.length) && probeProcessGroup(next.processGroupId, probe) === 'absent') {
+    next.settledStatus = next.exitedStatus;
+  }
+  const result = managed.persist(next);
+  if (result && typeof result.then === 'function') { void Promise.resolve(result).catch(() => {}); throw new Error('执行事实必须同步持久化。'); }
+  return next;
 }
 
 export async function assertAgentExecutionEnded(agent, attempt) {

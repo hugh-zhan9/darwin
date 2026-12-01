@@ -1,4 +1,5 @@
 import {matchesContinuityAgent} from '../packages/god-core/continuity-execution.mjs';
+import {inspectExecutionGroup} from '../packages/god-core/agent-execution.mjs';
 import {ChatContinuity} from './chat-continuity.mjs';
 import {ContinuityOwners} from './continuity-owners.mjs';
 import {contextInstanceId} from './agents/context-health.mjs';
@@ -722,6 +723,137 @@ export class Gateway {
       thread = await this.read(id);
     }
     return thread;
+  }
+
+  describeSessionBlocker(id, probe) {
+    if (!id) return null;
+    const backend = backendOf(id), agent = this.agentFor(id);
+    const nativeTurn = nativeSessionTurnId(this.store, backend, id);
+    const activeRuns = this.store.runsForSession(id).filter(row => !row.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(row.state));
+    const run = (nativeTurn ? this.store.runForTurn(id, nativeTurn) : null) ?? activeRuns[0] ?? null;
+    const inMemoryActive = Boolean(agent?.runs?.has?.(id)) || this.submissions.has(id);
+    if (!run && !inMemoryActive) return null;
+    const inspection = run && ['claude', 'agy'].includes(backend) && run.executionGroup
+      ? inspectExecutionGroup(run.executionGroup, nativeTurn ?? run.turnId, probe)
+      : null;
+    const otherActiveRuns = activeRuns.filter(row => row.id !== run?.id).map(row => row.id);
+    const canOperatorRecover = Boolean(
+      run && !inMemoryActive && !otherActiveRuns.length &&
+      run.source === 'chat' && !run.external && ['claude', 'agy'].includes(run.backend) &&
+      run.state === 'unknown' && !run.executionEnded &&
+      run.turnId && run.turnId === nativeTurn &&
+      inspection?.evidencePresent && inspection.turnMatched &&
+      inspection.processGroupState === 'absent' && !inspection.settledStatus
+    );
+    return {
+      sessionId: id, backend, runId: run?.id ?? null, runState: run?.state ?? null,
+      turnId: run?.turnId ?? nativeTurn ?? null, inMemoryActive, otherActiveRuns,
+      inspection, canOperatorRecover,
+    };
+  }
+
+  async recoverManagedRun({ runId, sessionId: expectedSessionId, turnId: expectedTurnId, actor, reason, probe } = {}) {
+    if (actor !== 'local-operator') throw Object.assign(new Error('仅本机操作者可人工处置未确认运行。'), { code: 'forbidden', status: 403 });
+    if (typeof runId !== 'string' || !runId) throw Object.assign(new Error('缺少需要恢复的运行 ID。'), { code: 'invalid_request', status: 400 });
+    const note = typeof reason === 'string' ? reason.trim() : '';
+    if (!note || note.length > 500) throw Object.assign(new Error('请提供 1–500 字的本机核实说明（--reason）。'), { code: 'invalid_request', status: 400 });
+    if (this.stopped) throw Object.assign(new Error('网关正在退出，未修改运行状态。'), { code: 'recovery_conflict', status: 409 });
+    const initial = this.store.runRecord(runId);
+    if (!initial) throw Object.assign(new Error('未找到指定的运行记录。'), { code: 'not_found', status: 404 });
+    if (expectedSessionId && initial.sessionId !== expectedSessionId) throw Object.assign(new Error('运行记录与指定会话不匹配。'), { code: 'evidence_mismatch', status: 409 });
+    if (expectedTurnId && initial.turnId !== expectedTurnId) throw Object.assign(new Error('运行记录与指定轮次不匹配。'), { code: 'evidence_mismatch', status: 409 });
+    const id = initial.sessionId;
+    if (!id) throw Object.assign(new Error('该运行缺少关联会话，不能按聊天会话恢复。'), { code: 'recovery_conflict', status: 409 });
+    const target = this.store.route(id) ?? initial.target;
+    const work = () => {
+      if (this.stopped) throw Object.assign(new Error('网关正在退出，未修改运行状态。'), { code: 'recovery_conflict', status: 409 });
+      const row = this.store.runRecord(runId);
+      if (!row) throw Object.assign(new Error('运行记录不存在。'), { code: 'not_found', status: 404 });
+      if (expectedSessionId && row.sessionId !== expectedSessionId) throw Object.assign(new Error('运行记录与指定会话不匹配。'), { code: 'evidence_mismatch', status: 409 });
+      if (expectedTurnId && row.turnId !== expectedTurnId) throw Object.assign(new Error('运行记录与指定轮次不匹配。'), { code: 'evidence_mismatch', status: 409 });
+      if (row.executionEnded && row.recoveryReason === 'operator_acknowledged_unknown' && row.operatorDisposition) {
+        return { recovered: true, alreadyRecovered: true, runId: row.id, sessionId: row.sessionId, turnId: row.turnId, status: row.state, operatorDisposition: row.operatorDisposition };
+      }
+      this.store.assertRunWritable(row);
+      this.store.assertSessionWritable(id);
+      if (row.source !== 'chat' || row.external || !['claude', 'agy'].includes(row.backend) || backendOf(id) !== row.backend) {
+        throw Object.assign(new Error('仅支持处置本机受管 Claude / AGY 聊天运行。'), { code: 'recovery_conflict', status: 409 });
+      }
+      if (row.state !== 'unknown' || row.executionEnded) {
+        throw Object.assign(new Error(`运行当前状态为 ${row.state}，不需要人工解除未确认阻塞。`), { code: 'recovery_conflict', status: 409 });
+      }
+      const agent = this.agentFor(id);
+      if (this.submissions.has(id) || agent?.runs?.has?.(id)) {
+        throw Object.assign(new Error('会话当前仍有在途提交或活动运行，不能人工解除阻塞。'), { code: 'recovery_conflict', status: 409 });
+      }
+      const others = this.store.runsForSession(id).filter(other => other.id !== row.id && !other.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(other.state));
+      if (others.length) {
+        throw Object.assign(new Error('同一会话存在其他未结束或排队中的运行，未解除阻塞。'), { code: 'recovery_conflict', status: 409 });
+      }
+      const nativeSessionKey = id.slice(row.backend.length + 1);
+      const nativeRow = row.backend === 'claude' ? this.store.claudeSession(nativeSessionKey) : this.store.agySession(nativeSessionKey);
+      if (!nativeRow || !row.turnId || nativeRow.run_id !== row.turnId) {
+        throw Object.assign(new Error('原会话已进入其他轮次或原生轮次不匹配，未解除阻塞。'), { code: 'recovery_conflict', status: 409 });
+      }
+      const inspection = inspectExecutionGroup(row.executionGroup, row.turnId, probe);
+      if (!inspection.evidencePresent || !inspection.turnMatched) {
+        throw Object.assign(new Error('运行缺少与原轮次匹配的受管执行记录，不能人工解除阻塞。'), { code: 'recovery_conflict', status: 409 });
+      }
+      if (inspection.processGroupState !== 'absent') {
+        const message = inspection.processGroupState === 'alive'
+          ? `原进程组 ${inspection.processGroupId} 仍在运行，禁止解除阻塞。`
+          : inspection.processGroupState === 'eperm'
+            ? `原进程组 ${inspection.processGroupId} 无权限探测（EPERM），禁止解除阻塞。`
+            : '原进程组身份缺失或无法核实（非 ESRCH），禁止解除阻塞。';
+        throw Object.assign(new Error(message), { code: 'execution_children_unknown', status: 409 });
+      }
+      if (inspection.settledStatus) {
+        throw Object.assign(new Error('原运行已有终态记录，请直接检查恢复。'), { code: 'recovery_conflict', status: 409 });
+      }
+      const acknowledgedAt = Date.now();
+      const disposition = {
+        actor: 'local-operator',
+        reason: note,
+        acknowledgedAt,
+        processGroupId: inspection.processGroupId,
+        processGroupProbe: 'ESRCH',
+        unresolvedTaskIds: [...inspection.pendingTaskIds],
+        unresolvedToolUseIds: [...inspection.pendingToolUseIds],
+        previousState: row.state,
+        previousRunStatus: nativeRow.run_status,
+        outcome: 'interrupted',
+      };
+      const nextGroup = {
+        ...row.executionGroup,
+        pendingTaskIds: [],
+        pendingToolUseIds: [],
+        settledStatus: 'interrupted',
+        operatorDisposition: disposition,
+      };
+      const runError = '本机操作者已核实并确认解除未确认轮次阻塞（原后台任务结果仍未确认，未记为完成，未重放旧输入）。';
+      const sessionError = '本机操作者已确认解除阻塞；原轮次按中断留存，未重放旧输入。';
+      this.store.atomic(() => {
+        const current = this.store.runRecord(row.id);
+        const currentNative = row.backend === 'claude' ? this.store.claudeSession(nativeSessionKey) : this.store.agySession(nativeSessionKey);
+        if (!current || JSON.stringify(current) !== JSON.stringify(row) || !currentNative || JSON.stringify(currentNative) !== JSON.stringify(nativeRow)) {
+          throw Object.assign(new Error('运行或会话状态已变化，请重新核实后再操作。'), { code: 'recovery_conflict', status: 409 });
+        }
+        this.store.updateRun(row.id, {
+          state: 'interrupted',
+          executionEnded: true,
+          recoveryReason: 'operator_acknowledged_unknown',
+          operatorDisposition: disposition,
+          executionGroup: nextGroup,
+          error: runError,
+        });
+        if (row.backend === 'claude') this.store.saveClaude({ id: nativeSessionKey, state: 'idle', run_status: 'interrupted', pid: null, error: sessionError });
+        else this.store.saveAgy({ id: nativeSessionKey, state: 'idle', run_status: 'interrupted', pid: null, error: sessionError });
+      });
+      this.runs.finish(row.id, 'interrupted');
+      this.diagnostic('gateway.run_operator_recovered', { backend: row.backend, project: row.project, runId: row.id, sessionId: id, turnId: row.turnId, state: 'interrupted' });
+      return { recovered: true, alreadyRecovered: false, runId: row.id, sessionId: id, turnId: row.turnId, status: 'interrupted', operatorDisposition: disposition };
+    };
+    return target ? this.serialize(target, work) : work();
   }
 
   async endSession(target) {

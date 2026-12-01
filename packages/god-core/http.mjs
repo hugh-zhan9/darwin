@@ -149,6 +149,20 @@ export class WorkbenchServer {
     const resumeInput=/^\/api\/runs\/([a-f0-9-]{36})\/resume-input$/.exec(path);
     if(resumeInput){const input=this.runInput(resumeInput[1]);requireValue(input.phase==='awaiting_resume'&&input.revision===b.expectedRevision,'stale_input','原输入尚未确认可恢复或已变化。');await this.g.resumeInput(input.messageId,b.expectedRevision,this.g.config.ownerOpenId);return this.runInputView(this.g.store.input(input.messageId));}
 
+    const recoverRun=/^\/api\/runs\/([a-f0-9-]{36})\/recover$/.exec(path);
+    if(recoverRun){
+      requireValue(Object.keys(b).every(key=>['reason','sessionId','turnId'].includes(key)),'invalid_request','恢复请求含未知字段。',400);
+      requireValue(typeof b.reason==='string'&&b.reason.trim()&&b.reason.trim().length<=500,'invalid_request','请提供 1–500 字的本机核实说明。',400);
+      requireValue(b.sessionId===undefined||typeof b.sessionId==='string','invalid_request','会话 ID 无效。',400);
+      requireValue(b.turnId===undefined||typeof b.turnId==='string','invalid_request','轮次 ID 无效。',400);
+      try {
+        return await this.g.recoverManagedRun({ runId: recoverRun[1], sessionId: b.sessionId, turnId: b.turnId, actor: 'local-operator', reason: b.reason });
+      } catch (error) {
+        if (error instanceof WorkbenchError) throw error;
+        throw new WorkbenchError(error?.code ?? 'recovery_conflict', safeError(error), Number.isInteger(error?.status) ? error.status : 409);
+      }
+    }
+
     const execution = /^\/api\/deliveries\/([a-fA-F0-9-]{36})\/execution\/(checkpoint|complete)$/.exec(path);
     if (execution) {
       const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);

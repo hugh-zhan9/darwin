@@ -1,6 +1,22 @@
 import type {Agent, AgentExecutionGroup, ManagedExecution} from '../../src/agents/contract.ts';
+export type ProcessGroupState = 'absent' | 'alive' | 'eperm' | 'missing' | 'unknown';
+export type ExecutionGroupInspection = {
+  evidencePresent: boolean;
+  turnMatched: boolean;
+  processGroupId: number | null;
+  processGroupState: ProcessGroupState;
+  pendingTaskIds: string[];
+  pendingToolUseIds: string[];
+  settledStatus: string | null;
+  exitedStatus: string | null;
+  executionUnknown: boolean;
+  operatorDisposition: AgentExecutionGroup['operatorDisposition'] | null;
+};
+export function probeProcessGroup(processGroupId: number | null | undefined, probe?: (pid: number, signal: number) => unknown): ProcessGroupState;
+export function inspectExecutionGroup(evidence: AgentExecutionGroup | null | undefined, turnId: string | null | undefined, probe?: (pid: number, signal: number) => unknown): ExecutionGroupInspection;
 export function assertNativeExecutionEnded(agent: Agent, attempt: {sessionId?: string; turnId?: string; submitted?: boolean}): Promise<void>;
 export function assertAgentExecutionEnded(agent: Agent, attempt: {sessionId?: string; turnId?: string; submitted?: boolean}): Promise<void>;
 export function assertProcessGroupEnded(evidence: AgentExecutionGroup | null | undefined, turnId: string, probe?: (pid: number, signal: number) => unknown): void;
 export function settleExitedExecution(managed: ManagedExecution, turnId: string, probe?: (pid: number, signal: number) => unknown): AgentExecutionGroup | null;
+export function reconcileTaskEvidence(managed: ManagedExecution, proof: {sessionId: string; expectedSessionId: string; turnId: string; taskId: string; status: 'completed' | 'failed' | 'stopped'}, probe?: (pid: number, signal: number) => unknown): AgentExecutionGroup;
 export function assertNativeRegisteredWorkEnded(agent: Agent, attempt: {sessionId: string; turnId: string}, items: Record<string, unknown>[], options?: {tools?: boolean}): Promise<void>;

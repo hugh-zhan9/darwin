@@ -27,3 +27,26 @@ export async function executionControl(stateDir, {operation, deliveryId, attempt
   requireValue(response.ok, result.error?.code??'execution_failed', result.error?.message??'执行回执未通过核对。', response.status);
   return result;
 }
+
+export async function recoverRun(stateDir, { runId, reason, sessionId, turnId }) {
+  requireValue(uuid(runId) && typeof reason === 'string' && reason.trim() && reason.trim().length <= 500, 'invalid_request', '请提供有效的运行 ID 和 1–500 字核实说明。', 400);
+  const url = new URL(await workbenchURL(stateDir));
+  const pair = await fetch(url.origin + '/api/pair', { method: 'POST', redirect: 'error', headers: { Origin: url.origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: url.hash.slice('#ticket='.length) }), signal: AbortSignal.timeout(5000) });
+  requireValue(pair.ok, 'pair_failed', '本机恢复配对失败。');
+  const { csrf } = await pair.json(), cookie = pair.headers.get('set-cookie')?.split(';')[0];
+  requireValue(typeof csrf === 'string' && /^[\w-]{40,}$/.test(csrf) && /^god_workbench=[\w-]{40,}$/.test(cookie ?? ''), 'pair_failed', '本机恢复配对回执无效。');
+  let response, result;
+  try {
+    response = await fetch(`${url.origin}/api/runs/${runId}/recover`, {
+      method: 'POST', redirect: 'error',
+      headers: { Origin: url.origin, Cookie: cookie, 'X-God-Csrf': csrf, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason.trim(), ...(sessionId ? { sessionId } : {}), ...(turnId ? { turnId } : {}) }),
+      signal: AbortSignal.timeout(30000),
+    });
+    result = await response.json();
+  } catch {
+    throw new Error('本机恢复请求结果未确认，请先核实原运行状态。');
+  }
+  requireValue(response.ok, result.error?.code ?? 'recovery_failed', result.error?.message ?? '本机恢复未通过核对。', response.status);
+  return result;
+}

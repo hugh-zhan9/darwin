@@ -10,7 +10,19 @@ export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record
  * it is called before native spawn/acceptance and must not call back into agent.read.
  * exitedStatus is the known result while the group outlived the closure check.
  */
-export type AgentExecutionGroup = { executionUnknown?:boolean; toolGroups?: {id:string;state:string;processGroupId:number|null;exitCode?:number}[]; turnId: string; processGroupId: number | null; pendingTaskIds: string[]; pendingToolUseIds: string[]; settledStatus?: 'completed' | 'failed' | 'interrupted'; exitedStatus?: 'completed' | 'failed' | 'interrupted' };
+export type OperatorDisposition = {
+  actor: string;
+  reason: string;
+  acknowledgedAt: number;
+  processGroupId: number;
+  processGroupProbe: 'ESRCH';
+  unresolvedTaskIds: string[];
+  unresolvedToolUseIds: string[];
+  previousState: string;
+  previousRunStatus: string;
+  outcome: 'interrupted';
+};
+export type AgentExecutionGroup = { executionUnknown?:boolean; toolGroups?: {id:string;state:string;processGroupId:number|null;exitCode?:number}[]; turnId: string; processGroupId: number | null; pendingTaskIds: string[]; pendingToolUseIds: string[]; settledStatus?: 'completed' | 'failed' | 'interrupted'; exitedStatus?: 'completed' | 'failed' | 'interrupted'; taskTerminals?: Record<string, { status: 'completed' | 'failed' | 'stopped'; recordedAt: number }>; operatorDisposition?: OperatorDisposition };
 /** unmanagedTurn: the current native turn started before managed execution applied. */
 export type ManagedExecution = { evidence: AgentExecutionGroup | null; unmanagedTurn?: boolean; persist: (evidence: AgentExecutionGroup) => void };
 export interface Agent {

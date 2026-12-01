@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { workbenchURL, executionControl } from '../packages/god-core/client.mjs';
+import { workbenchURL, executionControl, recoverRun } from '../packages/god-core/client.mjs';
 import { dirname, resolve, join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -43,6 +43,7 @@ const help = `Darwin（达尔文）— 本机研发 Agent 与飞书网关
   check        校验项目配置和 Codex 连接，不调用模型
   doctor       检查依赖、目录、飞书认证和实时连接；支持 --json
   execution    原生执行回执：checkpoint|complete --delivery ID --attempt ID [--checkpoint ID]
+  recover      本机操作者处置未确认聊天运行：--run ID --reason 说明 [--session ID] [--turn ID]
   uninstall    取消自启并移除命令，保留数据和 Codex 后端
   --help       显示帮助
   --version    显示版本`;
@@ -57,6 +58,17 @@ export function parse(args) {
     const names = {'--delivery':'deliveryId','--attempt':'attemptId','--checkpoint':'checkpointId'};
     for (let i=0;i<flags.length;i+=2) { const name=names[flags[i]]; if(!name||result[name]||!uuid(flags[i+1])) throw new Error('执行回执参数无效。'); result[name]=flags[i+1]; }
     if (!['checkpoint','complete'].includes(operation)||!result.deliveryId||!result.attemptId||(operation==='complete'?!result.checkpointId:!!result.checkpointId)) throw new Error('执行回执参数无效。');
+    return result;
+  }
+  if (command === 'recover') {
+    const result = { command };
+    const names = { '--run': 'runId', '--reason': 'reason', '--session': 'sessionId', '--turn': 'turnId' };
+    for (let i = 0; i < options.length; i += 2) {
+      const name = names[options[i]], value = options[i + 1];
+      if (!name || result[name] !== undefined || typeof value !== 'string' || !value.trim()) throw new Error('用法：darwin recover --run 运行ID --reason 核实说明 [--session 会话ID] [--turn 轮次ID]');
+      result[name] = value.trim();
+    }
+    if (!uuid(result.runId) || !result.reason || result.reason.length > 500 || (result.turnId && !uuid(result.turnId))) throw new Error('用法：darwin recover --run 运行ID --reason 核实说明 [--session 会话ID] [--turn 轮次ID]');
     return result;
   }
   if(command==='ui'){let url=false,deliveryId;for(let i=0;i<options.length;i++){if(options[i]==='--url'&&!url)url=true;else if(options[i]==='--delivery'&&!deliveryId&&uuid(options[i+1]))deliveryId=options[++i];else throw new Error('用法：darwin ui [--url] [--delivery 交付ID]');}return{command,url,deliveryId};}
@@ -99,6 +111,7 @@ export async function main(args = process.argv.slice(2), service) {
   if (options.command === 'version') return console.log(JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version);
   service ??= await gatewayService();
   if(options.command==='execution'){console.log(JSON.stringify(await executionControl(service.config().stateDir,options)));return;}
+  if(options.command==='recover'){console.log(JSON.stringify(await recoverRun(service.config().stateDir,options)));return;}
   if(options.command==='ui'){const url=await workbenchURL(service.config().stateDir,{deliveryId:options.deliveryId});if(options.url)console.log(url);else {const result=spawnSync('/usr/bin/open',[url],{stdio:'ignore'});if(result.error||result.status!==0)throw new Error('无法打开浏览器，请从 Darwin 应用进入工作台。');}return;}
   if (options.command === 'logs') return process.stdout.write(service.logs(options.lines));
   if (['check', 'doctor'].includes(options.command)) {

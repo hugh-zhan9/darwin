@@ -263,12 +263,32 @@ export class Management {
       await g.submitInput(scope.target, row.payload.text, { messageId: row.messageId, senderId: row.senderId, chatType: 'p2p', imageKeys: row.payload.imageKeys, files: row.payload.files });
     } catch (error) { g.inputs.failed(row.messageId, error); throw error; }
   }
+  blockerDetails(blocker) {
+    const info = blocker?.inspection;
+    if (!info) return null;
+    const lines = [];
+    if (blocker.runId) lines.push(`阻塞运行：${esc(blocker.runId)}${blocker.turnId ? ` · 轮次 ${esc(blocker.turnId)}` : ''}`);
+    if (info.pendingTaskIds.length) lines.push(`未确认终态的后台任务：${esc(info.pendingTaskIds.join('、'))}`);
+    if (info.pendingToolUseIds.length) lines.push(`未确认终态的工具调用：${esc(info.pendingToolUseIds.join('、'))}`);
+    if (!info.pendingTaskIds.length && !info.pendingToolUseIds.length && !info.settledStatus) lines.push('缺少完整的旧版结束记录（settledStatus）。');
+    const pg = info.processGroupId;
+    if (info.processGroupState === 'absent') lines.push(`原进程组 ${pg} 已不存在（ESRCH），但不能仅凭进程组消失确认后台任务结果。`);
+    else if (info.processGroupState === 'alive') lines.push(`原进程组 ${pg} 仍在运行，禁止解除阻塞。`);
+    else if (info.processGroupState === 'eperm') lines.push(`原进程组 ${pg} 无权限探测（EPERM），禁止解除阻塞。`);
+    else lines.push('原进程组身份缺失或状态未确认，禁止解除阻塞。');
+    if (blocker.canOperatorRecover) {
+      lines.push(`如已在本机核实上述任务确已结束，请由本机操作者执行：darwin recover --run ${esc(blocker.runId)} --reason "已核实原后台任务已结束"（保留原会话与历史，按中断记账，不重放旧输入）。`);
+    }
+    return lines.join('\n');
+  }
   async recovery(scope, thread, error) {
     const g = this.g, id = thread.id, revision = g.store.sessionMetadata(id)?.binding_revision;
     const active = !!g.activeTurn(thread), canLeave = g.canLeaveSession(thread);
     const detail = error ?? thread.turns?.at(-1)?.error;
+    const blockerText = !active && !canLeave ? this.blockerDetails(g.describeSessionBlocker?.(id)) : null;
     return this.send(scope, '任务状态与下一步', button => [
       md(detail ? g.agentError(detail, backendOf(id)) : active ? '任务仍在执行，可以等待结果或停止。' : canLeave ? '当前任务已结束，可以直接发下一条任务。' : '没有可停止的执行轮次，但后台状态尚未确认。请检查恢复，无需反复停止或新建。'),
+      ...(blockerText ? [md(blockerText)] : []),
       button(active ? '停止任务' : '检查恢复', 'recover_session', { id, revision, turnId: g.activeTurn(thread)?.id, stop: active }),
       ...(canLeave && thread.status?.type === 'idle' && thread.turns?.at(-1)?.status === 'failed' ? [button('继续原任务', 'continue_task', { id, revision, turnId: thread.turns.at(-1).id }, { primary: true })] : []),
       ...(canLeave ? [button('开始新任务', 'startForm')] : []), button('查看详情', 'dashboard'),
