@@ -55,6 +55,18 @@ export function assertProcessGroupEnded(evidence, turnId, probe = process.kill.b
   requireValue(absent, 'execution_children_unknown', '执行进程组仍活动或无法核实，保留原运行。');
 }
 
+/** The business result was known but the process group outlived the first
+ * closure check. Settle it only after the same group is later proven absent. */
+export function settleExitedExecution(managed, turnId, probe) {
+  const evidence = managed?.evidence;
+  if (!evidence || evidence.settledStatus || !evidence.exitedStatus || evidence.turnId !== turnId) return evidence;
+  assertProcessGroupEnded(evidence, turnId, probe);
+  const settled = { ...evidence, settledStatus: evidence.exitedStatus };
+  const result = managed.persist(settled);
+  if (result && typeof result.then === 'function') { void Promise.resolve(result).catch(() => {}); throw new Error('执行事实必须同步持久化。'); }
+  return settled;
+}
+
 export async function assertAgentExecutionEnded(agent, attempt) {
   if (typeof agent?.assertExecutionEnded === 'function') {
     if (!attempt.sessionId || !attempt.turnId) { requireValue(!attempt.submitted, 'execution_children_unknown', '执行身份未确认。'); return; }

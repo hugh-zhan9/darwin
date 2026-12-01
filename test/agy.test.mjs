@@ -311,13 +311,14 @@ test('AGY refuses invalid native IDs without replay and settles RPC errors', asy
   assert.equal(resumed.calls().at(-1).method, 'session/resume');
 });
 
-test('AGY handshake timeout rejects acceptance and does not issue a prompt', async t => {
+test('AGY handshake timeout rejects acceptance, does not issue a prompt, and settles as failed once the process exits', async t => {
   const { agent, cwd, store, calls, events } = fixture(t, { behavior: 'timeout', timeoutMs: 1000 });
   const { id } = await agent.create(cwd);
   await assert.rejects(agent.start(id, prompt('never submitted')), /接收任务超时/);
   await agent.runs.get(id)?.done;
-  assert.equal(events.at(-1).status, 'unknown');
-  assert.equal(store.agySession(id.slice(4)).run_status, 'unknown');
+  assert.equal(events.at(-1).status, 'failed');
+  assert.equal(store.agySession(id.slice(4)).run_status, 'failed');
+  assert.equal((await agent.read(id)).status.type, 'idle');
   assert.deepEqual(calls().slice(1).map(row => row.method), ['initialize']);
 });
 

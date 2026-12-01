@@ -1,6 +1,6 @@
 /** Adapter contract. IDs are backend-scoped; native protocol requests never reach Gateway. */
 export type AgentInput = { type: 'text'; text: string } | { type: 'image'; url: string };
-export type AgentTurn = { id: string; status: string; items: { type: 'agentMessage'; text: string }[] };
+export type AgentTurn = { id: string; status: string; items: { type: 'agentMessage'; text: string }[]; error?: { message: string } };
 export type AgentSession = { id: string; cwd: string; status: { type: string }; turns?: AgentTurn[]; preview?: string; name?: string; model?: string | null; reasoningEffort?: string | null; updatedAt?: number };
 export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected' | 'usage' | 'contextHealth'; contextHealth?: import('../usage.ts').ContextHealth; usage?: import('../usage.ts').Usage; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string; code?: string }; requestId?: string | number };
 export type Interaction = { id: string | number; sessionId: string; runId?: string; kind: 'approval' | 'question'; details: unknown; questions?: { id: string; question: string }[]; canApprove: boolean };
@@ -8,9 +8,11 @@ export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record
 /** Host-owned durable evidence, provided on reads/recovery as well as live turns.
  * persist replaces the full record synchronously, including during stop/cleanup;
  * it is called before native spawn/acceptance and must not call back into agent.read.
+ * exitedStatus is the known result while the group outlived the closure check.
  */
-export type AgentExecutionGroup = { executionUnknown?:boolean; toolGroups?: {id:string;state:string;processGroupId:number|null;exitCode?:number}[]; turnId: string; processGroupId: number | null; pendingTaskIds: string[]; pendingToolUseIds: string[]; settledStatus?: 'completed' | 'failed' | 'interrupted' };
-export type ManagedExecution = { evidence: AgentExecutionGroup | null; persist: (evidence: AgentExecutionGroup) => void };
+export type AgentExecutionGroup = { executionUnknown?:boolean; toolGroups?: {id:string;state:string;processGroupId:number|null;exitCode?:number}[]; turnId: string; processGroupId: number | null; pendingTaskIds: string[]; pendingToolUseIds: string[]; settledStatus?: 'completed' | 'failed' | 'interrupted'; exitedStatus?: 'completed' | 'failed' | 'interrupted' };
+/** unmanagedTurn: the current native turn started before managed execution applied. */
+export type ManagedExecution = { evidence: AgentExecutionGroup | null; unmanagedTurn?: boolean; persist: (evidence: AgentExecutionGroup) => void };
 export interface Agent {
   id: string;
   label: string;

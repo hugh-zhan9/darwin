@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { QUERY_TOOL, projectQueryRoots } from '../readonly.mjs';
 import { query, type Query, type Options, type SDKUserMessage, type PermissionResult, type ModelUsage } from '@anthropic-ai/claude-agent-sdk';
-import {assertProcessGroupEnded} from '../../packages/god-core/agent-execution.mjs';
+import {assertProcessGroupEnded,settleExitedExecution} from '../../packages/god-core/agent-execution.mjs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -81,10 +81,10 @@ export class ClaudeAgent implements Agent {
     if (!row) throw new Error('未找到网关创建的 Claude 会话；不支持接入外部活动终端。');
     this.checkCwd(row.cwd);
     const managed = this.context(id).managedExecution;
-    if (managed && row.run_id && !this.runs.has(id)) {
-      let ended = false;
-      try { if (!managed.evidence?.settledStatus) throw new Error('缺少完整结束记录。'); assertProcessGroupEnded(managed.evidence, row.run_id); ended = true; } catch { /* Missing or live group facts cannot release ownership. */ }
-      const state = ended ? 'idle' : 'unknown', status = ended ? managed.evidence!.settledStatus! : 'unknown';
+    if (managed && !managed.unmanagedTurn && row.run_id && !this.runs.has(id)) {
+      let evidence = managed.evidence, ended = false;
+      try { evidence = settleExitedExecution(managed, row.run_id); if (!evidence?.settledStatus) throw new Error('缺少完整结束记录。'); assertProcessGroupEnded(evidence, row.run_id); ended = true; } catch { /* Missing or live group facts cannot release ownership. */ }
+      const state = ended ? 'idle' : 'unknown', status = ended ? evidence!.settledStatus! : 'unknown';
       const error = ended ? (status === 'completed' ? null : row.error) : '原执行进程组或工具终态尚未核实。';
       if (row.state !== state || row.run_status !== status || row.error !== error) row = this.store.saveClaude({ id: row.id, state, run_status: status, error });
     } else if (row.state !== 'idle' && !this.runs.has(id)) {
@@ -95,8 +95,9 @@ export class ClaudeAgent implements Agent {
     return row;
   }
   snapshot(row: Row, includeTurns = true, includeItems = false): AgentSession {
+    const status = this.runs.has(`claude:${row.id}`) ? 'inProgress' : row.run_status;
     return { id: `claude:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model, updatedAt: row.updated_at,
-      ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status: this.runs.has(`claude:${row.id}`) ? 'inProgress' : row.run_status, items: includeItems && row.last_text ? [{ type: 'agentMessage' as const, text: row.last_text }] : [] }] : [] } : {}) };
+      ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status, items: includeItems && row.last_text ? [{ type: 'agentMessage' as const, text: row.last_text }] : [], ...(row.error && ['failed', 'unknown'].includes(status) ? { error: { message: row.error } } : {}) }] : [] } : {}) };
   }
   async create(cwd: string, mode = 'write', {validateCreated,model}: {validateCreated?: (session: AgentSession) => void;model?:string} = {}) {
     if (!['write', 'inspect'].includes(mode)) throw new Error('Claude 暂不提供只读问答。');
@@ -394,11 +395,16 @@ export class ClaudeAgent implements Agent {
           if (run.exited) await run.exited;
           status = run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed';
           if (run.managed) {
+            const result = status;
             try {
               if (run.evidenceFailed) throw new Error('执行进程组事实未能完整保存。');
               assertProcessGroupEnded(this.context(id).managedExecution?.evidence, run.runId);
-              this.persistExecution(run, {settledStatus:status});
-            } catch { status = 'unknown'; failure = '执行进程组或工具终态未确认；保留原运行，不要重发。'; }
+              this.persistExecution(run, {settledStatus:result});
+            } catch {
+              // Keep the known result so a later read can settle once the group is gone.
+              if (!run.evidenceFailed) try { this.persistExecution(run, {exitedStatus:result}); } catch { /* Stays unknown. */ }
+              status = 'unknown'; failure = '执行进程组或工具终态未确认；保留原运行，不要重发。';
+            }
           }
           this.store.saveClaude({ id: row.id, state: status === 'unknown' ? 'unknown' : 'idle', run_status: status, error: failure ?? (run.interrupted ? '任务已中断。' : null), ...(status === 'unknown' ? {} : {pid:null}) });
         } finally { this.runs.delete(id); }

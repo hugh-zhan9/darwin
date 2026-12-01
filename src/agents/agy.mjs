@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { assertProcessGroupEnded } from '../../packages/god-core/agent-execution.mjs';
+import { assertProcessGroupEnded, settleExitedExecution } from '../../packages/god-core/agent-execution.mjs';
 import { isAllowedCwd } from '../config.mjs';
 import { logEvent } from '../diagnostics.mjs';
 import { usageSnapshot } from '../usage.ts';
@@ -92,12 +92,13 @@ export class AgyAgent {
     this.checkCwd(row.cwd);
     if (this.runs.has(id)) return row;
     const managed = this.context(id).managedExecution;
-    if (managed && row.run_id) {
+    if (managed && !managed.unmanagedTurn && row.run_id) {
       let status = 'unknown';
       try {
-        if (!managed.evidence?.settledStatus) throw new Error('缺少完整结束记录。');
-        assertProcessGroupEnded(managed.evidence, row.run_id);
-        status = managed.evidence.settledStatus;
+        const evidence = settleExitedExecution(managed, row.run_id);
+        if (!evidence?.settledStatus) throw new Error('缺少完整结束记录。');
+        assertProcessGroupEnded(evidence, row.run_id);
+        status = evidence.settledStatus;
       } catch { /* Missing or live group facts cannot release ownership. */ }
       const state = status === 'unknown' ? 'unknown' : 'idle';
       const error = status === 'unknown' ? '原执行进程组或工具终态尚未核实。' : status === 'completed' ? null : row.error;
@@ -114,10 +115,11 @@ export class AgyAgent {
   }
 
   snapshot(row, includeTurns = true, includeItems = false) {
-    const id = 'agy:' + row.id;
+    const id = 'agy:' + row.id, status = this.runs.has(id) ? 'inProgress' : row.run_status;
     return { id, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model, updatedAt: row.updated_at,
-      ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status: this.runs.has(id) ? 'inProgress' : row.run_status,
-        items: includeItems && row.last_text ? [{ type: 'agentMessage', text: row.last_text }] : [] }] : [] } : {}) };
+      ...(includeTurns ? { turns: row.run_id ? [{ id: row.run_id, status,
+        items: includeItems && row.last_text ? [{ type: 'agentMessage', text: row.last_text }] : [],
+        ...(row.error && ['failed', 'unknown'].includes(status) ? { error: { message: row.error } } : {}) }] : [] } : {}) };
   }
 
   async create(cwd, mode = 'write', { validateCreated, model } = {}) {
@@ -397,15 +399,20 @@ export class AgyAgent {
           if (!closed) { terminate('SIGTERM'); await Promise.race([exited, delay(3000, undefined, { ref: false })]); }
           if (!closed) { terminate('SIGKILL'); await Promise.race([exited, delay(2000, undefined, { ref: false })]); }
         }
-        let status = timedOut ? 'unknown' : run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed';
+        // The acceptance timer is cleared synchronously when session/prompt is
+        // sent, so a timeout proves no prompt was sent; a confirmed exit is a failure.
+        if (timedOut && !run.interrupted) failure ??= 'AGY 接收任务超时；未重发任务。';
+        let status = run.interrupted ? 'interrupted' : failure ? 'failed' : 'completed';
         if (child && !closed) { status = 'unknown'; failure ??= 'AGY 子进程未能确认退出；保留原运行。'; }
-        if (managed && !timedOut) {
+        if (managed) {
           try {
             if (run.evidenceFailed) throw new Error('执行进程组事实未能完整保存。');
             assertProcessGroupEnded(run.evidence, run.runId);
             this.persistExecution(run, { settledStatus: status });
           } catch (error) {
             report('agy.execution_unverified', error);
+            // Keep the known result so a later read can settle once the group is gone.
+            if (status !== 'unknown' && !run.evidenceFailed) try { this.persistExecution(run, { exitedStatus: status }); } catch { /* Stays unknown. */ }
             status = 'unknown';
             failure ??= '执行进程组或工具终态未确认；保留原运行，不要重发。';
           }

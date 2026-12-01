@@ -63,8 +63,9 @@ export class PiAgent {
     return row;
   }
   snapshot(row, turns = true, items = false) {
+    const status = row.state !== 'idle' ? 'inProgress' : row.run_status;
     return { id: `pi:${row.id}`, cwd: row.cwd, status: { type: row.state }, preview: row.last_text, model: row.last_model, updatedAt: row.updated_at,
-      ...(turns ? { turns: row.run_id ? [{ id: row.run_id, status: row.state !== 'idle' ? 'inProgress' : row.run_status, items: items && row.last_text ? [{ type: 'agentMessage', text: row.last_text }] : [] }] : [] } : {}),
+      ...(turns ? { turns: row.run_id ? [{ id: row.run_id, status, items: items && row.last_text ? [{ type: 'agentMessage', text: row.last_text }] : [], ...(row.error && ['failed', 'unknown'].includes(status) ? { error: { message: row.error } } : {}) }] : [] } : {}),
     };
   }
   async create(cwd, mode = 'write', {validateCreated,model} = {}) {

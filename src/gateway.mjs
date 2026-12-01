@@ -219,11 +219,15 @@ export class Gateway {
         const target = store.route(id);
         const run=store.runsForSession(id)[0];
         const nativeTurn=nativeSessionTurnId(store,agent.id,id);
-        const evidenceRun=nativeTurn?store.runForTurn(id,nativeTurn)??run:run;
-        const managedExecution=run?.source==='chat'&&!run.external&&usesManagedExecution(agent.id)&&(run.logicalSessionId||run.managedExecutionRequired||store.continuityEnableIntent('new-chat',id)||this.continuityOwners.hasHistoricalIntent(id))?{evidence:evidenceRun?.executionGroup??null,persist:evidence=>{
-          const current=store.runRecord(run.id);
+        const turnRun=nativeTurn?store.runForTurn(id,nativeTurn):null;
+        const evidenceRun=turnRun??run;
+        // A managed turn persists its group before its native ID; an exact turn
+        // run without one started unmanaged (e.g. before a later historical enable).
+        const managedExecution=run?.source==='chat'&&!run.external&&usesManagedExecution(agent.id)&&(run.logicalSessionId||run.managedExecutionRequired||store.continuityEnableIntent('new-chat',id)||this.continuityOwners.hasHistoricalIntent(id))?{evidence:evidenceRun?.executionGroup??null,unmanagedTurn:!!turnRun&&!turnRun.executionGroup,persist:evidence=>{
+          const targetRun=turnRun?.executionGroup?.turnId===evidence.turnId?turnRun:run;
+          const current=store.runRecord(targetRun.id);
           if(!current||current.sessionId!==id||current.backend!==agent.id||(current.turnId&&current.turnId!==evidence.turnId)||(current.executionGroup&&current.executionGroup.turnId!==evidence.turnId))throw new Error('受管执行事实归属已变化。');
-          store.updateRun(run.id,{executionGroup:evidence});
+          store.updateRun(targetRun.id,{executionGroup:evidence});
         }}:undefined;
         return { ...(managedExecution?{managedExecution}:{}), mode: store.threadMode(id), active: this.isActive(id), acceptsRun: runId => this.acceptsRun(id, runId),
           validate: thread => { if (target && !isPrivateTarget(target)) this.checkGroupProject(target, thread); } };
@@ -401,10 +405,13 @@ export class Gateway {
     const observed = new Map(this.store.runRecords().filter(row => row.sessionId === id).map(row => [row.id, JSON.stringify(row)]));
     const session = await this.continuityAgent(id).read(id, ...args);
     if (session.status?.type === 'idle') for (const row of this.store.runRecords()) {
-      if (observed.get(row.id) !== JSON.stringify(row) || this.submissions.has(id) || row.sessionId !== id || (!row.turnId && row.state !== 'unknown') || !this.runs.slots.has(row.id)) continue;
+      // External runs never hold a slot; a stable idle snapshot still ends them.
+      const external = row.external && !row.executionEnded && ['starting', 'running', 'waiting', 'unknown'].includes(row.state) && (row.turnId || (row.observation && !row.submitted));
+      if (observed.get(row.id) !== JSON.stringify(row) || this.submissions.has(id) || row.sessionId !== id || (!row.turnId && row.state !== 'unknown') || (!this.runs.slots.has(row.id) && !external)) continue;
       const turn = session.turns?.find(turn => turn.id === row.turnId);
-      this.runs.finish(row.id, turn && turn.status !== 'inProgress' ? turn.status : 'unknown');
-      this.store.updateRun(row.id, { executionEnded: true }); this.runs.slots.delete(row.id); this.runs.drain();
+      const nextState = turn && turn.status !== 'inProgress' ? turn.status : row.external && row.observation && !row.turnId ? 'interrupted' : 'unknown';
+      this.store.updateRun(row.id, { executionEnded: true });
+      this.runs.finish(row.id, nextState); this.runs.slots.delete(row.id); this.runs.drain();
     }
     this.settleFailedObservations(session, observed);
     await this.handoffs.reconcile(id, session);
@@ -680,16 +687,18 @@ export class Gateway {
   }
   activeTurn(thread) { return [...(thread.turns ?? [])].reverse().find(turn => turn.status === 'inProgress'); }
   unknownObservation(row) { return row.state === 'unknown' && row.external && row.observation && !row.submitted && !row.turnId; }
+  // A run bound to the exact failed native turn has ended with that turn.
+  failedTurnRun(thread, row) { return !!row.turnId && row.turnId === thread.turns?.at(-1)?.id; }
   failedSessionCanLeave(thread, ignoreObservations = false) {
     return backendOf(thread.id) === 'codex' && thread.status?.type === 'systemError' && thread.turns?.at(-1)?.status === 'failed' &&
       !this.activeTurn(thread) && !this.submissions.has(thread.id) &&
-      !this.store.runRecords().some(row => row.sessionId === thread.id && !row.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(row.state) && !(ignoreObservations && this.unknownObservation(row)));
+      !this.store.runRecords().some(row => row.sessionId === thread.id && !row.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(row.state) && !(ignoreObservations && (this.unknownObservation(row) || this.failedTurnRun(thread, row))));
   }
   settleFailedObservations(thread, observed) {
     if (!this.failedSessionCanLeave(thread, true)) return;
-    for (const row of this.store.runRecords()) if (row.sessionId === thread.id && !row.executionEnded && this.unknownObservation(row) && observed.get(row.id) === JSON.stringify(row)) {
-      // A synthetic observation never submitted work. Fresh failed-turn evidence
-      // can retire it; real unknown submissions remain blockers.
+    for (const row of this.store.runRecords()) if (row.sessionId === thread.id && !row.executionEnded && ['queued', 'starting', 'running', 'waiting', 'unknown'].includes(row.state) && (this.unknownObservation(row) || this.failedTurnRun(thread, row)) && observed.get(row.id) === JSON.stringify(row)) {
+      // Synthetic observations never submitted work; the exact failed turn is
+      // confirmed terminal by fresh native evidence. Other unknown runs still block.
       this.store.updateRun(row.id, { executionEnded: true }); this.runs.finish(row.id, 'failed');
     }
   }
