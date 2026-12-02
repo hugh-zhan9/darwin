@@ -10,7 +10,7 @@ import { WorkbenchError, requireValue } from './errors.mjs';
 import { safeError } from '../../src/diagnostics.mjs';
 import { channelOverview, CHANNEL_SPECS } from '../../src/channels/registry.mjs';
 import { registerProject, removeProject, probeGitHub, saveGitHubSource, deleteGitHubSource, saveChannelConfig } from './local-config.mjs';
-import { tasksOverview, taskAction, evolutionOverview, evolutionAction } from './automation-api.mjs';
+import { tasksOverview, taskDetail, taskAction, evolutionOverview, evolutionAction } from './automation-api.mjs';
 const secret=()=>randomBytes(32).toString('base64url');
 const equal=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;const left=Buffer.from(a),right=Buffer.from(b);return left.length===right.length&&timingSafeEqual(left,right);};
 const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
@@ -51,6 +51,7 @@ export class WorkbenchServer {
       if(path==='/api/events')return this.subscribe(req,res,req.headers['last-event-id']??url.searchParams.get('after'));
       if(path==='/api/channels'){const connections=this.g.channelConnections?this.g.channelConnections.report():{};return json(res,200,{...connections,channels:channelOverview(this.g.config,this.g.channels)});}
       if(path==='/api/automation/tasks')return json(res,200,tasksOverview(this.g));
+      const taskDetailMatch=/^\/api\/automation\/tasks\/([\w-]+)$/.exec(path);if(taskDetailMatch)return json(res,200,taskDetail(this.g,taskDetailMatch[1]));
       if(path==='/api/automation/evolution')return json(res,200,evolutionOverview(this.g));
       if(path==='/api/sources/github')return json(res,200,{sources:this.w.githubCatalog.listSources()});
       if(path==='/api/sources/github/probe')return json(res,200,await probeGitHub(url.searchParams.get('host')||'github.com'));

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, copyFileSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { parseCron, nextCronDate, markdownCard, validateTask, Scheduler } from '../src/scheduler.mjs';
+import { parseCron, nextCronDate, upcomingCronDates, renderPromptTemplate, markdownCard, validateTask, Scheduler } from '../src/scheduler.mjs';
 import { toolMatches } from '../src/agents/claude.ts';
 import { Store } from '../src/store.mjs';
 
@@ -585,4 +585,125 @@ test('fallback preparation stores no foreign turn and survives a real Store rest
   mkdirSync(join(copy,'tasks'));writeFileSync(join(copy,'tasks/demo.mjs'),"export default {id:'demo',agent:'pi',project:'demo',schedule:'0 7 * * *',prompt:()=> 'must not replay'}");
   const config={...f.config,stateDir:copy},store=new Store(copy,config),restored=new Scheduler({config,store,messenger:{},tasksDir:join(copy,'tasks'),log(){},createAgent:()=>{throw new Error('must not create a model worker');}});restored.runs.recover();await restored.load();assert.equal(restored.state.demo.lastStatus,'failed');assert.equal(store.runRecord(row.id).failureCode,'preparation_failed');store.close();
  }finally{finishSecond();await pending;}
+});
+
+test('renderPromptTemplate 仅做安全字面替换，支持 now 与 lastRunAt', () => {
+  const now = new Date('2026-05-01T08:30:00');
+  const lastRunAt = new Date('2026-04-30T08:30:00');
+  assert.equal(
+    renderPromptTemplate('现在 {{now}}，上次 {{lastRunAt}}，原样 ${process.exit(1)} {{other}}', { now, lastRunAt }),
+    `现在 ${now.toLocaleString('zh-CN')}，上次 ${lastRunAt.toLocaleString('zh-CN')}，原样 \${process.exit(1)} {{other}}`,
+  );
+  assert.equal(renderPromptTemplate('上次：{{lastRunAt}}', { now, lastRunAt: null }), '上次：尚未运行');
+});
+
+test('upcomingCronDates 计算即将运行时间并处理边界情况', () => {
+  const after = new Date('2026-06-01T06:00:00');
+  const five = upcomingCronDates('0 7 * * *', undefined, after);
+  assert.equal(five.length, 5);
+  assert.equal(new Date(five[0]).getHours(), 7);
+  assert.ok(five.every((iso, i) => i === 0 || Date.parse(iso) > Date.parse(five[i - 1])));
+
+  assert.equal(upcomingCronDates('*/10 * * * *', 0, after).length, 1);
+  assert.equal(upcomingCronDates('*/10 * * * *', 99, after).length, 10);
+  assert.deepEqual(upcomingCronDates('0 0 30 2 *', 5, after), []);
+  assert.throws(() => upcomingCronDates('bad cron', 5, after), /5 个字段/);
+  assert.throws(() => upcomingCronDates('0 7 * * *', 5, new Date('invalid')), /无效的时间基准/);
+});
+
+test('validateTask 支持字符串 prompt 模板与 name/description 校验', () => {
+  const config = { projects: { demo: '/tmp/demo' } };
+  const base = { id: 'str-task', agent: 'codex', project: 'demo', schedule: '0 7 * * *', prompt: '日报 {{now}} / {{lastRunAt}}' };
+  const task = validateTask({ ...base, name: '  每日巡检  ', description: '   ' }, config);
+  assert.equal(task.name, '每日巡检');
+  assert.equal(task.description, null);
+  assert.equal(task.promptTemplate, '日报 {{now}} / {{lastRunAt}}');
+  assert.equal(typeof task.prompt, 'function');
+  const now = new Date('2026-06-01T07:00:00');
+  assert.equal(task.prompt({ now, lastRunAt: null }), `日报 ${now.toLocaleString('zh-CN')} / 尚未运行`);
+
+  const fnTask = validateTask({ ...base, prompt: () => 'fn' }, config);
+  assert.equal(fnTask.promptTemplate, null);
+
+  assert.throws(() => validateTask({ ...base, prompt: '   ' }, config), /prompt/);
+  assert.throws(() => validateTask({ ...base, prompt: 'x'.repeat(20001) }, config), /prompt/);
+  assert.throws(() => validateTask({ ...base, name: 123 }, config), /name/);
+  assert.throws(() => validateTask({ ...base, name: 'x'.repeat(121) }, config), /name/);
+  assert.throws(() => validateTask({ ...base, description: 123 }, config), /description/);
+  assert.throws(() => validateTask({ ...base, description: 'x'.repeat(501) }, config), /description/);
+});
+
+test('Scheduler 加载 *.json 任务、扩展 status 字段、禁用 card 并拒绝与 .mjs 重名', async () => {
+  const { scheduler, messenger, dir } = makeScheduler();
+  mkdirSync(join(dir, 'tasks'), { recursive: true });
+  writeFileSync(join(dir, 'tasks/json-task.json'), JSON.stringify({
+    id: 'json-task',
+    name: '早报任务',
+    description: '每天 7 点汇总',
+    agent: 'pi',
+    project: 'demo',
+    schedule: '0 7 * * *',
+    enabled: false,
+    timeoutMinutes: 15,
+    missedPolicy: 'once',
+    piProvider: 'openai',
+    piModel: 'gpt-5',
+    piModelFallbacks: ['openai/gpt-4o'],
+    mcpServers: { srv: { type: 'http', url: 'https://example.com', headers: { Authorization: 'secret-token' } } },
+    tools: ['mcp__srv'],
+    requireMcpResult: true,
+    prompt: '汇报时间 {{now}}，上次 {{lastRunAt}}',
+  }));
+  writeFileSync(join(dir, 'tasks/script-task.mjs'), `export default { id: "script-task", agent: "claude", project: "demo", schedule: "0 8 * * *", card: () => ({}), prompt: () => "hi" };`);
+
+  assert.equal(await scheduler.load(), 2);
+  scheduler.pause('script-task', true);
+  const statuses = scheduler.status();
+  const jsonStatus = statuses.find(s => s.id === 'json-task');
+  const scriptStatus = statuses.find(s => s.id === 'script-task');
+
+  assert.equal(jsonStatus.name, '早报任务');
+  assert.equal(jsonStatus.description, '每天 7 点汇总');
+  assert.equal(jsonStatus.definitionEnabled, false);
+  assert.equal(jsonStatus.enabled, false);
+  assert.equal(jsonStatus.paused, false);
+  assert.equal(jsonStatus.timeoutMinutes, 15);
+  assert.equal(jsonStatus.missedPolicy, 'once');
+  assert.equal(jsonStatus.piProvider, 'openai');
+  assert.equal(jsonStatus.piModel, 'gpt-5');
+  assert.deepEqual(jsonStatus.piModelFallbacks, ['openai/gpt-4o']);
+  assert.deepEqual(jsonStatus.mcpServers, ['srv']);
+  assert.deepEqual(jsonStatus.tools, ['mcp__srv']);
+  assert.equal(jsonStatus.requireMcpResult, true);
+  assert.equal(jsonStatus.hasCustomCard, false);
+  assert.equal(jsonStatus.sourceKind, 'json');
+  assert.equal(jsonStatus.sourceFile, 'json-task.json');
+  assert.equal(jsonStatus.editable, true);
+  assert.equal(jsonStatus.prompt, '汇报时间 {{now}}，上次 {{lastRunAt}}');
+  assert.equal(JSON.stringify(jsonStatus).includes('secret-token'), false);
+
+  assert.equal(scriptStatus.hasCustomCard, true);
+  assert.equal(scriptStatus.sourceKind, 'script');
+  assert.equal(scriptStatus.sourceFile, 'script-task.mjs');
+  assert.equal(scriptStatus.editable, false);
+  assert.equal(scriptStatus.prompt, null);
+  assert.equal(scriptStatus.definitionEnabled, true);
+  assert.equal(scriptStatus.paused, true);
+  assert.equal(scriptStatus.enabled, false);
+
+  // deliver() uses task.name as default card title when present
+  const jsonTask = scheduler.tasks.get('json-task');
+  const record = scheduler.runs.create({ source: 'task', taskId: 'json-task', target: 'ou_owner', project: 'demo', backend: 'pi' });
+  await scheduler.deliver(jsonTask, new Date('2026-06-01T07:00:00Z'), { status: 'completed', token: 'a'.repeat(32), text: 'ok' }, record);
+  assert.equal(messenger.cards.at(-1).content.header.title.content, '早报任务 · 2026-06-01');
+
+  // Reject card inside .json
+  writeFileSync(join(dir, 'tasks/bad-card.json'), JSON.stringify({ id: 'bad-card', agent: 'codex', project: 'demo', schedule: '0 7 * * *', prompt: 'ok', card: null }));
+  await assert.rejects(scheduler.load(), /bad-card\.json 校验失败/);
+  writeFileSync(join(dir, 'tasks/_ignored.json'), '{}');
+  writeFileSync(join(dir, 'tasks/bad-card.json'), JSON.stringify({ id: 'bad-card', agent: 'codex', project: 'demo', schedule: '0 7 * * *', prompt: 'ok' }));
+
+  // Reject duplicate ID across .json and .mjs
+  writeFileSync(join(dir, 'tasks/dup.json'), JSON.stringify({ id: 'script-task', agent: 'codex', project: 'demo', schedule: '0 7 * * *', prompt: 'dup' }));
+  await assert.rejects(scheduler.load(), /校验失败/);
 });

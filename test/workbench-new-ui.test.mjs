@@ -538,3 +538,291 @@ test('automation loads evolution on tab selection and posts schedule, manual run
   assert.equal(panel.querySelector('.primary').disabled, true);
   assert.equal([...panel.querySelectorAll('button')].find(button => button.textContent === '恢复排程').disabled, true);
 });
+
+test('automation displays prompt preview, Chinese cron summary, and creates visual tasks', async t => {
+  const path = '/api/automation/tasks', actionPath = path + '/action', tasksDir = '/repo/tasks';
+  const options = {
+    projects: ['god', 'loopx'],
+    agents: [{id: 'codex', label: 'codex'}, {id: 'pi', label: 'pi'}],
+    defaults: {agent: 'codex', missedPolicy: 'skip', timeoutMinutes: 30, piProvider: 'global-provider', piModel: 'global-model'}
+  };
+  let tasks = [
+    {
+      id: 'inspect',
+      name: '每日需求巡检',
+      description: '汇总当天开放需求',
+      agent: 'codex',
+      project: 'god',
+      schedule: '30 9 * * 1-5',
+      enabled: true,
+      definitionEnabled: true,
+      running: false,
+      blocked: false,
+      lastRunAt: null,
+      lastStatus: null,
+      lastError: null,
+      nextRunAt: '2026-11-27T09:30:00Z',
+      failureReason: null,
+      timeoutMinutes: 45,
+      missedPolicy: 'once',
+      sourceKind: 'json',
+      sourceFile: 'inspect.json',
+      editable: true,
+      prompt: '请检查当前待办需求并输出汇总报告。',
+      history: []
+    }
+  ];
+
+  const calls = await render(t, AutomationPage, {}, (url, body, method) => {
+    assert.equal(url, body ? actionPath : path);
+    assert.equal(method, body ? 'POST' : 'GET');
+    if (body?.action === 'create') {
+      tasks = [...tasks, {
+        ...body.task,
+        definitionEnabled: body.task.enabled,
+        running: false,
+        blocked: false,
+        lastRunAt: null,
+        lastStatus: null,
+        lastError: null,
+        nextRunAt: null,
+        failureReason: null,
+        sourceKind: 'json',
+        sourceFile: `${body.task.id}.json`,
+        editable: true,
+        history: []
+      }];
+      return {available: true, tasksDir, options, tasks, message: `已创建任务 ${body.task.id}`};
+    }
+    return {available: true, tasksDir, options, tasks};
+  });
+
+  const row = document.querySelector('.list-surface .item-row');
+  assert.match(row.textContent, /每日需求巡检.*inspect.*已启用.*可视化/);
+  assert.match(row.textContent, /codex · god · 30 9 \* \* 1-5 · 工作日（周一至周五）09:30/);
+  assert.match(row.textContent, /超时 45 分钟/);
+  assert.match(row.textContent, /错过补跑/);
+  assert.match(row.textContent, /汇总当天开放需求/);
+  assert.equal(row.querySelector('.task-prompt-preview').textContent, '请检查当前待办需求并输出汇总报告。');
+
+  await click('新建定时任务');
+  const dialog = document.querySelector('[aria-label="新建定时任务"]');
+  assert.ok(dialog);
+  await change('.dialog input[name=id]', 'weekly-sync');
+  await change('.dialog input[name=name]', '周报汇总');
+  await change('.dialog select[name=project]', 'loopx');
+  await change('.dialog select[name=agent]', 'pi');
+  assert.equal(dialog.querySelector('input[name=piProvider]').value, '');
+  assert.match(dialog.querySelector('input[name=piProvider]').placeholder, /global-provider/);
+  assert.equal(dialog.querySelector('input[name=piModel]').value, '');
+  assert.match(dialog.querySelector('input[name=piModel]').placeholder, /global-model/);
+
+  // 切换到「每周」并选周三、周五 18:15
+  await click('每周', dialog);
+  await click('周三', dialog);
+  await click('周五', dialog);
+  await change('.dialog select[name=cronHour]', '18');
+  await change('.dialog select[name=cronMinute]', '15');
+  assert.match(dialog.querySelector('.cron-preview').textContent, /15 18 \* \* 1,3,5/);
+  assert.match(dialog.querySelector('.cron-preview').textContent, /每周一、三、五 18:15/);
+
+  // 测试切换到「自定义」模式
+  await click('自定义', dialog);
+  await change('.dialog input[name=cronExpression]', 'bad-cron');
+  assert.match(dialog.querySelector('.cron-preview-error').textContent, /必须包含 5 个字段/);
+  assert.equal([...dialog.querySelectorAll('button')].find(b => b.textContent === '创建任务').disabled, true);
+
+  // 切回「工作日」并设置 09:30
+  await click('工作日', dialog);
+  await change('.dialog select[name=cronHour]', '9');
+  await change('.dialog select[name=cronMinute]', '30');
+  assert.match(dialog.querySelector('.cron-preview').textContent, /30 9 \* \* 1-5.*工作日（周一至周五）09:30/);
+
+  await click('+ 当前时间 {{now}}', dialog);
+  await change('.dialog textarea[name=prompt]', '生成本周周报 {{now}}');
+  await change('.dialog input[name=piModel]', 'claude-sonnet-4');
+
+  await click('创建任务', dialog);
+  assert.equal(document.querySelector('[role=dialog]'), null);
+  assert.equal(document.querySelector('[role=status]').textContent, '已创建任务 weekly-sync');
+
+  const createCall = calls.find(([, body]) => body?.action === 'create');
+  assert.deepEqual(createCall[1], {
+    action: 'create',
+    task: {
+      id: 'weekly-sync',
+      name: '周报汇总',
+      agent: 'pi',
+      project: 'loopx',
+      schedule: '30 9 * * 1-5',
+      prompt: '生成本周周报 {{now}}',
+      enabled: true,
+      timeoutMinutes: 30,
+      missedPolicy: 'skip',
+      piModel: 'claude-sonnet-4'
+    }
+  });
+});
+
+test('automation edits and deletes editable tasks with confirmation', async t => {
+  const path = '/api/automation/tasks', actionPath = path + '/action', tasksDir = '/repo/tasks';
+  const options = {
+    projects: ['god'],
+    agents: [{id: 'codex', label: 'codex'}, {id: 'pi', label: 'pi'}],
+    defaults: {agent: 'codex', missedPolicy: 'skip', timeoutMinutes: 30, piProvider: 'global-provider', piModel: 'global-model'}
+  };
+  let tasks = [
+    {
+      id: 'editable-task',
+      name: '巡检任务',
+      description: '旧描述',
+      agent: 'pi',
+      project: 'god',
+      schedule: '0 8 * * *',
+      enabled: true,
+      definitionEnabled: true,
+      running: false,
+      blocked: false,
+      lastRunAt: null,
+      lastStatus: null,
+      lastError: null,
+      nextRunAt: null,
+      failureReason: null,
+      timeoutMinutes: 60,
+      missedPolicy: 'once',
+      piProvider: 'anthropic',
+      piModel: 'claude-3-7',
+      sourceKind: 'json',
+      sourceFile: 'editable-task.json',
+      editable: true,
+      prompt: '原始 Prompt',
+      history: []
+    }
+  ];
+
+  const calls = await render(t, AutomationPage, {}, (url, body) => {
+    if (body?.action === 'update') {
+      tasks = tasks.map(item => item.id === body.id ? {...item, ...body.task} : item);
+      return {available: true, tasksDir, options, tasks, message: '已更新任务'};
+    }
+    if (body?.action === 'delete') {
+      tasks = tasks.filter(item => item.id !== body.id);
+      return {available: true, tasksDir, options, tasks, message: '已删除任务'};
+    }
+    return {available: true, tasksDir, options, tasks};
+  });
+
+  const row = document.querySelector('.list-surface .item-row');
+  await click('编辑', row);
+  const editDialog = document.querySelector('[aria-label="编辑定时任务：editable-task"]');
+  assert.ok(editDialog);
+  assert.equal(editDialog.querySelector('input[name=id]').disabled, true);
+  assert.equal(editDialog.querySelector('input[name=name]').value, '巡检任务');
+  assert.equal(editDialog.querySelector('textarea[name=prompt]').value, '原始 Prompt');
+  assert.equal(editDialog.querySelector('.task-advanced').open, true);
+  assert.equal(editDialog.querySelector('input[name=piModel]').value, 'claude-3-7');
+
+  // 切换 agent 为 codex 时不应上传 piProvider/piModel
+  await change('.dialog select[name=agent]', 'codex');
+  assert.equal(editDialog.querySelector('input[name=piModel]'), null);
+  await change('.dialog input[name=name]', '巡检任务 v2');
+  await change('.dialog textarea[name=prompt]', '更新后的 Prompt');
+  await click('保存修改', editDialog);
+
+  assert.equal(document.querySelector('[role=dialog]'), null);
+  assert.equal(document.querySelector('[role=status]').textContent, '已更新任务');
+  const updateCall = calls.find(([, body]) => body?.action === 'update');
+  assert.deepEqual(updateCall, [actionPath, {
+    action: 'update',
+    id: 'editable-task',
+    task: {
+      name: '巡检任务 v2',
+      description: '旧描述',
+      agent: 'codex',
+      project: 'god',
+      schedule: '0 8 * * *',
+      prompt: '更新后的 Prompt',
+      enabled: true,
+      timeoutMinutes: 60,
+      missedPolicy: 'once'
+    }
+  }]);
+
+  await click('删除', document.querySelector('.list-surface .item-row'));
+  const deleteDialog = document.querySelector('[aria-label="删除定时任务"]');
+  assert.match(deleteDialog.textContent, /巡检任务 v2.*editable-task/);
+  await click('确认删除', deleteDialog);
+
+  assert.equal(document.querySelector('[role=dialog]'), null);
+  assert.equal(document.querySelector('[role=status]').textContent, '已删除任务');
+  assert.equal(document.querySelectorAll('.list-surface .item-row').length, 0);
+  assert.deepEqual(calls.find(([, body]) => body?.action === 'delete'), [actionPath, {action: 'delete', id: 'editable-task'}]);
+});
+
+test('automation hides edit/delete for script tasks and views readonly source and reports', async t => {
+  const path = '/api/automation/tasks', tasksDir = '/repo/tasks';
+  const scriptTask = {
+    id: 'legacy-script',
+    agent: 'codex',
+    project: 'god',
+    schedule: '0 */2 * * *',
+    enabled: false,
+    definitionEnabled: false,
+    running: false,
+    blocked: false,
+    lastRunAt: '2026-11-26T08:00:00Z',
+    lastStatus: 'completed',
+    lastError: null,
+    nextRunAt: null,
+    failureReason: null,
+    sourceKind: 'script',
+    sourceFile: 'legacy-script.mjs',
+    editable: false,
+    history: [{id: 'run-9', startedAt: '2026-11-26T08:00:00Z', state: 'completed', hasReport: true, reportPreview: '检查通过'}]
+  };
+
+  const calls = await render(t, AutomationPage, {}, (url) => {
+    if (url === '/api/automation/tasks/legacy-script') {
+      return {
+        task: scriptTask,
+        source: 'export default { id: "legacy-script", token: "***" };',
+        sourceTruncated: true,
+        upcomingRuns: ['2026-11-27T02:00:00Z', '2026-11-27T04:00:00Z'],
+        runs: [
+          {
+            id: 'run-9',
+            state: 'completed',
+            startedAt: '2026-11-26T08:00:00Z',
+            endedAt: '2026-11-26T08:01:00Z',
+            error: null,
+            model: 'gpt-5',
+            report: '## 执行报告\n\n- 状态正常'
+          }
+        ]
+      };
+    }
+    return {available: true, tasksDir, tasks: [scriptTask]};
+  });
+
+  const row = document.querySelector('.list-surface .item-row');
+  assert.equal(row.querySelector('.status').textContent, '已停用');
+  assert.match(row.textContent, /脚本.*每 2 小时（第 00 分）/);
+  assert.match(row.textContent, /脚本任务 · legacy-script\.mjs/);
+  assert.equal([...row.querySelectorAll('button')].find(b => b.textContent === '编辑'), undefined);
+  assert.equal([...row.querySelectorAll('button')].find(b => b.textContent === '删除'), undefined);
+  assert.equal([...row.querySelectorAll('button')].find(b => b.textContent === '立即执行').disabled, true);
+  assert.equal([...row.querySelectorAll('button')].find(b => b.textContent === '恢复').disabled, true);
+
+  await click('查看内容', row);
+  const detailDialog = document.querySelector('[aria-label="任务内容：legacy-script"]');
+  assert.ok(detailDialog);
+  assert.match(detailDialog.textContent, /只读查看；敏感凭证已脱敏/);
+  assert.match(detailDialog.textContent, /已截断/);
+  assert.match(detailDialog.textContent, /export default \{ id: "legacy-script", token: "\*\*\*" \};/);
+  assert.match(detailDialog.textContent, /后续计划执行时间/);
+  assert.equal(detailDialog.querySelectorAll('.task-upcoming-list li').length, 2);
+  assert.match(detailDialog.textContent, /查看运行报告.*执行报告.*状态正常/);
+  assert.equal(calls.at(-1)[0], '/api/automation/tasks/legacy-script');
+  await click('关闭', detailDialog);
+  assert.equal(document.querySelector('[role=dialog]'), null);
+});

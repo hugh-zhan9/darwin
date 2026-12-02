@@ -89,6 +89,28 @@ export function nextCronDate(parsed, after) {
   return null;
 }
 
+/** Safely substitute literal {{now}} and {{lastRunAt}} placeholders in a prompt template. */
+export function renderPromptTemplate(template, { now, lastRunAt } = {}) {
+  const nowText = (now instanceof Date ? now : new Date()).toLocaleString('zh-CN');
+  const lastText = lastRunAt instanceof Date ? lastRunAt.toLocaleString('zh-CN') : '尚未运行';
+  return String(template).replaceAll('{{now}}', nowText).replaceAll('{{lastRunAt}}', lastText);
+}
+
+/** Collect up to count (clamped 1-10) upcoming ISO run timestamps for a cron expression. */
+export function upcomingCronDates(expression, count = 5, after = new Date()) {
+  const parsed = parseCron(expression);
+  const limit = count == null ? 5 : Number.isFinite(Number(count)) ? Math.min(10, Math.max(1, Math.trunc(Number(count)))) : 5;
+  const results = [];
+  let cursor = after;
+  for (let i = 0; i < limit; i++) {
+    const next = nextCronDate(parsed, cursor);
+    if (!next) break;
+    results.push(next.toISOString());
+    cursor = next;
+  }
+  return results;
+}
+
 /** Validate and normalize a user task definition against the gateway config. */
 export function validateTask(definition, config) {
   if (!definition || typeof definition !== 'object' || Array.isArray(definition)) throw new Error('任务定义必须是对象。');
@@ -98,7 +120,28 @@ export function validateTask(definition, config) {
   task.cron = parseCron(task.schedule);
   if (!TASK_AGENTS.includes(task.agent)) throw new Error(`任务 ${task.id} 的 agent 必须是 ${TASK_AGENTS.join(' / ')} 之一。`);
   if (!Object.hasOwn(config.projects, task.project ?? '')) throw new Error(`任务 ${task.id} 的项目 ${JSON.stringify(task.project)} 未在 config.json projects 中配置。`);
-  if (typeof task.prompt !== 'function') throw new Error(`任务 ${task.id} 必须实现 prompt(context) 函数。`);
+  if (task.name !== undefined && task.name !== null) {
+    if (typeof task.name !== 'string' || task.name.trim().length > 120) throw new Error(`任务 ${task.id} 的 name 须为不超过 120 字符的字符串。`);
+    task.name = task.name.trim() || null;
+  } else {
+    task.name = null;
+  }
+  if (task.description !== undefined && task.description !== null) {
+    if (typeof task.description !== 'string' || task.description.trim().length > 500) throw new Error(`任务 ${task.id} 的 description 须为不超过 500 字符的字符串。`);
+    task.description = task.description.trim() || null;
+  } else {
+    task.description = null;
+  }
+  if (typeof task.prompt === 'string') {
+    if (!task.prompt.trim() || task.prompt.length > 20000) throw new Error(`任务 ${task.id} 的 prompt 须为 1-20000 字符的非空字符串。`);
+    const template = task.prompt;
+    task.promptTemplate = template;
+    task.prompt = context => renderPromptTemplate(template, context);
+  } else if (typeof task.prompt === 'function') {
+    task.promptTemplate = null;
+  } else {
+    throw new Error(`任务 ${task.id} 必须实现 prompt(context) 函数或非空字符串模板。`);
+  }
   if (task.card !== undefined && typeof task.card !== 'function') throw new Error(`任务 ${task.id} 的 card 必须是函数。`);
   if (task.enabled !== undefined && typeof task.enabled !== 'boolean') throw new Error(`任务 ${task.id} 的 enabled 必须是布尔值。`);
   task.enabled ??= true;
@@ -217,14 +260,26 @@ export class Scheduler {
     }
     const definitions = new Map();
     for (const name of entries.sort()) {
-      if (!name.endsWith('.mjs') || name.startsWith('.') || name.startsWith('_')) continue;
+      const isJson = name.endsWith('.json');
+      const isScript = name.endsWith('.mjs');
+      if ((!isJson && !isScript) || name.startsWith('.') || name.startsWith('_')) continue;
       const file = resolve(this.tasksDir, name);
       try {
         if (!lstatSync(file).isFile()) continue;
-        const module = await import(`${pathToFileURL(file).href}?t=${randomBytes(8).toString('hex')}`);
-        let definition = module.default ?? module;
-        if (typeof definition === 'function') definition = await definition(this.config);
+        let definition;
+        if (isJson) {
+          definition = JSON.parse(readFileSync(file, 'utf8'));
+          if (!definition || typeof definition !== 'object' || Array.isArray(definition)) throw new Error('JSON 任务定义必须是对象。');
+          if (Object.hasOwn(definition, 'card')) throw new Error('JSON 任务不支持 card 属性。');
+        } else {
+          const module = await import(`${pathToFileURL(file).href}?t=${randomBytes(8).toString('hex')}`);
+          definition = module.default ?? module;
+          if (typeof definition === 'function') definition = await definition(this.config);
+        }
         const task = validateTask(definition, this.config);
+        task.sourceKind = isJson ? 'json' : 'script';
+        task.sourceFile = name;
+        task.filePath = file;
         if (definitions.has(task.id)) throw new Error(`任务 ID 重复：${task.id}`);
         definitions.set(task.id, task);
       } catch { throw new Error(`定时任务 ${name} 校验失败，原任务集合保持。`); }
@@ -560,7 +615,7 @@ export class Scheduler {
     try {
       const card = task.card
         ? await task.card({ ok, text: outcome.text, error: outcome.error, status: outcome.status, startedAt, state: this.state[task.id] })
-        : ok ? markdownCard({ title: `${task.id} · ${startedAt.toISOString().slice(0, 10)}`, body: outcome.text, footer })
+        : ok ? markdownCard({ title: `${task.name ?? task.id} · ${startedAt.toISOString().slice(0, 10)}`, body: outcome.text, footer })
           : markdownCard({ title: `${task.id} 执行失败`, body: `错误：${outcome.error ?? outcome.status}${fallbackNote ? `\n${fallbackNote}` : ''}\n运行：${record.id}\n${outcome.status === 'unknown' ? `排程已阻塞。/tasks recover ${task.id} 核实并恢复；/tasks stop ${task.id} 请求停止。` : `可用 /tasks 查看下一次排程，或 /tasks run ${task.id} 手动执行。`}`, template: 'red', footer });
       if (!card || typeof card !== 'object' || Array.isArray(card)) throw new Error('card() 必须返回飞书卡片对象。');
       report = this.store.saveDelivery({ ...report, payload: { ...report.payload, card } });
@@ -584,6 +639,23 @@ export class Scheduler {
         lastError: state.lastError ?? null, nextRunAt: this.nextDue(task)?.toISOString() ?? null,
         activeRunId: state.activeRunId ?? null, failureReason: FAILURE_LABELS[run?.failureCode] ?? null,
         blocked: state.lastStatus === 'unknown',
+        name: task.name ?? null,
+        description: task.description ?? null,
+        definitionEnabled: task.enabled,
+        paused: Boolean(state.paused),
+        timeoutMinutes: task.timeoutMinutes,
+        missedPolicy: task.missedPolicy,
+        piProvider: task.piProvider ?? null,
+        piModel: task.piModel ?? null,
+        piModelFallbacks: task.piModelFallbacks ? [...task.piModelFallbacks] : [],
+        mcpServers: Object.keys(task.mcpServers ?? {}),
+        tools: task.tools ? [...task.tools] : [],
+        requireMcpResult: Boolean(task.requireMcpResult),
+        hasCustomCard: typeof task.card === 'function',
+        sourceKind: task.sourceKind ?? 'script',
+        sourceFile: task.sourceFile ?? null,
+        editable: task.sourceKind === 'json',
+        prompt: task.promptTemplate ?? null,
       };
     });
   }
