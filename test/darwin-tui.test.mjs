@@ -372,6 +372,7 @@ try:
     assert termios.tcgetattr(slave) == initial, 'tty mode not restored'
     assert b'\x1b[?2004h' in observed and b'\x1b[?2004l' in observed, 'bracketed paste not restored'
     assert b'\x1b[?1000h' not in observed, 'mouse capture should stay off so native terminal selection and copy work'
+    assert b'\x1b[?1007s\x1b[?1007l' in observed and b'\x1b[?1007r' in observed, 'alternate scroll mode should be disabled and restored'
     assert observed.endswith(b'\x1b[?25h'), 'cursor not visible after exit'
     assert b'\x1b[?1049h' in observed and b'\x1b[?1049l' in observed, 'alternate buffer not restored'
 finally:
@@ -723,7 +724,7 @@ test('command views share agent navigation and show only one footer row for the 
   assert.equal(screen(output).filter(row=>row.includes(label)).length,1);
   assert.match(screen(output).at(-1),/printf demo  running$/);
 
-  input.send('\x1b[B\x1b[B\r');
+  input.send('\x07\x1b[B\r');
   assert.deepEqual(selected,[view]);
   assert.equal(screen(output)[0],`◆ Darwin · 命令：${label} · Esc 返回选择`);
   assert.match(screen(output).join('\n'),/\$ printf demo[\s\S]*Live output/);
@@ -963,12 +964,19 @@ test('agent footer shows statuses and supports navigation without interrupting t
     {id:'sub-1',label:'Demo A',status:'running',startedAt:1000,meta:'只读'},
     {id:'sub-2',label:'Demo B',status:'done',startedAt:0,finishedAt:3200},
   ]});
-  assert.match(screen(output).at(-4),/↓ 子代理$/);
+  assert.match(screen(output).at(-4),/Ctrl\+G 子代理$/);
   assert.deepEqual(screen(output).slice(-3),['  ● main','  ⠋ Demo A  只读','  ✓ Demo B  3.2s']);
   t.mock.timers.tick(80);
   assert.equal(screen(output).at(-2),'  ⠙ Demo A  只读');
 
-  input.send('\x1b[B');
+  // Wheel-translated arrow bursts must never enter subagent navigation or switch views.
+  input.send('\x1b[B\x1b[B\x1b[B');
+  assert.equal(screen(output).at(-3),'  ● main');
+  assert.match(screen(output).join('\n'),/Main transcript/);
+  assert.doesNotMatch(screen(output).join('\n'),/Alpha transcript|Beta transcript/);
+  assert.deepEqual(selected,[]);
+
+  input.send('\x07');
   assert.equal(screen(output).at(-3),'❯ ● main');
   input.send('\x1b[B');
   assert.match(output.writes.at(-1),/\x1b\[1;38;5;111m❯ \x1b\[0m\x1b\[38;5;81m⠙\x1b\[0m.*\x1b\[38;5;245m  只读/);
@@ -1005,9 +1013,9 @@ test('agent footer shows statuses and supports navigation without interrupting t
   assert.equal(screen(output)[0],'◆ Darwin · 子代理：Demo B · Esc 返回选择');
 
   tui.setActiveView('main');
-  input.send('\x1b[B\x1b[A');
+  input.send('\x07\x1b[A');
   assert.equal(screen(output).at(-3),'  ● main');
-  input.send('\x1b[B继续');
+  input.send('\x07继续');
   assert.equal(screen(output).at(-3),'  ● main');
   assert.ok(screen(output).includes('❯ 继续'));
 
@@ -1016,16 +1024,16 @@ test('agent footer shows statuses and supports navigation without interrupting t
     {id:'sub-1',label:'Demo A',status:'done',startedAt:1000,finishedAt:4000,meta:'只读'},
     {id:'sub-2',label:'Demo B',status:'done',startedAt:0,finishedAt:3200},
   ]});
-  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|↓ 子代理/);
+  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|Ctrl\+G 子代理/);
 
   tui.setActiveView('sub-1');
   assert.deepEqual(screen(output).slice(-3),['  ○ main','  ● Demo A  只读','  ✓ Demo B  3.2s']);
   tui.setActiveView('main');
-  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|↓ 子代理/);
-  input.send('\x03\x1b[B');
+  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|Ctrl\+G 子代理/);
+  input.send('\x03\x07');
   assert.equal(screen(output).at(-3),'❯ ● main');
   input.send('\x1b');await wait(60);
-  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|↓ 子代理/);
+  assert.doesNotMatch(screen(output).join('\n'),/Demo A|Demo B|Ctrl\+G 子代理/);
 });
 
 test('interleaved streams and tools keep separate transcripts across view switches',t=>{

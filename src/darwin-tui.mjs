@@ -8,8 +8,8 @@ const lightStyle={accent:'1;38;5;62m',heading:'1;38;5;25m',added:'38;5;28m',dang
   warn:'38;5;130m',activity:'38;5;31m',muted:'38;5;243m',rule:'38;5;250m',code:'38;5;24m',user:'48;5;254;38;5;234m'};
 const darkStyle={accent:'1;38;5;111m',heading:'1;38;5;117m',added:'38;5;78m',danger:'38;5;203m',
   warn:'38;5;214m',activity:'38;5;81m',muted:'38;5;245m',rule:'38;5;239m',code:'38;5;152m',user:'48;5;237;38;5;255m'};
-const START=CSI+'?1049h'+CSI+'?7l'+CSI+'?2004h';
-const STOP=CSI+'?2004l'+CSI+'?7h'+CSI+'?1049l'+CSI+'?25h';
+const START=CSI+'?1049h'+CSI+'?7l'+CSI+'?2004h'+CSI+'?1007s'+CSI+'?1007l';
+const STOP=CSI+'?1007r'+CSI+'?2004l'+CSI+'?7h'+CSI+'?1049l'+CSI+'?25h';
 const pasteStart=CSI+'200~',pasteEnd=CSI+'201~';
 const spinner='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', spinnerMs=80;
 const spinnerAt=ms=>spinner[Math.floor(ms/spinnerMs)%spinner.length];
@@ -248,7 +248,7 @@ export function renderDarwinFrame({columns=80,rows=24,header={},entries=[],offse
   let right=streaming||thinking?`${spinnerAt(elapsed)} ${(elapsed/1000).toFixed(1)}s`:
     composing?[...(normal&&header.canCyclePermission===true?['Shift+Tab 模式']:[]),'Ctrl+O 详情'].join(sep):'';
   if(agents.length&&agentNav<0&&composing&&!streaming&&!thinking){
-    const withNavigation=[right,subagent?'Esc 选择代理':'↓ 子代理'].filter(Boolean).join(sep);
+    const withNavigation=[right,subagent?'Esc 选择代理':'Ctrl+G 子代理'].filter(Boolean).join(sep);
     if(cells(left)+cells(withNavigation)+(left?2:0)<=contentWidth)right=withNavigation;
   }
   const rightWidth=right&&cells(left)+cells(right)+(left?2:0)<=contentWidth?cells(right):0;
@@ -699,6 +699,11 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     let submitted;
     if(composing){
       refreshMenu();
+      if(token==='\x07'&&Array.isArray(header.agents)&&header.agents.length>1){
+        if(agentNav>=0){agentNav=-1;}
+        else{suggestionsHidden=true;agentNav=Math.max(0,header.agents.findIndex(agent=>agent.id===(header.activeAgentId||'main')));}
+        return;
+      }
       if(agentNav>=0){
         if(token===CSI+'A'){agentNav--;return;}
         if(token===CSI+'B'){agentNav=Math.min(header.agents.length-1,agentNav+1);return;}
@@ -708,9 +713,6 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
           for(const select of selectAgents)select(target.id);
           return;
         }
-      }else if(token===CSI+'B'&&activeView==='main'&&!menu&&!draft.length&&historyIndex<0&&Array.isArray(header.agents)&&header.agents.length>1){
-        agentNav=Math.max(0,header.agents.findIndex(agent=>agent.id===(header.activeAgentId||'main')));
-        return;
       }
       if(menu&&(token===CSI+'A'||token===CSI+'B')){
         suggestionIndex=Math.max(0,Math.min(suggestionIndex+(token===CSI+'A'?-1:1),menu.matches.length-1));return;

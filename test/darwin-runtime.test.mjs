@@ -938,7 +938,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   await running;
   const commandView = visible(output, /Darwin · 命令：/);
   const partial = visible(output, / {2}compile started\x1b\[K/);
-  input.write('\x1b[B\x1b[B\r');
+  input.write('\x07\x1b[B\r');
   assert.ok((await commandView).includes(`$ ${outputCommand}`));
   await partial;
   const requestCount = requests.length;
@@ -1061,7 +1061,7 @@ test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t
       await launched;
       await composer;
       const running = await screen();
-      assert.match(running, /↓ 子代理[\s\S]*Scout-A[\s\S]*Scout-B/);
+      assert.match(running, /Ctrl\+G 子代理[\s\S]*Scout-A[\s\S]*Scout-B/);
 
       const progress = visible(output, /\[子代理 Scout-A \(sub-1\)\] Alpha found a dependency/);
       const progressReply = visible(output, /Main received alpha progress/);
@@ -1089,7 +1089,7 @@ test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t
 
     await t.test('switching views keeps transcripts separate and follow-ups go to the selected agent', async () => {
       const alpha = visible(output, /Darwin · 子代理：Scout-A/);
-      input.write('\x1b[B\x1b[B\r');
+      input.write('\x07\x1b[B\r');
       await alpha;
       const child = await screen();
       assert.match(child, /Inspect alpha[\s\S]*\[汇报主线程\] Alpha found a dependency[\s\S]*Alpha isolated result/);
