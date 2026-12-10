@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {api} from './api.mjs';
+import {api, peekCache} from './api.mjs';
 import {Markdown} from './components.jsx';
 
 const tabs = [['search', '智能检索'], ['browse', '近期记录'], ['retain', '记录经验']];
@@ -17,8 +17,8 @@ function formatMemoryType(type) {
   return MEMORY_TYPE_LABELS[String(type).toLowerCase()] ?? type;
 }
 
-export function MemoryPage({projects}) {
-  const [status, setStatus] = useState(null), [error, setError] = useState(null);
+export function MemoryPage({projects, refreshKey = 0}) {
+  const [status, setStatus] = useState(() => peekCache('/memory/status') ?? null), [error, setError] = useState(null);
   const [selection, setSelection] = useState(null), [bank, setBank] = useState(''), [tab, setTab] = useState('search');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const projectId = selection ?? projects[0]?.id ?? '';
@@ -27,9 +27,11 @@ export function MemoryPage({projects}) {
   const scope = projectId ? {projectId} : {bankId: bank};
   useEffect(() => {
     let live = true;
-    api('/memory/status').then(value => { if (live) setStatus(value); }).catch(e => { if (live) setError(e); });
+    const cached = peekCache('/memory/status');
+    if (cached) setStatus(cached);
+    api('/memory/status').then(value => { if (live) { setStatus(value); setError(null); } }).catch(e => { if (live && !cached) setError(e); });
     return () => { live = false; };
-  }, []);
+  }, [refreshKey]);
 
   return <>
     <header className="page-head"><div><h1>项目记忆</h1><p>查询历史上下文，记录已确认的经验与事实纠偏。</p></div></header>
@@ -88,7 +90,7 @@ export function MemoryPage({projects}) {
       <p className="subtle memory-bank">当前记忆库 · {bankId ? <code>{bankId}</code> : '未选择'}</p>
       <div key={projectId + ':' + bankId}>
         {tab === 'search' && <MemorySearch scope={scope} ready={Boolean(projectId || bankId)}/>}
-        {tab === 'browse' && <MemoryBrowse bankId={bankId}/>}
+        {tab === 'browse' && <MemoryBrowse bankId={bankId} refreshKey={refreshKey}/>}
         {tab === 'retain' && <MemoryRetain scope={scope} ready={Boolean(projectId || bankId)}/>}
       </div>
     </section>
@@ -155,15 +157,19 @@ function MemorySearch({scope, ready}) {
   </>;
 }
 
-function MemoryBrowse({bankId}) {
-  const [result, setResult] = useState(null), [error, setError] = useState(null);
+function MemoryBrowse({bankId, refreshKey = 0}) {
+  const path = bankId ? '/memory/list?' + new URLSearchParams({bankId, limit: '30'}) : null;
+  const [result, setResult] = useState(() => path ? (peekCache(path) ?? null) : null), [error, setError] = useState(null);
   useEffect(() => {
-    if (!bankId) return;
+    if (!path) { setResult(null); return; }
+    const cached = peekCache(path);
+    if (cached) setResult(cached);
     let live = true;
-    api('/memory/list?' + new URLSearchParams({bankId, limit: '30'}))
-      .then(value => { if (live) setResult(value); }).catch(e => { if (live) setError(e); });
+    api(path)
+      .then(value => { if (live) { setResult(value); setError(null); } })
+      .catch(e => { if (live && !cached) setError(e); });
     return () => { live = false; };
-  }, [bankId]);
+  }, [path, refreshKey]);
   return <>
     {!bankId && <p className="empty">先选择工程项目或指定 Bank ID。</p>}
     {bankId && !result && !error && <p role="status">正在读取近期记忆和文档…</p>}

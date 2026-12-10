@@ -1,5 +1,11 @@
 let csrf=null;
+const cache=new Map();
 export class ApiError extends Error { constructor(code,message){super(message);this.code=code;} }
+export function peekCache(path){return cache.get(path);}
+export function invalidateCache(prefix=''){
+ if(!prefix){cache.clear();return;}
+ for(const key of cache.keys())if(key.startsWith(prefix))cache.delete(key);
+}
 export async function connect(){
   const params=new URLSearchParams(location.hash.slice(1)),ticket=params.get('ticket');
   if(ticket){history.replaceState(null,'',location.pathname+location.search);const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket})});const data=await r.json();if(!r.ok)throw new ApiError(data.error.code,data.error.message);csrf=data.csrf;}
@@ -12,7 +18,10 @@ export async function api(path,body,{timeoutMs=0}={}){
  try{
   let response;try{response=await fetch('/api'+path,{...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-God-Csrf':csrf},body:JSON.stringify(body)}),...(controller?{signal:controller.signal}:{})});}catch{if(expired)throw unknown();throw new ApiError('connection_lost','本机连接中断。原操作可能已经受理；请重新打开工作台核实，不要重复提交。');}
   let result;try{result=await response.json();}catch{if(expired)throw unknown();throw new ApiError('invalid_response','本机返回结果未确认，请刷新查询原记录。');}
-  if(!response.ok)throw new ApiError(result.error?.code??'operation_failed',result.error?.message??'操作未完成');return result;
+  if(!response.ok)throw new ApiError(result.error?.code??'operation_failed',result.error?.message??'操作未完成');
+  if(body===undefined)cache.set(path,result);
+  else{const prefix=String(path).split('?')[0].match(/^\/[^/]+/)?.[0];if(prefix)invalidateCache(prefix);}
+  return result;
  }finally{if(timer)clearTimeout(timer);}
 }
 export const requestKey=()=>crypto.randomUUID();

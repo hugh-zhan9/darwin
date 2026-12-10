@@ -659,6 +659,53 @@ export class Workflow extends EventEmitter {
     if (a.sessionId && a.turnId) await this.g.agents.get(a.backend).interrupt(a.sessionId, a.turnId);
     return this.view(id);
   }
+  async cancel(id, expected) {
+    const room = this.roomRunner.owns(id);
+    const d = room ? this.roomRunner.row(id) : this.row(id);
+    requireValue(d.revision === expected, 'stale_action', '任务状态已变化。');
+    if (d.state === 'completed') throw new WorkbenchError('already_completed', '已完成的交付不能取消。');
+    if (d.state === 'cancelled') return this.view(id);
+
+    const releases = this.db.all('release').filter(r => r.deliveryId === id);
+    if (releases.some(r => ['submitting', 'unknown', 'running', 'approval_required', 'finalizing', 'accepting'].includes(r.state))) {
+      throw new WorkbenchError('release_busy', '存在尚未结束的外部发布或验收操作，请先核实后再取消。');
+    }
+
+    const attempts = this.db.all('attempt').filter(a => a.deliveryId === id && a.active);
+    const interrupts = attempts.map(async a => {
+      this.controllers.get(a.id)?.abort();
+      this.acceptance.controllers.get(a.id)?.abort();
+      if (a.sessionId && a.turnId) {
+        try { await this.g.agents.get(a.backend).interrupt(a.sessionId, a.turnId); }
+        catch { /* Native interruption is best effort. */ }
+      }
+    });
+    this.db.atomic(() => {
+      for (const a of attempts) this.db.update('attempt', a.id, a.revision, { active: false, state: 'cancelled' });
+      for (const r of releases) {
+        if (r.state === 'prepared') this.db.update('release', r.id, r.revision, { state: 'cancelled', error: '任务已取消。' });
+      }
+      if (room) {
+        for (const task of this.roomRunner.tasks(id)) {
+          if (!['accepted', 'completed', 'cancelled'].includes(task.state)) this.db.update('roomTask', task.id, task.revision, { state: 'cancelled', activeAttemptId: null });
+        }
+      }
+      this.executionUpdate(id, { state: 'cancelled', active: false, activeAttemptId: null, projectTicket: null, stopRequested: false, nativeQuestion: null, error: null, errorCode: null, cancelledAt: Date.now() });
+      // Fence every attempt before Runs can drain the queue.
+      for (const a of attempts) {
+        const run = this.g.store.runRecord(a.runId);
+        if (!run || run.executionEnded) continue;
+        this.g.store.updateRun(a.runId, { executionEnded: true });
+        if (run.state === 'queued') this.g.runs.cancel(a.runId);
+        else this.g.runs.finish(a.runId, 'cancelled');
+      }
+    });
+    for (const [token, request] of this.requests) {
+      if (this.db.get('attempt', request.attemptId)?.deliveryId === id) this.requests.delete(token);
+    }
+    await Promise.all(interrupts);
+    return this.view(id);
+  }
   async interaction(agent, request) {
     await this.g.submissions.get(request.sessionId);
     const member=this.db.session(request.sessionId),a=member&&this.db.get('attempt',member.attempt_id);
@@ -819,7 +866,11 @@ export class Workflow extends EventEmitter {
   async previewWriteback(id,specs){const c=await this.writebackContext(id);const draft=await this.g.workitems.previewAction(c.itemId,c.runId,specs);return {...draft,actions:draft.actionIds.map(key=>this.g.store.externalAction(key))};}
   view(id) {
     const d = this.readable(id);
-    if(canExecute(d)&&d.executionMode==='room/v1')return this.roomRunner.view(id);
+    if(canExecute(d)&&d.executionMode==='room/v1') {
+      const room = this.roomRunner.view(id);
+      if (!['completed', 'cancelled'].includes(d.state)) room.availableActions.push({ id: 'cancel', label: '取消任务', expectedRevision: d.revision });
+      return room;
+    }
     if (!canExecute(d) || d.executionMode==='room/v1') {
       const source=this.db.get('snapshot',d.snapshotId),message=d.executionMode==='room/v1'?'小黑屋公开操作尚未启用。':compatibilityError().message;
       return {...d,readOnly:true,compatibilityError:message,permissionNote:message,availableActions:[],canKeepSource:false,canChangeTestBranch:false,sessions:[],
@@ -840,6 +891,7 @@ export class Workflow extends EventEmitter {
     else if(['blocked','paused'].includes(d.state))actions.push({id:'continue',label:'继续原任务'});
     else if(['verified','published'].includes(d.state))actions.push({id:'prepare_release',label:d.state==='published'?'查看发布结果':d.autoRelease?.enabled?'查看自动发布进度':'准备发布'});
     if(d.workflowContractVersion!==2&&!d.activeAttemptId&&!d.sourceChanged&&!this.sourcePinBusy(id)&&d.workspaces.length&&d.decisions.some(r=>r.implementationAuthorized&&r.snapshotId===d.snapshotId))actions.push({id:'upgrade_workflow',label:'补齐 test 业务验证'});
+    if (!['completed', 'cancelled'].includes(d.state)) actions.push({ id: 'cancel', label: '取消任务' });
     const uniqueSessions=new Map();for(const a of this.db.all('attempt').filter(a=>a.deliveryId===id&&a.sessionId)){uniqueSessions.delete(a.sessionId);uniqueSessions.set(a.sessionId,{id:a.id,sessionId:a.sessionId,backend:a.backend,axis:a.axis,role:a.parentAttemptId?'reviewer':'main',stage:a.stage,repoIndex:a.repoIndex,state:a.state});}const sessions=[...uniqueSessions.values()];
     const incoming=d.newSnapshotId&&this.db.get('snapshot',d.newSnapshotId);
     const acceptanceEvidence=this.db.all('attempt').filter(a=>a.deliveryId===id&&a.stage==='acceptance').map(a=>({id:a.id,state:a.state,error:a.error,targets:a.targets,evidence:this.acceptance.evidence(a)}));

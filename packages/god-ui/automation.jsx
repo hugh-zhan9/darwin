@@ -1,5 +1,5 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {api} from './api.mjs';
+import {api, peekCache} from './api.mjs';
 import {BugWatchPanel} from './bug-watch.jsx';
 import {Dialog, Markdown} from './components.jsx';
 import {
@@ -973,18 +973,19 @@ function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
 
 export function AutomationPage({refreshKey = 0} = {}) {
   const [tab, setTab] = useState('tasks');
-  const [data, setData] = useState(null);
+  const [data, setData] = useState(() => peekCache('/automation/tasks') ?? null);
   const [busy, setBusy] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const [editing, setEditing] = useState(false);
   const [taskEditor, setTaskEditor] = useState(null);
   const [detailTask, setDetailTask] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const prevRefreshKey = useRef(refreshKey);
 
-  async function update(body, label) {
+  async function update(body, label, {silent = false} = {}) {
     const path = '/automation/' + tab;
-    setBusy(body ? `正在${label}…` : '正在读取自动化状态…');
-    setFeedback(null);
+    if (!silent) setBusy(body ? `正在${label}…` : '正在读取自动化状态…');
+    if (!silent) setFeedback(null);
     try {
       const result = await api(body ? path + '/action' : path, body);
       setData(result);
@@ -993,20 +994,29 @@ export function AutomationPage({refreshKey = 0} = {}) {
         if (tab === 'evolution' && body.action === 'run') setEditing(false);
       } else if (label) setFeedback({text: label});
     } catch (e) {
-      setFeedback({error: true, text: e.message});
+      if (!silent) setFeedback({error: true, text: e.message});
     } finally {
-      setBusy(null);
+      if (!silent) setBusy(null);
     }
   }
 
   useEffect(() => {
     if (tab === 'bug-watch') return;
-    void update();
+    const cached = peekCache('/automation/' + tab);
+    if (cached) setData(cached);
+    void update(undefined, null, {silent: Boolean(cached)});
   }, [tab]);
+
+  useEffect(() => {
+    if (prevRefreshKey.current === refreshKey) return;
+    prevRefreshKey.current = refreshKey;
+    if (tab === 'bug-watch') return;
+    void update(undefined, null, {silent: true});
+  }, [refreshKey, tab]);
 
   function selectTab(next) {
     if (next === tab) return;
-    setData(null);
+    setData(next === 'bug-watch' ? null : (peekCache('/automation/' + next) ?? null));
     setFeedback(null);
     setBusy(null);
     setTaskEditor(null);

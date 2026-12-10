@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {createPortal} from 'react-dom';
 const labels={ready:'准备中',queued:'排队中',running:'执行中',waiting:'需要回答',needs_decision:'需要决定',blocked:'需要处理',paused:'已暂停',unknown:'结果待核实',verified:'已核实',completed:'已完成',published:'已发布，待业务验收',cancelled:'已取消',prepared:'待确认',submitting:'提交中',approval_required:'等待平台审批',deployed:'已部署，待验收',verifying:'验收中',finalizing:'正在收拢结果',failed:'失败',delivered:'已回写',partially_failed:'部分完成',state_satisfied:'目标状态已满足',committed:'已提交',pushed:'已推送'};
-export function State({value,stage}){const phase={analyze:'分析',design:'设计',develop:'开发',verify:'代码审查',release:'发布',acceptance:'业务验证'}[stage];const label=phase?(value==='running'?phase+'中':phase+' · '+(labels[value]??value)):(labels[value]??value);return <span className={'status '+(['unknown','blocked','needs_decision','waiting','failed','partially_failed'].includes(value)?'attention':'')}>{label}</span>;}
+export function State({value,stage}){const phase={analyze:'分析',design:'设计',develop:'开发',verify:'代码审查',release:'发布',acceptance:'业务验证'}[stage];const label=phase?(value==='running'?phase+'中':phase+' · '+(labels[value]??value)):(labels[value]??value);const tone=['unknown','blocked','needs_decision','waiting','failed','partially_failed'].includes(value)?'attention':value==='cancelled'?'neutral':'';return <span className={'status'+(tone?' '+tone:'')}>{label}</span>;}
 export {Markdown} from './markdown.jsx';
 export function BusyNotice({label,refresh}){
  const[seconds,setSeconds]=useState(0);useEffect(()=>{const started=Date.now(),timer=setInterval(()=>setSeconds(Math.floor((Date.now()-started)/1000)),1000);return()=>clearInterval(timer);},[]);

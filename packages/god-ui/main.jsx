@@ -9,7 +9,7 @@ import {ProjectSettings} from './projects.jsx';
 import {Delivery} from './delivery.jsx';
 import {SessionsPage} from './sessions.jsx';
 import {AutomationPage} from './automation.jsx';
-import {State, BusyNotice} from './components.jsx';
+import {State, BusyNotice, Dialog} from './components.jsx';
 import './styles.css';
 
 const navigation = [
@@ -42,44 +42,54 @@ function Icon({name}) {
   return <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"><path d={icons[name]}/></svg>;
 }
 function DarwinMark() {
-  return <svg className="brand-mark" aria-hidden="true" width="32" height="32" viewBox="0 0 32 32" fill="none">
-    <rect x="0.5" y="0.5" width="31" height="31" rx="8" fill="currentColor"/>
-    <path d="M9 22V10h6a6 6 0 0 1 0 12H9Zm5-8 3 2-3 2" stroke="white" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round"/>
-    <path d="M24 8v4m-2-2h4" stroke="#c7d2fe" strokeWidth="1.35" strokeLinecap="round"/>
-  </svg>;
+  return <img className="brand-mark brand-finch" src="/darwin-finch.png" alt="Darwin" width="30" height="30"/>;
 }
 
-function Home({deliveries, attention, open, navigate}) {
-  const [filter, setFilter] = useState('all');
+function Home({deliveries, attention, open, navigate, perform}) {
+  const [filter, setFilter] = useState(null);
+  const [cancelTarget, setCancelTarget] = useState(null);
+  const activeFilter = filter ?? (attention.length > 0 ? 'attention' : 'all');
   const running = deliveries.filter(d => d.state === 'running' || d.state === 'queued');
   const filters = [
     ['attention', `需要处理 (${attention.length})`],
     ['running', `进行中 (${running.length})`],
     ['all', `全部交付 (${deliveries.length})`]
   ];
-  const visible = filter === 'attention' ? attention : filter === 'running' ? running : deliveries;
+  const sortedDeliveries = [...deliveries].sort((a, b) => (a.state === 'cancelled') - (b.state === 'cancelled'));
+  const visible = activeFilter === 'attention' ? attention : activeFilter === 'running' ? running : sortedDeliveries;
   return <>
     <header className="page-head home-head"><div><h1>研发工作台</h1><p>先处理需要你决定的事，其余交付继续在后台推进。</p></div>
       <button className="primary" onClick={() => navigate('requirements')}>进入需求中心 <Icon name="arrow"/></button>
     </header>
     <div className="segmented" role="group" aria-label="交付状态筛选">
-      {filters.map(([key, label]) => <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}</button>)}
+      {filters.map(([key, label]) => <button type="button" key={key} aria-pressed={activeFilter === key} onClick={() => setFilter(key)}>{label}</button>)}
     </div>
-    {attention.length > 0 && <section className="section" id="needs-attention">
-      <h2 className="section-heading">需要你处理 <span className="count-badge">{attention.length}</span></h2>
-      <div className="focus-grid">{attention.map(d => <article className="focus-card" key={d.id}>
-        <div className="row between"><div className="row"><State value={d.state}/>{d.executionMode === 'room/v1' && <span className="cap-chip enabled">小黑屋</span>}</div><small>{d.project}</small></div>
-        <h3>{d.title}</h3><p>{d.error || d.summary || '查看当前任务与下一步。'}</p>
-        <button onClick={() => open(d.id)}>查看并处理 <Icon name="arrow"/></button>
-      </article>)}</div>
-    </section>}
     <section className="section" id="all-deliveries">
-      <h2 className="section-heading">{filter === 'attention' ? '需要处理' : filter === 'running' ? '进行中' : '全部交付'} <span className="count-badge">{visible.length}</span></h2>
+      <h2 className="section-heading">{activeFilter === 'attention' ? '需要处理' : activeFilter === 'running' ? '进行中' : '全部交付'} <span className="count-badge">{visible.length}</span></h2>
       {visible.length ? <div className="list-surface">{visible.map(d => <div className="item-row" key={d.id}>
         <div><h3>{d.title}</h3><small>{d.project} · {d.summary || d.phaseLabel || stageLabels[d.stage] || d.stage}</small></div>
-        <div className="row"><State value={d.state}/>{d.executionMode === 'room/v1' && <span className="cap-chip enabled">小黑屋</span>}<button onClick={() => open(d.id)}>打开 <Icon name="arrow"/></button></div>
+        <div className="row">
+          <State value={d.state}/>
+          {d.executionMode === 'room/v1' && <span className="cap-chip enabled">小黑屋</span>}
+          {!['completed', 'cancelled'].includes(d.state) && <button type="button" className="text-button" onClick={() => setCancelTarget(d)}>取消任务</button>}
+          <button onClick={() => open(d.id)}>打开 <Icon name="arrow"/></button>
+        </div>
       </div>)}</div> : deliveries.length ? <p className="section-empty">当前筛选下没有交付记录。</p> : <div className="empty"><h3>开始第一项交付</h3><p>从现有需求来源选择一项工作，或创建一条本地需求。</p><button onClick={() => navigate('requirements')}>选择需求</button></div>}
     </section>
+    {cancelTarget && <Dialog title="取消研发任务" close={() => setCancelTarget(null)}>
+      <p>确定要取消研发任务 <strong>{cancelTarget.title}</strong>（{cancelTarget.project}）吗？</p>
+      <p className="subtle">取消后任务将标记为「已取消」并停止后续推进，已有产物和历史记录保留。</p>
+      <footer>
+        <button type="button" onClick={() => setCancelTarget(null)}>暂不取消</button>
+        <button type="button" className="danger" onClick={() => {
+          const target = cancelTarget;
+          void perform(async () => {
+            try { await api('/deliveries/' + target.id + '/actions', {action: 'cancel', expectedRevision: target.revision}); }
+            finally { setCancelTarget(null); }
+          }, '正在取消研发任务…');
+        }}>确认取消任务</button>
+      </footer>
+    </Dialog>}
   </>;
 }
 
@@ -97,7 +107,7 @@ function App() {
     const stored = localStorage.getItem('darwin-theme');
     return themes.includes(stored) ? stored : 'system';
   });
-  const seq = useRef(0), notices = useRef(null), pending = useRef(false);
+  const seq = useRef(0), notices = useRef(null), pending = useRef(false), lastAutoRefresh = useRef(0);
   const desktopBridge = globalThis.webkit?.messageHandlers?.godNotifications;
   const refresh = () => setEpoch(value => value + 1);
   const perform = async (fn, label = '正在处理，结果会保留在原任务中…') => {
@@ -145,6 +155,23 @@ function App() {
     events.onopen = () => { setConnected(true); setError(old => old === connectionError ? null : old); };
     events.onerror = () => { setConnected(false); setError(connectionError); };
     return () => { clearTimeout(timer); events.close(); };
+  }, [session]);
+  useEffect(() => {
+    if (!session) return;
+    const maybeRefresh = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastAutoRefresh.current < 5000) return;
+      lastAutoRefresh.current = now;
+      refresh();
+    };
+    const onVisibility = () => { if (document.visibilityState === 'visible') maybeRefresh(); };
+    window.addEventListener('focus', maybeRefresh);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', maybeRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [session]);
   useEffect(() => {
     if (!desktopBridge) return;
@@ -212,13 +239,13 @@ function App() {
           <a className="button primary" href={nativeLink}>打开 Darwin 应用</a>
           <details><summary>开发与浏览器入口</summary><p>在终端运行 <code>darwin ui</code>。配对链接只在本机使用，请勿转发。</p></details>
         </div> : <fieldset className="work-content" disabled={!!busy}>
-          {page === 'home' && <Home {...{deliveries, attention, open, navigate}}/>}
+          {page === 'home' && <Home {...{deliveries, attention, open, navigate, perform}}/>}
           <div hidden={page !== 'requirements'}><RequirementsHub active={page === 'requirements'} {...{error, projects, open, perform}}
             goSettings={project => { setSettingsProject(project || null); navigate('projects'); }}/></div>
           {page === 'rooms' && <RoomsPage deliveries={deliveries} open={open} navigate={navigate}/>}
-          {page === 'memory' && <MemoryPage projects={projects}/>}
+          {page === 'memory' && <MemoryPage projects={projects} refreshKey={epoch}/>}
           {page === 'channels' && <ChannelsPage refreshKey={epoch}/>}
-          {page === 'sessions' && <SessionsPage projects={projects}/>}
+          {page === 'sessions' && <SessionsPage projects={projects} refreshKey={epoch}/>}
           {page === 'automation' && <AutomationPage refreshKey={epoch}/>}
           {page === 'projects' && <ProjectSettings initialProject={settingsProject} projects={projects} defaultRoot={defaultRoot} sources={sources} perform={perform} reload={refresh}/>}
           {page === 'delivery' && (detail ? <Delivery busy={busy} error={error} delivery={detail} project={projects.find(p => p.id === detail.project)}

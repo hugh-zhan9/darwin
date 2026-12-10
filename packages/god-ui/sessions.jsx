@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {api, requestKey} from './api.mjs';
+import {api, peekCache, requestKey} from './api.mjs';
 import {ContinuityPanel} from './continuity.jsx';
 
 const capabilityNames = {
@@ -61,10 +61,61 @@ function instanceSummary(row) {
   return `${translateReason(row.reason)}。`;
 }
 
+function instancePriority(row) {
+  if (row.selected === true) return 0;
+  if (row.connection === 'ready') return 1;
+  if (row.installed === 'installed') return 2;
+  return 3;
+}
+
+function groupInstances(instances) {
+  const groups = new Map();
+  for (const row of instances) {
+    const list = groups.get(row.backend);
+    if (list) list.push(row);
+    else groups.set(row.backend, [row]);
+  }
+  return [...groups.values()].map(rows => {
+    const sorted = [...rows].sort((a, b) => instancePriority(a) - instancePriority(b));
+    return {primary: sorted[0], extras: sorted.slice(1)};
+  });
+}
+
+function pickDefaultInstanceId(instances) {
+  const grouped = groupInstances(instances);
+  const selected = instances.find(i => i.selected);
+  return selected?.id ?? grouped[0]?.primary?.id ?? '';
+}
+
+function formatInstanceOption(row, duplicateBackend) {
+  const base = `${backendNames[row.backend] ?? row.backend} · ${kindNames[row.kind] ?? row.kind}`;
+  if (!duplicateBackend) return base + (row.selected ? '（当前默认）' : '');
+  const detail = [
+    sourceNames[row.source] ?? row.source,
+    row.version ? `v${row.version}` : (installNames[row.installed] ?? row.installed),
+    row.id.slice(0, 6)
+  ].filter(Boolean).join(' · ');
+  return `${base}（${detail}）${row.selected ? '（当前默认）' : ''}`;
+}
+
+function InstanceDiagnostics({row}) {
+  return <>
+    <p className="subtle">
+      版本：{row.version ?? '未知'} · 来源：{sourceNames[row.source] ?? row.source} · 安装：{installNames[row.installed] ?? row.installed} · 连通：{connNames[row.connection] ?? row.connection} · 认证：{authNames[row.authentication] ?? row.authentication}
+    </p>
+    <p className="subtle">状态说明：{translateReason(row.reason)}</p>
+    <dl>{Object.entries(capabilityNames).map(([key, name]) => <React.Fragment key={key}>
+      <dt>{name}</dt>
+      <dd>{statusNames[row.capabilities?.[key]?.status] ?? '未核实'} · {translateReason(row.capabilities?.[key]?.reason)}</dd>
+    </React.Fragment>)}</dl>
+  </>;
+}
+
 export function AgentInstances({instances, onInspect}) {
   if (!instances.length) return <p className="section-empty">暂未检测到本机 Agent 实例，请点击右上角「刷新安装状态」。</p>;
+  const groups = groupInstances(instances);
   return <div className="channel-grid">
-    {instances.map(row => {
+    {groups.map(({primary: row, extras}) => {
       const badge = instanceStatus(row);
       const canInspect = row.connection === 'ready' || row.installed === 'installed';
       return <article className="panel" style={{margin: 0}} key={row.id}>
@@ -81,15 +132,32 @@ export function AgentInstances({instances, onInspect}) {
         </div>}
         <details className="subtle-details">
           <summary>能力与连接诊断</summary>
-          <p className="subtle">
-            版本：{row.version ?? '未知'} · 来源：{sourceNames[row.source] ?? row.source} · 安装：{installNames[row.installed] ?? row.installed} · 连通：{connNames[row.connection] ?? row.connection} · 认证：{authNames[row.authentication] ?? row.authentication}
-          </p>
-          <p className="subtle">状态说明：{translateReason(row.reason)}</p>
-          <dl>{Object.entries(capabilityNames).map(([key, name]) => <React.Fragment key={key}>
-            <dt>{name}</dt>
-            <dd>{statusNames[row.capabilities?.[key]?.status] ?? '未核实'} · {translateReason(row.capabilities?.[key]?.reason)}</dd>
-          </React.Fragment>)}</dl>
+          <InstanceDiagnostics row={row}/>
         </details>
+        {extras.length > 0 && <details className="subtle-details">
+          <summary>其他检测路径（{extras.length}）</summary>
+          <div className="list-surface">
+            {extras.map(extra => {
+              const extraBadge = instanceStatus(extra);
+              const extraInspect = extra.connection === 'ready' || extra.installed === 'installed';
+              return <div className="item-row" key={extra.id}>
+                <div>
+                  <div className="row">
+                    <strong>{kindNames[extra.kind] ?? extra.kind}</strong>
+                    <span className={extraBadge.cls}>{extraBadge.label}</span>
+                    {extra.version && <small>v{extra.version}</small>}
+                  </div>
+                  <p className="subtle">{instanceSummary(extra)}</p>
+                  <details className="subtle-details">
+                    <summary>状态与诊断 · {sourceNames[extra.source] ?? extra.source} · {extra.id.slice(0, 8)}</summary>
+                    <InstanceDiagnostics row={extra}/>
+                  </details>
+                </div>
+                {onInspect && extraInspect && <button type="button" onClick={() => onInspect(extra)}>选用并查历史</button>}
+              </div>;
+            })}
+          </div>
+        </details>}
       </article>;
     })}
   </div>;
@@ -155,23 +223,26 @@ export function HistoryAnalysis({run, onRefresh}) {
   </section>;
 }
 
-export function SessionsPage({projects}) {
+export function SessionsPage({projects, refreshKey = 0}) {
+  const cachedDiscovery = peekCache('/agents/discovery');
+  const cachedEntries = peekCache('/sessions/entries');
   const [tab, setTab] = useState('history');
-  const [instances, setInstances] = useState([]);
-  const [observedAt, setObservedAt] = useState(null);
+  const [instances, setInstances] = useState(() => cachedDiscovery?.instances ?? []);
+  const [observedAt, setObservedAt] = useState(() => cachedDiscovery?.observedAt ?? null);
   const [project, setProject] = useState(projects[0]?.id ?? '');
-  const [instance, setInstance] = useState('');
+  const [instance, setInstance] = useState(() => pickDefaultInstanceId(cachedDiscovery?.instances ?? []));
   const [list, setList] = useState(null);
   const [selected, setSelected] = useState(null);
   const [page, setPage] = useState(null);
-  const [entries, setEntries] = useState([]);
-  const [entry, setEntry] = useState('');
+  const [entries, setEntries] = useState(() => cachedEntries?.entries ?? []);
+  const [entry, setEntry] = useState(() => cachedEntries?.entries?.[0]?.entryRef ?? '');
   const [run, setRun] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
   const [pendingRequest, setPendingRequest] = useState(null);
   const [fragment, setFragment] = useState({start: 0, end: 0});
-  const working = useRef(false), sequence = useRef(0), request = useRef(null);
+  const working = useRef(false), sequence = useRef(0), discoverSeq = useRef(0), loadedCatalogKey = useRef(null), request = useRef(null);
 
   const perform = async fn => {
     if (working.current) return;
@@ -183,38 +254,61 @@ export function SessionsPage({projects}) {
     finally { working.current = false; setBusy(false); }
   };
 
+  useEffect(() => () => { sequence.current++; discoverSeq.current++; }, []);
+
   useEffect(() => {
     let live = true;
     api('/agents/discovery').then(v => {
-      if (live) {
-        setInstances(v.instances);
-        setObservedAt(v.observedAt);
-        setInstance(v.instances.find(i => i.selected)?.id ?? v.instances[0]?.id ?? '');
-      }
-    }).catch(e => { if (live) setError(e); });
+      if (!live) return;
+      setInstances(v.instances);
+      setObservedAt(v.observedAt);
+      setInstance(current => v.instances.some(i => i.id === current) ? current : pickDefaultInstanceId(v.instances));
+    }).catch(e => { if (live && refreshKey === 0 && !peekCache('/agents/discovery')) setError(e); });
     api('/sessions/entries').then(v => {
-      if (live) {
-        setEntries(v.entries);
-        setEntry(v.entries[0]?.entryRef ?? '');
-      }
-    }).catch(e => { if (live) setError(e); });
-    return () => { live = false; sequence.current++; };
-  }, []);
+      if (!live) return;
+      setEntries(v.entries);
+      setEntry(current => v.entries.some(e => e.entryRef === current) ? current : (v.entries[0]?.entryRef ?? ''));
+    }).catch(e => { if (live && refreshKey === 0 && !peekCache('/sessions/entries')) setError(e); });
+    return () => { live = false; };
+  }, [refreshKey]);
 
-  const reset = () => { sequence.current++; setList(null); setSelected(null); setPage(null); setRun(null); };
+  const loadCatalog = async (targetProject, targetInstance, cursor) => {
+    const seq = ++discoverSeq.current;
+    setDiscovering(true);
+    setError(null);
+    try {
+      const v = await api('/sessions/discover', {projectId: targetProject, instanceId: targetInstance, ...(cursor ? {cursor} : {})});
+      if (seq !== discoverSeq.current) return;
+      loadedCatalogKey.current = targetProject + '\0' + targetInstance;
+      setList(v);
+      setSelected(null);
+      setPage(null);
+      setRun(null);
+    } catch (e) {
+      if (seq === discoverSeq.current) setError(e);
+    } finally {
+      if (seq === discoverSeq.current) setDiscovering(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== 'history' || !project || !instance) return;
+    const key = project + '\0' + instance;
+    if (loadedCatalogKey.current === key) return;
+    loadedCatalogKey.current = key;
+    void loadCatalog(project, instance);
+  }, [tab, project, instance]);
+
+  const reset = () => { sequence.current++; discoverSeq.current++; loadedCatalogKey.current = null; setList(null); setSelected(null); setPage(null); setRun(null); };
   const refresh = () => perform(async () => {
     reset();
     const v = await api('/agents/discovery/refresh', {});
     setInstances(v.instances);
     setObservedAt(v.observedAt);
-    setInstance(current => v.instances.some(i => i.id === current) ? current : (v.instances.find(i => i.selected)?.id ?? v.instances[0]?.id ?? ''));
+    setInstance(current => v.instances.some(i => i.id === current) ? current : pickDefaultInstanceId(v.instances));
   });
   const discover = cursor => perform(async () => {
-    const v = await api('/sessions/discover', {projectId: project, instanceId: instance, ...(cursor ? {cursor} : {})});
-    setList(v);
-    setSelected(null);
-    setPage(null);
-    setRun(null);
+    await loadCatalog(project, instance, cursor);
   });
   const read = (row, cursor, range) => perform(async () => {
     const version = ++sequence.current;
@@ -251,6 +345,10 @@ export function SessionsPage({projects}) {
     }
   });
 
+  const groupedInstances = groupInstances(instances);
+  const backendCounts = new Map(groupedInstances.map(g => [g.primary.backend, 1 + g.extras.length]));
+  const orderedInstances = [...groupedInstances.map(g => g.primary), ...groupedInstances.flatMap(g => g.extras)];
+
   return <>
     <header className="page-head">
       <div><h1>Agent 与会话</h1><p>查看外部 Agent 历史记录、本机安装状态与上下文续接。</p></div>
@@ -283,13 +381,14 @@ export function SessionsPage({projects}) {
           <label>Agent 实例
             <select aria-label="历史实例" value={instance} onChange={e => { setInstance(e.target.value); reset(); }}>
               <option value="">请选择实例</option>
-              {instances.map(i => <option key={i.id} value={i.id}>
-                {backendNames[i.backend] ?? i.backend} · {kindNames[i.kind] ?? i.kind}{i.selected ? '（当前默认）' : ''}
+              {orderedInstances.map(i => <option key={i.id} value={i.id}>
+                {formatInstanceOption(i, (backendCounts.get(i.backend) ?? 1) > 1)}
               </option>)}
             </select>
           </label>
-          <button type="button" className="primary" disabled={!project || !instance} onClick={() => discover()}>读取历史目录</button>
+          <button type="button" className="primary" disabled={!project || !instance || discovering} onClick={() => discover()}>{discovering ? '读取中…' : '刷新目录'}</button>
         </div>
+        {discovering && !list && <p className="subtle" role="status">正在读取历史目录…</p>}
         {list && <>
           <p className="subtle">{list.complete ? '已列出全部历史会话' : '部分历史目录可用'}{list.issues?.length ? ' · ' + list.issues.map(translateReason).join('、') : ''}</p>
           {!list.data.length ? <p className="subtle">当前项目下没有可读取的外部历史记录。</p> : <div className="list-surface">

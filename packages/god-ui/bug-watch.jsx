@@ -1,5 +1,5 @@
-import React, {useEffect, useMemo, useState} from 'react';
-import {api} from './api.mjs';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {api, peekCache} from './api.mjs';
 import {Dialog, Markdown} from './components.jsx';
 
 const DEFAULT_AGENTS = ['codex', 'claude', 'pi', 'agy'];
@@ -1636,7 +1636,7 @@ function KnowledgeDialog({watch, onClose}) {
 }
 
 export function BugWatchPanel({refreshKey = 0} = {}) {
-  const [data, setData] = useState(null);
+  const [data, setData] = useState(() => peekCache('/automation/bug-watch') ?? null);
   const [watchFilter, setWatchFilter] = useState('');
   const [busy, setBusy] = useState(null);
   const [feedback, setFeedback] = useState(null);
@@ -1644,9 +1644,10 @@ export function BugWatchPanel({refreshKey = 0} = {}) {
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [detailRun, setDetailRun] = useState(null);
   const [knowledgeWatch, setKnowledgeWatch] = useState(null);
+  const prevRefreshKey = useRef(refreshKey);
 
-  async function loadData(selectedWatchId = watchFilter, noticeText = null) {
-    setBusy('正在读取缺陷哨兵状态…');
+  async function loadData(selectedWatchId = watchFilter, noticeText = null, {silent = false} = {}) {
+    if (!silent) setBusy('正在读取缺陷哨兵状态…');
     if (noticeText) setFeedback(null);
     try {
       const query = selectedWatchId ? '?watchId=' + encodeURIComponent(selectedWatchId) : '';
@@ -1654,20 +1655,23 @@ export function BugWatchPanel({refreshKey = 0} = {}) {
       setData(result);
       if (noticeText) setFeedback({text: noticeText});
     } catch (err) {
-      setFeedback({error: true, text: err.message});
+      if (!silent) setFeedback({error: true, text: err.message});
     } finally {
-      setBusy(null);
+      if (!silent) setBusy(null);
     }
   }
 
   useEffect(() => {
-    void loadData(watchFilter);
+    const query = watchFilter ? '?watchId=' + encodeURIComponent(watchFilter) : '';
+    const cached = peekCache('/automation/bug-watch' + query);
+    if (cached) setData(cached);
+    void loadData(watchFilter, null, {silent: Boolean(cached)});
   }, [watchFilter]);
 
   useEffect(() => {
-    if (!refreshKey) return;
-    const query = watchFilter ? '?watchId=' + encodeURIComponent(watchFilter) : '';
-    api('/automation/bug-watch' + query).then(result => setData(result)).catch(() => {});
+    if (prevRefreshKey.current === refreshKey) return;
+    prevRefreshKey.current = refreshKey;
+    void loadData(watchFilter, null, {silent: true});
   }, [refreshKey, watchFilter]);
 
   async function handleAction(body, label) {

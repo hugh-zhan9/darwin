@@ -40,7 +40,7 @@ test('rendered history discovery reads only explicit selection; page analysis ke
  assert.equal(calls.at(-1).url,'/api/sessions/continuity');
  assert.match(document.querySelector('.continuity-panel').textContent,/暂无可管理的会话/);
  await click(button('外部历史会话'));
- await click(button('读取历史目录'));assert.match(document.body.textContent,/部分历史目录可用/);assert.equal(calls.some(c=>c.url==='/api/sessions/read'),false);
+ await click(button('刷新目录'));assert.match(document.body.textContent,/部分历史目录可用/);assert.equal(calls.some(c=>c.url==='/api/sessions/read'),false);
  await click(button('读取正文'));
  assert.deepEqual(calls.at(-1),{url:'/api/sessions/read',body:{sessionRef:'ref'}});
  assert.match(document.body.textContent,/UNTRUSTED/);assert.equal(document.querySelector('script'),null);assert.equal(calls.some(c=>c.url==='/api/sessions/analyze'),false);
@@ -58,7 +58,7 @@ test('rendered history discovery reads only explicit selection; page analysis ke
 });
 test('lost history response keeps original idempotency request instead of new analysis',async t=>{
  const calls=[];let lose=true;globalThis.fetch=async(url,options)=>{const body=options?.body&&JSON.parse(options.body);if(url==='/api/agents/discovery')return response({instances:[{id:'i',backend:'codex',kind:'cli',capabilities:{}}]});if(url.endsWith('/entries')||url.endsWith('/continuity'))return response({entries:[]});if(url.endsWith('/discover'))return response({data:[{sessionRef:'ref',title:'record',readable:true}],issues:[],complete:true});if(url.endsWith('/read'))return response({bodyVersion:'v',messages:[{role:'user',type:'message',text:'body',sourceRef:'byte:0'}],coverage:{state:'complete',start:0,end:30,totalBytes:30}});if(url.endsWith('/analyze')){calls.push(body);if(lose)throw Error('lost');return response({runId:'original-run',state:'running',coverage:body.range});}throw Error(url);};
- await render(t,SessionsPage,{projects:[{id:'p'}]});await click(button('读取历史目录'));await click(button('读取正文'));await click(button('分析选中内容'));assert.match(document.body.textContent,/原分析请求结果未确认/);
+ await render(t,SessionsPage,{projects:[{id:'p'}]});await click(button('刷新目录'));await click(button('读取正文'));await click(button('分析选中内容'));assert.match(document.body.textContent,/原分析请求结果未确认/);
  assert.equal(button('分析选中内容').matches(':disabled'),true);
  await click(button('分析选中内容'));assert.equal(calls.length,1);
  lose=false;await click(button('核实同一历史请求'));

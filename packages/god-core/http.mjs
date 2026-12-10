@@ -80,9 +80,9 @@ export class WorkbenchServer {
       throw new WorkbenchError('not_found','页面数据不存在。',404);
     }
     requireValue(req.method==='GET','method_not_allowed','不支持的请求方法。',405);
-    const files={'/':'index.html','/index.html':'index.html','/app.js':'app.js','/app.css':'app.css'};requireValue(Object.hasOwn(files,path),'not_found','页面不存在。',404);
+    const files={'/':'index.html','/index.html':'index.html','/app.js':'app.js','/app.css':'app.css','/darwin-finch.png':'darwin-finch.png'};requireValue(Object.hasOwn(files,path),'not_found','页面不存在。',404);
     let bytes;try{bytes=readFileSync(join(this.assets,files[path]));}catch{throw new WorkbenchError('ui_not_built','工作台界面尚未构建。',503);}
-    res.writeHead(200,{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':path.endsWith('.css')?'text/css; charset=utf-8':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(bytes);
+    res.writeHead(200,{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':path.endsWith('.css')?'text/css; charset=utf-8':path.endsWith('.png')?'image/png':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"});res.end(bytes);
   }catch(error){if(res.headersSent){res.end();return;}json(res,error instanceof WorkbenchError?error.status:500,{error:{code:error.code??'operation_failed',message:safeError(error),retryAutomatically:false}});}}
   runInput(id){
     const run=this.g.store.runRecord(id),input=run?.inputId&&this.g.store.input(run.inputId);
@@ -198,13 +198,14 @@ export class WorkbenchServer {
     if(path==='/api/requirements/prepare'){const p=await this.w.prepare(b.projectId,b.objectId,b.type,b.sourceId,b.selectionId,b),project=this.w.project(b.projectId),source=key=>p.origin==='legacy'?'legacy':Object.hasOwn(project.integrations?.[key]??{},'enabled')?'project':'global';return {...select(p,['projectId','sourceId','mappingRevision','snapshotId','sourceKey','requirement','existingDeliveryId','directoryMode','directory','repositories','integrationDigest','prepareHash']),integrations:{origin:p.origin,flux:{enabled:p.integrationSnapshot?.flux.enabled??true,source:source('flux')},loopx:{enabled:p.integrationSnapshot?.loopx.enabled??true,source:source('loopx')}}};}
     if(path==='/api/deliveries')return deliveryView(await this.w.start(b));
     let m=/^\/api\/deliveries\/([\w-]+)\/actions$/.exec(path);
-    if(m){const id=m[1];if(this.w.roomRunner.owns(id)){const allowed={notifications:['enabled'],keep_source:['snapshotId','materialDigest','issueId'],decide:['note','replyToMessageId','approveImplementation','reviseDesign','autoRelease'],pause:[],inspect:[],continue:[],reauthorize_source:[],refresh_source:[],adopt:['snapshotId']}[b.action];if(allowed)requireValue(Object.keys(b).every(k=>['action','expectedRevision','requestKey',...allowed].includes(k)),'invalid_request','房间操作含未知字段。',400);}let value;switch(b.action){
+    if(m){const id=m[1];if(this.w.roomRunner.owns(id)){const allowed={notifications:['enabled'],keep_source:['snapshotId','materialDigest','issueId'],decide:['note','replyToMessageId','approveImplementation','reviseDesign','autoRelease'],pause:[],cancel:[],inspect:[],continue:[],reauthorize_source:[],refresh_source:[],adopt:['snapshotId']}[b.action];if(allowed)requireValue(Object.keys(b).every(k=>['action','expectedRevision','requestKey',...allowed].includes(k)),'invalid_request','房间操作含未知字段。',400);}let value;switch(b.action){
       case 'notifications':this.w.setNotifications(id,b.expectedRevision,b.enabled);value=this.w.view(id);break;
       case 'retry_documents':value=await this.w.retryDocuments(id,b.expectedRevision);break;
       case 'upgrade_workflow':value=await this.w.upgradeWorkflow(id,b.expectedRevision);break;
       case 'keep_source':value=await this.w.keepSource(id,b);break;
       case 'decide':value=await this.w.decide(id,b);break;
       case 'pause':await this.w.pause(id,b.expectedRevision);value=this.w.view(id);break;
+      case 'cancel':value=await this.w.cancel(id,b.expectedRevision);break;
       case 'inspect':value=await this.w.inspect(id);break;
       case 'continue':value=await this.w.continue(id,b.expectedRevision);break;
       case 'reauthorize_source':value=await this.w.reauthorizeSource(id,b.expectedRevision);break;

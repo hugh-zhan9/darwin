@@ -122,15 +122,19 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  <footer><button className="text-button" onClick={()=>goSettings(project)}>项目设置</button>{collaboration==='single'&&<button className="primary" disabled={!project||!directory||(autoRelease.enabled&&!autoRelease.environments.length)||preview.loading||!!preview.error} onClick={()=>perform(start,'正在核对需求并启动分析…')}>开始分析</button>}</footer>
  </>}</section>);
  const displayedTypes = types.length > 0 ? types : (scope?.space && scope?.types?.length ? scope.types.filter(id => KNOWN_MEEGLE_TYPE_LABELS[id]).map(id => ({ id, name: KNOWN_MEEGLE_TYPE_LABELS[id] })) : []);
+ const spaceName = scope?.space ? (catalog?.spaces.find(s => s.id === scope.space)?.name ?? scope.space) : '';
+ const scopeParts = [scope?.profile && scope.profile !== 'default' ? scope.profile : '', spaceName].filter(Boolean);
  return <>{saveError&&<p className="alert" role="alert">选择未能保存：{saveError.message}</p>}
  {localError&&<p className="alert" role="alert">{localError.message}</p>}
  <section className="panel">
  <div className="toolbar hub-toolbar"><label className="grow">需求名称或编号<input value={query} onChange={e=>setQuery(e.target.value)} placeholder="输入后自动搜索"/></label><button disabled={loading||metadataLoading} onClick={()=>{forcedRefresh.current=true;setMetadataRefresh(v=>v+1);}}>{loading||metadataLoading?'正在同步…':'刷新'}</button></div>
  {displayedTypes.length>0&&<fieldset className="requirement-types" disabled={metadataLoading && !types.length}><legend>工作项类型</legend><div className="row">{displayedTypes.map(t=><label className="check" key={t.id}><input type="checkbox" checked={scope.types.includes(t.id)} onChange={e=>saveScope({...scope,types:e.target.checked?[...scope.types,t.id]:scope.types.filter(v=>v!==t.id)})}/>{t.name}</label>)}</div></fieldset>}
- <p className="subtle">自动同步与我相关的未完成项{scope?.profile?` · ${scope.profile}${scope.space?' / '+(catalog?.spaces.find(s=>s.id===scope.space)?.name??scope.space):''}`:''}</p>
+ <p className="subtle">自动同步与我相关的未完成项{scopeParts.length?` · ${scopeParts.join(' / ')}`:''}</p>
  <details className="subtle-details" open={editing} onToggle={e=>setEditing(e.currentTarget.open)}><summary>来源设置</summary>
- <div className="toolbar"><label>本机 Meegle 配置<input value={profileDraft} onChange={e=>setProfileDraft(e.target.value)}/></label><button disabled={!scope||!profileDraft.trim()||profileDraft.trim()===scope.profile} onClick={()=>{setCatalog(null);saveScope({...scope,profile:profileDraft.trim(),space:'',types:[]});}}>使用此配置</button></div>
  {catalog&&<label>飞书空间<select value={scope?.space??''} onChange={e=>saveScope({...scope,space:e.target.value,types:[]})}><option value="">选择空间</option>{catalog.spaces.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label>}
+ <details className="subtle-details"><summary>多账号配置（默认无需修改）</summary>
+ <div className="toolbar"><label>本机 Meegle 配置<input value={profileDraft} onChange={e=>setProfileDraft(e.target.value)}/></label><button disabled={!scope||!profileDraft.trim()||profileDraft.trim()===scope.profile} onClick={()=>{setCatalog(null);saveScope({...scope,profile:profileDraft.trim(),space:'',types:[]});}}>使用此配置</button></div>
+ </details>
  </details></section>
  {(metadataLoading||loading)&&<p role="status">{metadataLoading?'正在读取飞书空间和工作项类型…':groups?.some(g=>g.refreshing)?'已显示缓存，正在后台更新…':'正在同步需求…'}</p>}
  {!groups&&!loading&&!metadataLoading&&!localError&&<div className="empty"><h2>从实际需求开始</h2><p>选择飞书空间和工作项类型后自动同步，无需关联工程项目。</p></div>}

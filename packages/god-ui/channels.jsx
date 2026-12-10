@@ -1,6 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import qrcode from './vendor/qrcode.mjs';
-import {api} from './api.mjs';
+import {api, peekCache} from './api.mjs';
 import {Dialog} from './components.jsx';
 
 const states = {
@@ -73,8 +73,17 @@ function statusClass(status) {
   return 'status neutral';
 }
 
+function extractChannelsView(data) {
+  if (!data) return {channels: null, connections: null};
+  return {
+    channels: (data.channels ?? []).filter(channel => channel.status !== 'planned'),
+    connections: Boolean(data.telegram || data.wechat) ? data : null
+  };
+}
+
 export function ChannelsPage({refreshKey = 0} = {}) {
-  const [channels, setChannels] = useState(null), [connections, setConnections] = useState(null);
+  const initialView = extractChannelsView(peekCache('/channels'));
+  const [channels, setChannels] = useState(() => initialView.channels), [connections, setConnections] = useState(() => initialView.connections);
   const [error, setError] = useState(null), [warning, setWarning] = useState(null);
   const [testing, setTesting] = useState(null), [probes, setProbes] = useState({});
   const [editing, setEditing] = useState(null), [saving, setSaving] = useState(false), [saveError, setSaveError] = useState(null);
@@ -92,11 +101,11 @@ export function ChannelsPage({refreshKey = 0} = {}) {
         const data = await api('/channels');
         if (!live || operation.current) return;
         setError(null);
-        setChannels((data.channels ?? []).filter(channel => channel.status !== 'planned'));
-        const hasEnrollment = Boolean(data.telegram || data.wechat);
-        setConnections(hasEnrollment ? data : null);
-        if (hasEnrollment && (pending(data.telegram?.status) || pending(data.wechat?.status))) timer = setTimeout(load, 1500);
-      } catch (e) { if (live && !operation.current) setError(e); }
+        const view = extractChannelsView(data);
+        setChannels(view.channels);
+        setConnections(view.connections);
+        if (view.connections && (pending(data.telegram?.status) || pending(data.wechat?.status))) timer = setTimeout(load, 1500);
+      } catch (e) { if (live && !operation.current && (refresh > 0 || !peekCache('/channels'))) setError(e); }
     }
     void load();
     return () => { live = false; clearTimeout(timer); };

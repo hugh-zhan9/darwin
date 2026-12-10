@@ -160,6 +160,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); }
 }
 .brand { display: flex; align-items: center; gap: 9px; font-size: 18px; font-weight: 660; letter-spacing: -.035em; white-space: nowrap; }
 .brand-mark { color: var(--accent); flex: none; }
+.brand-finch { border-radius: 7px; object-fit: contain; display: block; }
 .brand small { border-left: 1px solid var(--line); padding-left: 11px; margin-left: 4px; letter-spacing: 0; font-weight: 450; }
 .connection { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .connection, .chrome-actions { display: flex; align-items: center; gap: 8px; }
