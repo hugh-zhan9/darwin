@@ -334,3 +334,110 @@ export async function evolutionAction(gateway, input) {
   if (['resume', 'run', 'retry'].includes(action)) evo.track(evo.tick()).catch(error => gateway.diagnostic('evolution.tick_failed', {}, error));
   return { message, ...evolutionOverview(gateway) };
 }
+
+export function bugWatchOverview(gateway, { watchId } = {}) {
+  const { bugWatch } = gateway;
+  return {
+    available: Boolean(bugWatch),
+    projects: Object.keys(gateway.config?.projects ?? {}),
+    agents: ['codex', 'claude', 'pi', 'agy'],
+    defaultKnowledgeBaseDir: join(gateway.config.stateDir, 'knowledge'),
+    watches: bugWatch ? bugWatch.listWatches().map(watch => ({
+      ...watch, resolvedKnowledgeRoot: bugWatch.knowledgeBase.resolveRoot(watch),
+    })) : [],
+    runs: bugWatch ? bugWatch.listRuns(watchId)
+      .sort((a, b) => (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt))
+      .slice(0, 100)
+      .map(run => ({
+        id: run.id, watchId: run.watchId, workItemId: run.workItemId, bugTitle: run.bugTitle,
+        workItemUrl: run.workItemUrl, state: run.state, interruptedState: run.interruptedState,
+        e2eMode: run.e2eMode, fixAttempt: run.fixAttempt, error: run.error, rootCause: run.rootCause,
+        resolution: run.resolution, alreadyFixed: run.alreadyFixed, closeResult: run.closeResult,
+        writebackState: run.writebackState, createdAt: run.createdAt, updatedAt: run.updatedAt,
+        targetBranch: run.watch?.git?.targetBranch, watchName: run.watch?.name, projectId: run.watch?.projectId,
+      })) : [],
+  };
+}
+
+function bugWatchRunView(run) {
+  if (!run) return run;
+  return {
+    ...run,
+    targetBranch: run.targetBranch ?? run.watch?.git?.targetBranch,
+    watchName: run.watchName ?? run.watch?.name,
+    projectId: run.projectId ?? run.watch?.projectId,
+  };
+}
+
+export function bugWatchRunDetail(gateway, id) {
+  const { bugWatch } = gateway;
+  requireValue(bugWatch, 'bug_watch_unavailable', '缺陷哨兵未启用。', 503);
+  const run = bugWatch.getRun(id);
+  requireValue(run, 'bug_watch_run_missing', 'BugWatch 运行不存在。', 404);
+  return { run: bugWatchRunView(run) };
+}
+
+export async function bugWatchKnowledge(gateway, watchId, relativePath) {
+  const { bugWatch } = gateway;
+  requireValue(bugWatch, 'bug_watch_unavailable', '缺陷哨兵未启用。', 503);
+  const watch = bugWatch.getWatch(watchId);
+  requireValue(watch, 'bug_watch_missing', 'BugWatch 规则不存在。', 404);
+  const root = bugWatch.knowledgeBase.resolveRoot(watch);
+  if (relativePath) {
+    try { return { root, file: await bugWatch.readKnowledgeFile(watchId, relativePath) }; }
+    catch (error) {
+      if (error instanceof WorkbenchError) throw error;
+      if (error?.code === 'ENOENT') throw new WorkbenchError('knowledge_not_found', '知识库文件不存在。', 404);
+      throw new WorkbenchError('invalid_path', error?.message || '知识库文件路径无效。', 400);
+    }
+  }
+  return { root, files: await bugWatch.listKnowledgeFiles(watchId) };
+}
+
+export async function bugWatchAction(gateway, body) {
+  const { bugWatch } = gateway;
+  requireValue(bugWatch, 'bug_watch_unavailable', '缺陷哨兵未启用。', 503);
+  const { action, id } = body;
+  switch (action) {
+    case 'save_watch': {
+      const watch = bugWatch.saveWatch(body.watch);
+      return { watch: { ...watch, resolvedKnowledgeRoot: bugWatch.knowledgeBase.resolveRoot(watch) }, message: '已保存缺陷哨兵规则。' };
+    }
+    case 'delete_watch': {
+      requireValue(typeof id === 'string' && id, 'invalid_request', '需指定缺陷哨兵规则。', 400);
+      requireValue(bugWatch.deleteWatch(id), 'bug_watch_missing', 'BugWatch 规则不存在。', 404);
+      return { deleted: true, id, message: '已删除缺陷哨兵规则。' };
+    }
+    case 'toggle_watch': {
+      requireValue(typeof id === 'string' && id, 'invalid_request', '需指定缺陷哨兵规则。', 400);
+      const watch = bugWatch.toggleWatch(id, body.enabled);
+      return { watch, message: watch.enabled ? '已启用缺陷哨兵。' : '已暂停缺陷哨兵。' };
+    }
+    case 'poll_watch': {
+      requireValue(typeof id === 'string' && id, 'invalid_request', '需指定缺陷哨兵规则。', 400);
+      const result = await bugWatch.pollWatch(id);
+      return { ...result, message: `巡检完成：发现 ${result.detected} 条缺陷，新建 ${result.createdRunIds.length} 条修复任务。` };
+    }
+    case 'retry_run': {
+      const run = await bugWatch.retryRun(id);
+      return { run: bugWatchRunView(run), message: '已重新发起缺陷修复任务。' };
+    }
+    case 'cancel_run': {
+      const run = await bugWatch.cancelRun(id);
+      return { run: bugWatchRunView(run), message: '已取消缺陷修复任务。' };
+    }
+    case 'inspect_run': {
+      const run = await bugWatch.inspectRun(id);
+      return { run: bugWatchRunView(run), message: '已完成远端状态核实。' };
+    }
+    case 'preview_writeback': {
+      const preview = await bugWatch.previewWriteback(id, { comment: body.comment, targetState: body.targetState });
+      return { preview, run: bugWatchRunView(bugWatch.getRun(id)), message: '已生成 Meegle 回写预览。' };
+    }
+    case 'confirm_writeback': {
+      const result = await bugWatch.confirmWriteback(id, body.preview);
+      return { result, run: bugWatchRunView(bugWatch.getRun(id)), message: '已完成 Meegle 回写确认。' };
+    }
+    default: throw new WorkbenchError('invalid_action', '不支持的缺陷哨兵操作。', 400);
+  }
+}

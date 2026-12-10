@@ -87,6 +87,10 @@ export class Store {
         CREATE TABLE IF NOT EXISTS wb_operations (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_notices (id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, message_id TEXT);
         CREATE TABLE IF NOT EXISTS wb_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS bug_watches (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS bug_watch_runs (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS bug_watch_runs_watch ON bug_watch_runs(json_extract(data,'$.watchId'));
+        CREATE UNIQUE INDEX IF NOT EXISTS bug_watch_runs_dedupe ON bug_watch_runs(json_extract(data,'$.watchId'), json_extract(data,'$.workItemId'), json_extract(data,'$.contentDigest'));
         CREATE TABLE IF NOT EXISTS wb_local_requirements (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_connections (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_projects (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -592,6 +596,22 @@ export class Store {
   localRequirement(id) { return this.workRecord('wb_local_requirements', id); }
   localRequirements() { return this.workRows('wb_local_requirements'); }
   saveLocalRequirement(row, expected) { return this.saveWork('wb_local_requirements', row, expected); }
+  bugWatch(id) { return this.workRecord('bug_watches', id); }
+  bugWatches() { return this.workRows('bug_watches'); }
+  saveBugWatch(row, expected) { return this.saveWork('bug_watches', row, expected); }
+  deleteBugWatch(id) { return this.db.prepare('DELETE FROM bug_watches WHERE id=?').run(id).changes > 0; }
+  bugWatchRun(id) { return this.workRecord('bug_watch_runs', id); }
+  bugWatchRuns(watchId) {
+    if (watchId === undefined) return this.workRows('bug_watch_runs');
+    return this.db.prepare("SELECT * FROM bug_watch_runs WHERE json_extract(data,'$.watchId')=? ORDER BY rowid").all(watchId)
+      .map(({ id, revision, data }) => ({ ...JSON.parse(data), id, revision }));
+  }
+  saveBugWatchRun(row, expected) { return this.saveWork('bug_watch_runs', row, expected); }
+  findBugWatchRunByDigest(watchId, workItemId, contentDigest) {
+    const row = this.db.prepare("SELECT id FROM bug_watch_runs WHERE json_extract(data,'$.watchId')=? AND json_extract(data,'$.workItemId')=? AND json_extract(data,'$.contentDigest')=?")
+      .get(watchId, workItemId, contentDigest);
+    return row && this.bugWatchRun(row.id);
+  }
   pruneWorkbenchEvents(keep = 5000) {
     if (!Number.isSafeInteger(keep) || keep < 1) return 0;
     return this.db.prepare('DELETE FROM wb_events WHERE seq <= (SELECT seq FROM wb_events ORDER BY seq DESC LIMIT 1 OFFSET ?)').run(keep).changes;

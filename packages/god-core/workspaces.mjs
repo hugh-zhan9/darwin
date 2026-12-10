@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, existsSync, readdirSync, lstatSync, statSync } from 'node:fs';
-import { join, relative, isAbsolute } from 'node:path';
+import { basename, join, relative, isAbsolute } from 'node:path';
 import { requireValue } from './errors.mjs';
 const grants = new WeakMap();
 export const within = (root, path) => { const rel = relative(root, path); return rel === '' || !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'); };
@@ -34,6 +34,35 @@ export function createWorkspace(config, deliveryId, repoIndex, root, branch) {
   requireValue(branch===undefined||[`god-delivery/${deliveryId.slice(0,12)}`,`task/${deliveryId.slice(0,12)}`].includes(branch),'invalid_workspace','工作区分支身份无效。');
   git(root, branch?['worktree','add','-b',branch,path,base]:['worktree', 'add', '--detach', path, base]);
   return { path: grantWorkspace(config, `${deliveryId}-${repoIndex}`, path), root, base, ...(branch?{branch}:{}) };
+}
+
+export function createBugWatchWorkspace(config, runId, repoIndex, root, branch, baseRef = 'HEAD') {
+  requireValue(typeof runId === 'string' && /^[a-f0-9-]{36}$/.test(runId) && Number.isSafeInteger(repoIndex) && repoIndex >= 0,
+    'invalid_workspace', 'BugWatch 工作区身份无效。', 400);
+  requireValue(typeof branch === 'string' && /^[a-zA-Z0-9._/-]{1,120}$/.test(branch) && !branch.includes('..') &&
+    !/^[\/.-]/.test(branch) && !branch.endsWith('/') && !branch.endsWith('.lock'), 'invalid_branch', 'Git 分支名无效。', 400);
+  const parent = join(config.stateDir, 'workbench-worktrees');
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  requireValue(realpathSync(parent) === parent, 'invalid_workspace', 'BugWatch 工作区父目录不能包含链接。');
+  const id = `bugwatch-${runId}-${repoIndex}`, path = join(parent, id);
+  requireValue(!lstatSync(path, { throwIfNoEntry: false }), 'invalid_workspace', 'BugWatch 工作区路径已存在。');
+  const base = git(root, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]);
+  git(root, ['worktree', 'add', '-b', branch, path, base]);
+  return { path: grantWorkspace(config, id, path), root, base, branch };
+}
+
+export function removeBugWatchWorkspace(config, root, worktreePath) {
+  const parent = realpathSync(join(config.stateDir, 'workbench-worktrees')), id = basename(worktreePath);
+  requireValue(id.startsWith('bugwatch-') && within(parent, worktreePath), 'invalid_workspace', '仅可清理 BugWatch 私有工作区。');
+  const entry = lstatSync(worktreePath, { throwIfNoEntry: false });
+  if (entry) {
+    requireValue(!entry.isSymbolicLink() && realpathSync(worktreePath) === worktreePath, 'invalid_workspace', 'BugWatch 工作区路径不能包含链接。');
+    git(root, ['worktree', 'remove', '--force', worktreePath]);
+  } else {
+    git(root, ['worktree', 'prune']);
+  }
+  const map = grants.get(config);
+  if (map?.get(id) === worktreePath) map.delete(id);
 }
 
 // Bounded project discovery; explicit directory selection still passes repository().

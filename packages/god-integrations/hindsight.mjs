@@ -132,7 +132,7 @@ export class HindsightMemory {
     return text;
   }
 
-  async retain(input) { return this.#retain(input, randomUUID()); }
+  async retain(input) { return this.#retain(input, typeof input?.documentId === 'string' && input.documentId.trim() ? input.documentId.trim() : randomUUID()); }
 
   #retain({ projectId, bankId, title, content, kind = 'note', tags = [], metadata = {} }, documentId) {
     const project = this.bankForProject(projectId);

@@ -7,6 +7,7 @@ import { policyFor, assertPolicyRun, legacyToolPolicy } from './tool-policy.mjs'
 import { assertStateReadable, compatibilityError } from '../packages/god-core/runtime-compat.mjs';
 import { WorkbenchNotices } from '../packages/god-feishu/workbench.mjs';
 import { Workflow } from '../packages/god-workflow/service.mjs';
+import { BugWatchService } from '../packages/god-workflow/bug-watch.mjs';
 import { normalizeMessage, normalizeCallback } from './feishu.mjs';
 import { isChannelMessage, isChannelCallback, isChannelOwner } from './channels/index.mjs';
 import { sessionStatus, turnStatus, sessionEntry, nextAction } from './presentation.mjs';
@@ -205,6 +206,7 @@ export class Gateway {
     this.workitems = new WorkItems({ gateway:this, providers:sourceProviders });
     this.evolution = new Evolution({ gateway: this });
     this.workflow = new Workflow({ gateway: this });
+    this.bugWatch = new BugWatchService({ gateway: this });
     this.workbenchNotices = new WorkbenchNotices(this);
     this.continuity = new ChatContinuity(this);
     this.continuityOwners = new ContinuityOwners(this);
@@ -436,7 +438,7 @@ export class Gateway {
     }
   }
   interruptAndWait(id, runId) { this.store.assertSessionWritable(id); this.cancelArtifacts(id, runId); return this.agentFor(id).interruptAndWait(id, runId); }
-  async close() { clearInterval(this.readIdleTimer); this.workbenchNotices.close(); this.workflow.close(); this.evolution.close(); this.workitems.close();this.collaborations.close(); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
+  async close() { clearInterval(this.readIdleTimer); this.workbenchNotices.close(); this.bugWatch.close(); this.workflow.close(); this.evolution.close(); this.workitems.close();this.collaborations.close(); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
 
   async restore() {
     assertStateReadable(this.store.dir);
@@ -444,6 +446,7 @@ export class Gateway {
     this.handoffs.recover();
     this.collaborations.recover();
     this.workflow.recover(); this.evolution.recover(); this.evolution.start();
+    this.bugWatch.recover(); this.bugWatch.start();
     this.workitems.recover();this.workitems.start();
     const notify = async (target, text) => {
       try { await this.notice(target, text); }
