@@ -2,11 +2,25 @@ import React, {useEffect, useState} from 'react';
 import {api} from './api.mjs';
 import {Markdown} from './components.jsx';
 
-const tabs = [['search', '语义检索 & Reflect'], ['browse', '记忆浏览'], ['retain', '写入与纠偏']];
+const tabs = [['search', '智能检索'], ['browse', '近期记录'], ['retain', '记录经验']];
+
+const MEMORY_TYPE_LABELS = {
+  world: '事实',
+  experience: '经验',
+  observation: '观察',
+  opinion: '观点',
+  note: '笔记'
+};
+
+function formatMemoryType(type) {
+  if (!type) return '记录';
+  return MEMORY_TYPE_LABELS[String(type).toLowerCase()] ?? type;
+}
 
 export function MemoryPage({projects}) {
   const [status, setStatus] = useState(null), [error, setError] = useState(null);
   const [selection, setSelection] = useState(null), [bank, setBank] = useState(''), [tab, setTab] = useState('search');
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const projectId = selection ?? projects[0]?.id ?? '';
   const policy = status?.projects[projectId];
   const bankId = projectId ? policy?.bankId : bank;
@@ -18,52 +32,66 @@ export function MemoryPage({projects}) {
   }, []);
 
   return <>
-    <header className="page-head"><div><small>KNOWLEDGE</small><h1>项目记忆</h1><p>查询历史上下文，记录已确认的经验与事实纠偏。</p></div></header>
-    <div className="memory-layout">
-      <aside className="memory-sidebar">
-        <section className="panel" aria-label="Hindsight 状态">
-          <div className="row between"><h2>Hindsight 状态</h2>
-            {status && <span className={'status ' + (status.online ? 'success' : 'attention')}><span className={'dot-live ' + (status.online ? 'online' : 'offline')}/>{status.online ? '在线' : '离线'}</span>}
-          </div>
-          {error && <p role="alert" className="alert">{error.message}</p>}
-          {!status && !error && <p role="status" className="subtle">正在检测服务…</p>}
-          {status && <>
-            <p className="subtle">服务响应 · {status.latencyMs} ms</p>
-            <h3>可用 Banks</h3>
-            {status.banks.length ? <ul className="bank-list">{status.banks.map(item => <li key={item.bank_id}>
-              <code>{item.bank_id}</code><small>{status.bankFacts[item.bank_id] == null ? '事实数不可用' : status.bankFacts[item.bank_id] + ' 条事实'}</small>
-            </li>)}</ul> : <p className="subtle">未发现可用的 Bank。</p>}
-          </>}
-        </section>
-        <section className="panel memory-scope">
-          <label>工程项目<select value={projectId} onChange={e => setSelection(e.target.value)}>
-            <option value="">指定 Bank ID</option>
-            {projects.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}
-          </select></label>
-          {!projectId && <form onSubmit={e => { e.preventDefault(); setBank(e.currentTarget.elements.bank.value.trim()); }}>
-            <label>Bank ID<input name="bank" list="memory-banks" required defaultValue={bank}/></label>
+    <header className="page-head"><div><h1>项目记忆</h1><p>查询历史上下文，记录已确认的经验与事实纠偏。</p></div></header>
+    <div className="toolbar">
+      <label>工程项目<select value={projectId} onChange={e => {
+        const val = e.target.value;
+        setSelection(val);
+        if (!val) setSettingsOpen(true);
+      }}>
+        {projects.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}
+        <option value="">指定 Bank ID</option>
+      </select></label>
+      {status ? (
+        <span className={'status ' + (status.online ? 'success' : 'attention')}>
+          <span className={'dot-live ' + (status.online ? 'online' : 'offline')}/>
+          {status.online ? '记忆服务在线' : '记忆服务离线'}
+        </span>
+      ) : !error ? (
+        <span className="status neutral" role="status">正在检测服务…</span>
+      ) : null}
+      <button type="button" aria-expanded={settingsOpen} aria-pressed={settingsOpen} onClick={() => setSettingsOpen(open => !open)}>
+        记忆设置
+      </button>
+    </div>
+    {error && <p role="alert" className="alert">{error.message}</p>}
+    {settingsOpen && (
+      <section className="panel" aria-label="记忆设置">
+        {projectId && policy && <MemoryPolicy key={projectId} projectId={projectId} policy={policy} overrides={status.projectOverrides[projectId]}
+          saved={(result, patch) => setStatus(current => ({
+            ...current, projects: {...current.projects, [projectId]: result},
+            projectOverrides: {...current.projectOverrides, [projectId]: {...current.projectOverrides[projectId], ...patch}}
+          }))}/>}
+        <details className="task-advanced subtle-details" open={!projectId}>
+          <summary>高级诊断</summary>
+          {status && (
+            <>
+              <p className="subtle">服务响应延迟 · {status.latencyMs} ms</p>
+              <h3>可用 Banks</h3>
+              {status.banks.length ? <ul className="bank-list">{status.banks.map(item => <li key={item.bank_id}>
+                <code>{item.bank_id}</code><small>{status.bankFacts[item.bank_id] == null ? '事实数不可用' : status.bankFacts[item.bank_id] + ' 条事实'}</small>
+              </li>)}</ul> : <p className="subtle">未发现可用的 Bank。</p>}
+            </>
+          )}
+          <form className="memory-policy" onSubmit={e => { e.preventDefault(); setSelection(''); setBank(e.currentTarget.elements.bank.value.trim()); }}>
+            <label>指定 Bank ID<input name="bank" list="memory-banks" required defaultValue={bank} placeholder="输入自定义 Bank ID"/></label>
             <datalist id="memory-banks">{status?.banks.map(item => <option key={item.bank_id} value={item.bank_id}/>)}</datalist>
             <button>使用 Bank</button>
-          </form>}
-          {projectId && policy && <MemoryPolicy key={projectId} projectId={projectId} policy={policy} overrides={status.projectOverrides[projectId]}
-            saved={(result, patch) => setStatus(current => ({
-              ...current, projects: {...current.projects, [projectId]: result},
-              projectOverrides: {...current.projectOverrides, [projectId]: {...current.projectOverrides[projectId], ...patch}}
-            }))}/>}
-        </section>
-      </aside>
-      <section className="memory-content">
-        <div className="segmented" aria-label="记忆操作" role="group">
-          {tabs.map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}
-        </div>
-        <p className="subtle memory-bank">当前 Bank · {bankId ? <code>{bankId}</code> : '未选择'}</p>
-        <div key={projectId + ':' + bankId}>
-          {tab === 'search' && <MemorySearch scope={scope} ready={Boolean(projectId || bankId)}/>}
-          {tab === 'browse' && <MemoryBrowse bankId={bankId}/>}
-          {tab === 'retain' && <MemoryRetain scope={scope} ready={Boolean(projectId || bankId)}/>}
-        </div>
+          </form>
+        </details>
       </section>
-    </div>
+    )}
+    <section className="memory-content">
+      <div className="segmented" aria-label="记忆操作" role="group">
+        {tabs.map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}
+      </div>
+      <p className="subtle memory-bank">当前记忆库 · {bankId ? <code>{bankId}</code> : '未选择'}</p>
+      <div key={projectId + ':' + bankId}>
+        {tab === 'search' && <MemorySearch scope={scope} ready={Boolean(projectId || bankId)}/>}
+        {tab === 'browse' && <MemoryBrowse bankId={bankId}/>}
+        {tab === 'retain' && <MemoryRetain scope={scope} ready={Boolean(projectId || bankId)}/>}
+      </div>
+    </section>
   </>;
 }
 
@@ -84,7 +112,7 @@ function MemoryPolicy({projectId, policy, overrides, saved}) {
     } catch (e) { setNotice({error: true, text: e.message}); }
     finally { setBusy(false); }
   }
-  return <form className="memory-policy" onSubmit={save}><h3>项目记忆策略</h3>
+  return <form onSubmit={save}><h3>项目记忆策略</h3>
     <fieldset className="dialog-content" disabled={busy}>
       <label>启用状态<select name="enabled" defaultValue={String(overrides?.enabled ?? 'inherit')}>
         <option value="inherit">继承全局设置</option><option value="true">启用</option><option value="false">禁用</option>
@@ -116,15 +144,14 @@ function MemorySearch({scope, ready}) {
     <form className="panel memory-form" onSubmit={submit}>
       <label>查询词<input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="例如：这个项目为什么这样设计？" required/></label>
       <div className="row">
-        <button value="search" className="primary" disabled={!ready || !query.trim() || busy}>语义召回</button>
-        <button value="reflect" disabled={!ready || !query.trim() || busy}>深度 Reflect</button>
+        <button value="search" className="primary" disabled={!ready || !query.trim() || busy}>语义搜索</button>
+        <button value="reflect" disabled={!ready || !query.trim() || busy}>深度总结</button>
       </div>
-      <p className="subtle">历史只读参考，不构成授权。</p>
     </form>
     {busy && <p role="status">正在查询记忆…</p>}
     {error && <p className="alert" role="alert">{error.message}</p>}
     {result?.results && <MemoryRecords items={result.results}/>}
-    {result?.text !== undefined && <article className="panel"><h2>Reflect 结果</h2><Markdown text={result.text}/></article>}
+    {result?.text !== undefined && <article className="panel"><h2>深度总结</h2><Markdown text={result.text}/></article>}
   </>;
 }
 
@@ -152,7 +179,7 @@ function MemoryRecords({items, documents = false}) {
   return items.length ? <div className="memory-records">{items.map(item => {
     const date = item.date ?? item.occurred_start ?? item.mentioned_at ?? item.created_at;
     return <article className="panel memory-record" key={item.id}>
-      <div className="row between"><span className="cap-chip">{documents ? '文档' : item.type}</span>{date && <time className="subtle">{new Date(date).toLocaleString('zh-CN')}</time>}</div>
+      <div className="row between"><span className="cap-chip">{documents ? '文档' : formatMemoryType(item.type)}</span>{date && <time className="subtle">{new Date(date).toLocaleString('zh-CN')}</time>}</div>
       {documents ? <h3>{item.metadata?.title ?? item.id}</h3> : <p>{item.text}</p>}
       {item.tags?.length > 0 && <div className="chips">{item.tags.map((tag, i) => <span className="cap-chip" key={i}>{tag}</span>)}</div>}
     </article>;

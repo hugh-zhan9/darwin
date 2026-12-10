@@ -40,19 +40,21 @@ test('requirements hub defaults to the existing zero-project Meegle view', () =>
 
 test('memory status, scope and tabs render with escaped project identifiers', () => {
   const output = html(MemoryPage, {projects: [{id: '<script>unsafe()</script>'}]});
-  assert.match(output, /Hindsight 状态/);
+  assert.match(output, /role="status">正在检测服务/);
   assert.match(output, /工程项目.*指定 Bank ID/);
-  assert.match(output, /语义检索 &amp; Reflect.*记忆浏览.*写入与纠偏/);
+  assert.match(output, /aria-expanded="false"[^>]*>记忆设置/);
+  assert.match(output, /aria-pressed="true">智能检索.*近期记录.*记录经验.*深度总结/);
   assert.match(output, /&lt;script&gt;unsafe\(\)&lt;\/script&gt;/);
   assert.doesNotMatch(output, /<script>/);
 });
 
-test('channels renders its grid and local-only configuration guidance', () => {
+test('channels renders its loading state and local-only configuration guidance', () => {
   const output = html(ChannelsPage);
-  assert.match(output, /<h1>多渠道<\/h1>/);
-  assert.match(output, /class="channel-grid" aria-label="渠道状态"/);
+  assert.match(output, /<h1>消息渠道<\/h1>/);
+  assert.match(output, /role="status"[^>]*>正在读取渠道状态/);
   assert.match(output, /<details.*配置示例.*config\.json.*\.env/);
-  assert.match(output, /TELEGRAM_BOT_TOKEN.*QQ_BOT_APP_ID.*微信/s);
+  assert.match(output, /Bot 凭据仅存于本机.*\.env.*不要提交到仓库.*TELEGRAM_BOT_TOKEN/s);
+  assert.doesNotMatch(output, /QQ_BOT_APP_ID/);
 });
 
 async function render(t, Component, props, respond) {
@@ -140,16 +142,18 @@ test('rooms lists only Dark Room deliveries and saves or copies edited team temp
   assert.ok(document.querySelector('.list-surface'));
 });
 
-test('rooms without deliveries links to requirements and opens template management from the empty state', async t => {
+test('rooms without deliveries keeps requirements and team templates accessible from the top controls', async t => {
   const navigated = [];
   await render(t, RoomsPage, {deliveries: [], open() {}, navigate: page => navigated.push(page)}, path => ({
     '/api/room-templates': {items: [{id: 'default', name: '默认团队', memberCount: 3}], nextCursor: null},
     '/api/room-templates/default': {id: 'default', revision: 0, name: '默认团队', members: roomMembers}
   })[path]);
-  assert.match(document.querySelector('.empty').textContent, /当前还没有小黑屋交付.*飞书项目、GitHub 或本地需求/);
-  await click('前往需求中心');
+  const empty = document.querySelector('.empty');
+  assert.match(empty.textContent, /当前还没有小黑屋交付.*飞书项目、GitHub 或本地需求/);
+  assert.equal(empty.querySelector('button, a'), null);
+  await click('从需求中心发起小黑屋', document.querySelector('.page-head'));
   assert.deepEqual(navigated, ['requirements']);
-  await click('管理团队模板');
+  await click('团队模板', document.querySelector('[aria-label="小黑屋视图"]'));
   assert.ok(document.querySelector('.room-team-editor'));
 });
 
@@ -345,28 +349,35 @@ test('memory requests use the selected project and Bank, and never inject return
     '/api/memory/config': {...policy, bankId: body?.bankId, enabled: body?.enabled},
     '/api/memory/retain': {success: true}
   })[path]);
-  assert.match(document.body.textContent, /在线.*3 ms.*1 条事实/s);
+  assert.match(document.body.textContent, /记忆服务在线/);
+  assert.equal(document.querySelector('[aria-label="记忆设置"]'), null);
+  await click('记忆设置');
+  const diagnostics = document.querySelector('[aria-label="记忆设置"] details');
+  assert.equal(diagnostics.open, false);
+  await act(async () => diagnostics.querySelector('summary').click());
+  assert.equal(diagnostics.open, true);
+  assert.match(diagnostics.textContent, /3 ms.*1 条事实/s);
   assert.equal(document.querySelector('select[name=enabled]').value, 'inherit');
   await change('select[name=enabled]', 'true');
   await change('input[name=bankId]', 'custom');
   await click('保存策略');
   assert.deepEqual(calls.at(-1), ['/api/memory/config', {projectId: 'p', enabled: true, bankId: 'custom'}]);
   await change('input[type=search]', 'design');
-  await click('语义召回');
+  await click('语义搜索');
   assert.deepEqual(calls.at(-1), ['/api/memory/search', {projectId: 'p', query: 'design'}]);
   assert.match(document.body.textContent, /<img src=x/);
   assert.equal(document.querySelector('img'), null);
-  await click('深度 Reflect');
+  await click('深度总结');
   assert.equal(calls.at(-1)[0], '/api/memory/reflect');
   assert.match(document.body.textContent, /Synthesis.*<script>unsafe/s);
   assert.equal(document.querySelector('script'), null);
-  await click('记忆浏览');
+  await click('近期记录');
   assert.equal(calls.at(-1)[0], '/api/memory/list?bankId=custom&limit=30');
   assert.match(document.body.textContent, /最近记忆.*文档记录.*Document title/s);
-  await change('.memory-scope > label select', '');
+  await change('.toolbar > label select', '');
   await change('input[name=bank]', 'custom');
   await click('使用 Bank');
-  await click('写入与纠偏');
+  await click('记录经验');
   await change('select[name=kind]', 'correction');
   await change('input[name=title]', 'Correction');
   await change('textarea[name=content]', 'Corrected fact');
@@ -381,25 +392,37 @@ test('channel cards show backend metadata and only enabled implementations can b
     .map(([id, name, status]) => ({id, name, status, enabled: id === 'telegram', implemented: id === 'feishu' || id === 'telegram',
       protocol: 'Fixture protocol', accountId: 'owner', ownerConfigured: id === 'telegram', capabilities: {cards: true}, requiredEnv: ['BOT_TOKEN'], note: 'Fixture channel'}));
   const calls = await render(t, ChannelsPage, {}, path => path === '/api/channels' ? {channels} : {ok: true, status: 'connected', bot: {username: 'fixture_bot'}});
-  assert.equal(document.querySelectorAll('.channel-card').length, 4);
-  assert.deepEqual([...document.querySelectorAll('.channel-card button')].map(b => b.textContent), ['配置', '测试连通']);
-  assert.match(document.body.textContent, /Fixture protocol.*BOT_TOKEN/s);
-  await click('测试连通');
+  const cards = [...document.querySelectorAll('[aria-label="渠道列表"] .channel-card')];
+  assert.deepEqual(cards.map(card => card.querySelector('h2').textContent), ['飞书', 'Telegram', '个人微信']);
+  assert.equal([...document.querySelectorAll('.channel-card button')].filter(b => b.textContent === '测试连接').length, 1);
+  const advanced = cards[1].querySelector('details');
+  assert.equal(advanced.open, false);
+  await act(async () => advanced.querySelector('summary').click());
+  assert.equal(advanced.open, true);
+  assert.match(advanced.textContent, /Fixture protocol.*BOT_TOKEN/s);
+  await click('测试连接', advanced);
   assert.deepEqual(calls.at(-1), ['/api/channels/test', {channel: 'telegram'}]);
-  assert.match(document.body.textContent, /探测完成 · 已连接 · @fixture_bot/);
+  assert.match(cards[1].textContent, /连接正常 · 已连接 · @fixture_bot/);
 });
 
 test('Telegram configuration can enable a disabled channel and refreshes the card from the save response', async t => {
   const telegram = {id: 'telegram', name: 'Telegram', status: 'disabled', implemented: true, enabled: false,
     protocol: 'Bot API', capabilities: {}, requiredEnv: ['TELEGRAM_BOT_TOKEN'], tokenConfigured: false};
+  let finishSave;
   const calls = await render(t, ChannelsPage, {}, (path, body) => {
     if (path === '/api/channels') return {channels: [telegram]};
-    if (path === '/api/channels/config') return {channels: [{...telegram, ...body, botToken: undefined,
-      status: 'not_started', tokenConfigured: true, ownerConfigured: true}], warning: '重启 Darwin 后生效'};
+    if (path === '/api/channels/config') return new Promise(resolve => {
+      finishSave = () => resolve({channels: [{...telegram, ...body, botToken: undefined,
+        status: 'not_started', tokenConfigured: true, ownerConfigured: true}], warning: '重启 Darwin 后生效'});
+    });
   });
   const card = document.querySelector('.channel-card');
-  assert.deepEqual([...card.querySelectorAll('button')].map(b => b.textContent), ['配置']);
-  await click('配置', card);
+  assert.deepEqual([...card.querySelectorAll('button')].map(b => b.textContent), ['开始配对', '手动配置']);
+  const advanced = card.querySelector('details');
+  assert.equal(advanced.open, false);
+  await act(async () => advanced.querySelector('summary').click());
+  assert.equal(advanced.open, true);
+  await click('手动配置', advanced);
   const dialog = document.querySelector('[aria-label="配置 Telegram 渠道"]');
   const enabled = dialog.querySelector('input[name=enabled]'), token = dialog.querySelector('input[name=botToken]');
   assert.equal(enabled.checked, false);
@@ -411,17 +434,51 @@ test('Telegram configuration can enable a disabled channel and refreshes the car
   await change('input[name=ownerChatId]', '123456789');
   await change('input[name=allowedGroupIds]', '-100123, -100456');
   await change('input[name=botToken]', '123:fixture');
+  await act(async () => dialog.querySelector('summary').click());
   await change('input[name=apiBase]', 'https://api.telegram.org');
   await click('保存配置', dialog);
+  const save = dialog.querySelector('footer button');
+  assert.equal(save.matches(':disabled'), true);
+  await act(async () => save.click());
+  assert.equal(calls.filter(([path]) => path === '/api/channels/config').length, 1);
   assert.deepEqual(calls.at(-1), ['/api/channels/config', {channel: 'telegram', enabled: true, accountId: 'my-bot',
     ownerChatId: '123456789', allowedGroupIds: ['-100123', '-100456'], botToken: '123:fixture', apiBase: 'https://api.telegram.org'}]);
+  await act(async () => finishSave());
   assert.equal(document.querySelector('.dialog'), null);
-  assert.match(card.textContent, /未启动.*my-bot.*已配置.*测试连通/s);
+  assert.equal(card.querySelector('.status').textContent, '未连接');
+  assert.match(advanced.textContent, /测试连接.*my-bot.*已配置/s);
   assert.match(document.querySelector('[role=alert]').textContent, /重启 Darwin 后生效/);
-  await click('配置', card);
+  await click('手动配置', advanced);
   const savedToken = document.querySelector('.dialog input[name=botToken]');
   assert.equal(savedToken.value, '');
   assert.equal(savedToken.placeholder, '已配置，留空保持不变');
+});
+
+test('Telegram pairing disables duplicate clicks and refreshes connection status', async t => {
+  const telegram = {id: 'telegram', name: 'Telegram', status: 'disabled', implemented: true, enabled: false};
+  let finishPair, status = 'disconnected';
+  const calls = await render(t, ChannelsPage, {}, path => {
+    if (path === '/api/channels') return {channels: [telegram], telegram: {status, label: '@fixture_bot'}};
+    if (path === '/api/channels/telegram/start') return new Promise(resolve => {
+      finishPair = () => { status = 'connected'; resolve({}); };
+    });
+  });
+  const card = document.querySelector('.channel-card');
+  const pair = card.querySelector('button[type=submit]'), refresh = document.querySelector('.page-head button');
+  assert.equal(pair.disabled, true);
+  await change('#telegram-bot-token', '123:fixture');
+  await click('开始配对', card);
+  assert.equal(pair.disabled, true);
+  assert.equal(refresh.disabled, true);
+  await act(async () => { pair.click(); refresh.click(); });
+  assert.deepEqual(calls, [
+    ['/api/channels', undefined], ['/api/channels/telegram/start', {token: '123:fixture'}]
+  ]);
+  await act(async () => finishPair());
+  assert.equal(card.querySelector('.status').textContent, '已连接');
+  assert.deepEqual(calls.at(-1), ['/api/channels', undefined]);
+  await click('刷新状态');
+  assert.equal(calls.filter(([path]) => path === '/api/channels').length, 3);
 });
 
 test('automation loads scheduled tasks and posts task actions without allowing repeat clicks', async t => {
@@ -444,15 +501,20 @@ test('automation loads scheduled tasks and posts task actions without allowing r
     return {available, tasksDir, tasks: available ? [daily, blocked] : [], ...(body && {message: `${body.action} 已完成`})};
   });
   assert.deepEqual(calls, [[path, undefined]]);
-  assert.match(document.querySelector('.toolbar').textContent, /\/repo\/tasks/);
+  const scripts = document.querySelector('[aria-label="定时任务"] > details');
+  assert.equal(scripts.open, false);
+  assert.equal(scripts.querySelector('summary').textContent, '脚本任务管理');
+  await act(async () => scripts.querySelector('summary').click());
+  assert.equal(scripts.open, true);
+  assert.match(scripts.textContent, /任务目录：\/repo\/tasks/);
   const [dailyRow, blockedRow] = document.querySelectorAll('.list-surface .item-row');
-  assert.match(dailyRow.textContent, /daily.*已启用.*codex · p · 0 8 \* \* \*.*上次运行：.*completed.*下次排程：/);
+  assert.match(dailyRow.textContent, /daily.*已启用.*codex · p · 0 8 \* \* \*.*上次运行：.*成功.*下次排程：/);
   assert.match(blockedRow.textContent, /已阻塞.*上次运行待核实.*提交结果未知/);
   assert.equal(dailyRow.querySelector('details').open, false);
-  assert.match(dailyRow.querySelector('details').textContent, /最近运行记录（1）.*run-1.*completed/);
-  await click('校验配置');
+  assert.match(dailyRow.querySelector('details').textContent, /最近运行记录（1）.*run-1.*成功/);
+  await click('校验配置', scripts);
   assert.equal(document.querySelector('[role=status]').textContent, 'validate 已完成');
-  await click('重新加载');
+  await click('重新加载', scripts);
   await click('立即执行', dailyRow);
   const run = [...dailyRow.querySelectorAll('button')].find(button => button.textContent === '立即执行');
   assert.equal(run.disabled, true);
@@ -481,7 +543,9 @@ test('automation loads scheduled tasks and posts task actions without allowing r
   await click('刷新');
   assert.deepEqual(calls.at(-1), [path, undefined]);
   assert.match(document.body.textContent, /定时任务调度器未启用/);
-  assert.match(document.querySelector('.empty').textContent, /暂无定时任务.*\/repo\/tasks.*\*\.mjs.*重新加载/);
+  assert.match(document.querySelector('.empty').textContent, /暂无定时任务.*新建定时任务.*脚本任务管理.*加载已有脚本任务/);
+  assert.match(scripts.textContent, /任务目录：\/repo\/tasks/);
+  assert.equal([...scripts.querySelectorAll('button')].find(button => button.textContent === '重新加载').disabled, true);
 });
 
 test('automation loads evolution on tab selection and posts schedule, manual run, and record actions', async t => {
@@ -506,7 +570,7 @@ test('automation loads evolution on tab selection and posts schedule, manual run
   assert.deepEqual(calls.at(-1), [path, undefined]);
   const panel = document.querySelector('.panel');
   assert.match(panel.textContent, /已启用.*当前有两条改进待处理.*执行 Agent · codex.*审查 Agent · claude/);
-  assert.deepEqual([...panel.querySelectorAll('.cap-chip')].map(chip => chip.textContent), ['god', 'loopx']);
+  assert.deepEqual([...panel.querySelectorAll('.cap-chip')].map(chip => chip.textContent), ['Darwin 主系统', 'Loopx 工作流']);
   await click('暂停排程');
   assert.equal(panel.querySelector('.status').textContent, '已暂停');
   await click('手动发起改进');
@@ -520,13 +584,13 @@ test('automation loads evolution on tab selection and posts schedule, manual run
   assert.equal(document.querySelector('[role=dialog]'), null);
   assert.equal(document.querySelector('[role=status]').textContent, 'run 已完成');
   const [unknownRow, blockedRow, discoveryRow] = document.querySelectorAll('.list-surface .item-row');
-  assert.match(unknownRow.textContent, /god.*unknown.*a1234567 · god · p · c1234567.*安装结果待核实/);
-  assert.match(blockedRow.textContent, /修复测试.*blocked/);
-  assert.match(discoveryRow.textContent, /复盘.*failed/);
+  assert.match(unknownRow.textContent, /Darwin 主系统.*待核实.*a1234567 · Darwin 主系统 · p · c1234567.*安装结果待核实/);
+  assert.match(blockedRow.textContent, /修复测试.*已阻塞.*Loopx 工作流/);
+  assert.match(discoveryRow.textContent, /复盘.*失败/);
   assert.equal(discoveryRow.querySelector('button'), null);
   await click('核实恢复', unknownRow);
-  await click('解除维护', unknownRow);
-  assert.doesNotMatch(unknownRow.textContent, /解除维护/);
+  await click('解除维护锁定', unknownRow);
+  assert.doesNotMatch(unknownRow.textContent, /解除维护锁定/);
   await click('重试', blockedRow);
   assert.deepEqual(calls.filter(([url]) => url === actionPath).map(([, body]) => body), [
     {action: 'pause'}, {action: 'run', target: 'loopx', title: '简化反馈', requirement: '合并重复提示'},
@@ -534,7 +598,7 @@ test('automation loads evolution on tab selection and posts schedule, manual run
   ]);
   enabled = false;
   await click('刷新');
-  assert.match(panel.textContent, /自进化当前未启用.*config\.json.*examples\/evolution-config\.mjs/);
+  assert.match(panel.textContent, /自进化当前未启用.*在系统配置中开启/);
   assert.equal(panel.querySelector('.primary').disabled, true);
   assert.equal([...panel.querySelectorAll('button')].find(button => button.textContent === '恢复排程').disabled, true);
 });
@@ -598,16 +662,20 @@ test('automation displays prompt preview, Chinese cron summary, and creates visu
   });
 
   const row = document.querySelector('.list-surface .item-row');
-  assert.match(row.textContent, /每日需求巡检.*inspect.*已启用.*可视化/);
+  assert.match(row.textContent, /每日需求巡检.*已启用.*可视化/);
   assert.match(row.textContent, /codex · god · 30 9 \* \* 1-5 · 工作日（周一至周五）09:30/);
   assert.match(row.textContent, /超时 45 分钟/);
   assert.match(row.textContent, /错过补跑/);
   assert.match(row.textContent, /汇总当天开放需求/);
-  assert.equal(row.querySelector('.task-prompt-preview').textContent, '请检查当前待办需求并输出汇总报告。');
+  assert.equal(row.querySelector('.task-report-preview').textContent, '请检查当前待办需求并输出汇总报告。');
 
   await click('新建定时任务');
   const dialog = document.querySelector('[aria-label="新建定时任务"]');
   assert.ok(dialog);
+  const advanced = dialog.querySelector('.task-advanced');
+  assert.equal(advanced.open, false);
+  await act(async () => advanced.querySelector('summary').click());
+  assert.equal(advanced.open, true);
   await change('.dialog input[name=id]', 'weekly-sync');
   await change('.dialog input[name=name]', '周报汇总');
   await change('.dialog select[name=project]', 'loopx');
@@ -813,7 +881,7 @@ test('automation hides edit/delete for script tasks and views readonly source an
   assert.equal([...row.querySelectorAll('button')].find(b => b.textContent === '立即执行').disabled, true);
   assert.equal([...row.querySelectorAll('button')].find(b => b.textContent === '恢复').disabled, true);
 
-  await click('查看内容', row);
+  await click('详情', row);
   const detailDialog = document.querySelector('[aria-label="任务内容：legacy-script"]');
   assert.ok(detailDialog);
   assert.match(detailDialog.textContent, /只读查看；敏感凭证已脱敏/);

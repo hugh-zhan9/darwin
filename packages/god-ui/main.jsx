@@ -13,10 +13,10 @@ import {State, BusyNotice} from './components.jsx';
 import './styles.css';
 
 const navigation = [
-  ['交付', [['home', '工作台'], ['requirements', '需求中心'], ['rooms', '小黑屋']]],
-  ['能力', [['memory', '项目记忆'], ['channels', '多渠道'], ['sessions', 'Agent 与会话'], ['automation', '自动化']]],
-  ['系统', [['projects', '项目与连接']]]
+  ['工作', [['home', '工作台'], ['requirements', '需求中心'], ['automation', '自动化'], ['rooms', '小黑屋']]],
+  ['工具与设置', [['memory', '项目记忆'], ['sessions', 'Agent 与会话'], ['channels', '消息渠道'], ['projects', '项目设置']]]
 ];
+const stageLabels = {analyze: '分析', design: '设计', develop: '开发', verify: '验证', release: '发布', acceptance: '验收'};
 const themes = ['system', 'light', 'dark'];
 const themeLabels = {system: '跟随系统', light: '浅色', dark: '深色'};
 const attentionStates = ['waiting', 'needs_decision', 'blocked', 'unknown'];
@@ -49,39 +49,36 @@ function DarwinMark() {
   </svg>;
 }
 
-function Home({projects, deliveries, attention, open, navigate}) {
-  const running = deliveries.filter(d => d.state === 'running' || d.state === 'queued').length;
-  const completed = deliveries.filter(d => d.state === 'completed').length;
-  const cards = [
-    ['attention', '需要你处理', attention.length, '待决定、待回答或待核实', () => document.getElementById('needs-attention').scrollIntoView()],
-    ['running', '进行中交付', running, '执行中或排队中', () => document.getElementById('all-deliveries').scrollIntoView()],
-    ['requirements', '全部交付', deliveries.length, '已完成 ' + completed + ' 项', () => document.getElementById('all-deliveries').scrollIntoView()],
-    ['projects', '本机工程项目', projects.length, '查看项目与连接', () => navigate('projects')]
+function Home({deliveries, attention, open, navigate}) {
+  const [filter, setFilter] = useState('all');
+  const running = deliveries.filter(d => d.state === 'running' || d.state === 'queued');
+  const filters = [
+    ['attention', `需要处理 (${attention.length})`],
+    ['running', `进行中 (${running.length})`],
+    ['all', `全部交付 (${deliveries.length})`]
   ];
+  const visible = filter === 'attention' ? attention : filter === 'running' ? running : deliveries;
   return <>
-    <header className="page-head home-head"><div><small>WORKSPACE / OVERVIEW</small><h1>研发工作台</h1><p>先处理需要你决定的事，其余交付继续在后台推进。</p></div>
+    <header className="page-head home-head"><div><h1>研发工作台</h1><p>先处理需要你决定的事，其余交付继续在后台推进。</p></div>
       <button className="primary" onClick={() => navigate('requirements')}>进入需求中心 <Icon name="arrow"/></button>
     </header>
-    <section className="kpi-grid" aria-label="交付概览">
-      {cards.map(([icon, label, value, note, action]) => <button className="kpi-card" key={label} onClick={action}>
-        <span className="kpi-label"><span className={'kpi-icon ' + icon}><Icon name={icon}/></span>{label}<span className="kpi-arrow"><Icon name="arrow"/></span></span>
-        <strong>{value}</strong><small>{note}</small>
-      </button>)}
-    </section>
-    <section className="section" id="needs-attention">
+    <div className="segmented" role="group" aria-label="交付状态筛选">
+      {filters.map(([key, label]) => <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}</button>)}
+    </div>
+    {attention.length > 0 && <section className="section" id="needs-attention">
       <h2 className="section-heading">需要你处理 <span className="count-badge">{attention.length}</span></h2>
-      {attention.length ? <div className="focus-grid">{attention.map(d => <article className="focus-card" key={d.id}>
+      <div className="focus-grid">{attention.map(d => <article className="focus-card" key={d.id}>
         <div className="row between"><div className="row"><State value={d.state}/>{d.executionMode === 'room/v1' && <span className="cap-chip enabled">小黑屋</span>}</div><small>{d.project}</small></div>
         <h3>{d.title}</h3><p>{d.error || d.summary || '查看当前任务与下一步。'}</p>
         <button onClick={() => open(d.id)}>查看并处理 <Icon name="arrow"/></button>
-      </article>)}</div> : <p className="section-empty">当前没有需要你处理的事项。</p>}
-    </section>
+      </article>)}</div>
+    </section>}
     <section className="section" id="all-deliveries">
-      <h2 className="section-heading">全部交付 <span className="count-badge">{deliveries.length}</span></h2>
-      {deliveries.length ? <div className="list-surface">{deliveries.map(d => <div className="item-row" key={d.id}>
-        <div><h3>{d.title}</h3><small>{d.project} · {d.summary || d.phaseLabel || d.stage}</small></div>
+      <h2 className="section-heading">{filter === 'attention' ? '需要处理' : filter === 'running' ? '进行中' : '全部交付'} <span className="count-badge">{visible.length}</span></h2>
+      {visible.length ? <div className="list-surface">{visible.map(d => <div className="item-row" key={d.id}>
+        <div><h3>{d.title}</h3><small>{d.project} · {d.summary || d.phaseLabel || stageLabels[d.stage] || d.stage}</small></div>
         <div className="row"><State value={d.state}/>{d.executionMode === 'room/v1' && <span className="cap-chip enabled">小黑屋</span>}<button onClick={() => open(d.id)}>打开 <Icon name="arrow"/></button></div>
-      </div>)}</div> : <div className="empty"><h3>开始第一项交付</h3><p>从现有需求来源选择一项工作，或创建一条本地需求。</p><button onClick={() => navigate('requirements')}>选择需求</button></div>}
+      </div>)}</div> : deliveries.length ? <p className="section-empty">当前筛选下没有交付记录。</p> : <div className="empty"><h3>开始第一项交付</h3><p>从现有需求来源选择一项工作，或创建一条本地需求。</p><button onClick={() => navigate('requirements')}>选择需求</button></div>}
     </section>
   </>;
 }
@@ -188,7 +185,7 @@ function App() {
       <div className="chrome-actions">
         <button className="chrome-action" aria-label={'切换主题，当前' + themeLabels[theme]} title={'主题 · ' + themeLabels[theme]} onClick={() => setTheme(themes[(themes.indexOf(theme) + 1) % themes.length])}><Icon name={theme}/></button>
         <button className="chrome-action" aria-label="刷新状态" title="刷新状态" onClick={refresh}><Icon name="refresh"/></button>
-        <button className="chrome-action" aria-label={notifications ? '桌面通知已开启' : '开启桌面通知'} title={!desktopBridge ? '仅桌面应用支持通知' : notifications ? '桌面通知已开启' : '开启桌面通知'} disabled={!desktopBridge || notifications} onClick={() => desktopBridge.postMessage({kind: 'enable'})}><Icon name="bell"/></button>
+        {desktopBridge && <button className="chrome-action" aria-label={notifications ? '桌面通知已开启' : '开启桌面通知'} title={notifications ? '桌面通知已开启' : '开启桌面通知'} disabled={notifications} onClick={() => desktopBridge.postMessage({kind: 'enable'})}><Icon name="bell"/></button>}
       </div>
     </header>
     <div className="shell">
@@ -203,7 +200,6 @@ function App() {
             </button>;
           })}
         </div>)}
-        <footer><strong>本机工作区</strong><br/>任务在后台执行，关窗不丢失工作。</footer>
       </nav>
       <main>
         {error && <div className="alert" role="alert"><strong>{error.message}</strong><div className="row">
@@ -216,14 +212,14 @@ function App() {
           <a className="button primary" href={nativeLink}>打开 Darwin 应用</a>
           <details><summary>开发与浏览器入口</summary><p>在终端运行 <code>darwin ui</code>。配对链接只在本机使用，请勿转发。</p></details>
         </div> : <fieldset className="work-content" disabled={!!busy}>
-          {page === 'home' && <Home {...{projects, deliveries, attention, open, navigate}}/>}
+          {page === 'home' && <Home {...{deliveries, attention, open, navigate}}/>}
           <div hidden={page !== 'requirements'}><RequirementsHub active={page === 'requirements'} {...{error, projects, open, perform}}
             goSettings={project => { setSettingsProject(project || null); navigate('projects'); }}/></div>
           {page === 'rooms' && <RoomsPage deliveries={deliveries} open={open} navigate={navigate}/>}
           {page === 'memory' && <MemoryPage projects={projects}/>}
           {page === 'channels' && <ChannelsPage refreshKey={epoch}/>}
           {page === 'sessions' && <SessionsPage projects={projects}/>}
-          {page === 'automation' && <AutomationPage/>}
+          {page === 'automation' && <AutomationPage refreshKey={epoch}/>}
           {page === 'projects' && <ProjectSettings initialProject={settingsProject} projects={projects} defaultRoot={defaultRoot} sources={sources} perform={perform} reload={refresh}/>}
           {page === 'delivery' && (detail ? <Delivery busy={busy} error={error} delivery={detail} project={projects.find(p => p.id === detail.project)}
             perform={perform} refresh={refresh} back={() => navigate('home')}/> : <p>正在读取交付记录…</p>)}

@@ -7,11 +7,13 @@ import {RoomSetup} from './room-setup.jsx';
 
 const tabs = [['meegle', '飞书项目'], ['github', 'GitHub'], ['local', '本地需求']];
 const priorities = {high: '高', normal: '普通', low: '低'};
+const platformStates = {open: '开放中', closed: '已关闭', merged: '已合并'};
+const formatPlatformState = value => platformStates[String(value ?? '').toLowerCase()] ?? value;
 
 export function RequirementsHub({active, error, projects, open, perform, goSettings}) {
   const [tab, setTab] = useState('meegle');
   return <>
-    <header className="page-head"><div><small>INTAKE</small><h1>需求中心</h1><p>从飞书项目、GitHub 或本地需求开始交付。</p></div></header>
+    <header className="page-head"><div><h1>需求中心</h1><p>从飞书项目、GitHub 或本地需求开始交付。</p></div></header>
     <div className="segmented" role="group" aria-label="需求来源">
       {tabs.map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}
     </div>
@@ -80,36 +82,31 @@ function GitHubRequirements({projects, open, perform, goSettings}) {
   return <section className="hub-source" aria-label="GitHub Issue / PR">
     {error && !deleting && <p className="alert" role="alert">{error.message}</p>}
     {!sources && !error && <p role="status">正在读取 GitHub 来源…</p>}
-    {sources?.length === 0 && <div className="empty"><h2>尚未配置 GitHub 来源</h2>
+    {sources?.length === 0 && <div className="empty github-config"><h2>尚未配置 GitHub 来源</h2>
       <p>先运行 <code>gh auth login --hostname github.com</code>，然后添加仓库并关联本机项目。</p>
       {addButton}
-      <details className="github-config"><summary>GitHub 来源配置示例</summary>
-        <p>手动配置时，将来源加入 <code>config.json</code> 的 <code>sources</code> 数组，替换项目、仓库与账号后重启 Darwin。</p>
-        <p><code>cliPath</code> 使用 <code>command -v gh</code> 的结果。<code>profile</code> 填 GitHub 登录名，<code>account</code> 和 <code>trustedActors</code> 填 GitHub 用户节点 ID，可用 <code>gh api user --jq .node_id</code> 查询自己的 ID。</p>
-        <pre>{`{
-  "id": "github-demo", "provider": "github", "enabled": true, "manualOnly": true,
-  "host": "github.com", "container": "owner/repo", "project": "demo",
-  "profile": "owner", "account": "USER_NODE_ID", "cliPath": "/opt/homebrew/bin/gh",
-  "types": ["issue", "pr"], "agent": "codex", "mode": "write",
-  "initialSync": "baseline", "trustedActors": ["USER_NODE_ID"], "filters": { "states": ["open"] },
-  "pollIntervalSeconds": 3600, "maxPages": 5, "maxItems": 500
-}`}</pre>
-      </details>
     </div>}
     {sources?.length > 0 && <>
-      <form className="panel toolbar hub-toolbar" onSubmit={e => { e.preventDefault(); setSearch({query}); }}>
-        <label>GitHub 来源<select value={sourceId} disabled={viewing} onChange={e => setSourceId(e.target.value)}>{sources.map(source => <option key={source.id} value={source.id}>{source.container} · {source.id}</option>)}</select></label>
-        <label>类型<select name="type" value={type} disabled={viewing} onChange={e => setType(e.target.value)}><option value="all">全部</option><option value="issue">Issue</option><option value="pr">PR</option></select></label>
-        <label className="grow">关键词<input type="search" value={query} onChange={e => setQuery(e.target.value)}/></label>
-        <button>搜索</button>
-        {addButton}
-        <button type="button" disabled={!source || viewing} onClick={() => setEditing(source)}>编辑来源</button>
-        <button className="danger" type="button" disabled={!source || viewing} onClick={() => { setError(null); setDeleting(true); }}>删除来源</button>
-      </form>
+      <div className="panel">
+        <form className="toolbar hub-toolbar" onSubmit={e => { e.preventDefault(); setSearch({query}); }}>
+          <label>GitHub 来源<select value={sourceId} disabled={viewing} onChange={e => setSourceId(e.target.value)}>{sources.map(source => <option key={source.id} value={source.id}>{source.container} · {source.id}</option>)}</select></label>
+          <label>类型<select name="type" value={type} disabled={viewing} onChange={e => setType(e.target.value)}><option value="all">全部</option><option value="issue">Issue</option><option value="pr">PR</option></select></label>
+          <label className="grow">关键词<input type="search" value={query} onChange={e => setQuery(e.target.value)}/></label>
+          <button>搜索</button>
+          {addButton}
+        </form>
+        <details className="subtle-details hub-secondary-actions">
+          <summary>管理当前来源{source ? `（${source.container}）` : ''}</summary>
+          <div className="row">
+            <button type="button" disabled={!source || viewing} onClick={() => setEditing(source)}>编辑来源</button>
+            <button className="danger" type="button" disabled={!source || viewing} onClick={() => { setError(null); setDeleting(true); }}>删除来源</button>
+          </div>
+        </details>
+      </div>
       {!items && !error && <p role="status">正在检索 GitHub 需求…</p>}
       {items?.length === 0 && <p className="empty">没有匹配的 Issue 或 PR。</p>}
       {items?.length > 0 && <div className="list-surface">{items.map(item => <div className="item-row" key={item.sourceKey}>
-        <div><h3>{item.title}</h3><small>{item.type === 'pr' ? 'PR' : 'Issue'} #{item.id} · {item.platformState}</small></div>
+        <div><h3>{item.title}</h3><small>{item.type === 'pr' ? 'PR' : 'Issue'} #{item.id} · {formatPlatformState(item.platformState)}</small></div>
         <button disabled={viewing} onClick={() => view(item)}>查看详情</button>
       </div>)}</div>}
     </>}

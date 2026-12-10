@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {api,requestKey} from './api.mjs';
 
 const profiles={coordinator:'主协调员（只读）',developer:'开发成员',reviewer:'独立审核员（只读）',observer:'观察/设计成员（只读）'};
+const agentLabels={codex:'Codex',claude:'Claude',agy:'AGY'};
 const uncertain=error=>['connection_lost','operation_unconfirmed','invalid_response'].includes(error.code);
 export function TeamEditor({members,onChange,disabled=false}){
  const update=(index,patch)=>onChange(members.map((member,i)=>i===index?{...member,...patch}:member));
@@ -22,11 +23,16 @@ export function RoomSetup({projectId,directory,requirement,notifyFeishu,autoRele
  const prepare=()=>run(async()=>{const input=request(),result=await api('/rooms/prepare',input);if(result.existingDeliveryId)return open(result.existingDeliveryId);setPrepared({input,result});setUnknown(false);setNotice('需求和团队已核对，请确认冻结模型后开始。');});
  const save=asNew=>run(async()=>{const saved=await api('/room-templates',{requestKey:requestKey(),...(asNew?{}:{id:template.id,expectedRevision:template.revision}),name,members});const row=await api('/room-templates/'+saved.id);setTemplate(row);setSelected(row.id);setPrepared(null);await load();setNotice('团队模板已保存；已启动的小黑屋不受影响。');});
  const start=()=>run(async()=>{const result=await api('/rooms/start',{...prepared.input,prepareHash:prepared.result.prepareHash,integrationDigest:prepared.result.integrationDigest,notifyFeishu,autoRelease,requestKey:requestKey()});setNotice('小黑屋已启动。');open(result.deliveryId);});
- return <section className="room-setup" aria-label="小黑屋团队配置"><h3>小黑屋团队</h3><p>主协调员只读组织任务，开发员完成实现，审核员独立复核。先分析需求、确认设计后再开发。</p>{error&&<p className="alert" role="alert">{error.message}</p>}{notice&&<p role="status">{notice}</p>}{unknown&&<p className="alert">上次操作结果尚未确认。请重新核对需求与团队，查看是否已有原交付；不会自动重发。</p>}
- <fieldset className="room-controls" disabled={busy}><label>团队模板<select value={selected} onChange={e=>{setSelected(e.target.value);setUnknown(false);}}>{templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.memberCount}人</option>)}</select></label>{cursor&&<button type="button" onClick={()=>run(()=>load(cursor))}>更多模板</button>}
- {template&&<><label>模板名称<input value={name} maxLength={200} onChange={e=>setName(e.target.value)}/></label><TeamEditor members={members} onChange={next=>{setMembers(next);setPrepared(null);}}/>{!readyTeam&&<p className="alert">请保留一名协调员、至少一名开发员和审核员，并填写完整成员职责。</p>}
+ return <section className="room-setup" aria-label="小黑屋团队配置"><h3>小黑屋团队</h3><p className="subtle">主协调员统筹任务，开发员完成实现，审核员独立复核。</p>{error&&<p className="alert" role="alert">{error.message}</p>}{notice&&<p role="status">{notice}</p>}{unknown&&<p className="alert">上次操作结果尚未确认。请重新核对需求与团队，查看是否已有原交付；不会自动重发。</p>}
+ <fieldset className="room-controls" disabled={busy}><label>选择团队模板<select value={selected} onChange={e=>{setSelected(e.target.value);setUnknown(false);}}>{templates.map(t=><option key={t.id} value={t.id}>{t.name} · {t.memberCount}人</option>)}</select></label>{cursor&&<button type="button" onClick={()=>run(()=>load(cursor))}>更多模板</button>}
+ {template&&<>
+ <ul className="room-member-summary" aria-label="团队成员摘要">{members.map(m=><li key={m.memberId}><strong>{m.name}</strong><span>{m.roleLabel}</span><span className="cap-chip">{agentLabels[m.backend]??m.backend}</span></li>)}</ul>
+ {!readyTeam&&<p className="alert">请保留一名协调员、至少一名开发员和审核员，并填写完整成员职责。</p>}
+ <details className="subtle-details"><summary>自定义团队成员与模板</summary>
+ <label>模板名称<input value={name} maxLength={200} onChange={e=>setName(e.target.value)}/></label><TeamEditor members={members} onChange={next=>{setMembers(next);setPrepared(null);}}/>
  <div className="row"><button type="button" disabled={unknown||!name.trim()} onClick={()=>save(false)}>更新模板</button><button type="button" disabled={unknown||!name.trim()} onClick={()=>save(true)}>另存为新模板</button></div>
+ </details>
  <footer><button type="button" disabled={!projectId||!directory||!readyTeam} onClick={prepare}>{unknown?'核对原需求与团队':'核对需求与团队'}</button></footer>
- {prepared?.result?.integrations&&<p>本次集成：Flux {prepared.result.integrations.flux?.enabled?'启用':'禁用'} / loopx {prepared.result.integrations.loopx?.enabled?'启用':'禁用'} · 启动后冻结</p>}{prepared&&<section className="room-start-preview" aria-label="本次冻结团队"><h3>本次冻结团队</h3><p>{prepared.result.requirement.title}</p><ul>{prepared.result.members.map(m=><li key={m.memberId}>{m.name} · {m.roleLabel} · {m.backend} · {m.model??'模型尚未确定'}</li>)}</ul>{prepared.result.missing.map(m=><p key={m.memberId} className="alert">{members.find(row=>row.memberId===m.memberId)?.name??m.memberId}：{m.message}</p>)}<p className="subtle">启动后不可增删成员或切换模型；暂停、恢复仍使用原团队。发布意向将在确认设计时核对授权。</p><button type="button" className="primary" disabled={!prepared.result.canStart||unknown} onClick={start}>冻结团队并开始分析</button></section>}
+ {prepared&&<section className="room-start-preview" aria-label="本次冻结团队"><h3>本次冻结团队</h3><p>{prepared.result.requirement.title}</p><ul>{prepared.result.members.map(m=><li key={m.memberId}>{m.name} · {m.roleLabel} · {m.backend} · {m.model??'模型尚未确定'}</li>)}</ul>{prepared.result.missing.map(m=><p key={m.memberId} className="alert">{members.find(row=>row.memberId===m.memberId)?.name??m.memberId}：{m.message}</p>)}<p className="subtle">启动后不可增删成员或切换模型；暂停、恢复仍使用原团队。发布意向将在确认设计时核对授权。</p><button type="button" className="primary" disabled={!prepared.result.canStart||unknown} onClick={start}>冻结团队并开始分析</button></section>}
  </>}</fieldset></section>;
 }

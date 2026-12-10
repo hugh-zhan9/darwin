@@ -55,7 +55,7 @@ export function RoomsPage({deliveries, open, navigate}) {
 
   return <>
     <header className="page-head">
-      <div><small>DARK ROOM</small><h1>小黑屋</h1><p>多 Agent 团队协作室（Codex · Claude · AGY）：查看小黑屋交付或管理团队模板。</p></div>
+      <div><h1>小黑屋</h1><p>多 Agent 团队协作室（Codex · Claude · AGY）：查看小黑屋交付或管理团队模板。</p></div>
       <button className="primary" onClick={() => navigate('requirements')}>从需求中心发起小黑屋</button>
     </header>
     <div className="segmented" role="group" aria-label="小黑屋视图">
@@ -69,8 +69,6 @@ export function RoomsPage({deliveries, open, navigate}) {
       </div>)}</div> : <div className="empty">
         <h2>当前还没有小黑屋交付</h2>
         <p>前往「需求中心」（飞书项目、GitHub 或本地需求），打开任意需求并在协作方式选择「小黑屋团队协作」即可启动。</p>
-        <button className="primary" onClick={() => navigate('requirements')}>前往需求中心</button>{' '}
-        <button onClick={showTemplates}>管理团队模板</button>
       </div>}
     </section>}
     {tab === 'templates' && <section className="panel" aria-label="团队模板管理">

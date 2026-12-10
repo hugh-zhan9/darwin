@@ -1,5 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {api} from './api.mjs';
+import {BugWatchPanel} from './bug-watch.jsx';
 import {Dialog, Markdown} from './components.jsx';
 import {
   buildCronFromVisual,
@@ -34,6 +35,59 @@ const WEEKDAYS = [
   {value: 6, label: '周六'},
   {value: 0, label: '周日'}
 ];
+
+const TASK_RUN_STATE_LABELS = {
+  completed: '成功',
+  failed: '失败',
+  running: '执行中',
+  cancelled: '已取消',
+  unknown: '待核实'
+};
+
+const EVOLUTION_STATE_LABELS = {
+  queued: '排队中',
+  discovering: '复盘分析中',
+  executing: '实现中',
+  verifying: '验证中',
+  reviewing: '审查中',
+  preparing: '构建准备中',
+  install_pending: '待安装',
+  installing: '安装中',
+  installed: '已安装',
+  held: '已暂挂',
+  skipped: '已跳过',
+  blocked: '已阻塞',
+  failed: '失败',
+  unknown: '待核实'
+};
+
+const EVOLUTION_KIND_LABELS = {
+  god: 'Darwin 主系统',
+  loopx: 'Loopx 工作流',
+  flux: 'Flux 平台'
+};
+
+function getTaskRunStateLabel(state) {
+  return TASK_RUN_STATE_LABELS[state] ?? state;
+}
+
+function getEvolutionStateLabel(state) {
+  return EVOLUTION_STATE_LABELS[state] ?? state;
+}
+
+function getEvolutionKindLabel(kind) {
+  return EVOLUTION_KIND_LABELS[kind] ?? kind;
+}
+
+function buildTaskSlug(name, suffix) {
+  const ascii = String(name ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (ascii.length >= 3) return ascii.slice(0, 64);
+  if (ascii.length > 0) return `task-${ascii}-${suffix}`.slice(0, 64);
+  return `task-${suffix}`.slice(0, 64);
+}
 
 const HOURS = Array.from({length: 24}, (_, i) => i);
 const MINUTES = Array.from({length: 60}, (_, i) => i);
@@ -71,11 +125,11 @@ function resolveOptions(options) {
   };
 }
 
-function createInitialForm(task, options) {
+function createInitialForm(task, options, defaultId = '') {
   const {projects, agents, defaults} = resolveOptions(options);
   const schedule = task?.schedule || '0 8 * * *';
   return {
-    id: task?.id ?? '',
+    id: task?.id ?? defaultId,
     name: task?.name ?? '',
     description: task?.description ?? '',
     project: task?.project ?? projects[0] ?? '',
@@ -321,7 +375,9 @@ function CronVisualBuilder({visual, schedule, onVisualChange, onCustomChange}) {
 function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
   const isEdit = mode === 'edit';
   const {projects, agents, defaults} = resolveOptions(options);
-  const [form, setForm] = useState(() => createInitialForm(task, options));
+  const [autoSuffix] = useState(() => Date.now().toString(36));
+  const [idTouched, setIdTouched] = useState(isEdit);
+  const [form, setForm] = useState(() => createInitialForm(task, options, isEdit ? '' : buildTaskSlug('', autoSuffix)));
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState(null);
   const promptRef = useRef(null);
@@ -393,7 +449,7 @@ function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
     e.preventDefault();
     setFormError(null);
 
-    const id = form.id.trim();
+    const id = form.id.trim() || buildTaskSlug(form.name, autoSuffix);
     if (!isEdit && !/^[\w-]{1,64}$/.test(id)) {
       setFormError('任务 ID 仅限 1-64 位字母、数字、下划线或横线');
       return;
@@ -456,27 +512,20 @@ function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
         <form className="dialog-form" onSubmit={handleSubmit}>
           <div className="form-grid">
             <label>
-              任务 ID
-              <input
-                name="id"
-                value={form.id}
-                required={!isEdit}
-                readOnly={isEdit}
-                disabled={isEdit}
-                pattern="^[\w-]{1,64}$"
-                placeholder="例如 daily-inspect"
-                onChange={e => setForm(prev => ({...prev, id: e.target.value}))}
-              />
-              {!isEdit && <small className="subtle">仅限字母、数字、下划线（_）或横线（-），1-64 位</small>}
-            </label>
-            <label>
-              显示名称（可选）
+              任务名称
               <input
                 name="name"
                 value={form.name}
                 maxLength={120}
                 placeholder="例如：每日需求巡检"
-                onChange={e => setForm(prev => ({...prev, name: e.target.value}))}
+                onChange={e => {
+                  const nextName = e.target.value;
+                  setForm(prev => ({
+                    ...prev,
+                    name: nextName,
+                    ...(!isEdit && !idTouched ? {id: buildTaskSlug(nextName, autoSuffix)} : {})
+                  }));
+                }}
               />
             </label>
             <label>
@@ -566,9 +615,26 @@ function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
             />
           </div>
 
-          <details className="task-advanced" open={hasNonDefaultAdvanced}>
-            <summary>高级配置</summary>
+          <details className="task-advanced subtle-details" open={hasNonDefaultAdvanced}>
+            <summary>高级设置</summary>
             <div className="form-grid">
+              <label>
+                任务 ID
+                <input
+                  name="id"
+                  value={form.id}
+                  required={!isEdit}
+                  readOnly={isEdit}
+                  disabled={isEdit}
+                  pattern="^[\w-]{1,64}$"
+                  placeholder="默认根据名称自动生成"
+                  onChange={e => {
+                    setIdTouched(true);
+                    setForm(prev => ({...prev, id: e.target.value}));
+                  }}
+                />
+                {!isEdit && <small className="subtle">默认根据名称自动生成，仅限字母、数字、下划线或横线</small>}
+              </label>
               <label>
                 超时时间（分钟）
                 <input
@@ -594,7 +660,7 @@ function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
               {form.agent === 'pi' && (
                 <>
                   <label>
-                    Pi 供应商覆盖（piProvider）
+                    Pi 供应商覆盖
                     <input
                       name="piProvider"
                       value={form.piProvider}
@@ -603,7 +669,7 @@ function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
                     />
                   </label>
                   <label>
-                    Pi 模型覆盖（piModel）
+                    Pi 模型覆盖
                     <input
                       name="piModel"
                       value={form.piModel}
@@ -742,7 +808,7 @@ function TaskDetailDialog({task, onClose, onEdit}) {
                       <div className="row between">
                         <span><code>{run.id}</code> · {formatDateTime(run.startedAt)}</span>
                         <span className={'status ' + (run.state === 'failed' || run.state === 'unknown' ? 'attention' : run.state === 'completed' ? 'success' : 'neutral')}>
-                          {run.state}
+                          {getTaskRunStateLabel(run.state)}
                         </span>
                       </div>
                       {(run.model || run.endedAt) && (
@@ -820,7 +886,6 @@ function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
       <div className="task-card-body">
         <div className="row task-card-head">
           <h3>{task.name || task.id}</h3>
-          {task.name && <code className="task-id-code">{task.id}</code>}
           <span className={'status' + (statusMeta.tone ? ' ' + statusMeta.tone : '')}>{statusMeta.label}</span>
           <span className={'cap-chip' + (sourceKind === 'json' ? ' enabled' : '')}>
             {sourceKind === 'json' ? '可视化' : '脚本'}
@@ -846,18 +911,20 @@ function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
         {task.description && <p className="task-desc">{task.description}</p>}
 
         {task.prompt ? (
-          <pre className="task-prompt-preview">{task.prompt}</pre>
+          <p className="task-desc task-report-preview" title={task.prompt}>
+            {task.prompt.replace(/\s+/g, ' ').trim()}
+          </p>
         ) : (
           sourceKind !== 'json' && (
             <p className="task-script-hint subtle">
-              脚本任务 · {task.sourceFile || '*.mjs'}（点击「查看内容」只读查看源码与配置）
+              脚本任务 · {task.sourceFile || '*.mjs'}（点击「详情」只读查看源码与配置）
             </p>
           )
         )}
 
         <small>
           上次运行：{task.lastRunAt ? new Date(task.lastRunAt).toLocaleString('zh-CN') : '尚未运行'}
-          {task.lastStatus && ` · ${task.lastStatus}`}
+          {task.lastStatus && ` · ${getTaskRunStateLabel(task.lastStatus)}`}
         </small>
         <small>下次排程：{task.nextRunAt ? new Date(task.nextRunAt).toLocaleString('zh-CN') : '—'}</small>
         {task.lastError && <small className="task-error">{task.lastError}</small>}
@@ -868,7 +935,7 @@ function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
             <summary>最近运行记录（{task.history.length}）</summary>
             {task.history.map(run => (
               <div className="task-history-row" key={run.id}>
-                <small><code>{run.id}</code> · {new Date(run.startedAt).toLocaleString('zh-CN')} · {run.state}</small>
+                <small><code>{run.id}</code> · {new Date(run.startedAt).toLocaleString('zh-CN')} · {getTaskRunStateLabel(run.state)}</small>
                 {run.reportPreview && <small className="task-report-preview">{run.reportPreview}</small>}
               </div>
             ))}
@@ -877,7 +944,7 @@ function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
       </div>
 
       <div className="row task-actions">
-        <button type="button" onClick={() => onView(task)}>查看内容</button>
+        <button type="button" onClick={() => onView(task)}>详情</button>
         {editable && <button type="button" disabled={!!busy} onClick={() => onEdit(task)}>编辑</button>}
         <button
           type="button"
@@ -904,7 +971,7 @@ function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
   );
 }
 
-export function AutomationPage() {
+export function AutomationPage({refreshKey = 0} = {}) {
   const [tab, setTab] = useState('tasks');
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(null);
@@ -932,14 +999,20 @@ export function AutomationPage() {
     }
   }
 
-  useEffect(() => { void update(); }, [tab]);
+  useEffect(() => {
+    if (tab === 'bug-watch') return;
+    void update();
+  }, [tab]);
 
   function selectTab(next) {
     if (next === tab) return;
     setData(null);
+    setFeedback(null);
+    setBusy(null);
     setTaskEditor(null);
     setDetailTask(null);
     setDeleteTarget(null);
+    setEditing(false);
     setTab(next);
   }
 
@@ -966,30 +1039,40 @@ export function AutomationPage() {
     <p className={feedback.error ? 'alert' : 'subtle'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>;
 
   return <>
-    <header className="page-head"><div><small>AUTOMATION</small><h1>自动化</h1><p>集中管理定时任务（Cron）与系统自进化，无需在聊天中手敲运维命令。</p></div></header>
+    <header className="page-head"><div><h1>自动化</h1><p>集中管理定时任务、缺陷哨兵与系统自进化。</p></div></header>
     <div className="segmented" role="group" aria-label="自动化视图">
       <button aria-pressed={tab === 'tasks'} disabled={!!busy} onClick={() => selectTab('tasks')}>定时任务</button>
+      <button aria-pressed={tab === 'bug-watch'} disabled={!!busy} onClick={() => selectTab('bug-watch')}>缺陷哨兵</button>
       <button aria-pressed={tab === 'evolution'} disabled={!!busy} onClick={() => selectTab('evolution')}>自进化</button>
     </div>
-    {!editing && !hasTaskDialogOpen && notice}
-    {tab === 'tasks' ? <section aria-label="定时任务">
+    {tab !== 'bug-watch' && !editing && !hasTaskDialogOpen && notice}
+    {tab === 'bug-watch' ? <BugWatchPanel refreshKey={refreshKey}/> : tab === 'tasks' ? <section aria-label="定时任务">
       <div className="toolbar">
-        {data?.tasksDir && <small className="grow">任务目录 <code>{data.tasksDir}</code></small>}
         <button
           type="button"
           className="primary"
           disabled={!!busy || !data?.available}
           onClick={() => { setFeedback(null); setTaskEditor({mode: 'create', task: null}); }}
         >新建定时任务</button>
-        <button disabled={!!busy || !data?.available} onClick={() => update({action: 'validate'}, '校验配置')}>校验配置</button>
-        <button disabled={!!busy || !data?.available} onClick={() => update({action: 'reload'}, '重新加载')}>重新加载</button>
         <button disabled={!!busy} onClick={() => update(undefined, '已刷新。')}>刷新</button>
       </div>
+      {data && (
+        <details className="task-advanced subtle-details">
+          <summary>脚本任务管理</summary>
+          <div className="row between">
+            {data.tasksDir && <small className="subtle">任务目录：<code>{data.tasksDir}</code></small>}
+            <div className="row">
+              <button type="button" disabled={!!busy || !data?.available} onClick={() => update({action: 'validate'}, '校验配置')}>校验配置</button>
+              <button type="button" disabled={!!busy || !data?.available} onClick={() => update({action: 'reload'}, '重新加载')}>重新加载</button>
+            </div>
+          </div>
+        </details>
+      )}
       {data && <>
         {!data.available && <p className="subtle">定时任务调度器未启用</p>}
         {data.tasks.length === 0 ? (
           <div className="empty">
-            <p>暂无定时任务。可点击「新建定时任务」可视化创建，或在 <code>{data.tasksDir}</code> 目录添加 <code>*.mjs</code> 任务定义后点击「重新加载」。</p>
+            <p>暂无定时任务。可点击「新建定时任务」可视化创建，或在「脚本任务管理」中加载已有脚本任务。</p>
             {data.available && (
               <button
                 type="button"
@@ -1048,8 +1131,8 @@ export function AutomationPage() {
           <div className="row"><h2>排程状态</h2><span className={'status ' + (data.enabled && !data.paused ? 'success' : 'neutral')}>{!data.enabled ? '未启用' : data.paused ? '已暂停' : '已启用'}</span></div>
           <p>{data.summary}</p>
           <p className="subtle">执行 Agent · {data.executor ?? '未配置'}　审查 Agent · {data.reviewer ?? '未配置'}</p>
-          <div className="chips" aria-label="自进化目标">{data.targets.map(target => <span className="cap-chip" key={target.name}>{target.name}</span>)}</div>
-          {!data.enabled && <p className="subtle">自进化当前未启用，可在 <code>config.json</code> 配置 <code>evolution</code>（参考 <code>examples/evolution-config.mjs</code>）后启用。</p>}
+          <div className="chips" aria-label="自进化目标">{data.targets.map(target => <span className="cap-chip" key={target.name}>{getEvolutionKindLabel(target.name)}</span>)}</div>
+          {!data.enabled && <p className="subtle">自进化当前未启用，请联系管理员在系统配置中开启后使用。</p>}
         </>}
         <div className="toolbar">
           <button disabled={!!busy || !data?.enabled} onClick={() => update({action: data.paused ? 'resume' : 'pause'}, data.paused ? '恢复排程' : '暂停排程')}>{data?.paused ? '恢复排程' : '暂停排程'}</button>
@@ -1059,14 +1142,14 @@ export function AutomationPage() {
       </div>
       {data && (data.records.length ? <div className="list-surface" aria-label="自进化记录">{data.records.map(record => <article className="item-row" key={record.id}>
         <div>
-          <div className="row"><h3>{record.title || record.kind || '复盘'}</h3><span className="status">{record.state}</span></div>
-          <small><code title={record.id}>{record.id.slice(0, 8)}</code>{record.kind && ` · ${record.kind}`}{record.project && ` · ${record.project}`}{record.commit && <> · <code title={record.commit}>{record.commit.slice(0, 8)}</code></>}</small>
+          <div className="row"><h3>{record.title || (record.kind ? getEvolutionKindLabel(record.kind) : '复盘')}</h3><span className="status">{getEvolutionStateLabel(record.state)}</span></div>
+          <small><code title={record.id}>{record.id.slice(0, 8)}</code>{record.kind && ` · ${getEvolutionKindLabel(record.kind)}`}{record.project && ` · ${record.project}`}{record.commit && <> · <code title={record.commit}>{record.commit.slice(0, 8)}</code></>}</small>
           {record.error && <small>{record.error}</small>}
         </div>
         <div className="row">
           {record.state === 'unknown' && <>
             <button disabled={!!busy} onClick={() => update({action: 'recover', id: record.id}, '核实恢复')}>核实恢复</button>
-            {record.kind === 'god' && record.hasRequest && !record.maintenanceReleased && <button disabled={!!busy} onClick={() => update({action: 'release', id: record.id}, '解除维护')}>解除维护</button>}
+            {record.kind === 'god' && record.hasRequest && !record.maintenanceReleased && <button disabled={!!busy} onClick={() => update({action: 'release', id: record.id}, '解除维护锁定')}>解除维护锁定</button>}
           </>}
           {['blocked', 'failed'].includes(record.state) && record.type === 'candidate' && <button disabled={!!busy} onClick={() => update({action: 'retry', id: record.id}, '重试')}>重试</button>}
         </div>
@@ -1074,7 +1157,7 @@ export function AutomationPage() {
       {editing && <Dialog title="发起自进化改进" close={() => setEditing(false)} busy={!!busy}>
         {notice}
         <form className="dialog-form" onSubmit={startEvolution}>
-          <label>目标<select name="target">{data.targets.map(target => <option key={target.name} value={target.name}>{target.name}</option>)}</select></label>
+          <label>目标<select name="target">{data.targets.map(target => <option key={target.name} value={target.name}>{getEvolutionKindLabel(target.name)}</option>)}</select></label>
           <label>标题（可选）<input name="title" maxLength={120}/></label>
           <label>改进要求<textarea name="requirement" required maxLength={4000}/></label>
           <footer><button className="primary" disabled={!!busy}>发起改进</button></footer>
