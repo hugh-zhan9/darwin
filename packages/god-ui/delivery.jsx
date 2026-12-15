@@ -1,5 +1,6 @@
 import {TestDelivery} from './test-delivery.jsx';
 import {RoomPanel} from './room.jsx';
+import {Room2Delivery} from './room-v2.jsx';
 import {ContinuityPanel} from './continuity.jsx';
 import {DeliveryProgress,progressView} from './delivery-progress.jsx';
 import {stageNames,stageTabs,selectStage} from './stage-navigation.mjs';
@@ -82,6 +83,9 @@ function ReleaseDetails({row,perform,changed}){
  return <section className="panel"><div className="row between"><h3>{row.kind==='git'?'代码提交与推送':'发布与验收'}</h3><State value={row.state}/></div>{row.error&&<p className="alert">{row.error}</p>}{row.steps.map((s,i)=><div className="nested-section" key={i}><h3>{s.target?s.target.environment+' · '+(s.target.providerRef?.targetName??s.target.providerRef?.job??s.target.job??s.target.targetId):s.repository??'仓库 '+(i+1)}</h3><p>版本：<code>{s.commit??s.head??'尚未提交'}</code></p><p>分支：{s.branch??'待确定'}</p>{s.remote&&<p>远端：{s.remote}</p>}<State value={s.state}/>{s.approval&&<p>平台审批：{s.approval.status??'等待结果'}{s.approval.canExecute?' · 平台允许执行':''}</p>}{s.reason&&<p className="subtle">{s.reason}</p>}{s.error&&<p className="alert">{s.error}</p>}{s.verification&&<details><summary>验收证据</summary><pre>{JSON.stringify(s.verification,null,2)}</pre></details>}{s.state==='approval_required'&&s.approval?.canExecute&&<button onClick={()=>act('execute_approval',{index:i})}>确认执行此已审批申请</button>}{s.state==='deployed'&&<button onClick={()=>act('verify',{index:i})}>只重新执行验收</button>}</div>)}{['unknown','running','approval_required','finalizing'].includes(row.state)&&<button onClick={()=>act('inspect')}>核实原操作</button>}</section>;
 }
 export function Delivery(props){
+ if(props.delivery?.executionMode==='room/v2'){
+  return <Room2Delivery delivery={props.delivery} refresh={props.refresh} back={props.back} perform={props.perform}/>;
+ }
  const original=props.delivery,d={...original,executionStage:original.stage,stage:original.displayStage??original.stage};
  return <DeliveryView key={d.executionMode==='room/v1'?d.id:JSON.stringify([d.id,d.snapshotId,d.materialDigest,d.stage,d.questions])} {...props} delivery={d}/>;
 }

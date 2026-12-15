@@ -217,6 +217,7 @@ export class Gateway {
         if (!store.canExecuteSession(id)) return {mode:"inspect",active:false,acceptsRun:()=>false};
         if (this.management.history.run(id)) return this.management.history.context(id);
         if (store.workflowSession(id)) return this.workflow.context(id);
+        if (store.room2MemberBySession(id)) return this.workflow.room2.context(id);
         if (store.workSession(id)) return this.workitems.context(id);
         if (store.collaborationMember(id)) return this.collaborations.context(id);
         const target = store.route(id);
@@ -277,11 +278,14 @@ export class Gateway {
           this.runs.recordUsage(agent.id, event);
         })();
         if (event.sessionId && store.workflowSession(event.sessionId)) return this.workflow.track(this.workflow.event(agent,event));
+        if (event.sessionId && store.room2MemberBySession(event.sessionId)) return this.workflow.track(this.workflow.room2.event(agent,event));
         if (event.sessionId && store.workSession(event.sessionId)) return this.workitems.event(agent,event);
         if (event.sessionId && store.collaborationMember(event.sessionId)) return this.collaborations.event(agent, event);
+        if (event.type === 'reconnected') return this.restoreSubscriptions(agent);
         if (event.type === 'disconnected') {
           for (const a of this.workflow.db.all('attempt').filter(a=>a.active&&a.backend===agent.id)) void this.workflow.failAttempt(a.id,new Error('后端连接中断，先核实原运行。'));
           this.collaborations.disconnected(agent.id);
+          this.workflow.room2.disconnected(agent.id);
           for(const attempt of store.workAttempts().filter(a=>a.active && a.backend===agent.id && a.submitted)) { this.workitems.updateAttempt(attempt.id,{state:'unknown'});this.workitems.updateItem(attempt.itemId,{state:'unknown'});this.runs.finish(attempt.runId,'unknown'); }
           for (const [token, request] of this.pending) if (backendOf(request.sessionId) === agent.id) this.pending.delete(token);
           for (const [key, state] of this.artifacts) if (backendOf(state.id) === agent.id) { state.controller.abort(); this.artifacts.delete(key); }
@@ -303,6 +307,7 @@ export class Gateway {
       agent.interactionHandler = request => {
         if (!store.canExecuteSession(request.sessionId)) return Promise.resolve();
         if (store.workflowSession(request.sessionId)) return this.workflow.interaction(agent,request);
+        if (store.room2MemberBySession(request.sessionId)) return Promise.resolve(agent.respond(request.id, { decision: 'deny' })).catch(() => {});
         if (store.workSession(request.sessionId)) return this.workitems.track((async()=>{if(await this.workitems.accepts(request.sessionId,request.runId))return this.onInteraction(agent,request,this.workitems.target(request.sessionId));})());
         if (store.collaborationMember(request.sessionId)) return this.collaborations.track((async () => {
           if (await this.collaborations.accepts(request.sessionId, request.runId)) return this.onInteraction(agent, request, this.collaborations.target(request.sessionId));
@@ -439,6 +444,23 @@ export class Gateway {
   }
   interruptAndWait(id, runId) { this.store.assertSessionWritable(id); this.cancelArtifacts(id, runId); return this.agentFor(id).interruptAndWait(id, runId); }
   async close() { clearInterval(this.readIdleTimer); this.workbenchNotices.close(); this.bugWatch.close(); this.workflow.close(); this.evolution.close(); this.workitems.close();this.collaborations.close(); this.stopped = true; this.cancelArtifacts(); await Promise.allSettled([...this.agents.values()].map(agent => agent.close())); }
+
+  // Only re-subscribe current routes. Full startup recovery also changes
+  // input/run state and starts background jobs, so it must not run here.
+  async restoreSubscriptions(agent) {
+    const connection = agent.rpc.connection;
+    await Promise.all(this.store.bindings().map(async ({ target, thread_id: id }) => {
+      if (!id || backendOf(id) !== agent.id || !this.isActive(id)) return;
+      try {
+        await this.serialize(target, async () => {
+          if (connection !== agent.rpc.connection || !agent.available || !this.isActive(id) || this.store.binding(target) !== id) return;
+          await this.resume(id);
+        });
+      } catch (error) {
+        this.diagnostic('gateway.session_restore_failed', { backend: agent.id, sessionId: id }, error);
+      }
+    }));
+  }
 
   async restore() {
     assertStateReadable(this.store.dir);
@@ -888,6 +910,7 @@ export class Gateway {
     chatId = this.store.target(chatId,'group');
     if (!context.messageId) throw new Error('缺少创建话题的根消息。');
     const agent = existing ? this.agentFor(existing.id) : this.agents.get(options.backend ?? this.store.groupAgent(chatId));
+    if (agent?.id === 'codex' && !agent.available) throw Object.assign(new Error('Codex 暂时不可用，网关正在自动重连。请稍后再试。'), { submitted: false });
     if (!agent?.available || (mode === 'read' && !agent.capabilities.readOnly)) throw new Error('目标 agent 不可用或不支持只读问答。');
     if (options.valid && !options.valid()) throw new Error('来源已变化，未创建话题。');
     const nativeRoot = context.platformMessageId ?? nativeMessageId(context.messageId, this.store.target(chatId));
@@ -1507,6 +1530,7 @@ ${TOPIC_MENTION_HELP}
   }
 
   async onInteraction(agent, request, target) {
+    if (request.isCurrent && !request.isCurrent()) return;
     target = this.store.target(target);
     const bindingRevision = this.store.sessionMetadata(request.sessionId)?.binding_revision;
     const stillOwned = () => sameTarget(this.sessionTarget(request.sessionId),target) && this.sessionTarget(request.sessionId)?.rootMessageId === target.rootMessageId && this.store.sessionMetadata(request.sessionId)?.binding_revision === bindingRevision;
@@ -1559,6 +1583,7 @@ ${TOPIC_MENTION_HELP}
       const ids = new Set(request.questions.map(question => question.id));
       if (Object.keys(answers).length !== ids.size || Object.entries(answers).some(([id, values]) => !ids.has(id) || !Array.isArray(values) || !values.length || values.some(value => typeof value !== 'string'))) throw new Error('需要为每个问题 ID 提供非空字符串数组。');
     } else if (!['/approve', '/deny'].includes(command) || rest.length) throw new Error('用法：/approve 请求码 或 /deny 请求码');
+    if (this.pending.get(token) !== request || (request.isCurrent && !request.isCurrent())) throw new Error('请求已过期或不属于当前聊天。');
     await this.agentFor(request.sessionId).respond(request.id, { decision: command.slice(1), answers });
     this.pending.delete(token);
     const record = this.store.runForTurn(request.sessionId, request.runId);

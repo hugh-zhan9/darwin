@@ -7,7 +7,7 @@ import { isAllowedCwd } from '../config.mjs';
 import { policyFlux } from '../tool-policy.mjs';
 import { QUERY_TOOL, READ_TURN, readOnlyOptions, verifyReadOnly, projectQueryRoots } from '../readonly.mjs';
 import { modelName } from './model.ts';
-import { logEvent } from '../diagnostics.mjs';
+import { logEvent, safeError } from '../diagnostics.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { usageSnapshot } from '../usage.ts';
 
@@ -34,7 +34,19 @@ export class CodexAgent extends EventEmitter {
     this.available = !rpc.closed;
     rpc.on('notification', event => this.notification(event).catch(error => this.diagnostic('codex.notification_failed', { method: event.method, sessionId: event.params?.threadId, turnId: event.params?.turnId ?? event.params?.turn?.id }, error)));
     rpc.on('request', request => this.handleRequest(request).catch(error => this.diagnostic('codex.interaction_failed', { method: request.method, sessionId: request.params?.threadId, turnId: request.params?.turnId }, error)));
-    rpc.on('disconnect', error => { this.available = false; (this.policyClients??this.flux).close(); this.requests.clear(); this.fileChanges.clear(); this.catchups.clear(); this.pendingSubscriptions.clear(); this.contextModels.clear(); this.diagnostic('codex.disconnected', {}, error); void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error)); });
+    rpc.on('disconnect', error => {
+      this.available = false;
+      (this.policyClients ?? this.flux).cancelAll();
+      this.requests.clear(); this.fileChanges.clear(); this.catchups.clear(); this.pendingSubscriptions.clear(); this.contextModels.clear();
+      this.diagnostic('codex.disconnected', {}, error);
+      void this.eventHandler({ type: 'disconnected' }).catch(error => this.diagnostic('codex.disconnect_handler_failed', {}, error));
+    });
+    rpc.on('reconnected', server => {
+      this.discoveryInstance = rpc.connectionIdentity ?? null;
+      this.available = true;
+      this.diagnostic('codex.reconnected', { version: server?.userAgent });
+      void this.eventHandler({ type: 'reconnected' }).catch(error => this.diagnostic('codex.reconnect_handler_failed', {}, error));
+    });
   }
   discoveryIdentity(){return this.discoveryInstance;}
   diagnostic(event, context, error) { logEvent(this.log, event, { backend: this.id, ...context }, error, [this.config.appSecret]); }
@@ -55,11 +67,12 @@ export class CodexAgent extends EventEmitter {
     try { const server = await this.rpc.initialize(); this.available = true; this.diagnostic('codex.connected', { version: server?.userAgent }); }
     catch (error) { this.diagnostic('codex.initialize_failed', {}, error); this.available = false; this.rpc.close(); if (strict) throw error; this.log('Codex 启动连接失败；Claude 仍可通过私聊 /cc claude 使用。'); }
   }
-  async create(cwd, mode = 'write', {taskExecution = false,validateCreated,reserveCreated,model} = {}) {
+  async create(cwd, mode = 'write', { taskExecution = false, validateCreated, reserveCreated, model, extraTools } = {}) {
     const policy=this.toolPolicy?.(cwd,mode);
     const options = ['read', 'inspect'].includes(mode)
       ? { ...await readOnlyOptions(this.rpc, cwd, mode === 'inspect',policy?.fluxEnabled??true), dynamicTools: mode === 'inspect'||policy?.fluxEnabled===false ? [QUERY_TOOL] : [QUERY_TOOL, FLUX_SKILL_TOOL, FLUX_TOOL], environments: [], selectedCapabilityRoots: [] }
       : { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never', ...(taskExecution ? {dynamicTools:[{name:'prepare_review',description:'Freeze the current code and declared checks before final validation and independent review. Returns required checks and review fingerprints.',inputSchema:{type:'object',properties:{},additionalProperties:false}},{name:'verify_review',description:'Verify actual checks and independent reviews before ending this task. Fix any reported problems and retry verification in the same session.',inputSchema:{type:'object',properties:{},additionalProperties:false}}]} : {}) };
+    if (mode === 'write' && Array.isArray(extraTools) && extraTools.length) options.dynamicTools = [...(options.dynamicTools ?? []), ...extraTools];
     if(model!==undefined)options.model=modelName(model);
     const response = await this.rpc.request('thread/start', options);
     validateCreatedSession(reserveCreated,{...response.thread,model:response.model??response.thread?.model??null});
@@ -331,6 +344,9 @@ export class CodexAgent extends EventEmitter {
   }
 
   async handleRequest(request) {
+    // A daemon may reuse a server request ID. Never send a late tool result
+    // or approval to the replacement connection.
+    const rpc = this.rpc.connection ?? this.rpc;
     if (!request.params?.threadId) return;
     const context = this.context(request.params.threadId);
     if (!context.active) return; // Other clients own their unbound sessions and approvals.
@@ -341,23 +357,37 @@ export class CodexAgent extends EventEmitter {
         const result = await run(p.turnId);
         const current = this.context(p.threadId);
         if (!current.active || current.mode !== 'write' || !current.acceptsRun?.(p.turnId)) throw new Error('当前任务已停止。');
-        return this.rpc.respond(request.id, {contentItems:[{type:'inputText',text:JSON.stringify(result)}],success:true});
+        return rpc.respond(request.id, {contentItems:[{type:'inputText',text:JSON.stringify(result)}],success:true});
       } catch (error) {
         const detail=['execution_evidence_invalid','snapshot_changed'].includes(error.code)?error.message.replaceAll('god_acceptance','acceptance').replaceAll('god_checks','checks'): '核对当前任务授权、计划中的 checks/acceptance、工作区及必要文件。';
-        return this.rpc.respond(request.id, {contentItems:[{type:'inputText',text:'审查依据未通过核验：'+detail+' 继续修复本轮可解决的问题，不要伪造检查或审查结果。'}],success:false});
+        return rpc.respond(request.id, {contentItems:[{type:'inputText',text:'审查依据未通过核验：'+detail+' 继续修复本轮可解决的问题，不要伪造检查或审查结果。'}],success:false});
+      }
+    }
+    if (request.method === 'item/tool/call' && typeof context.callTool === 'function' && context.hasTool?.(request.params.tool)) {
+      const { threadId, turnId, tool, arguments: args } = request.params;
+      try {
+        if (context.mode !== 'write' || (context.acceptsRun && !await context.acceptsRun(turnId))) throw new Error('当前任务或轮次无效。');
+        if (rpc.closed) return;
+        const result = await context.callTool(tool, args ?? {});
+        const current = this.context(threadId);
+        if (!current.active || (current.acceptsRun && !await current.acceptsRun(turnId))) throw new Error('当前任务已停止。');
+        return rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: typeof result === 'string' ? result : JSON.stringify(result) }], success: true });
+      } catch (error) {
+        return rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: safeError(error) }], success: false });
       }
     }
     if (['read', 'inspect'].includes(context.mode)) {
-      if (context.mode === 'inspect' && context.acceptsRun && !await context.acceptsRun(request.params.turnId)) return this.rpc.reject(request.id, '审查轮次已失效。');
-      if (context.mode === 'inspect' && (request.method !== 'item/tool/call' || request.params.tool !== QUERY_TOOL.name)) return this.rpc.reject(request.id, '协作讨论和审查仅允许项目只读查询。');
-      if (request.method === 'item/tool/call' && request.params.tool === 'flux_query') return this.rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: '旧 flux_query 已停用；请新建 /ask 话题使用原生 Flux CLI 和 skill，原会话历史保留。' }], success: false });
-      if (request.method !== 'item/tool/call' || ![QUERY_TOOL.name, FLUX_SKILL_TOOL.name, FLUX_TOOL.name].includes(request.params.tool)) return this.rpc.reject(request.id, '只读问答不支持此工具或审批。请直接用文字交流。');
+      if (context.mode === 'inspect' && context.acceptsRun && !await context.acceptsRun(request.params.turnId)) return rpc.reject(request.id, '审查轮次已失效。');
+      if (rpc.closed) return;
+      if (context.mode === 'inspect' && (request.method !== 'item/tool/call' || request.params.tool !== QUERY_TOOL.name)) return rpc.reject(request.id, '协作讨论和审查仅允许项目只读查询。');
+      if (request.method === 'item/tool/call' && request.params.tool === 'flux_query') return rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: '旧 flux_query 已停用；请新建 /ask 话题使用原生 Flux CLI 和 skill，原会话历史保留。' }], success: false });
+      if (request.method !== 'item/tool/call' || ![QUERY_TOOL.name, FLUX_SKILL_TOOL.name, FLUX_TOOL.name].includes(request.params.tool)) return rpc.reject(request.id, '只读问答不支持此工具或审批。请直接用文字交流。');
       this.requests.set(request.id, request);
       const live = () => {
         if (this.requests.get(request.id) !== request) return false;
         const current = this.context(request.params.threadId);
         if (current.active && current.mode === context.mode && current.runId === context.runId) return true;
-        this.requests.delete(request.id); this.rpc.reject(request.id, '会话已解除绑定。'); return false;
+        this.requests.delete(request.id); rpc.reject(request.id, '会话已解除绑定。'); return false;
       };
       try {
         const thread = await this.read(request.params.threadId, false);
@@ -367,7 +397,7 @@ export class CodexAgent extends EventEmitter {
           const current = this.context(request.params.threadId);
           const accepted = current.mode !== 'inspect' || !current.acceptsRun || await current.acceptsRun(request.params.turnId);
           if (!live()) return;
-          if (!accepted) return this.rpc.reject(request.id, '审查轮次已失效。');
+          if (!accepted) return rpc.reject(request.id, '审查轮次已失效。');
           // Scope can narrow while native read or turn validation is pending.
           // Capture it after the last await, immediately before the sync query.
           queryContext = this.context(request.params.threadId);
@@ -384,21 +414,21 @@ export class CodexAgent extends EventEmitter {
         if (!live()) return;
         const current = this.context(thread.id);
         current.validate?.(thread);
-        return this.rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: JSON.stringify(result) }], success: result.exitCode === undefined || (result.exitCode === 0 && !result.signal) });
-      } catch (error) { if (!live()) return; return this.rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: [FLUX_TOOL.name, FLUX_SKILL_TOOL.name].includes(request.params.tool) ? 'Flux 未完成：' + (error instanceof FluxError ? error.message : '执行结果未确认，请查询原操作状态，不要盲目重发。') : '查询被拒绝：仅允许项目内非敏感普通文本文件，检查路径、操作及大小限制。' }], success: false }); }
+        return rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: JSON.stringify(result) }], success: result.exitCode === undefined || (result.exitCode === 0 && !result.signal) });
+      } catch (error) { if (!live()) return; return rpc.respond(request.id, { contentItems: [{ type: 'inputText', text: [FLUX_TOOL.name, FLUX_SKILL_TOOL.name].includes(request.params.tool) ? 'Flux 未完成：' + (error instanceof FluxError ? error.message : '执行结果未确认，请查询原操作状态，不要盲目重发。') : '查询被拒绝：仅允许项目内非敏感普通文本文件，检查路径、操作及大小限制。' }], success: false }); }
       finally { if (this.requests.get(request.id) === request) this.requests.delete(request.id); }
     }
     // Keep resolution/completion effective while a submission is awaiting its ID.
     this.requests.set(request.id, request);
     if (context.acceptsRun && !await context.acceptsRun(request.params.turnId)) {
-      this.requests.delete(request.id);
+      if (this.requests.get(request.id) === request) this.requests.delete(request.id);
       return;
     }
-    if (!this.requests.has(request.id) || !this.context(request.params.threadId).active) return;
+    if (this.requests.get(request.id) !== request || !this.context(request.params.threadId).active) return;
     const methods = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval', 'item/tool/requestUserInput'];
     if (!methods.includes(request.method)) {
       this.requests.delete(request.id);
-      this.rpc.reject(request.id);
+      rpc.reject(request.id);
       await this.eventHandler({ type: 'message', sessionId: request.params.threadId, runId: request.params.turnId, text: `Codex 请求了暂不支持的交互：${request.method}，已拒绝该请求。` });
       return;
     }
@@ -420,8 +450,8 @@ export class CodexAgent extends EventEmitter {
       canApprove = !p.grantRoot && Array.isArray(changes) && changes.length > 0 && changes.every(change => typeof change.path === 'string' && change.path && typeof change.diff === 'string' && change.kind);
       details = { ...p, changes, approvalRestriction: canApprove ? undefined : '无法确认完整文件变更或请求涉及会话级授权；飞书仅允许拒绝，请在终端查看并处理批准。' };
     }
-    if (!this.requests.has(request.id) || !this.context(p.threadId).active) return;
-    await this.interactionHandler({ id: request.id, sessionId: p.threadId, runId: p.turnId,
+    if (this.requests.get(request.id) !== request || !this.context(p.threadId).active) return;
+    await this.interactionHandler({ isCurrent: () => this.requests.get(request.id) === request, id: request.id, sessionId: p.threadId, runId: p.turnId,
       kind: isQuestion ? 'question' : 'approval', details, questions: p.questions, canApprove });
   }
 

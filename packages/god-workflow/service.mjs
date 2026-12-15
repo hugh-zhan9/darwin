@@ -6,6 +6,7 @@ import { methodFields, assertMethodCurrent, methodReview } from './methods.mjs';
 import { isNativeExecution, supportsNativeExecution } from '../god-core/agent-execution.mjs';
 import { integrationConfig, resolveIntegrations, validateProjectIntegrations, integrationHash, assertIntegrationConsumer } from '../god-core/integrations.mjs';
 import { RoomStageRunner } from './room/runner.mjs';
+import { Room2Runner } from './room2/runner.mjs';
 import { RoomPreparation } from './room/prepare.mjs';
 import { assertStateReadable, canExecute, assertExecutable, compatibilityError } from '../god-core/runtime-compat.mjs';
 import {TestMerge} from '../god-integrations/test-merge.mjs';
@@ -40,14 +41,14 @@ import { stagePrompt, parseStageResult } from './prompts.mjs';
 
 const stages = ['analyze', 'design', 'develop', 'verify'];
 const finished = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
-const phaseNames = { analyze: '分析', design: '设计', develop: '开发', verify: '代码审查', release: '发布',acceptance:'业务验证' };
+const phaseNames = { analyze: '分析', design: '设计', develop: '开发', verify: '代码审查', release: '发布', acceptance: '业务验证', room: '小黑屋' };
 const presentation = (d, stage = d.stage) => d.testDeliveryPurpose === 'integration' && ['develop','verify'].includes(d.stage) && d.autoRelease?.enabled && d.autoRelease.mode === 'test_pipeline' && d.autoRelease.status === 'integration_review' ? {displayStage:'release',phaseLabel:'test 整合检查'} : {displayStage:stage,phaseLabel:phaseNames[stage]};
 export class Workflow extends EventEmitter {
   constructor({ gateway, sources, command = runCommand }) {
     super(); this.availableDisk=availableDisk; this.g = gateway; this.config = gateway.config; this.config.stateDir ??= gateway.store.dir;
     this.integrationDefaults = integrationConfig(this.config);
     if(this.integrationDefaults.explicit)gateway.store.atomic(()=>gateway.store.raiseReader());
-    this.db = new WorkflowStore(gateway.store); this.rooms = new RoomPreparation(this); this.roomRunner = new RoomStageRunner(this); this.sources = sources ?? new RequirementSources(gateway); this.command = command; this.documents=new LarkDocuments();
+    this.db = new WorkflowStore(gateway.store); this.rooms = new RoomPreparation(this); this.roomRunner = new RoomStageRunner(this); this.room2 = new Room2Runner(this); this.sources = sources ?? new RequirementSources(gateway); this.command = command; this.documents=new LarkDocuments();
     this.localSources = new LocalSourceProvider({ store: gateway.store });
     this.githubCatalog = new GitHubCatalog({ config: gateway.config, store: gateway.store, provider: gateway.workitems?.providers?.github });
     this.memory = new HindsightMemory({ config: gateway.config, store: gateway.store, log: gateway.log });
@@ -69,7 +70,7 @@ export class Workflow extends EventEmitter {
   }
   track(promise) { this.operations.add(promise); void promise.finally(() => this.operations.delete(promise)).catch(() => {}); return promise; }
   async idle() { while (this.operations.size) await Promise.allSettled([...this.operations]); }
-  close() { this.closed = true; this.acceptance.close(); this.releases.close(); this.personalSchedules.close(); this.catalog.close(); for (const controller of this.controllers.values()) controller.abort(); }
+  close() { this.closed = true; this.room2.close(); this.acceptance.close(); this.releases.close(); this.personalSchedules.close(); this.catalog.close(); for (const controller of this.controllers.values()) controller.abort(); }
   changed(id) { const data={deliveryId:id??null};this.g.store.db.prepare('INSERT INTO wb_events(data) VALUES (?)').run(JSON.stringify(data));queueMicrotask(()=>{if(!this.closed)this.emit('changed',data);}); }
   readable(id) { const d = this.db.get('delivery', id); requireValue(d, 'not_found', '交付记录不存在。', 404); return d; }
   supported(id) { const d=this.db.get('delivery',id); return canExecute(d)&&d.executionMode===undefined; }
@@ -320,7 +321,13 @@ export class Workflow extends EventEmitter {
     this.db.create('artifact',{deliveryId:d.id,stage:'decision',snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,summary,text:d.decisions.map(item=>`### ${phaseNames[item.stage]??item.stage}阶段 · ${new Date(item.at).toLocaleString('zh-CN')}\n${item.text}`).join('\n\n'),valid:false});
   }
   notificationsEnabled(d){return typeof d.notifyFeishu==='boolean'?d.notifyFeishu:this.project(d.project).notifyFeishu===true;}
-  setNotifications(id,expected,enabled){const d=this.executionRow(id);requireValue(d.revision===expected,'stale_action','任务设置已更新。');requireValue(typeof enabled==='boolean','invalid_notification','提醒开关无效。',400);return this.executionUpdate(id,{notifyFeishu:enabled});}
+  setNotifications(id,expected,enabled){
+    const room2=this.room2.owns(id),d=room2?this.readable(id):this.executionRow(id);
+    requireValue(d.revision===expected,'stale_action','任务设置已更新。');
+    requireValue(typeof enabled==='boolean','invalid_notification','提醒开关无效。',400);
+    if(!room2)return this.executionUpdate(id,{notifyFeishu:enabled});
+    const next=this.db.update('delivery',id,expected,{notifyFeishu:enabled});this.changed(id);return next;
+  }
   async retryDocuments(id,expected){
     const d=this.row(id);requireValue(d.revision===expected&&!d.activeAttemptId,'stale_action','先确认原阶段已结束，再重新读取文档。');
     requireValue(!this.db.all('release').some(r=>r.deliveryId===id&&['submitting','unknown','running','approval_required','deployed','verifying','finalizing','accepting'].includes(r.state)),'release_busy','原外部操作尚未核实，不能替换文档依据。');
@@ -648,6 +655,10 @@ export class Workflow extends EventEmitter {
     return this.view(id);
   }
   async pause(id, expected) {
+    if (this.room2.owns(id)) {
+      requireValue(this.readable(id).revision === expected, 'stale_action', '房间状态已变化。');
+      return this.room2.pause(id);
+    }
     if(this.roomRunner.owns(id))return this.roomRunner.recovery.pause(id,expected);
     const d = this.row(id); requireValue(d.revision === expected, 'stale_action', '任务状态已变化。');
     if (!d.activeAttemptId) return this.update(id, { state: 'paused', stopRequested: false, projectTicket: null });
@@ -660,6 +671,10 @@ export class Workflow extends EventEmitter {
     return this.view(id);
   }
   async cancel(id, expected) {
+    if (this.room2.owns(id)) {
+      requireValue(this.readable(id).revision === expected, 'stale_action', '房间状态已变化。');
+      return this.room2.cancel(id);
+    }
     const room = this.roomRunner.owns(id);
     const d = room ? this.roomRunner.row(id) : this.row(id);
     requireValue(d.revision === expected, 'stale_action', '任务状态已变化。');
@@ -767,6 +782,10 @@ export class Workflow extends EventEmitter {
     return this.view(id);
   }
   async continue(id, expected) {
+    if (this.room2.owns(id)) {
+      requireValue(this.readable(id).revision === expected, 'stale_action', '房间状态已变化。');
+      return this.room2.resume(id);
+    }
     if(this.roomRunner.owns(id)){const d=this.roomRunner.row(id);requireValue(d.revision===expected,'stale_action','房间状态已变化。');if(d.stage==='acceptance'){await this.acceptance.retry(d);return this.view(id);}if(d.stage==='release'&&d.autoRelease?.enabled)return this.autoRelease.run(id,{explicit:true,expectedRevision:expected});return this.roomRunner.recovery.resume(id,expected);}
     const d = this.row(id); requireValue(d.revision === expected && !d.activeAttemptId && ['blocked','paused'].includes(d.state) && !d.sourceChanged, 'stale_action', '原任务尚未核实结束或已变化。');
     if(d.autoRelease?.enabled&&d.autoRelease.mode==='test_pipeline'&&d.stage==='release')return this.autoRelease.run(id,{explicit:true,expectedRevision:expected});
@@ -813,6 +832,7 @@ export class Workflow extends EventEmitter {
   recover() {
     assertStateReadable(this.g.store.dir);
     this.roomRunner.recover();
+    this.room2.recover();
     this.gitChanges.recover(); this.testMerge.recover(); this.releases.recover();
     for (const a of this.db.all('attempt')) {
       if(a.stage==='acceptance'&&a.backend==='local'&&this.roomRunner.owns(a.deliveryId)){if(a.active)this.acceptance.recover(a);else if(finished.has(a.state)&&this.g.store.runRecord(a.runId)?.executionEnded)this.g.runs.finish(a.runId,a.state);continue;}
@@ -866,6 +886,7 @@ export class Workflow extends EventEmitter {
   async previewWriteback(id,specs){const c=await this.writebackContext(id);const draft=await this.g.workitems.previewAction(c.itemId,c.runId,specs);return {...draft,actions:draft.actionIds.map(key=>this.g.store.externalAction(key))};}
   view(id) {
     const d = this.readable(id);
+    if (canExecute(d) && d.executionMode === 'room/v2') return this.room2.view(id);
     if(canExecute(d)&&d.executionMode==='room/v1') {
       const room = this.roomRunner.view(id);
       if (!['completed', 'cancelled'].includes(d.state)) room.availableActions.push({ id: 'cancel', label: '取消任务', expectedRevision: d.revision });

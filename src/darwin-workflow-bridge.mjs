@@ -321,44 +321,48 @@ export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hinds
       parameters: { type: 'object', required: ['action'], properties: {
         action: { type: 'string', enum: ['list', 'templates', 'status', 'start', 'message'] },
         deliveryId: string, title: string, body: { type: 'string' }, acceptance: { type: 'string' }, templateId: string, text: string,
+        backend: { type: 'string', enum: ['codex', 'claude', 'agy'] }, model: string, mentions: strings,
       } },
-      async execute(_id, { action, deliveryId, title, body, acceptance, templateId, text }) {
+      async execute(_id, { action, deliveryId, title, body, acceptance, backend, model, text, mentions }) {
         if (action === 'list') {
           const { deliveries } = await workbenchClient.get('/api/deliveries');
-          return result(deliveries.filter(row => row.executionMode === 'room/v1').map(({ id, roomId, title, project, stage, state }) => ({
-            id, roomId, title, project, stage, state, url: `${workbenchClient.origin}/?delivery=${encodeURIComponent(id)}`,
+          return result(deliveries.filter(row => ['room/v1', 'room/v2'].includes(row.executionMode)).map(({ id, roomId, executionMode, title, project, stage, state }) => ({
+            id, roomId, executionMode, title, project, stage, state, url: `${workbenchClient.origin}/?delivery=${encodeURIComponent(id)}`,
           })));
         }
         if (action === 'templates') return result((await workbenchClient.get('/api/room-templates')).items);
         if (action === 'start') {
           if (!projectId || !title?.trim()) throw new Error('发起小黑屋需要已配置的项目和 title。');
-          const source = await workbenchClient.post('/api/sources/local', { project: projectId, title, body, acceptance });
-          const { items } = await workbenchClient.get('/api/room-templates');
-          const tpl = templateId ? items.find(item => item.id === templateId) : items[0];
-          if (!tpl) throw new Error(templateId ? `找不到小黑屋团队模板：${templateId}` : '没有可用的小黑屋团队模板。');
-          const input = { projectId, objectId: source.id, type: 'requirement', sourceId: source.sourceId,
-            templateId: tpl.id, templateRevision: tpl.revision, directoryMode: true, directory: cwd };
-          const prepared = await workbenchClient.post('/api/rooms/prepare', input);
-          if (!prepared.canStart) throw new Error(prepared.unavailableReason || '小黑屋团队配置不完整，无法启动。');
-          const started = await workbenchClient.post('/api/rooms/start', {
-            ...input, integrationDigest: prepared.integrationDigest, prepareHash: prepared.prepareHash, requestKey: randomUUID(),
+          const goal = [body?.trim(), acceptance?.trim() ? `验收标准：\n${acceptance.trim()}` : ''].filter(Boolean).join('\n\n') || title.trim();
+          const started = await workbenchClient.post('/api/rooms/v2/start', {
+            projectId, title: title.trim(), goal, directory: cwd,
+            ...(backend ? { coordinatorBackend: backend } : {}), ...(model ? { coordinatorModel: model } : {}), requestKey: randomUUID(),
           });
           const url = `${workbenchClient.origin}/?delivery=${encodeURIComponent(started.deliveryId)}`;
-          return result({ deliveryId: started.deliveryId, roomId: started.roomId, state: started.state, url },
-            `小黑屋已发起：${title}（${started.deliveryId}）\n工作台：${url}`);
+          return result({ deliveryId: started.deliveryId, roomId: started.roomId, state: started.state, executionMode: 'room/v2', url },
+            `小黑屋已发起：${title.trim()}（${started.deliveryId}）\n工作台：${url}`);
         }
         if (!deliveryId) throw new Error('查看小黑屋或发消息时必须提供 deliveryId。');
-        const path = `/api/deliveries/${encodeURIComponent(deliveryId)}/room`;
+        if (action === 'message' && !text?.trim()) throw new Error('向小黑屋发消息需要 text。');
+        const deliveryPath = `/api/deliveries/${encodeURIComponent(deliveryId)}`;
+        const delivery = await workbenchClient.get(deliveryPath);
+        const roomV2 = delivery.executionMode === 'room/v2';
+        const path = `${deliveryPath}/${roomV2 ? 'room2' : 'room'}`;
         if (action === 'status') {
           const [room, firstPage] = await Promise.all([workbenchClient.get(path), workbenchClient.get(`${path}/messages`)]);
-          let messages = firstPage.messages;
+          let messages = firstPage.messages.slice(-50);
           for (let page = firstPage; page.nextCursor;) {
             page = await workbenchClient.get(`${path}/messages?afterSeq=${page.nextCursor}`);
             messages = [...messages, ...page.messages].slice(-50);
           }
           return result({ room, messages });
         }
-        if (!text?.trim()) throw new Error('向小黑屋发消息需要 text。');
+        if (roomV2) {
+          const resolvedMentions = mentions ?? (/@\w/.test(text) ? undefined : ['coordinator']);
+          return result(await workbenchClient.post(`${path}/messages`, {
+            text, ...(resolvedMentions ? { mentions: resolvedMentions } : {}), requestKey: randomUUID(),
+          }));
+        }
         const { revision } = await workbenchClient.get(path);
         return result(await workbenchClient.post(`${path}/messages`, { text, expectedRevision: revision, requestKey: randomUUID() }));
       },

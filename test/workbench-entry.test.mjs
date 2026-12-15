@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync,rmSync } from 'node:fs';
+import { mkdtempSync,readFileSync,rmSync } from 'node:fs';
 import { join,resolve } from 'node:path';
 import { parse } from '../bin/darwin.mjs';
 
@@ -14,6 +14,16 @@ test('native desktop navigation stays within the paired loopback origin', {skip:
  const dir=mkdtempSync('/tmp/god-desktop-policy-');t.after(()=>rmSync(dir,{recursive:true,force:true}));const bin=join(dir,'desktop');const built=spawnSync('/usr/bin/clang',['-fobjc-arc','-fmodules','-O2','-Wall','-Wextra','-Werror','-framework','Cocoa','-framework','WebKit','-framework','UserNotifications',resolve('packages/god-desktop/main.m'),'-o',bin],{encoding:'utf8',timeout:60000});assert.equal(built.status,0,built.stderr);const origin='http://127.0.0.1:1234/';
  assert.equal(spawnSync(bin,['--check-url',origin,origin+'?delivery=owned']).status,0);
  for(const target of ['https://example.com','http://127.0.0.1:1235/','file:///etc/passwd','javascript:alert(1)','http://localhost:1234/','http://user:secret@127.0.0.1:1234/'])assert.notEqual(spawnSync(bin,['--check-url',origin,target]).status,0,target);
+});
+
+test('workbench UI builds with the desktop reconnect bridge', async t => {
+  const { buildUI } = await import('../scripts/build-ui.mjs');
+  const dir = mkdtempSync('/tmp/god-workbench-ui-');
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  await buildUI(dir);
+  const bundle = readFileSync(join(dir, 'app.js'), 'utf8');
+  assert.match(bundle, /\bgodWorkbench\b/);
+  assert.match(bundle, /\bkind:\s*["']reconnect["']/);
 });
 
 test('Feishu desktop link uses only the delivery identity, never a local pairing credential',async()=>{

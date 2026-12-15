@@ -11,18 +11,19 @@ import { safeError } from '../../src/diagnostics.mjs';
 import { channelOverview, CHANNEL_SPECS } from '../../src/channels/registry.mjs';
 import { registerProject, removeProject, probeGitHub, saveGitHubSource, deleteGitHubSource, saveChannelConfig } from './local-config.mjs';
 import { tasksOverview, taskDetail, taskAction, evolutionOverview, evolutionAction, bugWatchOverview, bugWatchRunDetail, bugWatchKnowledge, bugWatchAction } from './automation-api.mjs';
+const SESSION_TTL_MS = 12 * 3600000;
 const secret=()=>randomBytes(32).toString('base64url');
 const equal=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;const left=Buffer.from(a),right=Buffer.from(b);return left.length===right.length&&timingSafeEqual(left,right);};
 const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
 const select=(row,keys)=>Object.fromEntries(keys.filter(k=>row?.[k]!==undefined).map(k=>[k,row[k]]));
 export const releaseView=row=>({...select(row,['id','kind','revision','deliveryId','state','payloadHash','error','createdAt','verifiedAt','message','push','automatic','acceptanceState','providerId']),steps:(row.steps??[]).map(s=>({...select(s,['environmentId','repoIndex','repository','head','snapshotId','commit','branch','remote','state','error','reason','rollback','verification','healthCommands','changeContent','verificationMode']),target:s.target&&targetView(s.target),approval:s.approval&&{canExecute:s.approval.canExecute,status:s.approval.request?.status,requestId:s.approval.request?.requestId}}))});
-export const deliveryView=row=>({...frozenSummary(row),...select(row,['id','revision','executionMode','roomId','frozen','taskCounts','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','canChangeTestBranch','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions']),...(row.executionMode==='room/v1'?{repairGroups:row.repairGroups,members:row.members?.map(m=>({...select(m,['memberId','name','roleLabel','responsibilities','profile','backend','model']),execution:m.execution,questions:m.questions}))}:{}),autoRelease:autoView(row.autoRelease),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
+export const deliveryView=row=>({...frozenSummary(row),...select(row,['id','revision','executionMode','roomId','frozen','taskCounts','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','canChangeTestBranch','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions']),...(row.executionMode==='room/v1'?{repairGroups:row.repairGroups,members:row.members?.map(m=>({...select(m,['memberId','name','roleLabel','responsibilities','profile','backend','model']),execution:m.execution,questions:m.questions}))}:{}),...(row.executionMode==='room/v2'?{room:row.room,members:row.members,messages:row.messages}:{}),autoRelease:autoView(row.autoRelease),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
 export class WorkbenchServer {
-  constructor({gateway,assets,port=0,now=Date.now}){this.g=gateway;this.w=gateway.workflow;this.assets=assets;this.port=port;this.now=now;this.bootstrap=secret();this.instance=secret();this.tickets=new Map();this.sessions=new Map();this.streams=new Set();this.onChange=()=>this.publish();this.server=createServer((req,res)=>void this.handle(req,res));this.server.requestTimeout=30000;this.server.headersTimeout=10000;this.server.on('clientError',(_e,socket)=>socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));}
+  constructor({gateway,assets,port=0,now=Date.now,heartbeatMs=15000}){this.g=gateway;this.w=gateway.workflow;this.assets=assets;this.port=port;this.now=now;this.heartbeatMs=heartbeatMs;this.bootstrap=secret();this.instance=secret();this.tickets=new Map();this.sessions=new Map();this.streams=new Set();this.onChange=()=>this.publish();this.server=createServer((req,res)=>void this.handle(req,res));this.server.requestTimeout=30000;this.server.headersTimeout=10000;this.server.on('clientError',(_e,socket)=>socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));}
   async start(){await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(this.port,'127.0.0.1',resolve);});this.port=this.server.address().port;this.origin=`http://127.0.0.1:${this.port}`;this.host=`127.0.0.1:${this.port}`;this.file=join(this.g.config.stateDir,'workbench.json');mkdirSync(this.g.config.stateDir,{recursive:true,mode:0o700});const temp=this.file+'.'+this.instance+'.tmp';writeFileSync(temp,JSON.stringify({version:1,pid:process.pid,origin:this.origin,bootstrap:this.bootstrap,instance:this.instance}),{mode:0o600,flag:'wx'});renameSync(temp,this.file);this.w.on('changed',this.onChange);this.g.bugWatch?.on('changed',this.onChange);return this.origin;}
   async close(){this.w.off('changed',this.onChange);this.g.bugWatch?.off('changed',this.onChange);for(const stream of this.streams){clearInterval(stream.timer);stream.res.end();}this.streams.clear();this.tickets.clear();this.sessions.clear();await new Promise(resolve=>{this.server.close(resolve);this.server.closeIdleConnections();});try{if(JSON.parse(readFileSync(this.file,'utf8')).instance===this.instance)rmSync(this.file);}catch{}}
   prune(){for(const map of [this.tickets,this.sessions]){for(const[key,value]of map)if(value.expiresAt<=this.now())map.delete(key);while(map.size>1000)map.delete(map.keys().next().value);}}
-  session(req){this.prune();const cookies=String(req.headers.cookie??'').split(';').map(s=>s.trim().split('='));const id=cookies.find(([name])=>name==='god_workbench')?.[1],row=this.sessions.get(id);requireValue(row,'pair_required','请从本机 Darwin 重新打开工作台。',401);return row;}
+  session(req){this.prune();const cookies=String(req.headers.cookie??'').split(';').map(s=>s.trim().split('='));const id=cookies.find(([name])=>name==='god_workbench')?.[1],row=this.sessions.get(id);requireValue(row,'pair_required','请从本机 Darwin 重新打开工作台。',401);row.expiresAt=this.now()+SESSION_TTL_MS;return row;}
   async body(req){requireValue(/^application\/json(?:\s*;|$)/i.test(req.headers['content-type']??''),'invalid_content_type','写请求需要 JSON。',415);let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;requireValue(size<=512*1024,'body_too_large','请求内容过大。',413);chunks.push(chunk);}try{const body=JSON.parse(Buffer.concat(chunks).toString());requireValue(body&&typeof body==='object'&&!Array.isArray(body),'invalid_body','JSON 对象无效。',400);return body;}catch(error){if(error instanceof WorkbenchError)throw error;throw new WorkbenchError('invalid_json','JSON 格式无效。',400);}}
   async handle(req,res){try{
     requireValue(req.headers.host===this.host&&req.url?.startsWith('/')&&req.url.length<=8192,'invalid_host','本机入口身份不匹配。',403);
@@ -34,7 +35,7 @@ export class WorkbenchServer {
       const token=secret();this.tickets.set(token,{expiresAt:this.now()+60000});return json(res,200,{url:this.origin+'/#ticket='+token});
     }
     if(path==='/api/pair'&&req.method==='POST'){
-      requireValue(req.headers.origin===this.origin,'invalid_origin','配对来源无效。',403);const b=await this.body(req);requireValue(typeof b.ticket==='string'&&this.tickets.has(b.ticket),'pair_expired','配对已过期，请从 Darwin 重新打开。',401);this.tickets.delete(b.ticket);const id=secret(),row={csrf:secret(),expiresAt:this.now()+12*3600000};this.sessions.set(id,row);res.setHeader('Set-Cookie',`god_workbench=${id}; Path=/; HttpOnly; SameSite=Strict`);return json(res,200,{csrf:row.csrf});
+      requireValue(req.headers.origin===this.origin,'invalid_origin','配对来源无效。',403);const b=await this.body(req);requireValue(typeof b.ticket==='string'&&this.tickets.has(b.ticket),'pair_expired','配对已过期，请从 Darwin 重新打开。',401);this.tickets.delete(b.ticket);const id=secret(),row={id,csrf:secret(),expiresAt:this.now()+SESSION_TTL_MS};this.sessions.set(id,row);res.setHeader('Set-Cookie',`god_workbench=${id}; Path=/; HttpOnly; SameSite=Strict`);return json(res,200,{csrf:row.csrf});
     }
     if(path.startsWith('/api/')){
       const session=this.session(req);
@@ -48,7 +49,7 @@ export class WorkbenchServer {
       const historyRun=/^\/api\/runs\/([\w-]+)$/.exec(path);if(historyRun)return json(res,200,await this.management().analysis(this.management().localScope(),historyRun[1]));
       const runInput=/^\/api\/runs\/([a-f0-9-]{36})\/input$/.exec(path);if(runInput)return json(res,200,this.runInputView(this.runInput(runInput[1])));
       if(path==='/api/session')return json(res,200,{csrf:session.csrf,eventCursor:this.cursor()});
-      if(path==='/api/events')return this.subscribe(req,res,req.headers['last-event-id']??url.searchParams.get('after'));
+      if(path==='/api/events')return this.subscribe(req,res,req.headers['last-event-id']??url.searchParams.get('after'),session);
       if(path==='/api/channels'){const connections=this.g.channelConnections?this.g.channelConnections.report():{};return json(res,200,{...connections,channels:channelOverview(this.g.config,this.g.channels)});}
       if(path==='/api/automation/tasks')return json(res,200,tasksOverview(this.g));
       const taskDetailMatch=/^\/api\/automation\/tasks\/([\w-]+)$/.exec(path);if(taskDetailMatch)return json(res,200,taskDetail(this.g,taskDetailMatch[1]));
@@ -74,6 +75,14 @@ export class WorkbenchServer {
       const roomDetail=/^\/api\/deliveries\/([\w-]+)\/room$/.exec(path);if(roomDetail)return json(res,200,roomSummary(this.w.roomRunner.view(roomDetail[1])));
       const tasks=/^\/api\/deliveries\/([\w-]+)\/room\/tasks$/.exec(path);if(tasks){requireValue([...url.searchParams.keys()].every(k=>['afterId','limit'].includes(k)),'invalid_request','未知分页参数。',400);return json(res,200,roomTasks(this.w.roomRunner,tasks[1],{afterId:url.searchParams.get('afterId')??undefined,limit:url.searchParams.has('limit')?Number(url.searchParams.get('limit')):50}));}
       const roomMessages=/^\/api\/deliveries\/([\w-]+)\/room\/messages$/.exec(path);if(roomMessages){requireValue([...url.searchParams.keys()].every(k=>['afterSeq','limit'].includes(k)),'invalid_request','未知分页参数。',400);return json(res,200,this.w.roomRunner.inputs.list(roomMessages[1],{afterSeq:url.searchParams.has('afterSeq')?Number(url.searchParams.get('afterSeq')):0,limit:url.searchParams.has('limit')?Number(url.searchParams.get('limit')):50}));}
+      const room2Detail=/^\/api\/deliveries\/([\w-]+)\/room2$/.exec(path);if(room2Detail)return json(res,200,this.w.room2.status(room2Detail[1]));
+      const room2Messages=/^\/api\/deliveries\/([\w-]+)\/room2\/messages$/.exec(path);
+      if(room2Messages){
+        requireValue([...url.searchParams.keys()].every(k=>['afterSeq','limit'].includes(k)),'invalid_request','未知分页参数。',400);
+        const id=room2Messages[1],afterSeq=Number(url.searchParams.get('afterSeq')??0),limit=Number(url.searchParams.get('limit')??100);
+        const rows=this.w.room2.listMessages(id,{afterSeq,limit}),lastSeq=this.w.room2.status(id).lastSeq;
+        return json(res,200,{messages:rows,nextCursor:rows.length===limit&&rows.at(-1)?.seq<lastSeq?rows.at(-1).seq:null});
+      }
       if(path==='/api/deliveries')return json(res,200,{deliveries:this.w.list()});
       const sessions=/^\/api\/deliveries\/([\w-]+)\/sessions$/.exec(path);if(sessions)return json(res,200,await this.w.sessionDetails(sessions[1]));
       const match=/^\/api\/deliveries\/([\w-]+)$/.exec(path);if(match)return json(res,200,deliveryView(this.w.view(match[1])));
@@ -151,6 +160,27 @@ export class WorkbenchServer {
     if(path==='/api/room-templates')return this.w.rooms.templates.save(b);
     if(path==='/api/rooms/prepare')return this.w.rooms.prepare(b);
     if(path==='/api/rooms/start')return this.w.rooms.start(b);
+    if(path==='/api/rooms/v2/start'){
+      requireValue(Object.keys(b).every(k=>['projectId','title','goal','directory','coordinatorBackend','coordinatorModel','sourceKey','notifyFeishu','requestKey'].includes(k)),'invalid_request','启动请求含未知字段。',400);
+      return this.w.room2.start(b);
+    }
+    const room2Messages=/^\/api\/deliveries\/([\w-]+)\/room2\/messages$/.exec(path);
+    if(room2Messages){
+      requireValue(Object.keys(b).every(k=>['text','mentions','kind','requestKey'].includes(k)),'invalid_request','消息请求含未知字段。',400);
+      return this.w.room2.postMessage(room2Messages[1],{senderKind:'user',senderName:'user',text:b.text,kind:b.kind??'chat',mentions:b.mentions,requestKey:b.requestKey});
+    }
+    const room2Actions=/^\/api\/deliveries\/([\w-]+)\/room2\/actions$/.exec(path);
+    if(room2Actions){
+      const id=room2Actions[1];
+      switch(b.action){
+        case 'pause':return deliveryView(await this.w.room2.pause(id));
+        case 'resume':return deliveryView(this.w.room2.resume(id));
+        case 'complete':return deliveryView(this.w.room2.complete(id,b.summary));
+        case 'cancel':return deliveryView(await this.w.room2.cancel(id));
+        case 'kill_member':return await this.w.room2.killMember(id,'user',{name:b.name,reason:b.reason??'',force:!!b.force});
+        default:throw new WorkbenchError('invalid_action','不支持的房间操作。',400);
+      }
+    }
     const resumeInput=/^\/api\/runs\/([a-f0-9-]{36})\/resume-input$/.exec(path);
     if(resumeInput){const input=this.runInput(resumeInput[1]);requireValue(input.phase==='awaiting_resume'&&input.revision===b.expectedRevision,'stale_input','原输入尚未确认可恢复或已变化。');await this.g.resumeInput(input.messageId,b.expectedRevision,this.g.config.ownerOpenId);return this.runInputView(this.g.store.input(input.messageId));}
 
@@ -240,15 +270,17 @@ export class WorkbenchServer {
   }
   writebackView(draft){return {...select(draft,['id','revision','state','expiresAt']),actions:draft.actionIds.map(id=>select(this.g.store.externalAction(id),['id','kind','state','payload','sourceConfig','objectId','objectType','expectedRemoteState','providerData','errorCode']))};}
   cursor(){return this.g.store.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM wb_events').get().seq;}
-  subscribe(req,res,after){
+  subscribe(req,res,after,session){
     const cursor=Number(after??0);requireValue(Number.isSafeInteger(cursor)&&cursor>=0,'invalid_cursor','事件位置无效。',400);
     res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store','Connection':'keep-alive'});
     const stream={res,cursor};
     const cleanup=stream.cleanup=()=>{clearInterval(stream.timer);this.streams.delete(stream);};
     stream.timer=setInterval(()=>{
       if(res.writableEnded||res.destroyed)return cleanup();
-      try{res.write(': heartbeat\n\n');}catch{cleanup();}
-    },15000);
+      try{res.write(': heartbeat\n\n');}catch{cleanup();return;}
+      const now=this.now();
+      if(session&&session.expiresAt>now&&this.sessions.get(session.id)===session)session.expiresAt=now+SESSION_TTL_MS;
+    },this.heartbeatMs);
     stream.timer.unref();this.streams.add(stream);req.on('close',cleanup);res.on('close',cleanup);
     try{res.write('event: ready\ndata: {}\n\n');}catch{cleanup();return;}
     this.publishOne(stream);

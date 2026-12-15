@@ -38,6 +38,10 @@ export async function doctor(config, { rpcFactory = config => new CodexRpc(confi
   const add = (name, state, detail) => checks.push({ name, state, detail });
   add('配置', 'ok', '身份及项目配置已通过校验');
   for (const [name, path] of Object.entries({ ...config.projects, stateDir: config.stateDir })) {
+    if (name !== 'stateDir' && !existsSync(path)) {
+      add(`目录 ${name}`, 'warning', '项目目录不存在，可在工作台移除或重新创建');
+      continue;
+    }
     try { let directory = path; while (!existsSync(directory) && dirname(directory) !== directory) directory = dirname(directory); accessSync(directory, constants.R_OK | constants.W_OK | constants.X_OK); add(`目录 ${name}`, 'ok', '可访问'); }
     catch { add(`目录 ${name}`, 'error', '不可读写，请检查权限'); }
   }

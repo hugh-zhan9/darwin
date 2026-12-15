@@ -3,7 +3,9 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import { logEvent } from './diagnostics.mjs';
 
-export class CodexRpc extends EventEmitter {
+// One transport owns one request ID space. A replacement stays private until
+// initialize + initialized succeed. Nothing from the old pending map is copied.
+class CodexConnection extends EventEmitter {
   constructor({ socketPath, timeoutMs = 15000, log = console.error, appSecret }) {
     super();
     this.connectionIdentity=typeof socketPath==='string'?Object.freeze({kind:'connection',socketPath:canonicalInstancePath(socketPath)}):null;
@@ -26,6 +28,7 @@ export class CodexRpc extends EventEmitter {
     // Suppress an unhandled rejection if a caller has not initialized yet.
     this.ready.catch(() => {});
     this.socket.on('message', bytes => {
+      if (this.closed) return;
       let message;
       try { message = JSON.parse(bytes.toString()); } catch { this.fail(new Error('Codex 返回了无效协议消息。')); return; }
       if (message.method) this.emit(message.id === undefined ? 'notification' : 'request', message);
@@ -88,4 +91,79 @@ export class CodexRpc extends EventEmitter {
   }
 
   close() { this.fail(new Error('网关正在退出。')); }
+}
+
+// The gateway and scheduled agents share this handle across daemon restarts.
+// Probes (check, doctor and the service runner) remain single-shot.
+export class CodexRpc extends EventEmitter {
+  constructor({ socketPath, timeoutMs = 15000, log = console.error, appSecret }) {
+    super();
+    this.options = { socketPath, timeoutMs, log, appSecret };
+    this.attach(new CodexConnection(this.options));
+  }
+
+  get socket() { return this.connection.socket; }
+  get closed() { return this.connection.closed; }
+  get connectionIdentity() { return this.connection.connectionIdentity; }
+  get timeoutMs() { return this.options.timeoutMs; }
+  initialize() { return this.connection.initialize(); }
+  request(method, params) { return this.connection.request(method, params); }
+  respond(id, result) { this.connection.respond(id, result); }
+  reject(id, message) { this.connection.reject(id, message); }
+
+  attach(connection) {
+    this.connection = connection;
+    connection.on('notification', event => this.emit('notification', event));
+    connection.on('request', request => this.emit('request', request));
+    connection.once('disconnect', error => {
+      this.scheduleReconnect();
+      this.emit('disconnect', error);
+    });
+  }
+
+  startReconnecting(initialDelay = 1000) {
+    this.initialDelay = initialDelay;
+    this.scheduleReconnect();
+  }
+
+  scheduleReconnect() {
+    if (!this.initialDelay || !this.closed || this.timer || this.connecting) return;
+    const wait = this.retryDelay ?? this.initialDelay;
+    this.timer = setTimeout(async () => {
+      this.timer = undefined;
+      let server, candidate;
+      try {
+        this.connecting = candidate = new CodexConnection(this.options);
+        server = await candidate.initialize();
+        if (candidate.closed) throw new Error('Codex 初始化期间连接已断开。');
+      } catch (error) {
+        candidate?.close();
+        if (!this.initialDelay) return;
+        const { log, appSecret } = this.options;
+        logEvent(log, 'codex.reconnect_failed', { backend: 'codex' }, error, [appSecret]);
+        this.connecting = undefined;
+        this.retryDelay = Math.min(wait * 2, 30000);
+        this.scheduleReconnect();
+        return;
+      }
+      this.connecting = undefined;
+      this.retryDelay = undefined;
+      this.attach(candidate);
+      this.emit('reconnected', server);
+    }, wait);
+    this.timer.unref();
+  }
+
+  stopReconnecting() {
+    this.initialDelay = undefined;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.connecting?.close();
+    this.connecting = undefined;
+  }
+
+  close() {
+    this.stopReconnecting();
+    this.connection.close();
+  }
 }

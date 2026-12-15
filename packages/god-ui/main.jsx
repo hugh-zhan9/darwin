@@ -70,7 +70,7 @@ function Home({deliveries, attention, open, navigate, perform}) {
         <div><h3>{d.title}</h3><small>{d.project} · {d.summary || d.phaseLabel || stageLabels[d.stage] || d.stage}</small></div>
         <div className="row">
           <State value={d.state}/>
-          {d.executionMode === 'room/v1' && <span className="cap-chip enabled">小黑屋</span>}
+          {['room/v1', 'room/v2'].includes(d.executionMode) && <span className="cap-chip enabled">{d.executionMode === 'room/v2' ? '小黑屋 · Swarm' : '小黑屋'}</span>}
           {!['completed', 'cancelled'].includes(d.state) && <button type="button" className="text-button" onClick={() => setCancelTarget(d)}>取消任务</button>}
           <button onClick={() => open(d.id)}>打开 <Icon name="arrow"/></button>
         </div>
@@ -108,7 +108,16 @@ function App() {
     return themes.includes(stored) ? stored : 'system';
   });
   const seq = useRef(0), notices = useRef(null), pending = useRef(false), lastAutoRefresh = useRef(0);
+  const reconnected = useRef(false);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const desktopBridge = globalThis.webkit?.messageHandlers?.godNotifications;
+  const workbenchBridge = globalThis.webkit?.messageHandlers?.godWorkbench;
+  const requestDesktopReconnect = () => {
+    if (!workbenchBridge || reconnected.current) return;
+    reconnected.current = true;
+    workbenchBridge.postMessage({kind: 'reconnect', ...(selectedRef.current ? {deliveryId: selectedRef.current} : {})});
+  };
   const refresh = () => setEpoch(value => value + 1);
   const perform = async (fn, label = '正在处理，结果会保留在原任务中…') => {
     if (pending.current) return;
@@ -130,6 +139,9 @@ function App() {
     return () => { live = false; };
   }, []);
   useEffect(() => {
+    if (error && ['pair_required', 'pair_expired'].includes(error.code)) requestDesktopReconnect();
+  }, [error]);
+  useEffect(() => {
     if (!session) return;
     let live = true;
     Promise.all([api('/projects'), api('/deliveries')]).then(([p, d]) => {
@@ -146,6 +158,7 @@ function App() {
   }, [session, selected, epoch]);
   useEffect(() => {
     if (!session) return;
+    let live = true;
     const events = new EventSource('/api/events?after=' + session.eventCursor);
     const connectionError = {code: 'connection_lost', message: '实时连接中断；已保存的工作保留。可以只刷新查询，或通过本机入口重新连接。'};
     let timer;
@@ -153,8 +166,17 @@ function App() {
     events.addEventListener('change', changed);
     events.addEventListener('reset', changed);
     events.onopen = () => { setConnected(true); setError(old => old === connectionError ? null : old); };
-    events.onerror = () => { setConnected(false); setError(connectionError); };
-    return () => { clearTimeout(timer); events.close(); };
+    events.onerror = () => {
+      setConnected(false); setError(connectionError);
+      if (workbenchBridge && !reconnected.current) {
+        fetch('/api/session').then(response => {
+          if (live && !response.ok) requestDesktopReconnect();
+        }, () => {
+          if (live) requestDesktopReconnect();
+        });
+      }
+    };
+    return () => { live = false; clearTimeout(timer); events.close(); };
   }, [session]);
   useEffect(() => {
     if (!session) return;
@@ -242,7 +264,7 @@ function App() {
           {page === 'home' && <Home {...{deliveries, attention, open, navigate, perform}}/>}
           <div hidden={page !== 'requirements'}><RequirementsHub active={page === 'requirements'} {...{error, projects, open, perform}}
             goSettings={project => { setSettingsProject(project || null); navigate('projects'); }}/></div>
-          {page === 'rooms' && <RoomsPage deliveries={deliveries} open={open} navigate={navigate}/>}
+          {page === 'rooms' && <RoomsPage deliveries={deliveries} projects={projects} open={open} navigate={navigate}/>}
           {page === 'memory' && <MemoryPage projects={projects} refreshKey={epoch}/>}
           {page === 'channels' && <ChannelsPage refreshKey={epoch}/>}
           {page === 'sessions' && <SessionsPage projects={projects} refreshKey={epoch}/>}

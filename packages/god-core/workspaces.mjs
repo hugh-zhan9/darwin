@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync, existsSync, readdirSync, lstatSync, statSync } from 'node:fs';
 import { basename, join, relative, isAbsolute } from 'node:path';
-import { requireValue } from './errors.mjs';
+import { requireValue, WorkbenchError } from './errors.mjs';
 const grants = new WeakMap();
 export const within = (root, path) => { const rel = relative(root, path); return rel === '' || !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'); };
 export function git(cwd, args) {
@@ -13,7 +13,13 @@ export async function gitAsync(cwd,args) {
   const {stdout}=await promisify(execFile)('git',['--literal-pathspecs','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','gc.auto=0','-C',cwd,...args],{encoding:'utf8',timeout:30000,maxBuffer:4*1024*1024,env:{...Object.fromEntries(Object.entries(process.env).filter(([k])=>!k.startsWith('GIT_'))),GIT_TERMINAL_PROMPT:'0'}});return stdout.trim();
 }
 export function repository(config, project, path) {
-  const allowed = realpathSync(config.projects[project]), root = realpathSync(path);
+  let allowed, root;
+  try {
+    allowed = realpathSync(config.projects[project]);
+    root = realpathSync(path);
+  } catch {
+    requireValue(false, 'invalid_repository', '项目或仓库目录不存在。', 400);
+  }
   requireValue(within(allowed, root) && git(root, ['rev-parse', '--show-toplevel']) === root, 'invalid_repository', '仓库必须位于已授权项目内且是 Git 根目录。', 400);
   return root;
 }
@@ -114,4 +120,71 @@ export function createRoomWorkspace(config, deliveryId, memberId, repoIndex, roo
   for(const part of relative(parent,join(path,'..')).split('/')){parent=join(parent,part);if(!existsSync(parent))mkdirSync(parent,{mode:0o700});requireValue(realpathSync(parent)===parent&&lstatSync(parent).isDirectory()&&!lstatSync(parent).isSymbolicLink(),'invalid_workspace','成员目录父路径不能包含链接。');}
   git(root, ['worktree', 'add', '--detach', path, base]);
   return { path: grantRoomWorkspace(config, deliveryId, memberId, repoIndex, path), root, base };
+}
+
+export function room2WorkspacePath(config, roomId, memberName) {
+  requireValue(typeof roomId === 'string' && /^[a-f0-9-]{36}$/.test(roomId) &&
+    typeof memberName === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(memberName), 'invalid_workspace', '成员工作区身份无效。');
+  const memberHash = createHash('sha256').update(memberName).digest('hex').slice(0, 16);
+  return join(realpathSync(config.stateDir), 'workbench-worktrees', `room2-${roomId}-${memberHash}`);
+}
+
+export function createRoom2Workspace(config, roomId, memberName, repoRoot, branch, baseRef = 'HEAD') {
+  requireValue(typeof branch === 'string' && /^[a-zA-Z0-9._/-]{1,120}$/.test(branch) && !branch.includes('..') &&
+    !/^[\/.-]/.test(branch) && !branch.endsWith('/') && !branch.endsWith('.lock'), 'invalid_branch', 'Git 分支名无效。', 400);
+  const path = room2WorkspacePath(config, roomId, memberName);
+  const parent = join(path, '..');
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  requireValue(realpathSync(parent) === parent, 'invalid_workspace', '成员工作区父目录不能包含链接。');
+  requireValue(!lstatSync(path, { throwIfNoEntry: false }), 'invalid_workspace', '成员工作区路径已存在。');
+  const base = git(repoRoot, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]);
+  git(repoRoot, ['worktree', 'add', '-b', branch, path, base]);
+  return { path: grantWorkspace(config, basename(path), path), root: repoRoot, base, branch };
+}
+
+export function grantRoom2Workspace(config, roomId, memberName, worktreePath) {
+  requireValue(worktreePath === room2WorkspacePath(config, roomId, memberName) &&
+    existsSync(worktreePath) && realpathSync(worktreePath) === worktreePath,
+    'invalid_workspace', '成员工作区必须是存在且不包含链接的精确私有根。');
+  return grantWorkspace(config, basename(worktreePath), worktreePath);
+}
+
+export function inspectRoom2Workspace(deliveryCwd, worktreePath, branch) {
+  const dirty = existsSync(worktreePath) && git(worktreePath, ['status', '--porcelain']) !== '';
+  const ref = `refs/heads/${branch}`;
+  try {
+    git(deliveryCwd, ['rev-parse', '--verify', '--quiet', ref]);
+  } catch (error) {
+    if (error.status !== 1) throw error;
+    return { dirty, merged: true };
+  }
+  try {
+    git(deliveryCwd, ['merge-base', '--is-ancestor', ref, 'HEAD']);
+    return { dirty, merged: true };
+  } catch (error) {
+    if (error.status == null) throw error;
+    return { dirty, merged: false };
+  }
+}
+
+export function removeRoom2Workspace(config, repoRoot, deliveryCwd, worktreePath, branch, { force = false } = {}) {
+  const parent = join(realpathSync(config.stateDir), 'workbench-worktrees'), id = basename(worktreePath);
+  requireValue(id.startsWith('room2-') && within(parent, worktreePath), 'invalid_workspace', '仅可清理成员私有工作区。');
+  const entry = lstatSync(worktreePath, { throwIfNoEntry: false });
+  if (entry) requireValue(!entry.isSymbolicLink() && realpathSync(worktreePath) === worktreePath, 'invalid_workspace', '成员工作区路径不能包含链接。');
+  if (!force) {
+    const { dirty, merged } = inspectRoom2Workspace(deliveryCwd, worktreePath, branch);
+    if (dirty || !merged) throw new WorkbenchError('unmerged_worktree', '该 worktree 存在未提交或未合并到交付工作区的改动；请先合并或传 force: true 强删。', 409);
+  }
+  if (entry) git(repoRoot, ['worktree', 'remove', '--force', worktreePath]);
+  else git(repoRoot, ['worktree', 'prune']);
+  let ref;
+  try {
+    ref = git(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  } catch (error) {
+    if (error.status !== 1) throw error;
+  }
+  if (ref) git(repoRoot, ['branch', '-D', '--', branch]);
+  const map = grants.get(config);
+  if (map?.get(id) === worktreePath) map.delete(id);
 }

@@ -342,7 +342,8 @@ export class AgyAgent {
 
         await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
         if (run.interrupted) return;
-        const params = { cwd: row.cwd, mcpServers: [] };
+        const ctxMcp = this.context(id).mcpServers;
+        const params = { cwd: row.cwd, mcpServers: Array.isArray(ctxMcp) ? ctxMcp : [] };
         const resuming = row.materialized && row.native_id;
         const sessionRes = resuming
           ? await request('session/resume', { sessionId: row.native_id, ...params })

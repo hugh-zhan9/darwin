@@ -1,6 +1,6 @@
 import {workbenchDecision} from '../packages/god-feishu/workbench-decisions.mjs';
 import { workbenchCard, openDesktop } from '../packages/god-feishu/workbench.mjs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { SelectedHistory } from './history.mjs';
 import { ContinuityManagement } from './continuity-management.mjs';
 import { Sessions } from './sessions.mjs';
@@ -594,8 +594,15 @@ export class Management {
         return this.g.notice(scope.target, `此群已绑定项目 ${data.project}。\n@机器人提问创建只读话题；/new 创建可写话题；/sessions 查看历史。`);
       case 'workflow_list': return workbenchCard(this,scope);
       case 'workflow_detail': return workbenchCard(this,scope,data.id);
-      case 'workflow_open': if(scope.type!=='private')throw new Error('仅本人私聊可打开。');if(data.id)this.g.workflow.row(data.id);await openDesktop(data.id);return this.g.notice(scope.target,'已请求在运行 Darwin 的本机打开工作台；原任务保留。');
+      case 'workflow_open': if(scope.type!=='private')throw new Error('仅本人私聊可打开。');if(data.id&&!this.g.workflow.room2.owns(data.id))this.g.workflow.row(data.id);await openDesktop(data.id);return this.g.notice(scope.target,'已请求在运行 Darwin 的本机打开工作台；原任务保留。');
       case 'workflow_action': if(scope.type!=='private')throw new Error('仅本人私聊可操作。');if(data.action==='pause')await this.g.workflow.pause(data.id,data.revision);else if(data.action==='continue')await this.g.workflow.continue(data.id,data.revision);else if(data.action==='inspect')await this.g.workflow.inspect(data.id);else throw new Error('该动作须在完整工作台确认。');return workbenchCard(this,scope,data.id);
+      case 'room2_message': {
+        if(scope.type!=='private')throw new Error('仅本人私聊可操作。');
+        if(typeof form?.text!=='string'||!form.text.trim())throw new Error('请填写发送到小黑屋的消息。');
+        const text=form.text.trim(),mentions=/@\w/.test(text)?undefined:['coordinator'];
+        this.g.workflow.room2.postMessage(data.id,{senderKind:'user',senderName:'user',text,...(mentions?{mentions}:{}),requestKey:randomUUID()});
+        return workbenchCard(this,scope,data.id);
+      }
       case 'startForm': return this.startForm(scope, data.inputId);
       case 'start_task': return this.g.serialize(scope.target, () => this.startTask(scope, data, form));
       case 'recover_session': return this.g.serialize(scope.target, () => this.recoverSession(scope, data));

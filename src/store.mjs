@@ -105,6 +105,52 @@ export class Store {
         CREATE UNIQUE INDEX IF NOT EXISTS wb_room_message_request ON wb_room_messages(json_extract(data,'$.deliveryId'),json_extract(data,'$.requestKey'));
         CREATE TABLE IF NOT EXISTS wb_room_integrations (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS wb_room_sessions (binding_key TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, delivery_id TEXT NOT NULL, member_id TEXT NOT NULL, stage TEXT NOT NULL, repo_index INTEGER, purpose TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('inspect','write')), model TEXT NOT NULL, cwd TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wb_room2_rooms (
+          id TEXT PRIMARY KEY,
+          source_key TEXT UNIQUE,
+          title TEXT NOT NULL,
+          goal TEXT NOT NULL,
+          project TEXT NOT NULL,
+          repo_roots_json TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('active','paused','verifying','completed','cancelled')),
+          hop_count INTEGER NOT NULL DEFAULT 0,
+          revision INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS wb_room2_members (
+          room_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          role TEXT NOT NULL CHECK(role IN ('coordinator','worker','verifier')),
+          backend TEXT NOT NULL CHECK(backend IN ('codex','claude','agy')),
+          model TEXT NOT NULL,
+          workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('inherit','worktree')),
+          workspace_path TEXT NOT NULL,
+          branch TEXT,
+          base_commit TEXT,
+          session_id TEXT UNIQUE,
+          state TEXT NOT NULL CHECK(state IN ('idle','queued','working','stopped','killed')),
+          last_read_seq INTEGER NOT NULL DEFAULT 0,
+          active_run_id TEXT,
+          added_by TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (room_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS wb_room2_messages (
+          room_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          id TEXT PRIMARY KEY,
+          request_key TEXT NOT NULL,
+          sender_kind TEXT NOT NULL CHECK(sender_kind IN ('user','member','system')),
+          sender_name TEXT NOT NULL,
+          mentions_json TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('chat','brief','handoff','verdict','notice')),
+          body TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          UNIQUE (room_id, seq),
+          UNIQUE (room_id, request_key)
+        );
         INSERT OR IGNORE INTO metadata VALUES ('room_schema','2');
         UPDATE metadata SET value='2' WHERE key='room_schema';
         CREATE TABLE IF NOT EXISTS wb_catalog_details (cache_key TEXT PRIMARY KEY, data TEXT NOT NULL, synced_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0));
@@ -354,12 +400,12 @@ export class Store {
     return this.atomic(()=>{
       if(typeof id!=='string'||!id||id.length>200)return false;
       // This remembers the requested origin, never evidence of native permission.
-      const known=this.route(id)||this.workflowSession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(id)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(id)||(id.startsWith('claude:')&&this.claudeSession(id.slice(7)))||(id.startsWith('pi:')&&this.piSession(id.slice(3)))||(id.startsWith('agy:')&&this.agySession(id.slice(4)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(id)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?").get(id,id)||this.runRecords().some(r=>r.executionEnded!==true&&(r.historyCandidateSessionId===id||r.historySourceSessionId===id));
+      const known=this.route(id)||this.workflowSession(id)||this.room2MemberBySession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(id)||this.db.prepare('SELECT 1 FROM thread_modes WHERE thread_id=?').get(id)||(id.startsWith('claude:')&&this.claudeSession(id.slice(7)))||(id.startsWith('pi:')&&this.piSession(id.slice(3)))||(id.startsWith('agy:')&&this.agySession(id.slice(4)))||this.db.prepare('SELECT 1 FROM continuity_segments WHERE native_id=?').get(id)||this.db.prepare("SELECT 1 FROM continuity_operations WHERE json_extract(data,'$.targetSessionId')=? OR json_extract(data,'$.quarantinedSessionId')=?").get(id,id)||this.runRecords().some(r=>r.executionEnded!==true&&(r.historyCandidateSessionId===id||r.historySourceSessionId===id));
       if(known)return false;
       this.db.prepare("INSERT INTO thread_modes VALUES (?, 'read')").run(id);return true;
     });
   }
-  markInspectThread(id) { const owned=this.route(id)||this.workflowSession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.runRecords().some(r=>r.source==='history'&&r.historyPhase==='creating'&&!r.endedAt&&r.historySourceSessionId===id);if(owned&&this.threadMode(id)!=='inspect')throw new Error('已有所有者的会话不能改为审查角色。');this.db.prepare('INSERT OR IGNORE INTO inspection_sessions VALUES (?)').run(id); }
+  markInspectThread(id) { const owned=this.route(id)||this.workflowSession(id)||this.room2MemberBySession(id)||this.workSession(id)||this.collaborationMember(id)||this.sessionMetadata(id)||this.runsForSession(id).length||this.runRecords().some(r=>r.source==='history'&&r.historyPhase==='creating'&&!r.endedAt&&r.historySourceSessionId===id);if(owned&&this.threadMode(id)!=='inspect')throw new Error('已有所有者的会话不能改为审查角色。');this.db.prepare('INSERT OR IGNORE INTO inspection_sessions VALUES (?)').run(id); }
   threadMode(threadId) { if (this.db.prepare('SELECT 1 FROM inspection_sessions WHERE session_id=?').get(threadId)) return 'inspect'; return this.db.prepare('SELECT mode FROM thread_modes WHERE thread_id=?').get(threadId)?.mode ?? 'write'; }
   createTopic(target, mode = 'write', backend = 'codex') {
     target = this.target(target);
@@ -374,7 +420,7 @@ export class Store {
     if (previousScope) { const previous = JSON.parse(previousScope); if (previous[0] !== target.channel || previous[1] !== target.accountId) throw new Error('会话不能跨渠道账号接管。'); }
     if (isPrivateTarget(target) && target.topicId) throw new Error('私聊协作话题不能作为普通绑定。');
     if (!isPrivateTarget(target) && !target.topicId) throw new Error('群主消息流不能直接绑定模型会话。');
-    if (this.workflowSession(threadId) || this.workSession(threadId) || this.collaborationMember(threadId) || this.threadMode(threadId) === 'inspect') throw new Error('协作成员只能在原协作话题使用，不能接管为普通会话。');
+    if (this.workflowSession(threadId) || this.room2MemberBySession(threadId) || this.workSession(threadId) || this.collaborationMember(threadId) || this.threadMode(threadId) === 'inspect') throw new Error('协作成员只能在原协作话题使用，不能接管为普通会话。');
     const backend = backendOf(threadId);
     if (backend !== this.selected(target)) throw new Error('会话与当前 agent 不一致。');
     const mode = this.threadMode(threadId) === 'read' || (this.mode(target) === 'read' && (!this.binding(target) || this.binding(target) === threadId)) ? 'read' : 'write';
@@ -405,7 +451,7 @@ export class Store {
   }
   completeReadWake(previous, next) {
     this.assertSessionWritable(previous); this.assertSessionWritable(next);
-    if (this.workflowSession(next) || this.workSession(next) || this.collaborationMember(next)) throw new Error('不能接管协作成员。');
+    if (this.workflowSession(next) || this.room2MemberBySession(next) || this.workSession(next) || this.collaborationMember(next)) throw new Error('不能接管协作成员。');
     if (this.threadMode(next) !== 'read' || backendOf(next) !== backendOf(previous)) throw new Error('替代会话必须保持只读及原后端。');
     this.atomic(() => {
     const target = this.route(previous), metadata = this.sessionMetadata(previous);
@@ -549,6 +595,8 @@ export class Store {
   }
   canExecuteSession(id, runs) {
     if (!id) return true;
+    const room2Member = this.room2MemberBySession(id);
+    if (room2Member && !canExecute(this.workRecord('wb_deliveries', room2Member.room_id))) return false;
     const member = this.workflowSession(id), attempt = member && this.workRecord('wb_attempts', member.attempt_id);
     return (!member || !!attempt && this.canExecuteRecord(attempt)) && (runs ?? this.runsForSession(id)).every(r => this.canExecuteRecord(r));
   }
@@ -619,9 +667,10 @@ export class Store {
   workRevisions(itemId) { return this.db.prepare('SELECT data FROM work_revisions ORDER BY rowid').all().map(row=>JSON.parse(row.data)).filter(row=>!itemId || row.itemId===itemId); }
   addWorkRevision(row) { this.db.prepare('INSERT INTO work_revisions VALUES (?,?,?)').run(row.id,row.itemId,JSON.stringify(row)); return row; }
   workflowSession(id) { return this.db.prepare('SELECT * FROM wb_sessions WHERE session_id=?').get(id); }
+  room2MemberBySession(sessionId) { return this.db.prepare('SELECT * FROM wb_room2_members WHERE session_id=?').get(sessionId); }
   workSession(id) { return this.db.prepare('SELECT * FROM work_sessions WHERE session_id=?').get(id); }
   addWorkSession(sessionId,attemptId,mode) {
-    if (this.route(sessionId) || this.collaborationMember(sessionId) || this.workflowSession(sessionId) || this.workSession(sessionId)) throw new Error('工作项会话已占用。');
+    if (this.route(sessionId) || this.collaborationMember(sessionId) || this.workflowSession(sessionId) || this.room2MemberBySession(sessionId) || this.workSession(sessionId)) throw new Error('工作项会话已占用。');
     this.atomic(()=>{ if (mode==='inspect') this.markInspectThread(sessionId); if(this.threadMode(sessionId)!==mode)throw new Error('工作项会话权限不匹配。');this.db.prepare('INSERT INTO work_sessions VALUES (?,?,?)').run(sessionId,attemptId,mode); });
   }
   configureClaude(identity) {

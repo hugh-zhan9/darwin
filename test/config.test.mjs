@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { loadConfig } from '../src/config.mjs';
+import { join, resolve } from 'node:path';
+import { expandPath, isAllowedCwd, loadConfig } from '../src/config.mjs';
+import { doctor } from '../src/health.mjs';
 import { Store } from '../src/store.mjs';
+import { repository } from '../packages/god-core/workspaces.mjs';
 
 test('defaultMode accepts only the three native permission modes', t => {
   const dir = mkdtempSync(join(tmpdir(), 'god-config-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -53,4 +55,45 @@ test('renamed project aliases match only the same real directory',async t=>{
  assert.equal(sameProjectDirectory(join(dir,'god'),join(dir,'darwin')),true);
  assert.equal(sameProjectDirectory(join(dir,'god'),join(dir,'other')),false);
  assert.equal(sameProjectDirectory(join(dir,'missing'),join(dir,'darwin')),false);assert.equal(sameProjectDirectory(undefined,undefined),false);
+});
+
+test('a missing project directory preserves Store scope and is reported as a warning', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'god-config-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'config.json');
+  const configured = `${dir}/./demo`;
+  const projectDir = resolve(expandPath(configured));
+  const raw = { appId: 'cli_1234567890abcdef', ownerOpenId: 'ou_owner', botOpenId: 'ou_bot', projects: { demo: configured }, stateDir: dir };
+  assert.throws(() => loadConfig(path, {}, false), { code: 'ENOENT' });
+  mkdirSync(projectDir);
+  writeFileSync(path, JSON.stringify(raw));
+  const initial = new Store(dir, loadConfig(path, {}, false));
+  initial.bind('dm', 'session');
+  initial.close();
+
+  rmSync(projectDir, { recursive: true });
+  const config = loadConfig(path, {}, false);
+  assert.equal(config.projects.demo, projectDir);
+  const reopened = new Store(dir, config);
+  try {
+    assert.equal(reopened.binding('dm'), 'session');
+  } finally {
+    reopened.close();
+  }
+  assert.equal(isAllowedCwd(config, projectDir), false);
+  assert.throws(() => repository(config, 'demo', projectDir), { code: 'invalid_repository', status: 400 });
+  assert.throws(() => repository({ projects: { demo: dir } }, 'demo', projectDir), { code: 'invalid_repository', status: 400 });
+
+  const report = await doctor(config, {
+    env: { HOME: dir, PATH: '' },
+    rpcFactory: () => ({ initialize: async () => {}, close() {} }),
+    probeFeishu: async () => {},
+  });
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.checks.find(check => check.name === '目录 demo'), {
+    name: '目录 demo', state: 'warning', detail: '项目目录不存在，可在工作台移除或重新创建',
+  });
+
+  writeFileSync(projectDir, '');
+  assert.throws(() => loadConfig(path, {}, false), /不是目录/);
 });

@@ -84,7 +84,8 @@ export class Flux {
   cancelRequest(requestId) {
     for (const [controller, task] of this.active) if (task.requestId === requestId) controller.abort();
   }
-  close() { this.closed = true; for (const controller of this.active.keys()) controller.abort(); }
+  cancelAll() { for (const controller of this.active.keys()) controller.abort(); }
+  close() { this.closed = true; this.cancelAll(); }
   run(args, cwd, stdin, signal, record) {
     if (signal.aborted) return Promise.reject(new FluxError('Flux 已取消；执行结果未确认，请查询原操作状态，不要盲目重发。'));
     return new Promise((resolve, reject) => {

@@ -2,8 +2,8 @@
 export type AgentInput = { type: 'text'; text: string } | { type: 'image'; url: string };
 export type AgentTurn = { id: string; status: string; items: { type: 'agentMessage'; text: string }[]; error?: { message: string } };
 export type AgentSession = { id: string; cwd: string; status: { type: string }; turns?: AgentTurn[]; preview?: string; name?: string; model?: string | null; reasoningEffort?: string | null; updatedAt?: number };
-export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected' | 'usage' | 'contextHealth'; contextHealth?: import('../usage.ts').ContextHealth; usage?: import('../usage.ts').Usage; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string; code?: string }; requestId?: string | number };
-export type Interaction = { id: string | number; sessionId: string; runId?: string; kind: 'approval' | 'question'; details: unknown; questions?: { id: string; question: string }[]; canApprove: boolean };
+export type AgentEvent = { type: 'message' | 'progress' | 'completed' | 'requestResolved' | 'disconnected' | 'reconnected' | 'usage' | 'contextHealth'; contextHealth?: import('../usage.ts').ContextHealth; usage?: import('../usage.ts').Usage; sessionId?: string; runId?: string; text?: string; status?: string; error?: { message: string; code?: string }; requestId?: string | number };
+export type Interaction = { isCurrent?: () => boolean; id: string | number; sessionId: string; runId?: string; kind: 'approval' | 'question'; details: unknown; questions?: { id: string; question: string }[]; canApprove: boolean };
 export type Answer = { decision: 'approve' | 'deny' | 'answer'; answers?: Record<string, string[]> };
 /** Host-owned durable evidence, provided on reads/recovery as well as live turns.
  * persist replaces the full record synchronously, including during stop/cleanup;
@@ -30,10 +30,10 @@ export interface Agent {
   label: string;
   capabilities: { steer: boolean; readOnly: boolean; sharedTerminal: boolean; images: boolean; inspect?: boolean; loopxExec?: boolean; nativeExecutionEvidence?: boolean };
   available: boolean;
-  context: (id: string) => { mode: string; active: boolean; queryCwd?: string; queryRoots?: string[]; executionCwd?: string; sessionCwd?: string; runId?: string; managedExecution?: ManagedExecution; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void };
+  context: (id: string) => { mode: string; active: boolean; queryCwd?: string; queryRoots?: string[]; executionCwd?: string; sessionCwd?: string; runId?: string; managedExecution?: ManagedExecution; acceptsRun?: (runId?: string) => Promise<boolean>; validate?: (session: AgentSession) => void; extraTools?: string[]; mcpServers?: Record<string, unknown> | unknown[]; hasTool?: (name: string) => boolean; callTool?: (name: string, args: Record<string, unknown>) => Promise<unknown> };
   eventHandler: (event: AgentEvent) => Promise<unknown>;
   interactionHandler: (request: Interaction) => Promise<unknown>;
-  create(cwd: string, mode?: string, options?: {reserveCreated?:(session:AgentSession)=>void;model?:string;taskExecution?: boolean; validateCreated?: (session: AgentSession) => void}): Promise<AgentSession>;
+  create(cwd: string, mode?: string, options?: {reserveCreated?:(session:AgentSession)=>void;model?:string;taskExecution?: boolean; validateCreated?: (session: AgentSession) => void; extraTools?: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> }): Promise<AgentSession>;
   list(cwd: string, cursor?: string): Promise<{ data: AgentSession[]; nextCursor?: string | null }>;
   read(id: string, includeTurns?: boolean, includeItems?: boolean): Promise<AgentSession>;
   executionItems?(parentId: string, turnId: string): Promise<Record<string, unknown>[]>;

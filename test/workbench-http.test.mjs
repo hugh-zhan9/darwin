@@ -6,7 +6,7 @@ import { request } from 'node:http';
 import { WorkbenchServer } from '../packages/god-core/http.mjs';
 import { workbenchFixture } from './fixtures/workbench.mjs';
 const raw=(url,{method='GET',headers={},body}={})=>new Promise((resolve,reject)=>{const r=request(url,{method,headers},res=>{let text='';res.on('data',b=>text+=b);res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,text}));});r.on('error',reject);r.end(body);});
-async function server(t){const f=workbenchFixture(t),assets=mkdtempSync('/tmp/god-wb-assets-');writeFileSync(join(assets,'index.html'),'<main>God workbench</main>');const s=new WorkbenchServer({gateway:f.gateway,assets});await s.start();t.after(async()=>{await s.close();rmSync(assets,{recursive:true,force:true});});return {...f,s};}
+async function server(t, options={}){const f=workbenchFixture(t),assets=mkdtempSync('/tmp/god-wb-assets-');writeFileSync(join(assets,'index.html'),'<main>God workbench</main>');const s=new WorkbenchServer({gateway:f.gateway,assets,...options});await s.start();t.after(async()=>{await s.close();rmSync(assets,{recursive:true,force:true});});return {...f,s};}
 async function pair(f){const ticket=await raw(f.s.origin+'/api/tickets',{method:'POST',headers:{Authorization:'Bearer '+f.s.bootstrap}});assert.equal(ticket.status,200);const token=new URL(JSON.parse(ticket.text).url).hash.slice('#ticket='.length);const response=await raw(f.s.origin+'/api/pair',{method:'POST',headers:{Origin:f.s.origin,'Content-Type':'application/json'},body:JSON.stringify({ticket:token})});assert.equal(response.status,200);return{token,cookie:response.headers['set-cookie'][0].split(';')[0],csrf:JSON.parse(response.text).csrf};}
 
 test('UI assets contain no credential and APIs require same-service pairing',async t=>{
@@ -34,6 +34,47 @@ test('invalid body and unknown static files fail closed, empty source differs fr
 test('pairing expiry and separate server instances do not share sessions',async t=>{
  const f=await server(t),auth=await pair(f);f.s.now=()=>Date.now()+13*3600000;assert.equal((await raw(f.s.origin+'/api/session',{headers:{Cookie:auth.cookie}})).status,401);
  const g=await server(t);assert.equal((await raw(g.s.origin+'/api/session',{headers:{Cookie:auth.cookie}})).status,401);
+});
+
+test('API activity renews the paired session until it has been idle for 12 hours', async t => {
+  const hour = 3600000;
+  let now = 0;
+  const f = await server(t, { now: () => now });
+  const auth = await pair(f);
+  const headers = { Cookie: auth.cookie };
+  now = 10 * hour;
+  assert.equal((await raw(f.s.origin + '/api/projects', { headers })).status, 200);
+  now = 13 * hour;
+  assert.equal((await raw(f.s.origin + '/api/session', { headers })).status, 200);
+  now = 26 * hour;
+  assert.equal((await raw(f.s.origin + '/api/session', { headers })).status, 401);
+});
+
+test('SSE heartbeats renew a live session and leave an expired session expired', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const hour = 3600000;
+  let now = 0;
+  const f = await server(t, { now: () => now, heartbeatMs: 20 });
+  const auth = await pair(f);
+  const session = f.s.sessions.get(auth.cookie.split('=')[1]);
+  const headers = { Cookie: auth.cookie };
+  const response = await fetch(f.s.origin + '/api/events', { headers, signal: AbortSignal.timeout(3000) });
+  try {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/event-stream');
+    now = 10 * hour;
+    t.mock.timers.tick(19);
+    assert.equal(session.expiresAt, 12 * hour);
+    t.mock.timers.tick(1);
+    assert.equal(session.expiresAt, 22 * hour);
+
+    now = session.expiresAt;
+    t.mock.timers.tick(20);
+    assert.equal(session.expiresAt, now);
+    assert.equal((await raw(f.s.origin + '/api/session', { headers })).status, 401);
+  } finally {
+    await response.body.cancel();
+  }
 });
 
 test('local client receives a one-time URL without accepting a remote bootstrap descriptor',async t=>{

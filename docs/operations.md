@@ -22,7 +22,7 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 
 启动时会尝试恢复已绑定会话以订阅后续输出；恢复失败保留绑定，只记录 `gateway.session_restore_failed` 诊断日志，不主动向聊天发送恢复失败通知。需要继续时可用 `/resume` 手动恢复。
 
-`/new` 创建新的 Codex 会话，但复用网关配置的共享后端进程。终端或桌面的登录变化不保证旧进程立即更新认证。遇到 `401 / invalid_api_key` 时，核对 默认 daemon 的 `~/.codex/app-server-daemon/daemon.stderr.log`（自定义 CODEX_HOME 时相应调整）、旧独立后端的 `.state/codex-app-server.log` 与网关启动日志的 `codex.auth_state`；确认共享后端没有活动任务后再重启该后端；默认地址使用 `codex app-server daemon restart`，旧 god 启动的独立后端需先核对 `.state/codex-app-server.pid`、进程身份和活动任务，完成迁移后由 daemon 接管，并重启网关建立连接。单独 `darwin restart` 会复用仍存活的旧后端，不能代替后端重启；不要删除状态库或批量终止其他 Codex 进程。
+`/new` 创建新的 Codex 会话，但复用网关配置的共享后端进程。终端或桌面的登录变化不保证旧进程立即更新认证。遇到 `401 / invalid_api_key` 时，核对 默认 daemon 的 `~/.codex/app-server-daemon/daemon.stderr.log`（自定义 CODEX_HOME 时相应调整）、旧独立后端的 `.state/codex-app-server.log` 与网关启动日志的 `codex.auth_state`；确认共享后端没有活动任务后再重启该后端；默认地址使用 `codex app-server daemon restart`，旧 god 启动的独立后端需先核对 `.state/codex-app-server.pid`、进程身份和活动任务，完成迁移后由 daemon 接管。若修改了网关的连接地址，需重启网关加载新配置。单独 `darwin restart` 会复用仍存活的旧后端，不能代替后端重启；不要删除状态库或批量终止其他 Codex 进程。
 
 普通私聊的 Codex 会话若本轮明确失败且无活动、排队或未确认运行，可直接 `/cc pi`、`/cc claude` 切换，或 `/death` 解绑；不需要会话 ID。`/stop` 会说明异常原因与退出方式。未知提交、停止超时和新活动轮次仍阻止解绑，原任务不会自动重发。
 
@@ -30,7 +30,11 @@ macOS 应用通过 `npm run build:app` 构建，`npm run test:app` 验证，`npm
 
 默认控制地址（当前 `CODEX_HOME`，未设置时为 `~/.codex` 下的 `app-server-control/app-server-control.sock`）由 Codex daemon 管理。地址缺失或断链时，god 仅调用 `codex app-server daemon start` 并验证协议，不删除链接、不写自己的后端 PID、不回退启动裸 app-server。命令不支持、失败或超时会报错，不自动重启共享任务。自定义 socket 保留原启动方式。
 
-启动时若发现 Codex 连接异常、前次 god 启动进程仍活着或状态未知，不会重复创建后端或删除未知文件。Codex 不可用不会关闭其他后端；修复 Codex 后需重启网关重新连接。
+启动时若发现 Codex 连接异常、前次 god 启动进程仍活着或状态未知，不会重复创建后端或删除未知文件。其他后端继续服务。
+
+网关启动时无法连接 Codex，或运行中因 daemon 升级等原因断线时，会按配置的 `socketPath` 自动重连。首次等待 1 秒，连续失败时等待时间翻倍，最长 30 秒。每次只进行一次握手，成功后恢复当前绑定且未休眠的 Codex 会话订阅。重连不会重启共享后端，也不会重发模型输入、工具调用或审批。断线前的审批码失效，结果不明的任务请先在原会话用 `/status` 核实。网关退出时停止重连，`check` 和 `doctor` 仍只检查一次。
+
+日志中的 `codex.disconnected`、`codex.reconnect_failed` 和 `codex.reconnected` 分别表示断开、一次重连失败和协议握手恢复。单个会话恢复失败会记录 `gateway.session_restore_failed`，不会阻止其他会话恢复。
 
 | 位置 | 内容 |
 | --- | --- |

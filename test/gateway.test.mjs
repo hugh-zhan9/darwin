@@ -1383,3 +1383,26 @@ test('steering an existing turn rejects a native cwd outside its frozen reservat
  f.thread.cwd=join(f.dir,'moved');mkdirSync(f.thread.cwd);f.gateway.config.projects.moved=f.thread.cwd;
  await assert.rejects(f.gateway.submitInput('dm','steer'),/目录与预留工作区/);assert.equal(f.calls.filter(c=>c.method==='turn/steer').length,0);
 });
+
+test('a delayed Codex approval cannot survive disconnect when the new server reuses its ID', async t => {
+  const { gateway, store, replies, rpc } = fixture(t);
+  store.bind('dm', ID);
+  store.setSyncAll(ID, true);
+  const agent = gateway.agents.get('codex');
+  const approval = { id: 1, method: 'item/commandExecution/requestApproval', params: { threadId: ID, turnId: 't' } };
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const deliver = agent.interactionHandler;
+  agent.interactionHandler = async request => { entered.resolve(); await gate.promise; return deliver(request); };
+  const pending = agent.handleRequest(approval);
+  await entered.promise;
+  rpc.emit('disconnect');
+  rpc.emit('reconnected');
+  await gateway.idle();
+  agent.interactionHandler = deliver;
+  await agent.handleRequest({ ...approval });
+  gate.resolve();
+  await pending;
+  assert.equal(gateway.pending.size, 1);
+  await gateway.answer('dm', '/approve', [[...gateway.pending.keys()][0]]);
+  assert.deepEqual(replies, [{ id: 1, result: { decision: 'accept' } }]);
+});

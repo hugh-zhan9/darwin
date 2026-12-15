@@ -24,5 +24,7 @@ export function assertPolicyRun(run,sessionId,turnId,cwd,mode) {
 export function policyFlux(defaultFlux) {
  const clients=new Map();
  return {forPolicy(p){if(!p?.flux)return defaultFlux;const key=integrationHash(p.flux);if(!clients.has(key))clients.set(key,new Flux({env:{...defaultFlux.env,FLUX_API_BASE:p.flux.apiBase},bin:p.flux.bin==='flux'?undefined:p.flux.bin,skillPath:p.flux.skillPath}));return clients.get(key);},
- cancel(...a){defaultFlux.cancel(...a);for(const c of clients.values())c.cancel(...a);},cancelRequest(...a){defaultFlux.cancelRequest(...a);for(const c of clients.values())c.cancelRequest(...a);},close(){defaultFlux.close();for(const c of clients.values())c.close();}};
+ cancel(...a){defaultFlux.cancel(...a);for(const c of clients.values())c.cancel(...a);},cancelRequest(...a){defaultFlux.cancelRequest(...a);for(const c of clients.values())c.cancelRequest(...a);},
+ cancelAll(){defaultFlux.cancelAll();for(const c of clients.values())c.cancelAll();},
+ close(){defaultFlux.close();for(const c of clients.values())c.close();}};
 }

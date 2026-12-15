@@ -19,37 +19,62 @@ const click=b=>act(async()=>b.click());
 async function render(t,component,props){const root=createRoot(document.getElementById('root'));await act(async()=>root.render(React.createElement(component,props)));t.after(()=>act(async()=>root.unmount()));return root;}
 const members=()=>defaultMembers().map(m=>({...m,model:'fixed-model',execution:[],questions:[]}));
 
-test('setup can add custom members and freezes exact prepared team before a single start',async t=>{
- const calls=[],opened=[];let chosen;globalThis.fetch=async(url,options)=>{const body=options?.body&&JSON.parse(options.body);calls.push({url,body});if(url==='/api/room-templates')return response({items:[{id:'default',revision:0,name:'默认团队',memberCount:3}],nextCursor:null});if(url==='/api/room-templates/default')return response({id:'default',revision:0,name:'默认团队',members:defaultMembers()});if(url==='/api/rooms/prepare'){chosen=body;return response({requirement:{title:'test requirement'},members:body.members.map(m=>({...m,model:'fixed-model'})),missing:[],canStart:true,prepareHash:'prepared-hash'});}if(url==='/api/rooms/start')return response({deliveryId:'delivery'});throw Error(url);};
- await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{objectId:'42',type:'story',selectionId:'selection'},notifyFeishu:false,autoRelease:{enabled:false},open:id=>opened.push(id)});
- const agent=document.querySelector('.room-member-editor select:has(option[value="agy"])');
+test('setup selects a Swarm coordinator and submits once while startup is pending',async t=>{
+ const calls=[],opened=[],pending=Promise.withResolvers();
+ globalThis.fetch=async(url,options)=>{calls.push([url,options.method,JSON.parse(options.body)]);return pending.promise;};
+ await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{title:'Test requirement',body:'Implement it'},notifyFeishu:false,open:id=>opened.push(id)});
+ assert.match(document.querySelector('.room-setup').textContent,/单协调员/);
+ const agent=document.querySelector('.room-setup select');
+ assert.equal(agent.value,'codex');
  assert.equal(agent.querySelector('option[value="agy"]').textContent,'AGY');
  await act(async()=>{agent.value='agy';agent.dispatchEvent(new dom.window.Event('change',{bubbles:true}));});
- assert.equal(agent.value,'agy');
- await click(button('添加自定义成员'));assert.equal(document.querySelectorAll('.room-member-editor').length,4);assert.equal(document.querySelector('option[value="pi"]'),null);
- await click(button('核对需求与团队'));assert.equal(chosen.members.length,4);assert.match(document.body.textContent,/fixed-model/);
- assert.equal(chosen.members[0].backend,'agy');assert.equal(chosen.members[3].backend,'agy');
- assert.equal(chosen.selectionId,'selection');assert.equal('sourceId' in chosen,false);
- await act(async()=>{button('冻结团队并开始分析').click();button('冻结团队并开始分析').click();});
- assert.equal(calls.filter(c=>c.url==='/api/rooms/start').length,1);assert.deepEqual(opened,['delivery']);const sent=calls.find(c=>c.url==='/api/rooms/start').body;assert.equal(sent.prepareHash,'prepared-hash');assert.deepEqual(sent.members,chosen.members);assert.equal(sent.notifyFeishu,false);
+ const model=document.querySelector('.room-setup input');
+ await act(async()=>{Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value').set.call(model,'agy-model');model.dispatchEvent(new dom.window.Event('input',{bubbles:true}));});
+ const start=button('一键启动小黑屋');
+ await click(start);
+ assert.equal(start.disabled,true);
+ await click(start);
+ assert.equal(calls.length,1);
+ const {requestKey,...payload}=calls[0][2];
+ assert.match(requestKey,/^[0-9a-f-]{36}$/);
+ assert.deepEqual([calls[0][0],calls[0][1],payload],['/api/rooms/v2/start','POST',{
+   projectId:'p',directory:'/repo',title:'Test requirement',goal:'Implement it',coordinatorBackend:'agy',coordinatorModel:'agy-model',notifyFeishu:false
+ }]);
+ assert.deepEqual(opened,[]);
+ await act(async()=>pending.resolve(response({deliveryId:'delivery'})));
+ assert.deepEqual(opened,['delivery']);
 });
 
-test('setup displays missing model and never offers effective start',async t=>{
- globalThis.fetch=async(url,options)=>response(url==='/api/room-templates'?{items:[{id:'default',name:'默认团队',memberCount:3}],nextCursor:null}:url==='/api/room-templates/default'?{id:'default',revision:0,name:'默认团队',members:defaultMembers()}:{requirement:{title:'test'},members:defaultMembers(),missing:[{memberId:'developer',message:'指定模型'}],canStart:false,prepareHash:'hash'});
- await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{objectId:'42',type:'story'},open(){}});await click(button('核对需求与团队'));assert.match(document.body.textContent,/指定模型/);assert.ok(button('冻结团队并开始分析').disabled);
-});
-
-test('setup prepares a GitHub requirement with sourceId and no selectionId',async t=>{
- const team=defaultMembers(),opened=[];let sent;
+test('setup displays a startup error and lets the user submit again',async t=>{
+ const calls=[],opened=[];
  globalThis.fetch=async(url,options)=>{
-   if(url==='/api/room-templates')return response({items:[{id:'default',name:'默认团队',memberCount:3}],nextCursor:null});
-   if(url==='/api/room-templates/default')return response({id:'default',revision:0,name:'默认团队',members:team});
-   assert.equal(url,'/api/rooms/prepare');sent=JSON.parse(options.body);return response({existingDeliveryId:'existing'});
+   calls.push([url,options.method,JSON.parse(options.body)]);
+   if(calls.length===1)return {ok:false,status:400,json:async()=>({error:{code:'invalid_request',message:'协调员模型不可用'}})};
+   return response({deliveryId:'recovered'});
  };
- await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{objectId:'42',type:'issue',sourceId:'github-source'},open:id=>opened.push(id)});
- await click(button('核对需求与团队'));
- assert.deepEqual(sent,{projectId:'p',objectId:'42',type:'issue',sourceId:'github-source',directoryMode:true,directory:'/repo',templateId:'default',templateRevision:0,members:team});
- assert.deepEqual(opened,['existing']);
+ await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{title:'Test requirement'},open:id=>opened.push(id)});
+ await click(button('一键启动小黑屋'));
+ assert.equal(document.querySelector('[role="alert"]').textContent,'协调员模型不可用');
+ assert.deepEqual(opened,[]);
+ assert.equal(button('一键启动小黑屋').disabled,false);
+ await click(button('一键启动小黑屋'));
+ assert.equal(document.querySelector('[role="alert"]'),null);
+ assert.deepEqual(calls.map(([url,method])=>[url,method]),Array(2).fill(['/api/rooms/v2/start','POST']));
+ assert.deepEqual(opened,['recovered']);
+});
+
+test('setup prefixes the goal with GitHub requirement identity without preparing',async t=>{
+ const calls=[],opened=[];
+ globalThis.fetch=async(url,options)=>{calls.push([url,options.method,JSON.parse(options.body)]);return response({deliveryId:'github-room'});};
+ await render(t,RoomSetup,{projectId:'p',directory:'/repo',requirement:{objectId:'42',type:'issue',sourceId:'github-source',requirement:{title:'GitHub issue',body:'Fix the issue'}},open:id=>opened.push(id)});
+ await click(button('一键启动小黑屋'));
+ assert.equal(calls.length,1);
+ const [url,method,{requestKey,...payload}]=calls[0];
+ assert.match(requestKey,/^[0-9a-f-]{36}$/);
+ assert.deepEqual([url,method,payload],['/api/rooms/v2/start','POST',{
+   projectId:'p',directory:'/repo',title:'GitHub issue',goal:'【来源：github-source · 类型：issue · ID：42】\n\nFix the issue',coordinatorBackend:'codex',notifyFeishu:true
+ }]);
+ assert.deepEqual(opened,['github-room']);
 });
 
 test('frozen collaboration view sends named read-only message and distinguishes save from execution',async t=>{

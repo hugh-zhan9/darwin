@@ -17,12 +17,31 @@ static NSString *CLIPath(void) {
   if (_NSGetExecutablePath(buffer, &size) != 0) return nil;
   return [[[[NSString stringWithUTF8String:buffer] stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"darwin"];
 }
-static NSString *RunCLI(NSArray<NSString *> *arguments) {
+static NSString *RunCLI(NSArray<NSString *> *arguments, NSString * __autoreleasing *errorOut) {
   NSTask *task = [NSTask new]; task.executableURL = [NSURL fileURLWithPath:CLIPath()]; task.arguments = arguments;
-  NSPipe *out = [NSPipe pipe]; task.standardOutput = out; task.standardError = [NSFileHandle fileHandleWithNullDevice];
-  NSError *error = nil; if (![task launchAndReturnError:&error]) return nil;
-  NSData *data = [out.fileHandleForReading readDataToEndOfFile]; [task waitUntilExit];
-  if (task.terminationStatus != 0 || data.length > 32768) return nil;
+  NSPipe *out = [NSPipe pipe], *err = [NSPipe pipe]; task.standardOutput = out; task.standardError = err;
+  NSError *error = nil;
+  if (![task launchAndReturnError:&error]) {
+    if (errorOut) *errorOut = error.localizedDescription ?: @"无法启动 Darwin 命令";
+    return nil;
+  }
+  __block NSData *data, *errData;
+  dispatch_group_t reads = dispatch_group_create();
+  dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  dispatch_group_async(reads, queue, ^{ data = [out.fileHandleForReading readDataToEndOfFile]; });
+  dispatch_group_async(reads, queue, ^{ errData = [err.fileHandleForReading readDataToEndOfFile]; });
+  [task waitUntilExit];
+  dispatch_group_wait(reads, DISPATCH_TIME_FOREVER);
+  NSString *errText = [[[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (errText.length > 300) errText = [errText substringToIndex:300];
+  if (task.terminationStatus != 0) {
+    if (errorOut) *errorOut = errText.length ? errText : [NSString stringWithFormat:@"命令退出码 %d", task.terminationStatus];
+    return nil;
+  }
+  if (data.length > 32768) {
+    if (errorOut) *errorOut = @"本机返回数据过长";
+    return nil;
+  }
   return [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
@@ -92,6 +111,8 @@ static NSImage *DarwinStatusBarIcon(void) {
 @property(nonatomic,copy) NSString *delivery;
 @property(nonatomic,copy) NSString *loadingDelivery;
 @property(nonatomic,assign) BOOL opening;
+@property(nonatomic,assign) BOOL pendingInteractive;
+@property(nonatomic,assign) NSTimeInterval lastSilentReconnectAt;
 @property(nonatomic,assign) BOOL needsPairing;
 @property(nonatomic,assign) NSUInteger requestGeneration;
 @property(nonatomic,assign) BOOL notificationAllowed;
@@ -134,42 +155,64 @@ static NSImage *DarwinStatusBarIcon(void) {
     [self openWorkbench:nil];
   }
 }
-- (void)showError {
+- (void)showError:(NSString *)detail {
   NSAlert *alert = [NSAlert new]; alert.messageText = @"Darwin 工作台暂未连接";
-  alert.informativeText = @"已有任务与历史保留。请确认本机服务已更新并启动，然后从菜单重新打开工作台。";
+  NSString *base = @"已有任务与历史保留。请确认本机服务已更新并启动，然后从菜单重新打开工作台。";
+  alert.informativeText = detail.length ? [NSString stringWithFormat:@"%@\n\n详细原因：%@", base, detail] : base;
   [alert addButtonWithTitle:@"知道了"]; [alert runModal];
 }
-- (void)openWorkbench:(id)sender {
-  (void)sender; if (self.opening) return;
-  if (self.window && self.web && !self.needsPairing && !self.delivery) { [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; return; }
-  self.opening = YES; NSUInteger generation = self.requestGeneration;
+- (void)openWorkbench:(id)sender { (void)sender; [self openWorkbenchInteractive:YES]; }
+- (void)openWorkbenchInteractive:(BOOL)interactive {
+  if (self.opening) {
+    if (interactive) self.pendingInteractive = YES;
+    return;
+  }
+  if (interactive && self.window && self.web && !self.needsPairing && !self.delivery) { [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; return; }
+  if (!interactive) {
+    NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
+    if (now - self.lastSilentReconnectAt < 15.0) return;
+    self.lastSilentReconnectAt = now;
+  }
+  self.opening = YES; self.pendingInteractive = NO; NSUInteger generation = self.requestGeneration;
   NSString *delivery = self.delivery;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-    NSString *started = RunCLI(@[@"start"]);
+    NSString *cliError = nil;
+    NSString *started = RunCLI(@[@"start"], &cliError);
     NSMutableArray *args = [NSMutableArray arrayWithArray:@[@"ui",@"--url"]];
     if (DeliveryID(delivery)) [args addObjectsFromArray:@[@"--delivery",delivery]];
-    NSString *value = started ? RunCLI(args) : nil; NSURL *url = value ? [NSURL URLWithString:value] : nil;
+    NSString *value = started ? RunCLI(args, &cliError) : nil; NSURL *url = value ? [NSURL URLWithString:value] : nil;
     BOOL valid = LocalURL(url) && [url.path isEqualToString:@"/"] && [url.fragment hasPrefix:@"ticket="];
+    if (!valid && !cliError.length) cliError = @"本机工作台返回了无效入口地址";
     dispatch_async(dispatch_get_main_queue(), ^{
-      self.opening = NO; if (generation != self.requestGeneration) { [self openWorkbench:nil]; return; } if (!valid) { [self showError]; return; }
+      self.opening = NO;
+      BOOL retryInteractive = self.pendingInteractive; self.pendingInteractive = NO;
+      if (generation != self.requestGeneration || retryInteractive) { [self openWorkbenchInteractive:(interactive || retryInteractive)]; return; }
+      if (!valid) {
+        self.needsPairing = YES;
+        if (interactive) [self showError:cliError];
+        return;
+      }
       self.origin = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%@/",url.port]];
       if (!self.window) {
         self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1180,780) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
         self.window.title = @"Darwin · 研发工作台"; self.window.minSize = NSMakeSize(540,480); self.window.releasedWhenClosed = NO; self.window.delegate = self; [self.window center];
       }
       [self.web.configuration.userContentController removeScriptMessageHandlerForName:@"godNotifications"];
+      [self.web.configuration.userContentController removeScriptMessageHandlerForName:@"godWorkbench"];
       [self.web.configuration.userContentController removeScriptMessageHandlerForName:@"godDirectories" contentWorld:WKContentWorld.pageWorld];
       WKWebViewConfiguration *config = [WKWebViewConfiguration new]; config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
       [config.userContentController addScriptMessageHandler:self name:@"godNotifications"];
+      [config.userContentController addScriptMessageHandler:self name:@"godWorkbench"];
       [config.userContentController addScriptMessageHandlerWithReply:self contentWorld:WKContentWorld.pageWorld name:@"godDirectories"];
       self.web = [[WKWebView alloc] initWithFrame:self.window.contentView.bounds configuration:config]; self.web.autoresizingMask = NSViewWidthSizable|NSViewHeightSizable; self.web.navigationDelegate = self; self.window.contentView = self.web;
       self.needsPairing = NO; self.loadingDelivery = delivery; self.delivery = nil;
-      [self.web loadRequest:[NSURLRequest requestWithURL:url]]; [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
+      [self.web loadRequest:[NSURLRequest requestWithURL:url]];
+      if (interactive) { [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; }
     });
   });
 }
 - (void)closeWindow:(id)sender { (void)sender; [self.window performClose:nil]; }
-- (void)openBrowser:(id)sender { (void)sender; dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ RunCLI(@[@"ui"]); }); }
+- (void)openBrowser:(id)sender { (void)sender; dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ RunCLI(@[@"ui"], NULL); }); }
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decision {
   if (web != self.web) { decision(WKNavigationActionPolicyCancel); return; } NSURL *url = action.request.URL;
   if (SameOrigin(url,self.origin)) { decision(WKNavigationActionPolicyAllow); return; }
@@ -177,7 +220,7 @@ static NSImage *DarwinStatusBarIcon(void) {
   if (([url.scheme.lowercaseString isEqualToString:@"darwin"] || [url.scheme.lowercaseString isEqualToString:@"god"]) && action.navigationType == WKNavigationTypeLinkActivated) { [self application:NSApp openURLs:@[url]]; return; }
   if (action.navigationType == WKNavigationTypeLinkActivated && [@[@"https",@"http"] containsObject:url.scheme.lowercaseString]) [[NSWorkspace sharedWorkspace] openURL:url];
 }
-- (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error { (void)navigation; if (web != self.web) return; if (error.code != NSURLErrorCancelled) { self.needsPairing = YES; self.delivery = self.loadingDelivery; [self showError]; } }
+- (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error { (void)navigation; if (web != self.web) return; if (error.code != NSURLErrorCancelled) { self.needsPairing = YES; self.delivery = self.loadingDelivery; [self showError:error.localizedDescription]; } }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error { [self webView:web didFailProvisionalNavigation:navigation withError:error]; }
 - (void)notificationStatus {
   [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings){
@@ -191,6 +234,14 @@ static NSImage *DarwinStatusBarIcon(void) {
   (void)controller; WKSecurityOrigin *sender = message.frameInfo.securityOrigin;
   if (message.webView != self.web || !message.frameInfo.mainFrame || ![sender.protocol isEqualToString:@"http"] || ![sender.host isEqualToString:@"127.0.0.1"] || sender.port != self.origin.port.integerValue || ![message.body isKindOfClass:NSDictionary.class]) return;
   NSDictionary *body = message.body; NSString *kind = body[@"kind"]; if (![kind isKindOfClass:NSString.class]) return;
+  if ([message.name isEqualToString:@"godWorkbench"]) {
+    if (![kind isEqualToString:@"reconnect"]) return;
+    self.delivery = DeliveryID(body[@"deliveryId"]) ? body[@"deliveryId"] : nil;
+    self.needsPairing = YES; self.requestGeneration++;
+    [self openWorkbenchInteractive:NO];
+    return;
+  }
+  if (![message.name isEqualToString:@"godNotifications"]) return;
   if ([kind isEqualToString:@"status"]) { [self notificationStatus]; return; }
   if ([kind isEqualToString:@"enable"]) { [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert|UNAuthorizationOptionSound completionHandler:^(BOOL granted,NSError *error){(void)granted;(void)error;[self notificationStatus];}]; return; }
   if (![kind isEqualToString:@"notify"] || !self.notificationAllowed || !DeliveryID(body[@"deliveryId"]) || ![body[@"title"] isKindOfClass:NSString.class] || ![body[@"message"] isKindOfClass:NSString.class]) return;

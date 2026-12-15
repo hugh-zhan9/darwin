@@ -197,7 +197,8 @@ export class ClaudeAgent implements Agent {
   }
   allowedInput(name: string, input: Record<string, unknown>, id?: string) {
     if (id && this.store.threadMode(id) === 'inspect') return name === 'mcp__inspection__project_query' && !!input && typeof input === 'object' && !Array.isArray(input);
-    return (TOOLS.includes(name) || toolMatches(this.extraTools, name)) && !!input && typeof input === 'object' && !Array.isArray(input);
+    const ctxExtra = id ? this.context(id).extraTools : undefined;
+    return (TOOLS.includes(name) || toolMatches(this.extraTools, name) || toolMatches(ctxExtra ?? [], name)) && !!input && typeof input === 'object' && !Array.isArray(input);
   }
   async permission(run: Run, name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionResult> {
     if (!this.allowedInput(name, input, run.sessionId) || !this.context(run.sessionId).active || this.runs.get(run.sessionId) !== run || signal.aborted) return deny();
@@ -226,7 +227,8 @@ export class ClaudeAgent implements Agent {
     const row = this.row(id);
     if (!input.length || input.some(part => part.type !== 'text' && (part.type !== 'image' || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(part.url)))) throw new Error('无效 Claude 输入。');
     if (row.state !== 'idle' || this.runs.has(id)) throw new Error('Claude 会话仍在执行或状态未知。');
-    const managed = this.context(id).managedExecution;
+    const ctx = this.context(id);
+    const managed = ctx.managedExecution;
     if (managed && process.platform === 'win32') throw new Error('当前平台不能核实独立执行进程组。');
     const run: Run = { sessionId: id, runId: randomUUID(), interrupted: false, ...(managed ? {managed, evidence:{turnId:'',processGroupId:null,pendingTaskIds:[],pendingToolUseIds:[]}} : {}) };
     if (run.evidence) this.persistExecution(run, {turnId:run.runId});
@@ -261,8 +263,8 @@ export class ClaudeAgent implements Agent {
       cwd: row.cwd, env: this.env, pathToClaudeCodeExecutable: this.config.claudeBin,
       ...(model ? { model } : {}),
       ...(row.materialized ? { resume: row.id } : { sessionId: row.id }), persistSession: true,
-      settingSources: [], tools: inspect ? [] : [...TOOLS, ...this.extraTools], ...(inspect ? { allowedTools: ['mcp__inspection__project_query'], systemPrompt: '你在协作讨论/审查模式。仅可使用项目只读查询，不能写入、执行命令、Flux 或其他外部工具。' } : {}), permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [],
-      mcpServers: inspect ? { inspection: { type: 'sdk', name: 'inspection', instance: inspection } } : this.mcpServers as Options['mcpServers'], extraArgs: { 'strict-mcp-config': null },
+      settingSources: [], tools: inspect ? [] : [...TOOLS, ...this.extraTools, ...(ctx.extraTools ?? [])], ...(inspect ? { allowedTools: ['mcp__inspection__project_query'], systemPrompt: '你在协作讨论/审查模式。仅可使用项目只读查询，不能写入、执行命令、Flux 或其他外部工具。' } : {}), permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, plugins: [],
+      mcpServers: inspect ? { inspection: { type: 'sdk', name: 'inspection', instance: inspection } } : { ...this.mcpServers, ...(ctx.mcpServers && !Array.isArray(ctx.mcpServers) ? ctx.mcpServers : {}) } as Options['mcpServers'], extraArgs: { 'strict-mcp-config': null },
       sandbox: { enabled: false },
       // AskUserQuestion needs the SDK callback even in bypass mode; the hook explicitly asks only for questions.
       canUseTool: (name, args, context) => this.permission(run, name, args, context.signal),

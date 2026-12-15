@@ -73,7 +73,13 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
   }
   config.projects = Object.fromEntries(Object.entries(config.projects).map(([name, path]) => {
     if (!/^[\w-]+$/.test(name) || typeof path !== 'string' || !isAbsolute(expandPath(path))) throw new Error('项目名只能包含字母、数字、下划线、横线，目录须为绝对路径。');
-    const cwd = realpathSync(expandPath(path));
+    const expanded = resolve(expandPath(path));
+    let cwd;
+    try { cwd = realpathSync(expanded); }
+    catch (error) {
+      if (error?.code === 'ENOENT') return [name, expanded];
+      throw error;
+    }
     if (!statSync(cwd).isDirectory()) throw new Error(`项目 ${name} 不是目录。`);
     return [name, cwd];
   }));

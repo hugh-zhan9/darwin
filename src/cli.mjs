@@ -38,6 +38,7 @@ async function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(healthTimer);
+  rpc?.stopReconnecting?.();
   try {
     if (gateway) gateway.stopped = true;
     gateway?.runs.close();
@@ -83,7 +84,7 @@ async function main(args) {
   rpc.on('disconnect', error => {
     if (!shuttingDown) {
       logEvent(console.error, 'gateway.codex_disconnected', {}, error, [config.appSecret]);
-      console.error('Codex 已不可用；Claude 保持服务，恢复 Codex 连接需重启网关。');
+      if (command === 'start') console.error('Codex 连接中断，网关将自动重连，其他后端继续服务。');
     }
   });
   const codex = new CodexAgent({ rpc, config });
@@ -134,6 +135,7 @@ async function main(args) {
     await gateway.restore();
   } finally { release(); }
   if (shuttingDown) return;
+  rpc.startReconnecting();
   channelConnections.start();
   if(config.workbench?.enabled!==false){
     const bundled=typeof GOD_BUNDLED!=='undefined'&&GOD_BUNDLED;

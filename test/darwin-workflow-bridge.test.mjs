@@ -308,92 +308,99 @@ test('delivery lists, reads, starts and decides with Workbench API parameters', 
   assert.match(posts[3][1].requestKey, /^[0-9a-f-]{36}$/);
 });
 
-test('room lists only room deliveries, lists templates, and reads status and recent messages', async t => {
+test('room lists both execution modes, lists templates, and pages status for each mode', async t => {
   const origin = 'http://127.0.0.1:3456';
-  const row = { id: 'delivery-1', roomId: 'room-1', title: 'Room', project: 'project', stage: 'design', state: 'running' };
-  const path = '/api/deliveries/delivery-1/room';
-  const summary = { ...row, members: [{ memberId: 'coordinator' }] };
+  const rows = [
+    { id: 'delivery-1', roomId: 'room-1', executionMode: 'room/v1', title: 'Old Room', project: 'project', stage: 'design', state: 'running' },
+    { id: 'delivery-2', roomId: 'room-2', executionMode: 'room/v2', title: 'Swarm Room', project: 'project', stage: 'room', state: 'running' },
+  ];
   const templates = [{ id: 'team', revision: 1 }];
-  const messages = Array.from({ length: 51 }, (_, i) => ({ seq: i + 1, text: `Message ${i + 1}` }));
-  const get = t.mock.fn(async path => responses[path]);
   const responses = {
-    '/api/deliveries': { deliveries: [{ id: 'legacy' }, { ...row, executionMode: 'room/v1', revision: 7 }] },
+    '/api/deliveries': { deliveries: [{ id: 'single' }, ...rows.map(row => ({ ...row, revision: 7 }))] },
     '/api/room-templates': { items: templates },
-    [path]: summary,
-    [`${path}/messages`]: { messages: messages.slice(0, 50), nextCursor: 50 },
-    [`${path}/messages?afterSeq=50`]: { messages: messages.slice(50), nextCursor: null },
   };
+  const get = t.mock.fn(async path => responses[path]);
   const room = tool('room', { workbenchClient: { origin, get } });
-  assert.deepEqual((await room.execute('call', { action: 'list' })).details, [{ ...row, url: `${origin}/?delivery=delivery-1` }]);
+  assert.deepEqual((await room.execute('call', { action: 'list' })).details, rows.map(row => ({ ...row, url: `${origin}/?delivery=${row.id}` })));
   assert.deepEqual((await room.execute('call', { action: 'templates' })).details, templates);
-  const status = room.execute('call', { action: 'status', deliveryId: row.id });
-  assert.deepEqual(get.mock.calls.slice(2).map(call => call.arguments), [[path], [`${path}/messages`]]);
-  assert.deepEqual((await status).details, { room: summary, messages: messages.slice(-50) });
-  assert.deepEqual(get.mock.calls.map(call => call.arguments), [
-    ['/api/deliveries'], ['/api/room-templates'], [path], [`${path}/messages`], [`${path}/messages?afterSeq=50`],
-  ]);
-});
-
-test('room start sends only permitted fields and selects the default or requested template', async () => {
-  const origin = 'http://127.0.0.1:3456';
-  const templates = [{ id: 'first', revision: 1 }, { id: 'second', revision: 3 }];
-  const brief = { title: 'Local requirement', body: 'Do it', acceptance: 'It works' };
-  const prepared = { canStart: true, integrationDigest: 'digest', prepareHash: 'hash', snapshotId: 'not-for-start', members: [] };
-  const started = { deliveryId: 'delivery-1', roomId: 'room-1', state: 'ready' };
-  const calls = [];
-  const workbenchClient = {
-    origin,
-    async get(path) { calls.push([path]); return { items: templates }; },
-    async post(path, input) {
-      calls.push([path, input]);
-      return { '/api/sources/local': { id: 'requirement-1', sourceId: 'local-project' },
-        '/api/rooms/prepare': prepared, '/api/rooms/start': { ...started, created: true } }[path];
-    },
-  };
-  const room = tool('room', { workbenchClient });
-  for (const [args, template] of [[brief, templates[0]], [{ ...brief, templateId: 'second' }, templates[1]]]) {
-    const out = await room.execute('call', { action: 'start', ...args });
-    const url = `${origin}/?delivery=${started.deliveryId}`;
-    assert.deepEqual(out.details, { ...started, url });
-    assert.ok(out.content[0].text.includes(url));
-    const input = { projectId: 'project', objectId: 'requirement-1', type: 'requirement', sourceId: 'local-project',
-      templateId: template.id, templateRevision: template.revision, directoryMode: true, directory: '/repo' };
-    const { requestKey } = calls[3][1];
-    assert.match(requestKey, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(calls.splice(0), [
-      ['/api/sources/local', { project: 'project', ...brief }], ['/api/room-templates'], ['/api/rooms/prepare', input],
-      ['/api/rooms/start', { ...input, integrationDigest: 'digest', prepareHash: 'hash', requestKey }],
+  assert.deepEqual(get.mock.calls.map(call => call.arguments), [['/api/deliveries'], ['/api/room-templates']]);
+  for (const [row, route] of [[rows[0], 'room'], [rows[1], 'room2']]) {
+    const deliveryPath = `/api/deliveries/${row.id}`;
+    const path = `${deliveryPath}/${route}`;
+    const summary = { roomId: row.roomId, members: [{ name: 'coordinator' }] };
+    const messages = Array.from({ length: 51 }, (_, i) => ({ seq: i + 1, text: `${row.id} message ${i + 1}` }));
+    Object.assign(responses, {
+      [deliveryPath]: row,
+      [path]: summary,
+      [`${path}/messages`]: { messages: messages.slice(0, 50), nextCursor: 50 },
+      [`${path}/messages?afterSeq=50`]: { messages: messages.slice(50), nextCursor: null },
+    });
+    get.mock.resetCalls();
+    assert.deepEqual((await room.execute('call', { action: 'status', deliveryId: row.id })).details, { room: summary, messages: messages.slice(-50) });
+    assert.deepEqual(get.mock.calls.map(call => call.arguments), [
+      [deliveryPath], [path], [`${path}/messages`], [`${path}/messages?afterSeq=50`],
     ]);
   }
 });
 
-test('room start surfaces unavailable preparation and never starts it', async t => {
-  const workbenchClient = {
-    get: async () => ({ items: [{ id: 'team', revision: 1 }] }),
-    post: t.mock.fn(async path => path === '/api/sources/local'
-      ? { id: 'requirement-1', sourceId: 'local-project' } : { canStart: false, unavailableReason: '缺少模型' }),
-  };
-  await assert.rejects(tool('room', { workbenchClient }).execute('call', { action: 'start', title: 'Room' }), /缺少模型/);
-  assert.deepEqual(workbenchClient.post.mock.calls.map(call => call.arguments[0]), ['/api/sources/local', '/api/rooms/prepare']);
+test('room start posts directly to v2 with the goal and coordinator settings', async t => {
+  const origin = 'http://127.0.0.1:3456';
+  const started = { deliveryId: 'delivery-2', roomId: 'room-2', state: 'ready' };
+  const get = t.mock.fn();
+  const post = t.mock.fn(async () => ({ ...started, created: true }));
+  const room = tool('room', { workbenchClient: { origin, get, post } });
+  const out = await room.execute('call', {
+    action: 'start', title: ' Local requirement ', body: ' Do it ', acceptance: ' It works ', backend: 'agy', model: 'agy-model',
+  });
+  const url = `${origin}/?delivery=${started.deliveryId}`;
+  assert.deepEqual(out.details, { ...started, executionMode: 'room/v2', url });
+  assert.ok(out.content[0].text.includes(url));
+  assert.equal(get.mock.callCount(), 0);
+  assert.equal(post.mock.callCount(), 1);
+  const [path, { requestKey, ...input }] = post.mock.calls[0].arguments;
+  assert.match(requestKey, /^[0-9a-f-]{36}$/);
+  assert.deepEqual([path, input], ['/api/rooms/v2/start', {
+    projectId: 'project', title: 'Local requirement', goal: 'Do it\n\n验收标准：\nIt works', directory: '/repo',
+    coordinatorBackend: 'agy', coordinatorModel: 'agy-model',
+  }]);
 });
 
-test('room message reads the current room revision before posting the message', async () => {
-  const path = '/api/deliveries/delivery-1/room';
-  const receipt = { messageId: 'message-1', seq: 8, state: 'saved' };
+test('room start propagates the server error unchanged', async t => {
+  const error = Object.assign(new Error('协调员模型不可用'), { code: 'invalid_model' });
+  const get = t.mock.fn();
+  const post = t.mock.fn(async () => { throw error; });
+  await assert.rejects(tool('room', { workbenchClient: { get, post } }).execute('call', { action: 'start', title: 'Room' }), thrown => thrown === error);
+  assert.equal(get.mock.callCount(), 0);
+  assert.deepEqual(post.mock.calls.map(call => call.arguments[0]), ['/api/rooms/v2/start']);
+});
+
+test('room message rejects blanks, routes Swarm mentions, and reads the legacy revision', async () => {
+  const legacy = '/api/deliveries/delivery-1', swarm = '/api/deliveries/delivery-2';
+  const legacyReceipt = { messageId: 'message-1', seq: 8, state: 'saved' };
+  const swarmReceipt = { id: 'message-2', seq: 9, woken: ['coordinator'], queued: [] };
   const calls = [];
   const workbenchClient = {
-    async get(path) { calls.push(['GET', path]); return { revision: 7 }; },
-    async post(path, input) { calls.push(['POST', path, input]); return receipt; },
+    async get(path) {
+      calls.push(['GET', path]);
+      return { [legacy]: { executionMode: 'room/v1' }, [swarm]: { executionMode: 'room/v2' }, [`${legacy}/room`]: { revision: 7 } }[path];
+    },
+    async post(path, { requestKey, ...input }) {
+      assert.match(requestKey, /^[0-9a-f-]{36}$/);
+      calls.push(['POST', path, input]);
+      return path.startsWith(swarm) ? swarmReceipt : legacyReceipt;
+    },
   };
   const room = tool('room', { workbenchClient });
-  await assert.rejects(room.execute('call', { action: 'message', deliveryId: 'delivery-1', text: '  ' }), /需要 text/);
+  const message = (deliveryId, text) => room.execute('call', { action: 'message', deliveryId, text });
+  await assert.rejects(message('delivery-2', '  '), /需要 text/);
   assert.deepEqual(calls, []);
-  const out = await room.execute('call', { action: 'message', deliveryId: 'delivery-1', text: 'Proceed' });
-  assert.deepEqual(out.details, receipt);
-  const { requestKey } = calls[1][2];
-  assert.match(requestKey, /^[0-9a-f-]{36}$/);
+  assert.deepEqual((await message('delivery-2', 'Proceed')).details, swarmReceipt);
+  assert.deepEqual((await message('delivery-2', '@worker proceed')).details, swarmReceipt);
+  assert.deepEqual((await message('delivery-1', 'Proceed')).details, legacyReceipt);
   assert.deepEqual(calls, [
-    ['GET', path], ['POST', `${path}/messages`, { text: 'Proceed', expectedRevision: 7, requestKey }],
+    ['GET', swarm], ['POST', `${swarm}/room2/messages`, { text: 'Proceed', mentions: ['coordinator'] }],
+    ['GET', swarm], ['POST', `${swarm}/room2/messages`, { text: '@worker proceed' }],
+    ['GET', legacy], ['GET', `${legacy}/room`], ['POST', `${legacy}/room/messages`, { text: 'Proceed', expectedRevision: 7 }],
   ]);
 });
 

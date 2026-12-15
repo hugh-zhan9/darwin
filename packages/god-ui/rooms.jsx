@@ -2,14 +2,16 @@ import React, {useState} from 'react';
 import {api, requestKey} from './api.mjs';
 import {State} from './components.jsx';
 import {TeamEditor} from './room-setup.jsx';
+import {Room2StartForm} from './room-v2.jsx';
 
-export function RoomsPage({deliveries, open, navigate}) {
+export function RoomsPage({deliveries, projects = [], open, navigate}) {
   const [tab, setTab] = useState('deliveries');
+  const [showCreate, setShowCreate] = useState(false);
   const [templates, setTemplates] = useState(null), [cursor, setCursor] = useState(null);
   const [template, setTemplate] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const busy = feedback?.kind === 'pending';
-  const rooms = deliveries.filter(d => d.executionMode === 'room/v1');
+  const rooms = deliveries.filter(d => ['room/v1', 'room/v2'].includes(d.executionMode));
 
   async function loadTemplates(next) {
     setFeedback({kind: 'pending', text: '正在读取团队模板…'});
@@ -18,7 +20,7 @@ export function RoomsPage({deliveries, open, navigate}) {
       if (next) {
         setTemplates(rows => [...rows, ...items.filter(item => !rows.some(row => row.id === item.id))]);
       } else {
-        const row = await api('/room-templates/' + items[0].id);
+        const row = items.length ? await api('/room-templates/' + items[0].id) : null;
         setTemplates(items);
         setTemplate(row);
       }
@@ -55,20 +57,38 @@ export function RoomsPage({deliveries, open, navigate}) {
 
   return <>
     <header className="page-head">
-      <div><h1>小黑屋</h1><p>多 Agent 团队协作室（Codex · Claude · AGY）：查看小黑屋交付或管理团队模板。</p></div>
-      <button className="primary" onClick={() => navigate('requirements')}>从需求中心发起小黑屋</button>
+      <div><h1>小黑屋</h1><p>多 Agent 团队协作室（Swarm · Codex · Claude · AGY）：一键启动或实时协作。</p></div>
+      <div className="row">
+        <button className="primary" onClick={() => { setTab('deliveries'); setShowCreate(v => !v); }}>
+          {showCreate ? '收起发起表单' : '直接发起小黑屋'}
+        </button>
+        <button onClick={() => navigate('requirements')}>从需求中心发起</button>
+      </div>
     </header>
     <div className="segmented" role="group" aria-label="小黑屋视图">
       <button aria-pressed={tab === 'deliveries'} onClick={() => setTab('deliveries')}>小黑屋交付</button>
       <button aria-pressed={tab === 'templates'} onClick={showTemplates}>团队模板</button>
     </div>
     {tab === 'deliveries' && <section className="section" aria-label="小黑屋交付">
+      {showCreate && (
+        <Room2StartForm
+          projects={projects}
+          onStarted={id => { setShowCreate(false); open(id); }}
+          onCancel={() => setShowCreate(false)}
+        />
+      )}
       {rooms.length ? <div className="list-surface">{rooms.map(d => <div className="item-row" key={d.id}>
-        <div><h3>{d.title}</h3><small>{d.project} · {d.phaseLabel || d.stage} · {d.summary || ''}</small></div>
+        <div>
+          <div className="row room2-list-title">
+            <h3>{d.title}</h3>
+            {d.executionMode === 'room/v2' ? <span className="cap-chip enabled">Swarm</span> : <span className="cap-chip">旧版只读</span>}
+          </div>
+          <small>{d.project} · {d.phaseLabel || d.stage}{d.summary ? ' · ' + d.summary : ''}</small>
+        </div>
         <div className="row"><State value={d.state}/><button onClick={() => open(d.id)}>进入小黑屋</button></div>
-      </div>)}</div> : <div className="empty">
+      </div>)}</div> : !showCreate && <div className="empty">
         <h2>当前还没有小黑屋交付</h2>
-        <p>前往「需求中心」（飞书项目、GitHub 或本地需求），打开任意需求并在协作方式选择「小黑屋团队协作」即可启动。</p>
+        <p>点击右上角「直接发起小黑屋」即可启动 Swarm 协作室，或前往「需求中心」从任意需求发起。</p>
       </div>}
     </section>}
     {tab === 'templates' && <section className="panel" aria-label="团队模板管理">

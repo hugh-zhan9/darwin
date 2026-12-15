@@ -1,0 +1,1098 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { api, requestKey } from './api.mjs';
+import { Dialog, Markdown } from './components.jsx';
+
+const BACKEND_LABELS = { codex: 'Codex', claude: 'Claude', agy: 'AGY' };
+const ROLE_LABELS = { coordinator: '协调员', worker: '协作者', verifier: '验收员' };
+const MEMBER_STATE_LABELS = {
+  working: '工作中',
+  queued: '排队中',
+  idle: '休眠中',
+  stopped: '已停止',
+  killed: '已移除',
+};
+const ROOM_STATE_LABELS = {
+  active: '进行中',
+  paused: '已暂停',
+  verifying: '验收中',
+  completed: '已完成',
+  cancelled: '已取消',
+};
+const ROOM_STATE_TONE = {
+  active: '',
+  paused: 'attention',
+  verifying: '',
+  completed: 'success',
+  cancelled: 'neutral',
+};
+const MSG_KIND_LABELS = {
+  chat: '讨论',
+  brief: '分工',
+  handoff: '交接',
+  verdict: '验收结论',
+  notice: '系统通知',
+};
+const UNCERTAIN_CODES = ['connection_lost', 'operation_unconfirmed', 'invalid_response'];
+
+function extractMentions(text) {
+  const found = [];
+  const seen = new Set();
+  const re = /(?:^|[\s(（\[【,，:：])@([a-zA-Z0-9_-]+)/g;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const name = match[1];
+    if (!seen.has(name)) {
+      seen.add(name);
+      found.push(name);
+    }
+  }
+  return found;
+}
+
+function formatTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  return date.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+function mergeMessages(existing, incoming) {
+  if (!incoming?.length) return existing;
+  const map = new Map();
+  for (const msg of existing) map.set(msg.id ?? `seq:${msg.seq}`, msg);
+  for (const msg of incoming) map.set(msg.id ?? `seq:${msg.seq}`, msg);
+  return [...map.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+}
+
+function pickDefaultBackend(project) {
+  return ['codex', 'claude', 'agy'].includes(project?.executor) ? project.executor : 'codex';
+}
+
+export function Room2StartForm({
+  projects = [],
+  initialProjectId = '',
+  initialDirectory = '',
+  initialTitle = '',
+  initialGoal = '',
+  sourceKey = null,
+  notifyFeishu: initialNotify = true,
+  onStarted,
+  compact = false,
+  onCancel,
+}) {
+  const initialProject = projects.find(p => p.id === initialProjectId) ?? projects[0];
+  const [projectId, setProjectId] = useState(initialProjectId || initialProject?.id || '');
+  const [directory, setDirectory] = useState(
+    initialDirectory || initialProject?.directory || initialProject?.root || ''
+  );
+  const [title, setTitle] = useState(initialTitle);
+  const [goal, setGoal] = useState(initialGoal);
+  const [coordinatorBackend, setCoordinatorBackend] = useState(() => pickDefaultBackend(initialProject));
+  const [coordinatorModel, setCoordinatorModel] = useState('');
+  const [notifyFeishu, setNotifyFeishu] = useState(initialNotify !== false);
+  const [busy, setBusy] = useState(false);
+  const [choosingDir, setChoosingDir] = useState(false);
+  const [error, setError] = useState(null);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+
+  const pendingKeyRef = useRef(null);
+  const bridge = globalThis.webkit?.messageHandlers?.godDirectories;
+
+  useEffect(() => {
+    if (compact || projectId || !projects.length) return;
+    const first = projects.find(p => p.id === initialProjectId) ?? projects[0];
+    if (!first) return;
+    setProjectId(first.id);
+    if (!directory) setDirectory(first.directory || first.root || '');
+    setCoordinatorBackend(pickDefaultBackend(first));
+  }, [compact, projects, projectId, initialProjectId, directory]);
+
+  const effectiveProjectId = compact ? initialProjectId : projectId;
+  const effectiveDirectory = (compact ? initialDirectory : directory).trim();
+  const effectiveTitle = (compact ? initialTitle : title).trim();
+  const effectiveGoal = (compact ? initialGoal : goal).trim();
+  const effectiveNotify = compact ? initialNotify !== false : notifyFeishu;
+  const selectedProject = projects.find(p => p.id === effectiveProjectId);
+
+  const canSubmit = Boolean(effectiveProjectId && effectiveDirectory && effectiveTitle && effectiveGoal && !busy);
+
+  function resetRetryState() {
+    pendingKeyRef.current = null;
+    setUnconfirmed(false);
+  }
+
+  function handleProjectChange(nextId) {
+    setProjectId(nextId);
+    const nextProject = projects.find(p => p.id === nextId);
+    if (nextProject) {
+      setDirectory(nextProject.directory || nextProject.root || '');
+      setCoordinatorBackend(pickDefaultBackend(nextProject));
+    }
+    resetRetryState();
+  }
+
+  async function chooseDirectory() {
+    if (!bridge || !selectedProject) return;
+    setChoosingDir(true);
+    setError(null);
+    try {
+      const picked = await bridge.postMessage({ root: selectedProject.root || directory || '/' });
+      if (!picked) return;
+      const validated = await api('/directories/validate', { projectId: selectedProject.id, path: picked });
+      setDirectory(validated.path);
+      resetRetryState();
+    } catch (e) {
+      setError(e);
+    } finally {
+      setChoosingDir(false);
+    }
+  }
+
+  async function handleSubmit(event) {
+    event?.preventDefault?.();
+    if (!canSubmit) return;
+    setBusy(true);
+    setError(null);
+    const key = pendingKeyRef.current || requestKey();
+    pendingKeyRef.current = key;
+
+    const payload = {
+      projectId: effectiveProjectId,
+      title: effectiveTitle,
+      goal: effectiveGoal,
+      directory: effectiveDirectory,
+      coordinatorBackend,
+      ...(coordinatorModel.trim() ? { coordinatorModel: coordinatorModel.trim() } : {}),
+      ...(sourceKey ? { sourceKey } : {}),
+      notifyFeishu: effectiveNotify,
+      requestKey: key,
+    };
+
+    try {
+      const result = await api('/rooms/v2/start', payload);
+      pendingKeyRef.current = null;
+      setUnconfirmed(false);
+      onStarted?.(result.deliveryId);
+    } catch (e) {
+      setError(e);
+      if (UNCERTAIN_CODES.includes(e.code)) {
+        setUnconfirmed(true);
+      } else {
+        pendingKeyRef.current = null;
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (compact) {
+    return (
+      <section className="room-setup room2-start room2-start-compact" aria-label="小黑屋 Swarm 启动配置">
+        <div className="room2-start-head">
+          <div>
+            <h3>小黑屋 · Swarm 协作</h3>
+            <p className="subtle">单协调员率先启动并拆解目标，按需在执行中动态召集协作者与验收员。</p>
+          </div>
+          <span className="cap-chip enabled">Swarm</span>
+        </div>
+
+        {error && <p className="alert" role="alert">{error.message}</p>}
+        {unconfirmed && (
+          <p className="alert">
+            上次启动结果尚未确认，可点击「重试启动」以原请求键核对或幂等创建，避免重复建房。
+          </p>
+        )}
+
+        <div className="room2-start-summary">
+          <span><strong>项目：</strong>{effectiveProjectId || '未选择'}</span>
+          <span><strong>目录：</strong><code>{effectiveDirectory || '未指定'}</code></span>
+        </div>
+
+        <fieldset className="room2-start-fieldset" disabled={busy}>
+          <div className="room2-start-grid">
+            <label>
+              协调员 Agent
+              <select
+                value={coordinatorBackend}
+                onChange={e => { setCoordinatorBackend(e.target.value); resetRetryState(); }}
+              >
+                <option value="codex">Codex</option>
+                <option value="claude">Claude</option>
+                <option value="agy">AGY</option>
+              </select>
+            </label>
+            <label>
+              模型 ID（可选）
+              <input
+                value={coordinatorModel}
+                placeholder="留空沿用默认模型"
+                onChange={e => { setCoordinatorModel(e.target.value); resetRetryState(); }}
+              />
+            </label>
+          </div>
+        </fieldset>
+
+        <footer className="room2-start-foot">
+          <span className="subtle">需求正文将作为房间目标注入公开协作板。</span>
+          <button
+            type="button"
+            className="primary"
+            disabled={!canSubmit}
+            onClick={handleSubmit}
+          >
+            {busy ? '正在启动…' : unconfirmed ? '使用原请求键重试启动' : '一键启动小黑屋'}
+          </button>
+        </footer>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel room2-start" aria-label="直接发起小黑屋">
+      <div className="room2-start-head">
+        <div>
+          <h2>发起新小黑屋（Swarm）</h2>
+          <p className="subtle">指定项目与目标后，主协调员将立即就位并自主召集所需协作者。</p>
+        </div>
+        {onCancel && (
+          <button type="button" className="text-button" onClick={onCancel} disabled={busy}>
+            收起
+          </button>
+        )}
+      </div>
+
+      {error && <p className="alert" role="alert">{error.message}</p>}
+      {unconfirmed && (
+        <p className="alert">
+          上次启动响应超时或中断；点击重试将复用同一请求键，服务端会保证幂等不重复创建。
+        </p>
+      )}
+
+      <form onSubmit={handleSubmit}>
+        <fieldset className="room2-start-fieldset" disabled={busy}>
+          <div className="room2-start-grid">
+            <label>
+              工程项目
+              {projects.length ? (
+                <select value={projectId} required onChange={e => handleProjectChange(e.target.value)}>
+                  <option value="">选择工程项目</option>
+                  {projects.map(p => (
+                    <option key={p.id} value={p.id}>{p.id}</option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={projectId}
+                  required
+                  placeholder="输入项目 ID"
+                  onChange={e => { setProjectId(e.target.value); resetRetryState(); }}
+                />
+              )}
+            </label>
+
+            <label>
+              协调员 Agent
+              <select
+                value={coordinatorBackend}
+                onChange={e => { setCoordinatorBackend(e.target.value); resetRetryState(); }}
+              >
+                <option value="codex">Codex</option>
+                <option value="claude">Claude</option>
+                <option value="agy">AGY</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="room2-start-grid">
+            <label>
+              执行目录
+              <div className="path-input-row">
+                <input
+                  value={directory}
+                  required
+                  placeholder="/path/to/workspace"
+                  onChange={e => { setDirectory(e.target.value); resetRetryState(); }}
+                />
+                {bridge && selectedProject && (
+                  <button type="button" disabled={choosingDir} onClick={chooseDirectory}>
+                    {choosingDir ? '选择中…' : '选择目录…'}
+                  </button>
+                )}
+              </div>
+            </label>
+
+            <label>
+              模型 ID（可选）
+              <input
+                value={coordinatorModel}
+                placeholder="留空沿用本机默认模型"
+                onChange={e => { setCoordinatorModel(e.target.value); resetRetryState(); }}
+              />
+            </label>
+          </div>
+
+          <label>
+            小黑屋标题
+            <input
+              value={title}
+              required
+              maxLength={200}
+              placeholder="例如：重构结算对账链路并补全集成测试"
+              onChange={e => { setTitle(e.target.value); resetRetryState(); }}
+            />
+          </label>
+
+          <label>
+            协作目标与背景说明
+            <textarea
+              value={goal}
+              required
+              rows={4}
+              placeholder="描述要达成的目标、约束边界、验收标准或相关模块路径…"
+              onChange={e => { setGoal(e.target.value); resetRetryState(); }}
+            />
+          </label>
+
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={notifyFeishu}
+              onChange={e => setNotifyFeishu(e.target.checked)}
+            />
+            需要处理或完成时发送飞书提醒
+          </label>
+        </fieldset>
+
+        <footer className="room2-start-foot">
+          <span className="subtle">启动后可在公开协作板随时 @成员 介入指导。</span>
+          <div className="row">
+            {onCancel && (
+              <button type="button" onClick={onCancel} disabled={busy}>取消</button>
+            )}
+            <button type="submit" className="primary" disabled={!canSubmit}>
+              {busy ? '正在启动…' : unconfirmed ? '使用原请求键重试' : '启动小黑屋'}
+            </button>
+          </div>
+        </footer>
+      </form>
+    </section>
+  );
+}
+
+export function Room2Delivery({ delivery: d, refresh, back, perform }) {
+  const [roomSnapshot, setRoomSnapshot] = useState(null);
+  const [messages, setMessages] = useState(() => d.messages ?? []);
+  const [syncing, setSyncing] = useState(false);
+  const [msgError, setMsgError] = useState(null);
+  const [boardEpoch, setBoardEpoch] = useState(0);
+
+  const [composerText, setComposerText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState(null);
+  const [sendStatus, setSendStatus] = useState(null);
+  const [unconfirmedPost, setUnconfirmedPost] = useState(null);
+
+  const [actionError, setActionError] = useState(null);
+  const [showKilled, setShowKilled] = useState(true);
+  const [goalExpanded, setGoalExpanded] = useState(false);
+
+  const [completeDialog, setCompleteDialog] = useState(false);
+  const [completeSummary, setCompleteSummary] = useState('');
+  const [cancelDialog, setCancelDialog] = useState(false);
+  const [killTarget, setKillTarget] = useState(null);
+  const [killingName, setKillingName] = useState(null);
+
+  const [nearBottom, setNearBottom] = useState(true);
+  const [hasNewBelow, setHasNewBelow] = useState(false);
+
+  const syncedSeqRef = useRef(0);
+  const fetchGenRef = useRef(0);
+  const boardRef = useRef(null);
+  const composerRef = useRef(null);
+  const postKeyRef = useRef(null);
+  const prevMsgCountRef = useRef(0);
+
+  useEffect(() => {
+    syncedSeqRef.current = 0;
+    fetchGenRef.current += 1;
+    postKeyRef.current = null;
+    prevMsgCountRef.current = (d.messages ?? []).length;
+    setRoomSnapshot(null);
+    setMessages(d.messages ?? []);
+    setMsgError(null);
+    setComposerText('');
+    setSendError(null);
+    setSendStatus(null);
+    setUnconfirmedPost(null);
+    setActionError(null);
+    setGoalExpanded(false);
+    setCompleteDialog(false);
+    setCancelDialog(false);
+    setKillTarget(null);
+    setNearBottom(true);
+    setHasNewBelow(false);
+  }, [d.id]);
+
+  useEffect(() => {
+    if (!d.messages?.length) return;
+    setMessages(prev => mergeMessages(prev, d.messages));
+  }, [d.messages]);
+
+  useEffect(() => {
+    if (!d.id) return;
+    let live = true;
+    const gen = ++fetchGenRef.current;
+    const id = encodeURIComponent(d.id);
+
+    async function syncAll() {
+      setSyncing(true);
+      try {
+        const roomPromise = api(`/deliveries/${id}/room2`).catch(() => null);
+        const startSeq = syncedSeqRef.current;
+        let cursor = startSeq;
+        const collected = [];
+        let pages = 0;
+
+        while (pages < 50) {
+          pages += 1;
+          const page = await api(`/deliveries/${id}/room2/messages?afterSeq=${cursor}&limit=100`);
+          if (!live || gen !== fetchGenRef.current) return;
+          const batch = page?.messages ?? [];
+          collected.push(...batch);
+          const next = page?.nextCursor;
+          if (next === null || next === undefined || next <= cursor) break;
+          cursor = next;
+        }
+
+        const roomRes = await roomPromise;
+        if (!live || gen !== fetchGenRef.current) return;
+
+        if (roomRes && (roomRes.room || roomRes.roomId || roomRes.members)) {
+          setRoomSnapshot(roomRes);
+        }
+
+        if (collected.length) {
+          const maxSeq = collected.reduce((m, item) => Math.max(m, item.seq ?? 0), startSeq);
+          if (maxSeq > syncedSeqRef.current) syncedSeqRef.current = maxSeq;
+          setMessages(prev => mergeMessages(prev, collected));
+        }
+        setMsgError(null);
+      } catch (e) {
+        if (live && gen === fetchGenRef.current) setMsgError(e);
+      } finally {
+        if (live && gen === fetchGenRef.current) setSyncing(false);
+      }
+    }
+
+    void syncAll();
+    return () => { live = false; };
+  }, [d.id, d.revision, d.room?.revision, d.room?.lastSeq, d.members, boardEpoch]);
+
+  useEffect(() => {
+    const count = messages.length;
+    if (count > prevMsgCountRef.current) {
+      const el = boardRef.current;
+      if (el && nearBottom) {
+        requestAnimationFrame(() => {
+          el.scrollTop = el.scrollHeight;
+        });
+        setHasNewBelow(false);
+      } else if (prevMsgCountRef.current > 0) {
+        setHasNewBelow(true);
+      }
+    }
+    prevMsgCountRef.current = count;
+  }, [messages.length, nearBottom]);
+
+  const room = roomSnapshot?.room ?? (roomSnapshot?.roomId ? roomSnapshot : null) ?? d.room ?? {};
+  const members = roomSnapshot?.members ?? room.members ?? d.members ?? [];
+  const roomState = room.state ?? d.state ?? 'active';
+  const roomTitle = room.title || d.title;
+  const roomProject = room.project || d.project;
+  const roomDirectory = room.directory || d.directory;
+  const repoRoots = room.repoRoots ?? [];
+  const goalText = room.goal || '';
+  const isLongGoal = goalText.length > 220 || goalText.split('\n').length > 4;
+
+  const aliveMembers = useMemo(() => members.filter(m => m.state !== 'killed'), [members]);
+  const killedMembers = useMemo(() => members.filter(m => m.state === 'killed'), [members]);
+  const visibleMembers = showKilled ? [...aliveMembers, ...killedMembers] : aliveMembers;
+
+  const memberMap = useMemo(() => new Map(members.map(m => [m.name, m])), [members]);
+  const mentionChips = useMemo(() => {
+    const list = ['coordinator', ...aliveMembers.map(m => m.name).filter(n => n !== 'coordinator'), 'all'];
+    return [...new Set(list)];
+  }, [aliveMembers]);
+
+  function handleBoardScroll() {
+    const el = boardRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    setNearBottom(atBottom);
+    if (atBottom) setHasNewBelow(false);
+  }
+
+  function scrollToBottom() {
+    const el = boardRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    setNearBottom(true);
+    setHasNewBelow(false);
+  }
+
+  function insertMention(name) {
+    const token = `@${name} `;
+    const el = composerRef.current;
+    setComposerText(prev => {
+      if (!el || typeof el.selectionStart !== 'number') {
+        const sep = prev && !/\s$/.test(prev) ? ' ' : '';
+        return prev + sep + token;
+      }
+      const start = el.selectionStart;
+      const end = el.selectionEnd ?? start;
+      const before = prev.slice(0, start);
+      const after = prev.slice(end);
+      const prefix = before && !/\s$/.test(before) ? ' ' : '';
+      const nextValue = before + prefix + token + after;
+      const cursor = before.length + prefix.length + token.length;
+      requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(cursor, cursor);
+      });
+      return nextValue;
+    });
+    if (!el) composerRef.current?.focus();
+  }
+
+  function toggleNotifications(enabled) {
+    perform(async () => {
+      await api(`/deliveries/${encodeURIComponent(d.id)}/actions`, {
+        action: 'notifications',
+        expectedRevision: d.revision,
+        enabled,
+      });
+    }, '正在更新飞书提醒设置…');
+  }
+
+  function runLifecycleAction(payload, label, afterSuccess) {
+    setActionError(null);
+    perform(async () => {
+      await api(`/deliveries/${encodeURIComponent(d.id)}/room2/actions`, payload);
+      afterSuccess?.();
+      setBoardEpoch(v => v + 1);
+    }, label);
+  }
+
+  async function killMember(member, force = false) {
+    setActionError(null);
+    setKillingName(member.name);
+    try {
+      await api(`/deliveries/${encodeURIComponent(d.id)}/room2/actions`, {
+        action: 'kill_member',
+        name: member.name,
+        ...(force ? { force: true } : {}),
+      });
+      setKillTarget(null);
+      setBoardEpoch(v => v + 1);
+      refresh();
+    } catch (e) {
+      if (!force && e.code === 'unmerged_worktree') {
+        setKillTarget({
+          name: member.name,
+          branch: member.branch,
+          workspacePath: member.workspacePath,
+          message: e.message,
+        });
+      } else {
+        setActionError(e);
+        setKillTarget(null);
+      }
+    } finally {
+      setKillingName(null);
+    }
+  }
+
+  async function submitMessage(event) {
+    event?.preventDefault?.();
+    const trimmed = composerText.trim();
+    if (!trimmed || sending || roomState === 'cancelled') return;
+
+    const payload = unconfirmedPost ?? (() => {
+      const mentions = extractMentions(trimmed);
+      const key = postKeyRef.current || requestKey();
+      postKeyRef.current = key;
+      return {
+        text: composerText,
+        mentions: mentions.length ? mentions : ['coordinator'],
+        kind: 'chat',
+        requestKey: key,
+      };
+    })();
+
+    setSending(true);
+    setSendError(null);
+    setSendStatus(null);
+    try {
+      const result = await api(`/deliveries/${encodeURIComponent(d.id)}/room2/messages`, payload);
+      postKeyRef.current = null;
+      setUnconfirmedPost(null);
+      setComposerText('');
+      setSendStatus({
+        seq: result.seq,
+        woken: result.woken ?? [],
+        queued: result.queued ?? [],
+        duplicate: result.duplicate,
+      });
+      setNearBottom(true);
+      setBoardEpoch(v => v + 1);
+      refresh();
+    } catch (e) {
+      setSendError(e);
+      if (UNCERTAIN_CODES.includes(e.code)) {
+        setUnconfirmedPost(payload);
+      } else {
+        postKeyRef.current = null;
+      }
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function discardUnconfirmed() {
+    postKeyRef.current = null;
+    setUnconfirmedPost(null);
+    setSendError(null);
+    setComposerText('');
+  }
+
+  function openCompleteDialog() {
+    const latestVerdict = [...messages].reverse().find(m => m.kind === 'verdict')?.body;
+    setCompleteSummary(d.summary || latestVerdict || '');
+    setCompleteDialog(true);
+  }
+
+  return (
+    <div className="room2-delivery">
+      <div className="delivery-topbar row between">
+        <button type="button" className="text-button" onClick={back}>← 工作台</button>
+        <div className="row room2-top-actions">
+          <label className="check delivery-notify-toggle">
+            <input
+              type="checkbox"
+              checked={d.notifyFeishu === true}
+              onChange={e => toggleNotifications(e.target.checked)}
+            />
+            飞书提醒
+          </label>
+          <span className={'status ' + (ROOM_STATE_TONE[roomState] ?? '')}>
+            {ROOM_STATE_LABELS[roomState] ?? roomState}
+          </span>
+          {(roomState === 'active' || roomState === 'verifying') && (
+            <>
+              <button type="button" onClick={() => runLifecycleAction({ action: 'pause' }, '正在暂停小黑屋…')}>
+                暂停
+              </button>
+              <button type="button" className="primary" onClick={openCompleteDialog}>
+                标记完成
+              </button>
+              <button type="button" className="danger" onClick={() => setCancelDialog(true)}>
+                取消
+              </button>
+            </>
+          )}
+          {roomState === 'paused' && (
+            <>
+              <button type="button" className="primary" onClick={() => runLifecycleAction({ action: 'resume' }, '正在恢复小黑屋…')}>
+                继续
+              </button>
+              <button type="button" onClick={openCompleteDialog}>
+                标记完成
+              </button>
+              <button type="button" className="danger" onClick={() => setCancelDialog(true)}>
+                取消
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      <header className="room2-header panel">
+        <div className="room2-header-main">
+          <div className="room2-title-row">
+            <span className="cap-chip enabled">Swarm · room/v2</span>
+            {roomProject && <span className="cap-chip">{roomProject}</span>}
+            {room.hopCount > 0 && <span className="cap-chip">交接 {room.hopCount} 轮</span>}
+          </div>
+          <h1>{roomTitle}</h1>
+          {roomDirectory && (
+            <div className="room2-path-line">
+              <span className="subtle">工作目录</span>
+              <code>{roomDirectory}</code>
+              {repoRoots.length > 1 && <span className="subtle">（含 {repoRoots.length} 个仓库）</span>}
+            </div>
+          )}
+        </div>
+
+        {goalText && (
+          <div className="room2-goal-box">
+            <div className="row between">
+              <span className="room2-section-label">房间目标</span>
+              {isLongGoal && (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setGoalExpanded(v => !v)}
+                >
+                  {goalExpanded ? '收起目标' : '展开完整目标'}
+                </button>
+              )}
+            </div>
+            <div className={'room2-goal-text' + (isLongGoal && !goalExpanded ? ' is-clamped' : '')}>
+              <Markdown text={goalText} />
+            </div>
+          </div>
+        )}
+      </header>
+
+      {roomState === 'paused' && (room.hopCount ?? 0) > 0 && (
+        <section className="alert room2-hop-alert" role="status">
+          <div className="row between">
+            <div>
+              <strong>防死循环自动暂停（连续交接已达 {room.hopCount} 轮）</strong>
+              <p>成员间交接达到轮次上限，房间已安全暂停以等待人工核查。请审阅最新消息后继续或补充指令。</p>
+            </div>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => runLifecycleAction({ action: 'resume' }, '正在恢复小黑屋…')}
+            >
+              继续推进
+            </button>
+          </div>
+        </section>
+      )}
+
+      {actionError && (
+        <p className="alert" role="alert">
+          {actionError.message}
+        </p>
+      )}
+
+      <section className="room2-members-section" aria-label="动态成员状态">
+        <div className="row between room2-section-head">
+          <div className="row">
+            <h2>协作团队</h2>
+            <span className="count-badge">{aliveMembers.length} 在编</span>
+            {killedMembers.length > 0 && (
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setShowKilled(v => !v)}
+              >
+                {showKilled ? `隐藏已移除 (${killedMembers.length})` : `显示已移除 (${killedMembers.length})`}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="room2-members-grid">
+          {visibleMembers.map(member => {
+            const isKilled = member.state === 'killed';
+            const isWorking = member.state === 'working';
+            const isCoordinator = member.role === 'coordinator';
+            return (
+              <article
+                key={member.name}
+                className={
+                  'room2-member-card' +
+                  (isWorking ? ' is-working' : '') +
+                  (isKilled ? ' is-killed' : '')
+                }
+              >
+                <div className="room2-member-top">
+                  <div className="room2-member-id">
+                    <span className={`room2-dot is-${member.state}`} aria-hidden="true" />
+                    <strong>@{member.name}</strong>
+                  </div>
+                  <div className="row room2-member-badges">
+                    <span className={'cap-chip' + (isCoordinator ? ' enabled' : '')}>
+                      {ROLE_LABELS[member.role] ?? member.role}
+                    </span>
+                    <span className={`room2-state-pill is-${member.state}`}>
+                      {MEMBER_STATE_LABELS[member.state] ?? member.state}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="room2-member-meta">
+                  <span>{BACKEND_LABELS[member.backend] ?? member.backend}</span>
+                  <span>·</span>
+                  <span>{member.model || '默认模型'}</span>
+                </div>
+
+                {(member.workspaceMode === 'worktree' || member.branch) && (
+                  <div className="room2-branch-row" title={member.workspacePath || ''}>
+                    <span className="room2-branch-pill">
+                      {member.branch || 'worktree'}
+                    </span>
+                  </div>
+                )}
+
+                {!isKilled && roomState !== 'cancelled' && (
+                  <div className="room2-member-actions">
+                    <button
+                      type="button"
+                      onClick={() => insertMention(member.name)}
+                    >
+                      @Ta
+                    </button>
+                    {!isCoordinator && (
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={killingName === member.name}
+                        onClick={() => killMember(member, false)}
+                      >
+                        {killingName === member.name ? '移除中…' : '移除'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      <section className="panel room2-board" aria-label="公开消息板">
+        <header className="row between room2-board-head">
+          <div className="row">
+            <h2>公开协作板</h2>
+            <span className="count-badge">{messages.length} 条</span>
+            {syncing && <small className="subtle">同步中…</small>}
+          </div>
+          <div className="row">
+            {hasNewBelow && (
+              <button type="button" className="text-button" onClick={scrollToBottom}>
+                ↓ 有新消息，回到底部
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => {
+                setMsgError(null);
+                setBoardEpoch(v => v + 1);
+                refresh();
+              }}
+            >
+              刷新消息
+            </button>
+          </div>
+        </header>
+
+        {msgError && <p className="alert" role="alert">读取消息失败：{msgError.message}</p>}
+
+        <div
+          ref={boardRef}
+          className="room2-board-stream"
+          onScroll={handleBoardScroll}
+        >
+          {messages.length === 0 ? (
+            <p className="subtle room2-empty-board">尚无消息，协调员就位后会在此同步计划与交接。</p>
+          ) : (
+            messages.map(msg => {
+              const kind = msg.kind || 'chat';
+              const senderMember = msg.senderKind === 'member' ? memberMap.get(msg.senderName) : null;
+              const senderLabel =
+                msg.senderKind === 'user'
+                  ? '我'
+                  : msg.senderKind === 'system'
+                    ? '系统'
+                    : `@${msg.senderName}`;
+              return (
+                <article
+                  key={msg.id ?? `seq-${msg.seq}`}
+                  className={`room2-msg room2-msg-${kind} room2-sender-${msg.senderKind}`}
+                >
+                  <header className="room2-msg-head">
+                    <div className="row room2-msg-who">
+                      <span className="room2-msg-seq">#{msg.seq}</span>
+                      <strong>{senderLabel}</strong>
+                      {senderMember && (
+                        <span className="cap-chip">{ROLE_LABELS[senderMember.role] ?? senderMember.role}</span>
+                      )}
+                      <span className={`room2-kind-chip is-${kind}`}>
+                        {MSG_KIND_LABELS[kind] ?? kind}
+                      </span>
+                      {(msg.mentions ?? []).map(target => (
+                        <span key={target} className="room2-mention-chip">@{target}</span>
+                      ))}
+                    </div>
+                    <time className="subtle">{formatTime(msg.createdAt)}</time>
+                  </header>
+                  <div className="room2-msg-body">
+                    <Markdown text={msg.body || ''} />
+                  </div>
+                </article>
+              );
+            })
+          )}
+        </div>
+
+        {roomState !== 'cancelled' && (
+          <form className="room2-composer" onSubmit={submitMessage}>
+            <div className="room2-mention-bar" role="group" aria-label="快捷提及成员">
+              <span className="subtle">快捷 @：</span>
+              {mentionChips.map(name => (
+                <button
+                  key={name}
+                  type="button"
+                  className="room2-mention-btn"
+                  disabled={sending || !!unconfirmedPost}
+                  onClick={() => insertMention(name)}
+                >
+                  @{name}
+                </button>
+              ))}
+            </div>
+
+            {sendError && <p className="alert" role="alert">{sendError.message}</p>}
+            {unconfirmedPost && (
+              <div className="alert">
+                <p>原消息发送结果尚未确认。可使用原请求键重试（服务端幂等去重）或放弃草稿。</p>
+                <div className="row">
+                  <button type="button" disabled={sending} onClick={() => submitMessage()}>
+                    用原请求键重试
+                  </button>
+                  <button type="button" disabled={sending} onClick={discardUnconfirmed}>
+                    放弃草稿
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <textarea
+              ref={composerRef}
+              rows={3}
+              value={composerText}
+              disabled={sending || !!unconfirmedPost}
+              placeholder="输入公开板消息，使用 @成员名 指定唤醒（Cmd/Ctrl + Enter 发送）"
+              onChange={e => setComposerText(e.target.value)}
+              onKeyDown={e => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void submitMessage();
+                }
+              }}
+            />
+
+            <div className="room2-composer-foot">
+              <div className="room2-composer-hints">
+                <small className="subtle">不写 @ 时默认唤醒 @coordinator · Cmd/Ctrl + Enter 发送</small>
+                {['paused', 'completed'].includes(roomState) && (
+                  <small className="room2-resume-hint">
+                    当前房间{roomState === 'paused' ? '已暂停' : '已完成'}，发送消息将自动恢复房间并唤醒对应成员。
+                  </small>
+                )}
+                {sendStatus && (
+                  <small role="status" className="room2-send-status">
+                    已发布 #{sendStatus.seq}
+                    {sendStatus.woken?.length ? ` · 已唤醒 ${sendStatus.woken.map(n => '@' + n).join(' ')}` : ''}
+                    {sendStatus.queued?.length ? ` · 已排队 ${sendStatus.queued.map(n => '@' + n).join(' ')}` : ''}
+                  </small>
+                )}
+              </div>
+              <button
+                type="submit"
+                className="primary"
+                disabled={sending || !!unconfirmedPost || !composerText.trim()}
+              >
+                {sending ? '发送中…' : '发送到公开板'}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+
+      {completeDialog && (
+        <Dialog title="标记小黑屋完成" close={() => setCompleteDialog(false)}>
+          <p className="subtle">请确认或补充本次小黑屋交付总结，完成后将停止排队任务。</p>
+          <label>
+            交付总结
+            <textarea
+              rows={4}
+              value={completeSummary}
+              placeholder="例如：已完成功能开发与独立验收，相关变更已合入主分支。"
+              onChange={e => setCompleteSummary(e.target.value)}
+            />
+          </label>
+          <footer>
+            <button type="button" onClick={() => setCompleteDialog(false)}>取消</button>
+            <button
+              type="button"
+              className="primary"
+              disabled={!completeSummary.trim()}
+              onClick={() => {
+                const summary = completeSummary.trim();
+                setCompleteDialog(false);
+                runLifecycleAction({ action: 'complete', summary }, '正在标记房间完成…');
+              }}
+            >
+              确认完成
+            </button>
+          </footer>
+        </Dialog>
+      )}
+
+      {cancelDialog && (
+        <Dialog title="取消小黑屋任务" close={() => setCancelDialog(false)}>
+          <p>确定要取消小黑屋 <strong>{roomTitle}</strong> 吗？</p>
+          <p className="subtle">取消后正在执行的成员将被中断，历史消息与记录会继续保留。</p>
+          <footer>
+            <button type="button" onClick={() => setCancelDialog(false)}>暂不取消</button>
+            <button
+              type="button"
+              className="danger"
+              onClick={() => {
+                setCancelDialog(false);
+                runLifecycleAction({ action: 'cancel' }, '正在取消小黑屋…');
+              }}
+            >
+              确认取消
+            </button>
+          </footer>
+        </Dialog>
+      )}
+
+      {killTarget && (
+        <Dialog title="工作区存在未合并改动" close={() => setKillTarget(null)} busy={killingName === killTarget.name}>
+          <p className="alert">
+            成员 <strong>@{killTarget.name}</strong> 的隔离工作区存在未提交或未合并改动，普通移除已中止。
+          </p>
+          {killTarget.message && <p className="subtle">{killTarget.message}</p>}
+          <dl>
+            {killTarget.branch && <><dt>分支</dt><dd><code>{killTarget.branch}</code></dd></>}
+            {killTarget.workspacePath && <><dt>工作区路径</dt><dd><code>{killTarget.workspacePath}</code></dd></>}
+          </dl>
+          <p className="subtle">建议先请成员或协调员合入代码后再移除；如确定无需保留这些改动，可强制清理。</p>
+          <footer>
+            <button type="button" onClick={() => setKillTarget(null)}>取消</button>
+            <button
+              type="button"
+              className="danger"
+              disabled={killingName === killTarget.name}
+              onClick={() => killMember(killTarget, true)}
+            >
+              {killingName === killTarget.name ? '强制移除中…' : '仍强制移除（丢弃 worktree 改动）'}
+            </button>
+          </footer>
+        </Dialog>
+      )}
+    </div>
+  );
+}

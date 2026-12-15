@@ -10,6 +10,16 @@ import { Gateway } from '../../src/gateway.mjs';
 import { Store } from '../../src/store.mjs';
 import { Flux } from '../../src/flux.mjs';
 
+// Newer Codex versions wrap the existing question tool in a namespace.
+// Verify both the namespace and its complete function list.
+function toolNames(tools) {
+  return tools.map(tool => {
+    if (tool.type !== 'namespace' || tool.name !== 'message_user') return tool.name ?? tool.type;
+    assert.deepEqual(tool.tools.map(t => [t.type, t.name]), [['function', 'request_user_input']]);
+    return 'request_user_input';
+  });
+}
+
 async function until(check) {
   for (let i = 0; i < 300; i++) { if (await check()) return; await delay(30); }
   throw new Error('read-only integration timed out');
@@ -104,16 +114,25 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
   await gateway.dispatch('group', '/ask', { chatType: 'group', messageId: 'root' });
   const route = store.bindings()[0];
   assert.ok(route?.thread_id, JSON.stringify(replies) + diagnostics);
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 4; round++) {
     if (round) {
-      gateway.stopped = true; rpc.close();
-      if (round === 2) {
+      const reconnect = round === 3;
+      if (reconnect) rpc.startReconnecting(50);
+      else { gateway.stopped = true; rpc.close(); }
+      const countBeforeRestart = bodies.length;
+      if (round >= 2) {
         const exited = new Promise(resolve => backend.once('exit', resolve));
         process.kill(-backend.pid, 'SIGKILL'); await exited; rmSync(socketPath, { force: true });
+        if (reconnect) await until(() => !gateway.agentFor(route.thread_id).available);
         backend = startBackend(); backend.stderr.on('data', b => { diagnostics = (diagnostics + b).slice(-2000); });
         await until(() => existsSync(socketPath));
       }
-      await connect(); await gateway.restore(); attack = true;
+      if (reconnect) {
+        await until(() => gateway.agentFor(route.thread_id).available);
+        await gateway.idle();
+        assert.equal(bodies.length, countBeforeRestart, 'reconnection must not invoke the model');
+      } else { await connect(); await gateway.restore(); }
+      attack = true;
     }
     const count = bodies.length;
     if (round < 2) {
@@ -132,7 +151,7 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
     assert.ok(bodies.length >= count + 2, JSON.stringify(await rpc.request('thread/read', { threadId: route.thread_id, includeTurns: true })) + diagnostics);
     for (const body of bodies.slice(count)) {
       assert.ok(body.input.some(item => item.content?.some(part => part.type === 'input_image' && part.image_url === imageUrl)), 'real image payload reaches the model: ' + JSON.stringify(body.input.filter(item => item.role === 'user')));
-      const names = body.tools.map(tool => tool.name ?? tool.type);
+      const names = toolNames(body.tools);
       assert.ok(names.includes('project_query'), JSON.stringify(names));
       assert.ok(names.includes('flux'), JSON.stringify(names));
       assert.ok(names.includes('flux_skill'), JSON.stringify(names));
@@ -165,14 +184,14 @@ test('real Codex ask: project queries and native Flux execute while unrelated lo
     await until(async () => (await inspector.read(inspectThread.id)).turns.some(item => item.id === turn.id && item.status === 'completed'));
     assert.ok(bodies.length > offset);
     for (const body of bodies.slice(offset)) {
-      const names = body.tools.map(tool => tool.name ?? tool.type);
+      const names = toolNames(body.tools);
       assert.ok(names.includes('project_query'));
       assert.ok(names.every(name => ['project_query', 'request_user_input'].includes(name)), JSON.stringify(names));
     }
     assert.equal(existsSync(root + '/escaped'), false);
   }
   assert.ok(requests.includes('item/tool/call'));
-  assert.deepEqual(acknowledgements, ['om_picture', 'om_picture', 'om_picture']);
+  assert.deepEqual(acknowledgements, Array(4).fill('om_picture'));
   assert.equal(replies.some(reply => reply.text?.startsWith('任务已开始：')), false);
   collaborationMode = true; attack = false;
   await verifyNativeCollaboration({ source: inspector, store, config, followup: true });

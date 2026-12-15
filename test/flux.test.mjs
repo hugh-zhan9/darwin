@@ -120,3 +120,23 @@ test('Flux refuses asynchronous registration before spawning and preserves uncer
  const f=fixture(t);await assert.rejects(f.flux.execute(f.root,{args:[]},'source','turn','request',async()=>{}),/同步/);assert.equal(f.calls().length,0);
  const events=[];await assert.rejects(f.flux.execute(f.root,{args:[]},'source','turn','request',event=>{events.push(event);if(event.state==='running')throw Error('storage failed');}),/未确认/);assert.equal(f.calls().length,1);assert.equal(events[0].state,'starting');assert.equal(events.at(-1).state,'exited');
 });
+
+test('Codex disconnect cancels active Flux work and leaves the client usable after reconnection', async t => {
+  const { EventEmitter } = await import('node:events');
+  const { CodexAgent } = await import('../src/agents/codex.mjs');
+  const { policyFlux } = await import('../src/tool-policy.mjs');
+  const f = fixture(t);
+  const rpc = new EventEmitter();
+  const agent = new CodexAgent({ rpc, config: {}, flux: f.flux, log() {} });
+  agent.policyClients = policyFlux(f.flux);
+  const client = agent.policyClients.forPolicy({ flux: { bin: f.flux.bin, skillPath: f.flux.skillPath } });
+  f.save({ hang: true });
+  const task = assert.rejects(client.execute(f.root, { args: ['first'] }, 'thread', 'turn', 1), /执行结果未确认/);
+  await until(() => existsSync(f.root + '/child'));
+  rpc.emit('disconnect');
+  await task;
+  rpc.emit('reconnected');
+  f.save();
+  assert.equal((await client.execute(f.root, { args: ['next'] }, 'thread', 'next', 1)).exitCode, 0);
+  assert.deepEqual(f.calls().map(c => c.argv), [['first'], ['next']]);
+});
