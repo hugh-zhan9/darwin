@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WorkbenchServer } from '../packages/god-core/http.mjs';
+import { agentCapabilities } from '../packages/god-core/agent-capabilities.mjs';
 import { Evolution } from '../src/evolution.mjs';
 import { releasePaths, writeReleaseJson } from '../src/evolution-release.mjs';
 import { Scheduler } from '../src/scheduler.mjs';
@@ -49,7 +50,10 @@ test('tasks HTTP actions validate, load, control and show limited run history', 
     ],
     defaults: { agent: 'codex', missedPolicy: 'skip', timeoutMinutes: 30, piProvider: null, piModel: null },
   };
-  assert.deepEqual(await response(get('tasks'), 200), { available: true, tasksDir, options: expectedOptions, tasks: [] });
+  assert.deepEqual(await response(get('tasks'), 200), {
+    available: true, tasksDir, options: expectedOptions, tasks: [],
+    agentCapabilities: agentCapabilities(gateway).backends, evolutionEnabled: true,
+  });
 
   const validated = await response(post('tasks', { action: 'validate' }), 200);
   assert.equal(validated.count, 1);
@@ -89,6 +93,7 @@ test('automation HTTP routes require pairing and write CSRF, and report an unava
   }
   assert.deepEqual(await response(get('tasks'), 200), {
     available: false, tasksDir: config.tasksDir,
+    agentCapabilities: agentCapabilities(gateway).backends, evolutionEnabled: true,
     options: {
     projects: ['p'],
     agents: [

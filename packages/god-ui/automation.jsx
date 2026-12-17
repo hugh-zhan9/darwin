@@ -1,5 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {api, peekCache} from './api.mjs';
+import {AgentAvailabilityWarning, AgentSelect} from './agent-select.jsx';
 import {BugWatchPanel} from './bug-watch.jsx';
 import {Dialog, Markdown} from './components.jsx';
 import {
@@ -372,7 +373,7 @@ function CronVisualBuilder({visual, schedule, onVisualChange, onCustomChange}) {
   );
 }
 
-function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
+function TaskEditorDialog({mode, task, options, agentCapabilities, onSaved, onClose}) {
   const isEdit = mode === 'edit';
   const {projects, agents, defaults} = resolveOptions(options);
   const [autoSuffix] = useState(() => Date.now().toString(36));
@@ -554,13 +555,14 @@ function TaskEditorDialog({mode, task, options, onSaved, onClose}) {
             </label>
             <label>
               执行 Agent
-              <select
+              <AgentSelect
+                domain="automation"
                 name="agent"
                 value={form.agent}
-                onChange={e => setForm(prev => ({...prev, agent: e.target.value}))}
-              >
-                {agentChoices.map(a => <option key={a.id} value={a.id}>{a.label || a.id}</option>)}
-              </select>
+                backends={agentCapabilities}
+                fallbackOptions={agentChoices}
+                onChange={next => setForm(prev => ({...prev, agent: next}))}
+              />
             </label>
             <label>
               备注说明（可选）
@@ -873,7 +875,7 @@ function DeleteTaskDialog({task, onDeleted, onClose}) {
   );
 }
 
-function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
+function TaskCard({task, defaults, agentCapabilities, busy, onAction, onView, onEdit, onDelete}) {
   const sourceKind = task.sourceKind ?? 'script';
   const editable = Boolean(task.editable);
   const defDisabled = task.definitionEnabled === false;
@@ -890,6 +892,7 @@ function TaskCard({task, defaults, busy, onAction, onView, onEdit, onDelete}) {
           <span className={'cap-chip' + (sourceKind === 'json' ? ' enabled' : '')}>
             {sourceKind === 'json' ? '可视化' : '脚本'}
           </span>
+          <AgentAvailabilityWarning agentId={task.agent} domain="automation" backends={agentCapabilities} compact/>
         </div>
 
         <small className="task-meta">
@@ -1048,12 +1051,14 @@ export function AutomationPage({refreshKey = 0} = {}) {
   const notice = busy ? <p className="subtle" role="status">{busy}</p> : feedback &&
     <p className={feedback.error ? 'alert' : 'subtle'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>;
 
+  const showEvolution = tab === 'evolution' || data?.evolutionEnabled !== false;
+
   return <>
     <header className="page-head"><div><h1>自动化</h1><p>集中管理定时任务、缺陷哨兵与系统自进化。</p></div></header>
     <div className="segmented" role="group" aria-label="自动化视图">
       <button aria-pressed={tab === 'tasks'} disabled={!!busy} onClick={() => selectTab('tasks')}>定时任务</button>
       <button aria-pressed={tab === 'bug-watch'} disabled={!!busy} onClick={() => selectTab('bug-watch')}>缺陷哨兵</button>
-      <button aria-pressed={tab === 'evolution'} disabled={!!busy} onClick={() => selectTab('evolution')}>自进化</button>
+      {showEvolution && <button aria-pressed={tab === 'evolution'} disabled={!!busy} onClick={() => selectTab('evolution')}>自进化</button>}
     </div>
     {tab !== 'bug-watch' && !editing && !hasTaskDialogOpen && notice}
     {tab === 'bug-watch' ? <BugWatchPanel refreshKey={refreshKey}/> : tab === 'tasks' ? <section aria-label="定时任务">
@@ -1099,6 +1104,7 @@ export function AutomationPage({refreshKey = 0} = {}) {
                 key={task.id}
                 task={task}
                 defaults={data.options?.defaults}
+                agentCapabilities={data.agentCapabilities}
                 busy={busy}
                 onAction={update}
                 onView={t => setDetailTask(t)}
@@ -1114,6 +1120,7 @@ export function AutomationPage({refreshKey = 0} = {}) {
           mode={taskEditor.mode}
           task={taskEditor.task}
           options={data?.options}
+          agentCapabilities={data?.agentCapabilities}
           onSaved={handleTaskSaved}
           onClose={() => setTaskEditor(null)}
         />

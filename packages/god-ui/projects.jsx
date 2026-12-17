@@ -9,6 +9,12 @@ export function ProjectSettings({initialProject,projects,defaultRoot,perform,rel
  const project=id?projects.find(p=>p.id===id):initial;
  const [dialog,setDialog]=useState(''),[draft,setDraft]=useState({id:'',root:''}),[dialogError,setDialogError]=useState(null),[busy,setBusy]=useState(false),[choosing,setChoosing]=useState(false);
  const bridge=globalThis.webkit?.messageHandlers?.godDirectories;
+ useEffect(()=>{
+  if(initialProject&&initialProject!==id){
+   const next=projects.find(p=>p.id===initialProject);
+   if(next){setId(next.id);setForm({...next,directory:next.directory??next.root});}
+  }
+ },[initialProject,projects]);
  useEffect(()=>{if(!form&&project)setForm({...project,directory:project.directory??project.root});},[form,project]);
  const patch=value=>setForm(v=>({...v,...value}));
  const override=(key,value)=>{const next={...(form.integrations??{}),[key]:{...(form.integrations?.[key]??{})}};if(value==='inherit')delete next[key].enabled;else next[key].enabled=value==='on';patch({integrations:next});};

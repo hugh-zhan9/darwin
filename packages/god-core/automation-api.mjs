@@ -6,6 +6,7 @@ import { safeError } from '../../src/diagnostics.mjs';
 import { evolutionReleases, releaseObservation, writeReleaseJson } from '../../src/evolution-release.mjs';
 import { upcomingCronDates, validateTask } from '../../src/scheduler.mjs';
 import { WorkbenchError, requireValue } from './errors.mjs';
+import { agentCapabilities } from './agent-capabilities.mjs';
 
 const BASE_TASK_FIELDS = ['name', 'description', 'agent', 'project', 'schedule', 'prompt', 'enabled', 'timeoutMinutes', 'missedPolicy', 'piProvider', 'piModel'];
 const PRESERVED_JSON_FIELDS = ['mcpServers', 'tools', 'piModelFallbacks', 'requireMcpResult'];
@@ -115,6 +116,8 @@ export function tasksOverview(gateway) {
   const records = tasks.length ? gateway.store.runRecords() : [];
   return {
     available: Boolean(scheduler),
+    agentCapabilities: agentCapabilities(gateway).backends,
+    evolutionEnabled: Boolean(gateway.evolution),
     tasksDir: scheduler?.tasksDir ?? gateway.config.tasksDir ?? '',
     options: {
       projects: Object.keys(gateway.config.projects ?? {}),
@@ -339,6 +342,8 @@ export function bugWatchOverview(gateway, { watchId } = {}) {
   const { bugWatch } = gateway;
   return {
     available: Boolean(bugWatch),
+    agentCapabilities: agentCapabilities(gateway).backends,
+    evolutionEnabled: Boolean(gateway.evolution),
     projects: Object.keys(gateway.config?.projects ?? {}),
     agents: ['codex', 'claude', 'pi', 'agy'],
     defaultKnowledgeBaseDir: join(gateway.config.stateDir, 'knowledge'),

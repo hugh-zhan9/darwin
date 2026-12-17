@@ -308,22 +308,21 @@ test('delivery lists, reads, starts and decides with Workbench API parameters', 
   assert.match(posts[3][1].requestKey, /^[0-9a-f-]{36}$/);
 });
 
-test('room lists both execution modes, lists templates, and pages status for each mode', async t => {
+test('room lists both execution modes without template actions and pages status for each mode', async t => {
   const origin = 'http://127.0.0.1:3456';
   const rows = [
     { id: 'delivery-1', roomId: 'room-1', executionMode: 'room/v1', title: 'Old Room', project: 'project', stage: 'design', state: 'running' },
     { id: 'delivery-2', roomId: 'room-2', executionMode: 'room/v2', title: 'Swarm Room', project: 'project', stage: 'room', state: 'running' },
   ];
-  const templates = [{ id: 'team', revision: 1 }];
   const responses = {
     '/api/deliveries': { deliveries: [{ id: 'single' }, ...rows.map(row => ({ ...row, revision: 7 }))] },
-    '/api/room-templates': { items: templates },
   };
   const get = t.mock.fn(async path => responses[path]);
   const room = tool('room', { workbenchClient: { origin, get } });
   assert.deepEqual((await room.execute('call', { action: 'list' })).details, rows.map(row => ({ ...row, url: `${origin}/?delivery=${row.id}` })));
-  assert.deepEqual((await room.execute('call', { action: 'templates' })).details, templates);
-  assert.deepEqual(get.mock.calls.map(call => call.arguments), [['/api/deliveries'], ['/api/room-templates']]);
+  assert.deepEqual(room.parameters.properties.action.enum, ['list', 'status', 'start', 'message']);
+  assert.equal('templateId' in room.parameters.properties, false);
+  assert.deepEqual(get.mock.calls.map(call => call.arguments), [['/api/deliveries']]);
   for (const [row, route] of [[rows[0], 'room'], [rows[1], 'room2']]) {
     const deliveryPath = `/api/deliveries/${row.id}`;
     const path = `${deliveryPath}/${route}`;

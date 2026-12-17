@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, requestKey } from './api.mjs';
+import { AgentSelect, pickPreferredAgent, useAgentCapabilities } from './agent-select.jsx';
 import { Dialog, Markdown } from './components.jsx';
 
 const BACKEND_LABELS = { codex: 'Codex', claude: 'Claude', agy: 'AGY' };
@@ -89,8 +90,8 @@ function mergeMessages(existing, incoming) {
   return [...map.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
 }
 
-function pickDefaultBackend(project) {
-  return ['codex', 'agy'].includes(project?.executor) ? project.executor : 'codex';
+function pickDefaultBackend(project, ctxBackends) {
+  return pickPreferredAgent('room2', project?.executor, ctxBackends);
 }
 
 export function Room2StartForm({
@@ -100,11 +101,13 @@ export function Room2StartForm({
   initialTitle = '',
   initialGoal = '',
   sourceKey = null,
+  requirementRef = null,
   notifyFeishu: initialNotify = true,
   onStarted,
   compact = false,
   onCancel,
 }) {
+  const { backends: ctxBackends } = useAgentCapabilities();
   const initialProject = projects.find(p => p.id === initialProjectId) ?? projects[0];
   const [projectId, setProjectId] = useState(initialProjectId || initialProject?.id || '');
   const [directory, setDirectory] = useState(
@@ -112,7 +115,7 @@ export function Room2StartForm({
   );
   const [title, setTitle] = useState(initialTitle);
   const [goal, setGoal] = useState(initialGoal);
-  const [coordinatorBackend, setCoordinatorBackend] = useState(() => pickDefaultBackend(initialProject));
+  const [coordinatorBackend, setCoordinatorBackend] = useState(() => pickDefaultBackend(initialProject, ctxBackends));
   const [coordinatorModel, setCoordinatorModel] = useState('');
   const [notifyFeishu, setNotifyFeishu] = useState(initialNotify !== false);
   const [busy, setBusy] = useState(false);
@@ -129,8 +132,8 @@ export function Room2StartForm({
     if (!first) return;
     setProjectId(first.id);
     if (!directory) setDirectory(first.directory || first.root || '');
-    setCoordinatorBackend(pickDefaultBackend(first));
-  }, [compact, projects, projectId, initialProjectId, directory]);
+    setCoordinatorBackend(pickDefaultBackend(first, ctxBackends));
+  }, [compact, projects, projectId, initialProjectId, directory, ctxBackends]);
 
   const effectiveProjectId = compact ? initialProjectId : projectId;
   const effectiveDirectory = (compact ? initialDirectory : directory).trim();
@@ -151,7 +154,7 @@ export function Room2StartForm({
     const nextProject = projects.find(p => p.id === nextId);
     if (nextProject) {
       setDirectory(nextProject.directory || nextProject.root || '');
-      setCoordinatorBackend(pickDefaultBackend(nextProject));
+      setCoordinatorBackend(pickDefaultBackend(nextProject, ctxBackends));
     }
     resetRetryState();
   }
@@ -189,6 +192,7 @@ export function Room2StartForm({
       coordinatorBackend,
       ...(coordinatorModel.trim() ? { coordinatorModel: coordinatorModel.trim() } : {}),
       ...(sourceKey ? { sourceKey } : {}),
+      ...(requirementRef ? { requirementRef } : {}),
       notifyFeishu: effectiveNotify,
       requestKey: key,
     };
@@ -237,13 +241,11 @@ export function Room2StartForm({
           <div className="room2-start-grid">
             <label>
               协调员 Agent
-              <select
+              <AgentSelect
+                domain="room2"
                 value={coordinatorBackend}
-                onChange={e => { setCoordinatorBackend(e.target.value); resetRetryState(); }}
-              >
-                <option value="codex">Codex</option>
-                <option value="agy">AGY</option>
-              </select>
+                onChange={next => { setCoordinatorBackend(next); resetRetryState(); }}
+              />
             </label>
             <label>
               模型 ID（可选）
@@ -316,13 +318,11 @@ export function Room2StartForm({
 
             <label>
               协调员 Agent
-              <select
+              <AgentSelect
+                domain="room2"
                 value={coordinatorBackend}
-                onChange={e => { setCoordinatorBackend(e.target.value); resetRetryState(); }}
-              >
-                <option value="codex">Codex</option>
-                <option value="agy">AGY</option>
-              </select>
+                onChange={next => { setCoordinatorBackend(next); resetRetryState(); }}
+              />
             </label>
 
             <label>
@@ -742,6 +742,11 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
           <div className="room2-title-row">
             <span className="cap-chip enabled">Swarm · room/v2</span>
             {roomProject && <span className="cap-chip">{roomProject}</span>}
+            {d.requirementRef?.objectId && (
+              <span className="cap-chip">
+                来源 {d.requirementRef.type || '需求'} #{d.requirementRef.objectId}
+              </span>
+            )}
             {room.hopCount > 0 && <span className="cap-chip">交接 {room.hopCount} 轮</span>}
           </div>
           <h1>{roomTitle}</h1>
@@ -774,6 +779,17 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
           </div>
         )}
       </header>
+
+      {roomState === 'active' && d.state === 'waiting' && (
+        <section className="alert room2-hop-alert" role="status">
+          <div className="row between">
+            <div>
+              <strong>小黑屋需要你的关注</strong>
+              <p>{d.summary || '有成员执行失败或连接中断，请查看最新消息并在公开板回复或处理。'}</p>
+            </div>
+          </div>
+        </section>
+      )}
 
       {roomState === 'paused' && (room.hopCount ?? 0) > 0 && (
         <section className="alert room2-hop-alert" role="status">

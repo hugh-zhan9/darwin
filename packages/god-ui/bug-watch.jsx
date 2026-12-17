@@ -1,5 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {api, peekCache} from './api.mjs';
+import {AgentAvailabilityWarning, AgentSelect} from './agent-select.jsx';
 import {Dialog, Markdown} from './components.jsx';
 
 const DEFAULT_AGENTS = ['codex', 'claude', 'pi', 'agy'];
@@ -255,7 +256,7 @@ function createInitialWatchForm(watch, projects, agents) {
   };
 }
 
-function WatchCard({watch, busy, onAction, onOpenKnowledge, onEdit, onDelete}) {
+function WatchCard({watch, agentCapabilities, busy, onAction, onOpenKnowledge, onEdit, onDelete}) {
   const e2eModeLabel = watch.e2e?.mode === 'deployed' ? '部署 E2E' : '本地 E2E';
   const storyIds = watch.meegle?.relatedStoryIds ?? [];
   const hasRecentDays = watch.meegle?.recentDays != null;
@@ -276,6 +277,7 @@ function WatchCard({watch, busy, onAction, onOpenKnowledge, onEdit, onDelete}) {
           <span className={'status ' + (watch.enabled ? 'success' : 'neutral')}>
             {watch.enabled ? '已启用' : '已暂停'}
           </span>
+          <AgentAvailabilityWarning agentId={watch.agent} domain="bugWatch" backends={agentCapabilities} compact/>
         </div>
 
         <small className="task-meta">
@@ -323,7 +325,7 @@ function WatchCard({watch, busy, onAction, onOpenKnowledge, onEdit, onDelete}) {
   );
 }
 
-function WatchEditorDialog({mode, watch, projects, agents, defaultKnowledgeBaseDir, onSaved, onClose}) {
+function WatchEditorDialog({mode, watch, projects, agents, agentCapabilities, defaultKnowledgeBaseDir, onSaved, onClose}) {
   const isEdit = mode === 'edit' && Boolean(watch);
   const [form, setForm] = useState(() => createInitialWatchForm(watch, projects, agents));
   const [saving, setSaving] = useState(false);
@@ -512,9 +514,13 @@ function WatchEditorDialog({mode, watch, projects, agents, defaultKnowledgeBaseD
               </label>
               <label>
                 执行 Agent
-                <select value={form.agent} onChange={e => updateField('agent', e.target.value)}>
-                  {agentChoices.map(a => <option key={a.id} value={a.id}>{a.label || a.id}</option>)}
-                </select>
+                <AgentSelect
+                  domain="bugWatch"
+                  value={form.agent}
+                  backends={agentCapabilities}
+                  fallbackOptions={agentChoices}
+                  onChange={next => updateField('agent', next)}
+                />
               </label>
               <label>
                 最大并行修复数
@@ -1774,6 +1780,7 @@ export function BugWatchPanel({refreshKey = 0} = {}) {
                   <WatchCard
                     key={watch.id}
                     watch={watch}
+                    agentCapabilities={data?.agentCapabilities}
                     busy={busy}
                     onAction={handleAction}
                     onOpenKnowledge={w => { setFeedback(null); setKnowledgeWatch(w); }}
@@ -1878,6 +1885,7 @@ export function BugWatchPanel({refreshKey = 0} = {}) {
           watch={editor.watch}
           projects={data?.projects}
           agents={data?.agents}
+          agentCapabilities={data?.agentCapabilities}
           defaultKnowledgeBaseDir={data?.defaultKnowledgeBaseDir}
           onSaved={handleMutationSaved}
           onClose={() => setEditor(null)}

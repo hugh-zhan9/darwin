@@ -1,6 +1,8 @@
 import { frozenSummary,targetView,previewView,autoView,projectFlux,queryTargets } from '../god-workflow/integration-view.mjs';
 import { repository, discoverRepositories, projectDirectory } from './workspaces.mjs';
 import { roomTasks, roomSummary } from '../god-workflow/room/view.mjs';
+import { hash } from '../god-workflow/store.mjs';
+import { agentCapabilities } from './agent-capabilities.mjs';
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from 'node:fs';
@@ -17,7 +19,7 @@ const equal=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;con
 const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
 const select=(row,keys)=>Object.fromEntries(keys.filter(k=>row?.[k]!==undefined).map(k=>[k,row[k]]));
 export const releaseView=row=>({...select(row,['id','kind','revision','deliveryId','state','payloadHash','error','createdAt','verifiedAt','message','push','automatic','acceptanceState','providerId']),steps:(row.steps??[]).map(s=>({...select(s,['environmentId','repoIndex','repository','head','snapshotId','commit','branch','remote','state','error','reason','rollback','verification','healthCommands','changeContent','verificationMode']),target:s.target&&targetView(s.target),approval:s.approval&&{canExecute:s.approval.canExecute,status:s.approval.request?.status,requestId:s.approval.request?.requestId}}))});
-export const deliveryView=row=>({...frozenSummary(row),...select(row,['id','revision','executionMode','roomId','frozen','taskCounts','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','canChangeTestBranch','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions']),...(row.executionMode==='room/v1'?{repairGroups:row.repairGroups,members:row.members?.map(m=>({...select(m,['memberId','name','roleLabel','responsibilities','profile','backend','model']),execution:m.execution,questions:m.questions}))}:{}),...(row.executionMode==='room/v2'?{room:row.room,members:row.members,messages:row.messages}:{}),autoRelease:autoView(row.autoRelease),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
+export const deliveryView=row=>({...frozenSummary(row),...select(row,['id','revision','executionMode','roomId','frozen','taskCounts','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','requirementRef','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','canChangeTestBranch','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions']),...(row.executionMode==='room/v1'?{repairGroups:row.repairGroups,members:row.members?.map(m=>({...select(m,['memberId','name','roleLabel','responsibilities','profile','backend','model']),execution:m.execution,questions:m.questions}))}:{}),...(row.executionMode==='room/v2'?{room:row.room,members:row.members,messages:row.messages}:{}),autoRelease:autoView(row.autoRelease),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
 export class WorkbenchServer {
   constructor({gateway,assets,port=0,now=Date.now,heartbeatMs=15000}){this.g=gateway;this.w=gateway.workflow;this.assets=assets;this.port=port;this.now=now;this.heartbeatMs=heartbeatMs;this.bootstrap=secret();this.instance=secret();this.tickets=new Map();this.sessions=new Map();this.streams=new Set();this.onChange=()=>this.publish();this.server=createServer((req,res)=>void this.handle(req,res));this.server.requestTimeout=30000;this.server.headersTimeout=10000;this.server.on('clientError',(_e,socket)=>socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));}
   async start(){await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(this.port,'127.0.0.1',resolve);});this.port=this.server.address().port;this.origin=`http://127.0.0.1:${this.port}`;this.host=`127.0.0.1:${this.port}`;this.file=join(this.g.config.stateDir,'workbench.json');mkdirSync(this.g.config.stateDir,{recursive:true,mode:0o700});const temp=this.file+'.'+this.instance+'.tmp';writeFileSync(temp,JSON.stringify({version:1,pid:process.pid,origin:this.origin,bootstrap:this.bootstrap,instance:this.instance}),{mode:0o600,flag:'wx'});renameSync(temp,this.file);this.w.on('changed',this.onChange);this.g.bugWatch?.on('changed',this.onChange);return this.origin;}
@@ -41,7 +43,11 @@ export class WorkbenchServer {
       const session=this.session(req);
       if(req.method==='POST'){requireValue(req.headers.origin===this.origin&&equal(req.headers['x-god-csrf'],session.csrf),'csrf','页面状态已变化，请重新打开。',403);const b=await this.body(req);return json(res,200,await this.command(path,b));}
       requireValue(req.method==='GET','method_not_allowed','不支持的请求方法。',405);
-      if(path==='/api/agents/discovery')return json(res,200,await this.management().discovery(this.management().localScope()));
+      if(path==='/api/agents'){
+        const cachedRows=this.g.management?.continuityManagement?.m?.sessions?.discovery?.list();
+        return json(res,200,agentCapabilities(this.g,cachedRows));
+      }
+      if(path==='/api/agents/discovery')return json(res,200,await this.agentDiscovery(false));
       if(path==='/api/sessions/entries')return json(res,200,await this.management().entry(this.management().localScope()));
       if(path==='/api/sessions/continuity')return json(res,200,{entries:await this.management().entries(this.management().localScope(),{})});
       const continuityEntries=/^\/api\/deliveries\/([\w-]+)\/continuity$/.exec(path);if(continuityEntries)return json(res,200,{entries:await this.management().entries(this.management().localScope(),{deliveryId:continuityEntries[1]})});
@@ -99,6 +105,11 @@ export class WorkbenchServer {
   }
   runInputView(input){return select(input,['messageId','revision','phase','runId','sessionId']);}
   management(){requireValue(this.g.management?.continuityManagement,'management_unavailable','会话管理尚未接通。',503);return this.g.management.continuityManagement;}
+  async agentDiscovery(refresh){
+    const management=this.management();
+    const rows=await management.discovery(management.localScope(),refresh);
+    return {...rows,backends:agentCapabilities(this.g,rows.instances).backends};
+  }
   channelConnections(){requireValue(this.g.channelConnections,'channel_unavailable','消息渠道尚未接通。',503);return this.g.channelConnections;}
   async command(path,b){
     if(path==='/api/automation/tasks/action')return taskAction(this.g,b);
@@ -150,18 +161,18 @@ export class WorkbenchServer {
       this.w.project(b.projectId);
       return this.w.memory.setProjectConfig(b.projectId,b);
     }
-    if(path==='/api/agents/discovery/refresh'){requireValue(Object.keys(b).length===0,'invalid_request','刷新不接受配置修改。',400);return this.management().discovery(this.management().localScope(),true);}
+    if(path==='/api/agents/discovery/refresh'){requireValue(Object.keys(b).length===0,'invalid_request','刷新不接受配置修改。',400);return this.agentDiscovery(true);}
     const historyAction={'/api/sessions/discover':'discover','/api/sessions/read':'read','/api/sessions/analyze':'analyze','/api/sessions/resume':'resume'}[path];
     if(historyAction)return this.management()[historyAction](this.management().localScope(),b);
     if(path==='/api/continuity/enable')return this.management().enable(this.management().localScope(),b);
     const continuityAction=/^\/api\/continuity\/([\w-]+)\/actions$/.exec(path);if(continuityAction)return this.management().action(this.management().localScope(),continuityAction[1],b);
     const roomMessages=/^\/api\/deliveries\/([\w-]+)\/room\/messages$/.exec(path);if(roomMessages)return this.w.roomRunner.inputs.post(roomMessages[1],b);
 
-    if(path==='/api/room-templates')return this.w.rooms.templates.save(b);
-    if(path==='/api/rooms/prepare')return this.w.rooms.prepare(b);
-    if(path==='/api/rooms/start')return this.w.rooms.start(b);
+    if(path==='/api/room-templates')throw new WorkbenchError('room_v1_retired','旧版团队模板已停用，请改用新版 Swarm 小黑屋。',410);
+    if(path==='/api/rooms/start' && typeof b?.requestKey==='string' && this.w.db.get('operation',hash(['room-start',b.requestKey])))return this.w.rooms.start(b);
+    if(path==='/api/rooms/prepare'||path==='/api/rooms/start')throw new WorkbenchError('room_v1_retired','旧版团队小黑屋已停用，请改用新版 Swarm 小黑屋发起协作。',410);
     if(path==='/api/rooms/v2/start'){
-      requireValue(Object.keys(b).every(k=>['projectId','title','goal','directory','coordinatorBackend','coordinatorModel','sourceKey','notifyFeishu','requestKey'].includes(k)),'invalid_request','启动请求含未知字段。',400);
+      requireValue(Object.keys(b).every(k=>['projectId','title','goal','directory','coordinatorBackend','coordinatorModel','sourceKey','requirementRef','notifyFeishu','requestKey'].includes(k)),'invalid_request','启动请求含未知字段。',400);
       return this.w.room2.start(b);
     }
     const room2Messages=/^\/api\/deliveries\/([\w-]+)\/room2\/messages$/.exec(path);

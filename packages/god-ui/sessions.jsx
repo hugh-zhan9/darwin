@@ -176,11 +176,6 @@ export function HistoryBody({page, fragment, onFragmentChange, onReadFragment}) 
     <details className="subtle-details">
       <summary>高级范围与技术信息</summary>
       <p className="subtle">正文版本：<code>{page.bodyVersion}</code> · 覆盖：{coverageNames[page.coverage.state] ?? page.coverage.state}{page.coverage.reason ? ` · ${translateReason(page.coverage.reason)}` : ''}</p>
-      {onReadFragment && <div className="toolbar">
-        <label>起点（字节）<input aria-label="片段起点" type="number" min="0" value={fragment.start} onChange={e => onFragmentChange({...fragment, start: Number(e.target.value)})}/></label>
-        <label>终点（字节）<input aria-label="片段终点" type="number" min="1" value={fragment.end} onChange={e => onFragmentChange({...fragment, end: Number(e.target.value)})}/></label>
-        <button type="button" onClick={onReadFragment}>读取所选字节片段</button>
-      </div>}
       <div>
         <strong>消息位置引用</strong>
         {page.messages.map((m, i) => <p className="subtle" key={m.sourceRef + ':ref:' + i}>#{i + 1} {roleNames[m.role] ?? m.role}：<code>{m.sourceRef}</code></p>)}

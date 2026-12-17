@@ -72,7 +72,8 @@ test('setup prefixes the goal with GitHub requirement identity without preparing
  const [url,method,{requestKey,...payload}]=calls[0];
  assert.match(requestKey,/^[0-9a-f-]{36}$/);
  assert.deepEqual([url,method,payload],['/api/rooms/v2/start','POST',{
-   projectId:'p',directory:'/repo',title:'GitHub issue',goal:'【来源：github-source · 类型：issue · ID：42】\n\nFix the issue',coordinatorBackend:'codex',notifyFeishu:true
+   projectId:'p',directory:'/repo',title:'GitHub issue',goal:'【来源：github-source · 类型：issue · ID：42】\n\nFix the issue',coordinatorBackend:'codex',notifyFeishu:true,
+   requirementRef:{sourceId:'github-source',type:'issue',objectId:'42',title:'GitHub issue'}
  }]);
  assert.deepEqual(opened,['github-room']);
 });

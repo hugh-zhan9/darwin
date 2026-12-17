@@ -23,6 +23,23 @@ function validateText(text) {
     'invalid_message', '消息不能为空、包含 NUL 或超过 20000 字符。', 400);
 }
 
+function normalizeRequirementRef(ref) {
+  if (ref === undefined) return;
+  requireValue(ref && Object.getPrototypeOf(ref) === Object.prototype, 'invalid_request', '需求引用必须为对象。', 400);
+  const fields = ['sourceId', 'type', 'objectId', 'title', 'sourceUrl'];
+  const keys = Object.keys(ref);
+  requireValue(keys.length && keys.every(key => fields.includes(key)), 'invalid_request', '需求引用字段无效。', 400);
+  const normalized = {};
+  for (const key of fields) {
+    if (!Object.hasOwn(ref, key)) continue;
+    const value = typeof ref[key] === 'string' && ref[key].trim();
+    requireValue(value && value.length <= 300,
+      'invalid_request', '需求引用字段必须为非空字符串且不超过 300 字符。', 400);
+    normalized[key] = value;
+  }
+  return normalized;
+}
+
 export class Room2Runner {
   constructor(workflow) {
     this.w = workflow;
@@ -91,10 +108,11 @@ export class Room2Runner {
     this.w.track(this.schedule(id).catch(error => this.g.log?.('Room2 调度失败：' + safeError(error))));
   }
 
-  async start({ projectId, title, goal, directory, coordinatorBackend, coordinatorModel, sourceKey = null, notifyFeishu = false, requestKey }) {
+  async start({ projectId, title, goal, directory, coordinatorBackend, coordinatorModel, sourceKey = null, requirementRef, notifyFeishu = false, requestKey }) {
     const project = this.w.project(projectId);
     requireValue(typeof title === 'string' && title.trim(), 'invalid_title', '请输入房间标题。', 400);
     validateText(goal);
+    requirementRef = normalizeRequirementRef(requirementRef);
     const dir = projectDirectory(this.config, projectId, directory);
     grantDirectory(this.config, projectId, dir);
     let root;
@@ -108,12 +126,12 @@ export class Room2Runner {
     const backend = coordinatorBackend ?? (enabled.includes(project.executor) && this.g.agents.get(project.executor)?.available ? project.executor : fallbackBackend);
     const model = await this.resolveModel(backend, dir, coordinatorModel);
     const op = this.db.operation('room2-start:' + projectId, requestKey,
-      { title, goal, directory: dir, coordinatorBackend, coordinatorModel, sourceKey, notifyFeishu: !!notifyFeishu }, () => {
+      { title, goal, directory: dir, coordinatorBackend, coordinatorModel, sourceKey, requirementRef, notifyFeishu: !!notifyFeishu }, () => {
         const roomId = randomUUID(), now = Date.now();
         this.db.save('delivery', {
           id: roomId, executionMode: 'room/v2', minReader: 4, roomId, project: projectId, title, stage: 'room',
           state: 'running', active: true, directory: dir, repositories: repoRoots, notifyFeishu: !!notifyFeishu,
-          summary: goal.slice(0, 200), sourceKey, createdAt: now
+          summary: goal.slice(0, 200), sourceKey, ...(requirementRef ? { requirementRef } : {}), createdAt: now
         });
         this.sql.prepare(`INSERT INTO wb_room2_rooms
           (id, source_key, title, goal, project, repo_roots_json, state, created_at, updated_at)
@@ -164,10 +182,13 @@ export class Room2Runner {
       const seq = this.lastMessage(roomId).seq + 1;
       const message = this.insertMessage(roomId, { seq, senderKind, senderName, text, kind, mentions: names, requestKey });
       const resumed = senderKind === 'user' && ['paused', 'completed'].includes(room.state);
+      const answered = senderKind === 'user' && room.state === 'active' && room.delivery.state === 'waiting';
+      const needsUser = senderKind === 'system' && kind === 'notice' && room.state === 'active' && names.includes('user');
       const state = resumed ? 'active' : room.state;
       const hops = senderKind === 'user' ? 0 : room.hop_count + Number(senderKind === 'member' && targets.length > 0);
       const patch = {
-        ...(resumed ? { state: 'running', active: true } : {}),
+        ...(resumed || answered ? { state: 'running', active: true } : {}),
+        ...(needsUser ? { state: 'waiting' } : {}),
         ...(updateSummary && ['verdict', 'handoff', 'notice'].includes(kind) ? { summary: text.slice(0, 200) } : {})
       };
       if (state === 'active' && senderKind === 'member' && targets.length && hops > (this.config.room2MaxHops ?? 20)) {

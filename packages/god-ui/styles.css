@@ -1887,6 +1887,36 @@ label:has(>span)>textarea,label:has(>span)>select,label:has(>span)>input:not([ty
 .room2-resume-hint { color: var(--warning-ink); font-size: 12px; }
 .room2-send-status { color: var(--success-ink); font-size: 12px; }
 
+/* Settings hub, Agent availability & Home archive */
+.settings-tabs { margin-bottom: 18px; }
+.settings-body > .page-head:first-child { margin-top: 0; }
+.settings-body > .page-head:first-child h1 { font-size: 20px; }
+.settings-subhead { margin-bottom: 16px; }
+.settings-subhead h2 { margin: 0; font-size: 17px; }
+.agent-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 14px;
+}
+.agent-cap-card { margin: 0; display: grid; gap: 10px; }
+.agent-cap-card.is-unavailable {
+  border-color: color-mix(in srgb, var(--warning-ink) 32%, var(--line));
+  background: color-mix(in srgb, var(--warning) 28%, var(--surface));
+}
+.agent-cap-card p { margin: 0; }
+.agent-unavail-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--warning-ink);
+}
+.agent-unavail-note .text-button { padding: 0; font-size: 12px; }
+.home-archive { margin-top: 18px; }
+
 @media (max-width: 720px) {
   .toolbar > label,
   .toolbar > label.toolbar-narrow,

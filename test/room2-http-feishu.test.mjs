@@ -67,9 +67,13 @@ test('paired Workbench HTTP serves room/v2 detail, board pagination, notificatio
     assert.equal(response.status, status, `${path}: ${JSON.stringify(data)}`);
     return data;
   };
-  const input = startInput(repo);
+  const input = { ...startInput(repo), requirementRef: { objectId: ' 42 ', title: ' 需求 ' } };
   const startPath = '/api/rooms/v2/start';
   assert.equal((await request(startPath, { ...input, unexpected: true }, 400)).error.code, 'invalid_request');
+  for (const requirementRef of [null, [], '42', {}, { unknown: '42' }, { objectId: 42 }, { title: ' ' }, { sourceUrl: 'x'.repeat(301) }]) {
+    assert.equal((await request(startPath, { ...input, requirementRef }, 400)).error.code, 'invalid_request');
+  }
+  assert.equal(w.list().length, 0);
   const { deliveryId, roomId, state, created } = await request(startPath, input);
   assert.ok(deliveryId);
   assert.deepEqual([roomId, state, created], [deliveryId, 'active', true]);
@@ -78,6 +82,8 @@ test('paired Workbench HTTP serves room/v2 detail, board pagination, notificatio
   const deliveryPath = '/api/deliveries/' + deliveryId;
   const roomPath = deliveryPath + '/room2', messagesPath = roomPath + '/messages', actionsPath = roomPath + '/actions';
   const delivery = await request(deliveryPath);
+  assert.deepEqual(delivery.requirementRef, { objectId: '42', title: '需求' });
+  assert.deepEqual((await request('/api/deliveries')).deliveries[0].requirementRef, delivery.requirementRef);
   assert.deepEqual([delivery.executionMode, delivery.phaseLabel, delivery.notifyFeishu], ['room/v2', '小黑屋', false]);
   assert.deepEqual(await request(roomPath), delivery.room);
   assert.deepEqual([delivery.room.roomId, delivery.room.goal, delivery.room.directory, delivery.room.state], [roomId, input.goal, repo, 'active']);

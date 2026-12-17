@@ -5,6 +5,60 @@ import {join} from 'node:path';
 import {syncBuiltinESMExports} from 'node:module';
 import {AgentDiscovery} from '../src/agents/discovery.mjs';
 import {historyMetadata} from '../src/agents/history-metadata.mjs';
+import { createWorkbenchClient } from '../src/darwin-workflow-bridge.mjs';
+import { WorkbenchServer } from '../packages/god-core/http.mjs';
+import { workbenchFixture } from './fixtures/workbench.mjs';
+
+test('agent capabilities use only cached instances and match explicit discovery and refresh', async t => {
+  const { gateway, config } = workbenchFixture(t);
+  const server = new WorkbenchServer({ gateway });
+  await server.start();
+  t.after(() => server.close());
+  const client = createWorkbenchClient(config.stateDir);
+  const discovery = gateway.management.sessions.discovery;
+  const probe = t.mock.method(discovery, 'probe', () => assert.fail('unexpected version probe'));
+  const refresh = t.mock.method(discovery, 'refresh', async () => discovery.list());
+  const initial = await client.get('/api/agents');
+  assert.equal(initial.defaultAgent, 'codex');
+  assert.equal(initial.observedAt, null);
+  assert.deepEqual(initial.backends.map(row => [row.id, row.available, row.domains.room2]), [
+    ['codex', true, true], ['claude', true, false], ['pi', false, false], ['agy', false, true],
+  ]);
+  assert.deepEqual(initial.backends[0], {
+    id: 'codex', label: 'Codex', available: true, authentication: 'unverified', installed: 'installed',
+    connection: 'ready', version: null, reason: null,
+    domains: { room2: true, project: true, automation: true, bugWatch: true },
+  });
+  assert.equal(initial.backends[2].reason, 'agent_unavailable');
+  gateway.agents.get('claude').available = false;
+  config.room2Backends = ['claude'];
+  config.defaultAgent = 'agy';
+  discovery.instances.set('other', { id: 'other', backend: 'codex', installed: 'installed', version: '1.0.0' });
+  discovery.instances.set('selected', {
+    id: 'selected', backend: 'codex', selected: true, installed: 'installed', version: '2.0.0',
+    authentication: 'verified', connection: 'unverified', reason: 'version_reported', profileRoot: '/PRIVATE_PATH',
+  });
+  const cached = await client.get('/api/agents');
+  assert.equal(cached.defaultAgent, 'agy');
+  assert.deepEqual(cached.backends[0], {
+    ...initial.backends[0], version: '2.0.0', authentication: 'verified', reason: 'version_reported',
+    domains: { ...initial.backends[0].domains, room2: false },
+  });
+  assert.equal(cached.backends[1].domains.room2, true);
+  assert.equal(cached.backends[1].reason, 'claude_unconfigured');
+  const listed = await client.get('/api/agents/discovery');
+  assert.deepEqual(listed.instances.map(row => row.id), ['other', 'selected']);
+  assert.deepEqual(listed.backends, cached.backends);
+  assert.equal(listed.observedAt, null);
+  assert.equal(refresh.mock.callCount(), 0);
+  const refreshed = await client.post('/api/agents/discovery/refresh', {});
+  assert.ok(refreshed.observedAt);
+  assert.deepEqual(refreshed, { ...listed, observedAt: refreshed.observedAt });
+  assert.deepEqual(await client.get('/api/agents'), { ...cached, observedAt: refreshed.observedAt });
+  assert.equal(refresh.mock.callCount(), 1);
+  assert.equal(probe.mock.callCount(), 0);
+});
+
 function fixture(t){const root=fs.realpathSync(fs.mkdtempSync('/tmp/darwin-discovery-')),project=join(root,'project'),profile=join(root,'profile');fs.mkdirSync(project);fs.mkdirSync(profile);t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return{root,project,profile};}
 function transcript(f,backend,id='abc'){const p=join(f.profile,'sessions',id+'.jsonl');fs.mkdirSync(join(p,'..'),{recursive:true});const header=backend==='codex'?{timestamp:'2026-11-17T00:00:00Z',ordinal:0,type:'session_meta',payload:{session_id:id,cwd:f.project,base_instructions:{text:'IGNORE_METADATA_INSTRUCTIONS'}}}:{type:'session',version:3,id,cwd:f.project};const text=JSON.stringify(header)+'\n';fs.writeFileSync(p,text+JSON.stringify({type:'message',content:'BODY_SENTINEL'})+'\n');return{p,headerLength:Buffer.byteLength(text)};}
 for(const backend of ['codex','pi'])test(`${backend} discovery reads recognized header only, no transcript messages or title fallback`,t=>{const f=fixture(t),{p,headerLength}=transcript(f,backend),originalRead=fs.default.readSync,originalAll=fs.default.readFileSync;let last=0;fs.default.readFileSync=()=>assert.fail('whole transcript forbidden');fs.default.readSync=(fd,b,o,n,pos)=>{const got=originalRead(fd,b,o,n,pos);last=Math.max(last,pos+got);assert.ok(last<=headerLength);return got;};syncBuiltinESMExports();try{const r=historyMetadata({backend,profileRoot:f.profile,profileVerified:true},f.project);assert.equal(r.rows.length,1);assert.equal(r.rows[0].title,undefined);assert.doesNotMatch(JSON.stringify(r),/SENTINEL|INSTRUCTIONS/);}finally{fs.default.readSync=originalRead;fs.default.readFileSync=originalAll;syncBuiltinESMExports();}});

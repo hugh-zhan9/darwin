@@ -89,16 +89,16 @@ test('prepare uses existing source reader, detects changes during capabilities, 
   await assert.rejects(preparation.prepare(input), code('stale_action'));
 });
 
-test('HTTP room creation validates its own contract; generic execution cannot edit a frozen team', async t => {
+test('retired HTTP writes reject even malformed requests and generic execution cannot edit a frozen team', async t => {
   const f = workbenchFixture(t), server = new WorkbenchServer({ gateway: f.gateway });
-  await assert.rejects(server.command('/api/rooms/start', { members: defaultMembers() }), code('invalid_request'));
+  await assert.rejects(server.command('/api/rooms/start', { members: defaultMembers() }), code('room_v1_retired'));
   await assert.rejects(server.command('/api/deliveries', { executionMode: 'room/v1' }), code('unsupported_execution_mode'));
-  await assert.rejects(server.command('/api/room-templates', { name: 'attack', members: defaultMembers(), teamSnapshot: {}, requestKey: 'attack-template' }), code('invalid_team'));
+  await assert.rejects(server.command('/api/room-templates', { name: 'attack', members: defaultMembers(), teamSnapshot: {}, requestKey: 'attack-template' }), code('room_v1_retired'));
   await assert.rejects(server.command('/api/deliveries/frozen/room/team', { members: defaultMembers() }), code('not_found'));
   assert.equal(f.w.db.all('delivery').length, 0);
 });
 
-test('paired HTTP template/prepare APIs preserve CSRF and reject unsupported start fields before any write', async t => {
+test('paired HTTP preserves CSRF, template reads and pagination after v1 retirement', async t => {
   const f = workbenchFixture(t), s = new WorkbenchServer({ gateway: f.gateway, assets: f.repo });
   await s.start(); t.after(() => s.close());
   const send = async (path, body, headers = {}) => {
@@ -112,17 +112,15 @@ test('paired HTTP template/prepare APIs preserve CSRF and reject unsupported sta
   const input = { requestKey: 'http-template', name: 'HTTP 团队', members: defaultMembers('claude') };
   assert.equal((await send('/api/room-templates', input, { ...auth, 'X-God-Csrf': 'bad' })).status, 403);
   assert.equal(f.w.db.all('roomTemplate').length, 0);
-  const saved = await send('/api/room-templates', input, auth); assert.equal(saved.status, 200);
-  const row = await send('/api/room-templates/' + saved.value.id, undefined, auth);
+  const saved = f.w.rooms.templates.save(input);
+  const row = await send('/api/room-templates/' + saved.id, undefined, auth);
   assert.deepEqual(Object.keys(row.value).sort(), ['id', 'members', 'name', 'revision']);
   const page = await send('/api/room-templates?limit=1', undefined, auth); assert.equal(page.value.items.length, 1); assert.ok(page.value.nextCursor);
   assert.equal((await send('/api/room-templates?limit=51', undefined, auth)).status, 400);
-  const prepared = await send('/api/rooms/prepare', { projectId: 'p', objectId: '42', type: 'story', templateId: saved.value.id, templateRevision: saved.value.revision }, auth);
-  assert.equal(prepared.status, 200); assert.equal(prepared.value.canStart, false); assert.equal(prepared.value.frozen, false); assert.equal(prepared.value.missing.length, 3);
-  const before = f.store.db.prepare('SELECT COUNT(*) AS n FROM wb_operations').get().n;
-  const started = await send('/api/rooms/start', { requestKey: 'http-start', ...prepared.value, executionMode: 'room/v1' }, auth);
-  assert.equal(started.status, 400); assert.equal(started.value.error.code, 'invalid_request'); assert.equal(started.value.error.retryAutomatically, false);
-  assert.equal(f.w.db.all('delivery').length, 0); assert.equal(f.store.db.prepare('SELECT COUNT(*) AS n FROM wb_operations').get().n, before);
+  const edit = await send('/api/room-templates', { ...input, id: saved.id, expectedRevision: saved.revision, requestKey: 'edit-template', name: 'new' }, auth);
+  assert.equal(edit.status, 410);
+  assert.equal(edit.value.error.code, 'room_v1_retired');
+  assert.equal(f.w.rooms.templates.get(saved.id).name, input.name);
 });
 
 test('model lookup distinguishes absent configuration from failed reads and validation with sanitized reasons', async () => {

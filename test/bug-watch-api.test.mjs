@@ -54,7 +54,11 @@ async function fixture(t, { monitor, runAgent } = {}) {
 
 test('paired Workbench returns an empty BugWatch overview with available projects', async t => {
   const { api, config } = await fixture(t);
-  assert.deepEqual(await api(), {
+  const { agentCapabilities, ...overview } = await api();
+  assert.deepEqual(agentCapabilities.map(row => row.id), overview.agents);
+  assert.ok(agentCapabilities.every(row => row.domains.bugWatch && !row.available));
+  assert.deepEqual(overview, {
+    evolutionEnabled: false,
     available: true, projects: ['p'], agents: ['codex', 'claude', 'pi', 'agy'],
     defaultKnowledgeBaseDir: join(config.stateDir, 'knowledge'), watches: [], runs: [],
   });

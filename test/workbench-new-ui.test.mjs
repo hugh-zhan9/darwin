@@ -89,36 +89,30 @@ async function change(selector, value) {
   });
 }
 
-test('rooms lists both room modes, opens the Swarm form, and saves or copies team templates with AGY', async t => {
+test('rooms lists both room modes with filter chips, opens the Swarm form, and omits retired v1 templates', async t => {
   const deliveries = [
     {id: 'room', executionMode: 'room/v1', title: '团队交付', project: 'p', phaseLabel: '分析', summary: '等待核对', state: 'waiting'},
-    {id: 'swarm', executionMode: 'room/v2', title: 'Swarm 协作', project: 'p', phaseLabel: '小黑屋', state: 'running'},
+    {id: 'swarm', executionMode: 'room/v2', title: 'Swarm 协作', project: 'p', phaseLabel: '小黑屋', state: 'running', requirementRef: {objectId: '88'}},
     {id: 'single', title: '单人交付', project: 'p', stage: 'analyze', state: 'running'}
   ];
   const opened = [], destinations = [];
-  const templates = {
-    default: {id: 'default', name: '默认团队', revision: 0, members: roomMembers},
-    custom: {id: 'custom', name: '备用团队', revision: 2, members: roomMembers}
-  };
-  const calls = await render(t, RoomsPage, {deliveries, projects: [project], open: id => opened.push(id), navigate: page => destinations.push(page)}, (path, body) => {
-    if (path === '/api/room-templates' && !body) return {items: Object.values(templates).map(({members, ...row}) => ({...row, memberCount: members.length})), nextCursor: null};
-    if (path === '/api/room-templates') {
-      const {id = 'copy', expectedRevision = -1, name, members} = body;
-      const revision = expectedRevision + 1;
-      templates[id] = {id, revision, name, members};
-      return {id, revision};
-    }
-    return templates[path.split('/').at(-1)];
+  const calls = await render(t, RoomsPage, {deliveries, projects: [project], open: id => opened.push(id), navigate: page => destinations.push(page)}, () => {
+    throw Error('unexpected fetch');
   });
   const list = document.querySelector('.list-surface');
   const rows = [...list.querySelectorAll('.item-row')];
   assert.equal(rows.length, 2);
   const legacy = rows.find(row => row.querySelector('h3').textContent === '团队交付');
   const swarm = rows.find(row => row.querySelector('h3').textContent === 'Swarm 协作');
-  assert.match(legacy.textContent, /旧版只读.*p · 分析 · 等待核对.*需要回答/);
-  assert.equal(swarm.querySelector('.cap-chip').textContent, 'Swarm');
-  await click('进入小黑屋', legacy);
-  await click('进入小黑屋', swarm);
+  assert.match(legacy.textContent, /旧版.*p · 分析 · 等待核对.*需要回答/);
+  assert.match(swarm.textContent, /Swarm.*来源 #88/);
+  assert.equal([...document.querySelectorAll('button')].some(b => b.textContent === '团队模板'), false);
+  await click('Swarm (1)');
+  assert.equal(document.querySelectorAll('.list-surface .item-row').length, 1);
+  await click('全部 (2)');
+  const refreshedRows = [...document.querySelectorAll('.list-surface .item-row')];
+  await click('进入小黑屋', refreshedRows.find(row => row.querySelector('h3').textContent === '团队交付'));
+  await click('进入小黑屋', refreshedRows.find(row => row.querySelector('h3').textContent === 'Swarm 协作'));
   await click('从需求中心发起');
   assert.deepEqual(opened, ['room', 'swarm']);
   assert.deepEqual(destinations, ['requirements']);
@@ -128,44 +122,20 @@ test('rooms lists both room modes, opens the Swarm form, and saves or copies tea
   const form = document.querySelector('section[aria-label="直接发起小黑屋"] form');
   assert.ok(form);
   assert.equal(form.querySelector('button[type="submit"]').disabled, true);
-
-  await click('团队模板');
-  assert.deepEqual(calls, [['/api/room-templates', undefined], ['/api/room-templates/default', undefined]]);
-  await change('.room-controls > label select', 'custom');
-  assert.deepEqual(calls.at(-1), ['/api/room-templates/custom', undefined]);
-  await change('.room-member-editor:nth-of-type(2) select:has(option[value=agy])', 'agy');
-  const members = roomMembers.map(m => m.profile === 'developer' ? {...m, backend: 'agy'} : m);
-  await click('更新模板');
-  const [updatePath, {requestKey: updateKey, ...update}] = calls.at(-1);
-  assert.equal(updatePath, '/api/room-templates');
-  assert.ok(updateKey);
-  assert.deepEqual(update, {id: 'custom', expectedRevision: 2, name: '备用团队', members});
-  assert.match(document.querySelector('[role=status]').textContent, /团队模板已保存/);
-  await change('.room-controls > label input', 'AGY 团队');
-  await click('另存为新模板');
-  const [copyPath, {requestKey: copyKey, ...copy}] = calls.at(-1);
-  assert.equal(copyPath, '/api/room-templates');
-  assert.ok(copyKey);
-  assert.deepEqual(copy, {name: 'AGY 团队', members});
-  assert.equal(document.querySelector('.room-controls > label select').value, 'copy');
-  assert.match(document.querySelector('[role=status]').textContent, /已另存为新团队模板/);
-  await click('小黑屋交付');
-  assert.ok(document.querySelector('.list-surface'));
 });
 
-test('rooms without deliveries keeps requirements and team templates accessible from the top controls', async t => {
+test('rooms without deliveries keeps direct start and requirements accessible from the top controls', async t => {
   const navigated = [];
-  await render(t, RoomsPage, {deliveries: [], open() {}, navigate: page => navigated.push(page)}, path => ({
-    '/api/room-templates': {items: [{id: 'default', name: '默认团队', memberCount: 3}], nextCursor: null},
-    '/api/room-templates/default': {id: 'default', revision: 0, name: '默认团队', members: roomMembers}
-  })[path]);
+  await render(t, RoomsPage, {deliveries: [], open() {}, navigate: page => navigated.push(page)}, () => {
+    throw Error('unexpected fetch');
+  });
   const empty = document.querySelector('.empty');
   assert.match(empty.textContent, /当前还没有小黑屋交付.*「直接发起小黑屋」即可启动 Swarm 协作室.*「需求中心」从任意需求发起/);
   assert.equal(empty.querySelector('button, a'), null);
   await click('从需求中心发起', document.querySelector('.page-head'));
   assert.deepEqual(navigated, ['requirements']);
-  await click('团队模板', document.querySelector('[aria-label="小黑屋视图"]'));
-  assert.ok(document.querySelector('.room-team-editor'));
+  await click('直接发起小黑屋', document.querySelector('.page-head'));
+  assert.ok(document.querySelector('section[aria-label="直接发起小黑屋"] form'));
 });
 
 test('project settings register a chosen directory and confirm removal of the selected project', async t => {
@@ -347,7 +317,8 @@ test('local requirements mount compact Swarm setup and start directly with the l
   assert.match(requestKey, /^[0-9a-f-]{36}$/);
   assert.deepEqual([path, start], ['/api/rooms/v2/start', {
     projectId: 'p', directory: '/repo', title: 'Local room', goal: '【来源：local-p · 类型：requirement · ID：r】\n\nLocal room',
-    coordinatorBackend: 'codex', notifyFeishu: true
+    coordinatorBackend: 'codex', notifyFeishu: true,
+    requirementRef: {sourceId: 'local-p', type: 'requirement', objectId: 'r', title: 'Local room'}
   }]);
   assert.deepEqual(opened, ['local-room']);
   assert.equal(document.querySelector('.dialog'), null);

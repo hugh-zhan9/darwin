@@ -442,7 +442,26 @@ test('room/v2 leaves the model unset on a failed probe and when resuming legacy 
   assert.deepEqual(store.runsForSession(member.session_id).map(run => [run.state, run.model]), [['completed', null], ['completed', null]]);
 });
 
-for (const [failure, state] of [['launch', 'stopped'], ['turn', 'idle']]) {
+test('room/v2 requirement references are delivery metadata and do not reserve a source key', { timeout: 10000 }, async t => {
+  const { room, workflow, input, store, codex } = fixture(t);
+  const requirementRef = { sourceId: 'meegle', type: 'story', objectId: '42', title: 'x'.repeat(300), sourceUrl: 'https://example.org/42' };
+  const first = await room.start({ ...input, requirementRef: { ...requirementRef, objectId: ' 42 ' } });
+  const replay = await room.start({ ...input, requirementRef });
+  assert.equal(replay.created, false);
+  assert.equal(replay.roomId, first.roomId);
+  await assert.rejects(room.start({ ...input, requirementRef: { ...requirementRef, objectId: '43' } }), { code: 'idempotency_conflict' });
+  await workflow.idle();
+  await codex.finish(room.member(first.roomId, 'coordinator').session_id);
+  room.complete(first.roomId, '已完成');
+  const second = await room.start({ ...input, requirementRef, requestKey: 'second-room2' });
+  await workflow.idle();
+  assert.notEqual(first.roomId, second.roomId);
+  assert.deepEqual(room.view(first.roomId).requirementRef, requirementRef);
+  assert.deepEqual(workflow.list().map(row => row.requirementRef), [requirementRef, requirementRef]);
+  assert.deepEqual(store.db.prepare('SELECT source_key FROM wb_room2_rooms').all().map(row => row.source_key), [null, null]);
+});
+
+for (const [failure, state] of [['launch', 'stopped'], ['turn', 'idle'], ['disconnect', 'stopped']]) {
   test(`room/v2 checkStalls does not retry a coordinator after ${failure} failure`, async t => {
     const { room, workflow, input, codex } = fixture(t, { room2StallMs: 60000 });
     const start = t.mock.method(codex, 'start');
@@ -450,8 +469,11 @@ for (const [failure, state] of [['launch', 'stopped'], ['turn', 'idle']]) {
     const { roomId } = await room.start(input);
     await workflow.idle();
     if (failure === 'turn') await codex.finish(room.member(roomId, 'coordinator').session_id, undefined, 'failed');
+    if (failure === 'disconnect') room.disconnected('codex');
     const notice = room.listMessages(roomId).at(-1);
     assert.deepEqual([notice.senderKind, notice.kind, notice.mentions], ['system', 'notice', ['user']]);
+    assert.equal(room.status(roomId).state, 'active');
+    assert.equal(workflow.list()[0].state, 'waiting');
     assert.equal(room.member(roomId, 'coordinator').state, state);
 
     t.mock.timers.enable({ apis: ['Date'], now: notice.createdAt });
@@ -465,10 +487,10 @@ for (const [failure, state] of [['launch', 'stopped'], ['turn', 'idle']]) {
       assert.equal(room.member(roomId, 'coordinator').state, state);
     }
     await checkNoRetry();
-    if (state === 'stopped') {
-      room.postMessage(roomId, { senderKind: 'user', senderName: 'user', text: '稍后处理' });
-      await checkNoRetry();
-    }
+    room.postMessage(roomId, { senderKind: 'user', senderName: 'user', text: '稍后处理' });
+    assert.equal(room.view(roomId).state, 'running');
+    assert.equal(room.view(roomId).active, true);
+    if (state === 'stopped') await checkNoRetry();
   });
 }
 

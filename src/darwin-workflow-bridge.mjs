@@ -517,10 +517,10 @@ export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hinds
       },
     },
     {
-      name: 'darwin_room', label: 'Darwin 小黑屋', description: '列出、查看模板、查询状态、发起或向本机小黑屋多 Agent 协作室发消息。',
+      name: 'darwin_room', label: 'Darwin 小黑屋', description: '列出、查询状态、发起或向本机小黑屋多 Agent 协作室发消息。',
       parameters: { type: 'object', required: ['action'], properties: {
-        action: { type: 'string', enum: ['list', 'templates', 'status', 'start', 'message'] },
-        deliveryId: string, title: string, body: { type: 'string' }, acceptance: { type: 'string' }, templateId: string, text: string,
+        action: { type: 'string', enum: ['list', 'status', 'start', 'message'] },
+        deliveryId: string, title: string, body: { type: 'string' }, acceptance: { type: 'string' }, text: string,
         backend: { type: 'string', enum: ['codex', 'agy'] }, model: string, mentions: strings,
       } },
       async execute(_id, { action, deliveryId, title, body, acceptance, backend, model, text, mentions }) {
@@ -538,7 +538,6 @@ export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hinds
             : (allowed !== null ? '当前会话暂无关联的小黑屋。' : '暂无小黑屋。');
           return result(rooms, text);
         }
-        if (action === 'templates') return result((await workbenchClient.get('/api/room-templates')).items);
         if (action === 'start') {
           if (!projectId || !title?.trim()) throw new Error('发起小黑屋需要已配置的项目和 title。');
           const goal = [body?.trim(), acceptance?.trim() ? `验收标准：\n${acceptance.trim()}` : ''].filter(Boolean).join('\n\n') || title.trim();
