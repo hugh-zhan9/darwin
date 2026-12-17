@@ -41,25 +41,41 @@ export function RequirementRowActions({row,ignored=false,busy=false,onIgnore,onV
  </div>;
 }
 
-export function Requirements({projects,open,perform,goSettings,error,active=true}) {
- const [scope,setScope]=useState(null),[profileDraft,setProfileDraft]=useState('default'),[catalog,setCatalog]=useState(null),[types,setTypes]=useState([]),[editing,setEditing]=useState(false);
+export function Requirements({projects,open,perform,goSettings,error,active=true,catalogRevision=0}) {
+ const [scope,setScope]=useState(null),[catalog,setCatalog]=useState(null),[types,setTypes]=useState([]);
  const [query,setQuery]=useState(''),[groups,setGroups]=useState(null),[preview,setPreview]=useState(null),[project,setProject]=useState(''),[directory,setDirectory]=useState(''),[agent,setAgent]=useState('codex'),[notifyFeishu,setNotifyFeishu]=useState(true),[autoRelease,setAutoRelease]=useState({enabled:false,mode:'test_pipeline',environments:['test']}),[prepared,setPrepared]=useState(null),[loading,setLoading]=useState(false),[localError,setLocalError]=useState(null),[refresh,setRefresh]=useState(0),[saveError,setSaveError]=useState(null),[metadataRefresh,setMetadataRefresh]=useState(0),[scheduleEdit,setScheduleEdit]=useState(null);
  const [metadataLoading,setMetadataLoading]=useState(true),[collaboration,setCollaboration]=useState('single');
  const [pageSize,setPageSize]=useState(10),[pagesByType,setPagesByType]=useState({}),[viewModeByType,setViewModeByType]=useState({}),[stateFilterByType,setStateFilterByType]=useState({}),[ignoringKeys,setIgnoringKeys]=useState(()=>new Set());
  const forcedRefresh=useRef(false);
  const loadedScopeKey=useRef('');
  const loadedGroupsKey=useRef('');
+ const loadedCatalogRevision=useRef(-1);
  const lastRefresh=useRef(0);
  const metadataReady=useRef(false);
  const generation=useRef(0),metadataGeneration=useRef(0),writer=useRef(null),detailGeneration=useRef(0);
  const projectRevision=projects.find(p=>p.id===prepared?.projectId)?.revision;
  useEffect(()=>{if(prepared&&projectRevision>prepared.mappingRevision)setPrepared(null);},[projectRevision,prepared]);
  useEffect(()=>()=>{generation.current++;metadataGeneration.current++;detailGeneration.current++;},[]);
- useEffect(()=>{if(!active||scope)return;let live=true;api('/catalog/preferences').then(p=>{if(live){writer.current=preferenceWriter(api,p);setScope(p);setProfileDraft(p.profile);}}).catch(e=>{if(live){setLocalError(e);setMetadataLoading(false);}});return()=>{live=false;};},[active,scope]);
+ useEffect(()=>{
+  if(!active)return;
+  if(scope&&loadedCatalogRevision.current===catalogRevision)return;
+  let live=true;
+  api('/catalog/preferences').then(p=>{
+   if(!live)return;
+   loadedCatalogRevision.current=catalogRevision;
+   writer.current=preferenceWriter(api,p);
+   setScope(prev=>{
+    if(prev&&prev.profile===p.profile&&prev.space===p.space&&JSON.stringify(prev.types)===JSON.stringify(p.types)&&prev.revision===p.revision)return prev;
+    loadedGroupsKey.current='';
+    return p;
+   });
+  }).catch(e=>{if(live){setLocalError(e);setMetadataLoading(false);}});
+  return()=>{live=false;};
+ },[active,scope,catalogRevision]);
  const saveScope=next=>{
   generation.current++;detailGeneration.current++;loadedGroupsKey.current='';setScheduleEdit(null);setGroups(null);setPagesByType({});setPreview(null);setPrepared(null);setScope(next);
   setSaveError(null);
-  writer.current.save(next).catch(e=>{setSaveError(e);setScope(writer.current.current);setProfileDraft(writer.current.current.profile);});
+  writer.current.save(next).catch(e=>{setSaveError(e);setScope(writer.current.current);});
  };
  useEffect(()=>{
   if(!active||!scope)return;const gen=++metadataGeneration.current;let live=true;
@@ -73,16 +89,16 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
    const spacesRequest=api('/catalog/spaces',{profile:scope.profile,cached:true,refresh:isManualRefresh});
    const [spaces,found]=scope.space?await Promise.all([spacesRequest,api('/catalog/types',{profile:scope.profile,space:scope.space,cached:true,refresh:isManualRefresh})]):[await spacesRequest];
    if(!live||gen!==metadataGeneration.current)return;setCatalog(spaces);
-   if(!scope.space){setEditing(true);return;}
-   if(!spaces.spaces.some(s=>s.id===scope.space))throw Error('已保存的飞书空间当前不可访问，请手动切换。');
+   if(!scope.space)return;
+   if(!spaces.spaces.some(s=>s.id===scope.space))throw Error('已保存的飞书空间当前不可访问，请前往「设置 → 需求来源」切换。');
    const visible=visibleMeegleTypes(found);loadedScopeKey.current=scopeKey;
    if(!alreadyLoaded||JSON.stringify(visible)!==JSON.stringify(types))setTypes(visible);
-   if(scope.types.some(t=>!found.some(v=>v.id===t)))throw Error('已保存的工作项类型当前不可访问，请手动切换。');
+   if(scope.types.some(t=>!found.some(v=>v.id===t)))throw Error('已保存的工作项类型当前不可访问，请前往「设置 → 需求来源」调整。');
    metadataReady.current=true;
    const kept=scope.types.filter(t=>visible.some(v=>v.id===t));
    if(kept.length!==scope.types.length){saveScope({...scope,types:kept});return;}
    if(isManualRefresh)setRefresh(v=>v+1);
-  })().catch(e=>{if(live&&gen===metadataGeneration.current){setLocalError(e);setEditing(true);if(identityFailure(e)){detailGeneration.current++;loadedGroupsKey.current='';metadataReady.current=false;setScheduleEdit(null);setGroups(null);setPreview(null);setPrepared(null);}}}).finally(()=>{if(live&&gen===metadataGeneration.current)setMetadataLoading(false);});
+  })().catch(e=>{if(live&&gen===metadataGeneration.current){setLocalError(e);if(identityFailure(e)){detailGeneration.current++;loadedGroupsKey.current='';metadataReady.current=false;setScheduleEdit(null);setGroups(null);setPreview(null);setPrepared(null);}}}).finally(()=>{if(live&&gen===metadataGeneration.current)setMetadataLoading(false);});
   return()=>{live=false;};
  },[active,scope?.profile,scope?.space,metadataRefresh]);
  useEffect(()=>{
@@ -193,19 +209,19 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  const setGroupViewMode=(type,mode)=>{setViewModeByType(prev=>({...prev,[type]:mode}));setGroupPage(type,1);};
  const setGroupStateFilter=(type,value)=>{setStateFilterByType(prev=>({...prev,[type]:value}));setGroupPage(type,1);};
  return <>{saveError&&<p className="alert" role="alert">选择未能保存：{saveError.message}</p>}
- {localError&&<p className="alert" role="alert">{localError.message}</p>}
- <section className="panel">
+ {localError&&<div className="alert" role="alert"><span>{localError.message}</span>{goSettings&&<button type="button" className="text-button" style={{marginLeft:10}} onClick={()=>goSettings(null,'sources')}>前往来源设置</button>}</div>}
+ <section className="panel catalog-toolbar-panel">
  <div className="toolbar hub-toolbar"><label className="grow">需求名称或编号<input value={query} onChange={e=>setQuery(e.target.value)} placeholder="输入后自动搜索"/></label><button disabled={loading||metadataLoading} onClick={()=>{forcedRefresh.current=true;setMetadataRefresh(v=>v+1);}}>{loading||metadataLoading?'正在同步…':'同步最新'}</button></div>
- {displayedTypes.length>0&&<fieldset className="requirement-types" disabled={metadataLoading&&!types.length}><legend>工作项类型</legend><div className="row">{displayedTypes.map(t=><label className="check" key={t.id}><input type="checkbox" checked={scope.types.includes(t.id)} onChange={e=>saveScope({...scope,types:e.target.checked?[...scope.types,t.id]:scope.types.filter(v=>v!==t.id)})}/>{t.name}</label>)}</div></fieldset>}
- <p className="subtle">已存入本地数据库 · 与我相关的未完成项{scopeParts.length?` · ${scopeParts.join(' / ')}`:''}（点「同步最新」从飞书更新）</p>
- <details className="subtle-details" open={editing} onToggle={e=>setEditing(e.currentTarget.open)}><summary>来源设置</summary>
- {catalog&&<label>飞书空间<select value={scope?.space??''} onChange={e=>saveScope({...scope,space:e.target.value,types:[]})}><option value="">选择空间</option>{catalog.spaces.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label>}
- <details className="subtle-details"><summary>多账号配置（默认无需修改）</summary>
- <div className="toolbar"><label>本机 Meegle 配置<input value={profileDraft} onChange={e=>setProfileDraft(e.target.value)}/></label><button disabled={!scope||!profileDraft.trim()||profileDraft.trim()===scope.profile} onClick={()=>{setCatalog(null);saveScope({...scope,profile:profileDraft.trim(),space:'',types:[]});}}>使用此配置</button></div>
- </details>
- </details></section>
+ <div className="catalog-meta-row">
+  <div className="catalog-meta-left">
+   {displayedTypes.length>0&&<fieldset className="requirement-types catalog-inline-types" disabled={metadataLoading&&!types.length}><legend>工作项类型</legend><div className="row">{displayedTypes.map(t=><label className="check" key={t.id}><input type="checkbox" checked={scope.types.includes(t.id)} onChange={e=>saveScope({...scope,types:e.target.checked?[...scope.types,t.id]:scope.types.filter(v=>v!==t.id)})}/>{t.name}</label>)}</div></fieldset>}
+   <p className="subtle">本地数据库 · 与我相关的未完成项{scopeParts.length?` · ${scopeParts.join(' / ')}`:''}</p>
+  </div>
+  {goSettings&&<button type="button" className="text-button" onClick={()=>goSettings(null,'sources')}>来源设置</button>}
+ </div>
+ </section>
  {(metadataLoading||loading)&&<p role="status">{metadataLoading?'正在读取飞书空间和工作项类型…':groups?.length?'正在向飞书同步最新需求…':'正在读取需求列表…'}</p>}
- {!groups&&!loading&&!metadataLoading&&!localError&&<div className="empty"><h2>从实际需求开始</h2><p>选择飞书空间和工作项类型后自动同步并存入本地数据库，无需关联工程项目。</p></div>}
+ {!groups&&!loading&&!metadataLoading&&!localError&&<div className="empty"><h2>从实际需求开始</h2><p>前往「设置 → 需求来源」选择飞书空间和工作项类型后即可同步并存入本地数据库。</p>{goSettings&&<button type="button" className="primary" onClick={()=>goSettings(null,'sources')}>前往来源设置</button>}</div>}
  {groups&&<>{groups.some(g=>g.error)&&<p className="alert">部分类型读取失败，当前结果不完整。</p>}{groups.map(group=>{
   const typeName=types.find(t=>t.id===group.type)?.name??group.type;
   const viewMode=viewModeByType[group.type]??'active';

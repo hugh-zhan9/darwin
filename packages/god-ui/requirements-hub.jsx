@@ -10,7 +10,7 @@ const priorities = {high: '高', normal: '普通', low: '低'};
 const platformStates = {open: '开放中', closed: '已关闭', merged: '已合并'};
 const formatPlatformState = value => platformStates[String(value ?? '').toLowerCase()] ?? value;
 
-export function RequirementsHub({active, error, projects, open, perform, goSettings}) {
+export function RequirementsHub({active, catalogRevision = 0, error, projects, open, perform, goSettings}) {
   const [tab, setTab] = useState('meegle');
   return <>
     <header className="page-head"><div><h1>需求中心</h1><p>从飞书项目、GitHub 或本地需求开始交付。</p></div></header>
@@ -18,7 +18,7 @@ export function RequirementsHub({active, error, projects, open, perform, goSetti
       {tabs.map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}
     </div>
     <div hidden={tab !== 'meegle'} className="hub-source">
-      <Requirements active={active && tab === 'meegle'} error={error} projects={projects} open={open} perform={perform} goSettings={goSettings}/>
+      <Requirements active={active && tab === 'meegle'} catalogRevision={catalogRevision} error={error} projects={projects} open={open} perform={perform} goSettings={goSettings}/>
     </div>
     {active && tab === 'github' && <GitHubRequirements {...{projects, open, perform, goSettings}}/>}
     {active && tab === 'local' && <LocalRequirements {...{projects, open, perform, goSettings}}/>}

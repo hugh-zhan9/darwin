@@ -146,6 +146,7 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState('projects');
   const [settingsProject, setSettingsProject] = useState(null);
   const [roomsAutoCreate, setRoomsAutoCreate] = useState(0);
+  const [catalogRevision, setCatalogRevision] = useState(0);
   const [selected, setSelected] = useState(() => new URLSearchParams(location.search).get('delivery'));
   const [projects, setProjects] = useState([]), [sources, setSources] = useState([]), [deliveries, setDeliveries] = useState([]);
   const [roomActivities, setRoomActivities] = useState({});
@@ -357,11 +358,11 @@ export function App() {
             <details><summary>开发与浏览器入口</summary><p>在终端运行 <code>darwin ui</code>。配对链接只在本机使用，请勿转发。</p></details>
           </div> : <fieldset className="work-content" disabled={!!busy}>
             {page === 'home' && <Home {...{deliveries, attention, roomActivities, open, navigate, quickStartRoom, perform}}/>}
-            <div hidden={page !== 'requirements'}><RequirementsHub active={page === 'requirements'} {...{error, projects, open, perform}}
-              goSettings={project => goSettings(project, 'projects')}/></div>
+            <div hidden={page !== 'requirements'}><RequirementsHub active={page === 'requirements'} catalogRevision={catalogRevision} {...{error, projects, open, perform}}
+              goSettings={(project, tab = 'projects') => goSettings(project, tab)}/></div>
             {page === 'rooms' && <RoomsPage deliveries={deliveries} projects={projects} open={open} navigate={navigate} autoCreateToken={roomsAutoCreate}/>}
             {page === 'automation' && <AutomationPage refreshKey={epoch}/>}
-            {page === 'settings' && <SettingsPage activeTab={settingsTab} onTabChange={setSettingsTab} initialProject={settingsProject} projects={projects} defaultRoot={defaultRoot} sources={sources} perform={perform} reload={refresh} refreshKey={epoch}/>}
+            {page === 'settings' && <SettingsPage activeTab={settingsTab} onTabChange={setSettingsTab} initialProject={settingsProject} projects={projects} defaultRoot={defaultRoot} sources={sources} perform={perform} reload={refresh} onCatalogChanged={() => setCatalogRevision(v => v + 1)} refreshKey={epoch}/>}
             {page === 'delivery' && (detail ? <Delivery busy={busy} error={error} delivery={detail} liveActivities={roomActivities[detail.id]} project={projects.find(p => p.id === detail.project)}
               perform={perform} refresh={refresh} back={() => navigate('home')}/> : <p>正在读取交付记录…</p>)}
           </fieldset>}

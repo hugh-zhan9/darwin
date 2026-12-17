@@ -83,6 +83,9 @@ test('App renders 5-item sidebar, collapses archived deliveries, opens Settings 
     if (url === '/api/deliveries') return json({deliveries});
     if (url === '/api/agents') return json({backends, defaultAgent: 'codex', observedAt: null});
     if (url === '/api/agents/discovery') return json({instances: [], backends, observedAt: 1});
+    if (url === '/api/catalog/preferences') return json({profile: 'default', space: 'qs', types: ['story'], revision: 1});
+    if (url === '/api/catalog/spaces') return json({spaces: [{id: 'qs', name: 'QS项目空间'}], host: 'project.feishu.cn', account: 'me'});
+    if (url === '/api/catalog/types') return json([{id: 'story', name: '需求'}, {id: 'issue', name: '缺陷'}]);
     if (url === '/api/deliveries/done-1') return json({...deliveries[1], room: {state: 'completed', members: []}, members: [], messages: []});
     if (url.startsWith('/api/deliveries/done-1/room2/messages')) return json({messages: [], nextCursor: null});
     return json({});
@@ -111,7 +114,9 @@ test('App renders 5-item sidebar, collapses archived deliveries, opens Settings 
   // Navigate to Settings and switch sub-tabs
   await click('设置', document.querySelector('nav'));
   const tabLabels = [...document.querySelectorAll('[aria-label="设置视图"] button')].map(b => b.textContent);
-  assert.deepEqual(tabLabels, ['项目设置', 'Agent 状态', '消息渠道', '项目记忆', '高级与会话']);
+  assert.deepEqual(tabLabels, ['项目设置', '需求来源', 'Agent 状态', '消息渠道', '项目记忆', '高级与会话']);
+  await click('需求来源', document.querySelector('[aria-label="设置视图"]'));
+  assert.match(document.body.textContent, /飞书项目（Meegle）来源设置.*QS项目空间.*多账号配置/s);
   await click('Agent 状态', document.querySelector('[aria-label="设置视图"]'));
   assert.match(document.body.textContent, /Agent 可用性与诊断.*Codex.*Claude.*未配置凭据/s);
 });

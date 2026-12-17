@@ -1,5 +1,6 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {api, peekCache} from './api.mjs';
+import {preferenceWriter} from './catalog.mjs';
 import {formatAgentReason, useAgentCapabilities} from './agent-select.jsx';
 import {ProjectSettings} from './projects.jsx';
 import {ChannelsPage} from './channels.jsx';
@@ -8,11 +9,156 @@ import {AgentInstances, SessionsPage} from './sessions.jsx';
 
 const SETTINGS_TABS = [
   ['projects', '项目设置'],
+  ['sources', '需求来源'],
   ['agents', 'Agent 状态'],
   ['channels', '消息渠道'],
   ['memory', '项目记忆'],
   ['advanced', '高级与会话']
 ];
+
+const VISIBLE_MEEGLE_TYPE_IDS = new Set(['story', 'issue']);
+const VISIBLE_MEEGLE_TYPE_NAMES = new Set(['需求', '缺陷']);
+const visibleMeegleTypes = list => {
+  const filtered = list.filter(t => VISIBLE_MEEGLE_TYPE_IDS.has(t.id) || VISIBLE_MEEGLE_TYPE_NAMES.has(t.name));
+  return filtered.length ? filtered : list;
+};
+
+function RequirementSourceSettings({onChanged}) {
+  const [scope, setScope] = useState(null);
+  const [profileDraft, setProfileDraft] = useState('default');
+  const [catalog, setCatalog] = useState(null);
+  const [types, setTypes] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [saveError, setSaveError] = useState(null);
+  const [savedNote, setSavedNote] = useState('');
+  const [refreshTick, setRefreshTick] = useState(0);
+  const forcedRefresh = useRef(false);
+  const writer = useRef(null);
+  const genRef = useRef(0);
+
+  useEffect(() => {
+    let live = true;
+    api('/catalog/preferences').then(p => {
+      if (!live) return;
+      writer.current = preferenceWriter(api, p);
+      setScope(p);
+      setProfileDraft(p.profile);
+    }).catch(e => {
+      if (live) { setError(e); setLoading(false); }
+    });
+    return () => { live = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!scope) return;
+    const gen = ++genRef.current;
+    const isRefresh = forcedRefresh.current;
+    forcedRefresh.current = false;
+    setLoading(true);
+    setError(null);
+    (async () => {
+      const spacesReq = api('/catalog/spaces', {profile: scope.profile, cached: true, refresh: isRefresh});
+      const [spaces, found] = scope.space
+        ? await Promise.all([spacesReq, api('/catalog/types', {profile: scope.profile, space: scope.space, cached: true, refresh: isRefresh})])
+        : [await spacesReq, []];
+      if (gen !== genRef.current) return;
+      setCatalog(spaces);
+      setTypes(scope.space ? visibleMeegleTypes(found) : []);
+    })().catch(e => {
+      if (gen === genRef.current) setError(e);
+    }).finally(() => {
+      if (gen === genRef.current) setLoading(false);
+    });
+  }, [scope?.profile, scope?.space, refreshTick]);
+
+  const saveScope = next => {
+    setScope(next);
+    setSaveError(null);
+    setSavedNote('');
+    writer.current.save(next).then(saved => {
+      if (!saved) return;
+      setSavedNote('来源设置已保存，返回「需求中心」即可生效。');
+      onChanged?.();
+    }).catch(e => {
+      setSaveError(e);
+      setScope(writer.current.current);
+      setProfileDraft(writer.current.current.profile);
+    });
+  };
+
+  return (
+    <section aria-label="需求来源设置">
+      <div className="page-head settings-subhead">
+        <div>
+          <h2>飞书项目（Meegle）来源设置</h2>
+          <p className="subtle">选择默认同步的飞书空间、工作项类型与本机 Meegle 账号配置；同步后的需求缓存在本地数据库。</p>
+        </div>
+        <button type="button" disabled={loading || !scope} onClick={() => { forcedRefresh.current = true; setRefreshTick(v => v + 1); }}>
+          {loading ? '正在读取…' : '刷新空间列表'}
+        </button>
+      </div>
+      {saveError && <p className="alert" role="alert">选择未能保存：{saveError.message}</p>}
+      {error && <p className="alert" role="alert">{error.message}</p>}
+      {savedNote && <p className="subtle" role="status">{savedNote}</p>}
+      <section className="panel">
+        <div className="form-grid">
+          <label>
+            飞书空间
+            <select
+              value={scope?.space ?? ''}
+              disabled={loading || !catalog}
+              onChange={e => saveScope({...scope, space: e.target.value, types: []})}
+            >
+              <option value="">{loading ? '正在读取空间…' : '选择空间'}</option>
+              {(catalog?.spaces ?? []).map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+        </div>
+        {types.length > 0 && (
+          <fieldset className="requirement-types" style={{marginTop: 14}} disabled={loading}>
+            <legend>默认同步的工作项类型</legend>
+            <div className="row">
+              {types.map(t => (
+                <label className="check" key={t.id}>
+                  <input
+                    type="checkbox"
+                    checked={scope.types.includes(t.id)}
+                    onChange={e => saveScope({
+                      ...scope,
+                      types: e.target.checked ? [...scope.types, t.id] : scope.types.filter(v => v !== t.id)
+                    })}
+                  />
+                  {t.name}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        )}
+        <details className="subtle-details" style={{marginTop: 14}}>
+          <summary>多账号配置（默认无需修改）</summary>
+          <div className="toolbar" style={{marginTop: 10}}>
+            <label>
+              本机 Meegle 配置
+              <input value={profileDraft} onChange={e => setProfileDraft(e.target.value)}/>
+            </label>
+            <button
+              type="button"
+              disabled={!scope || !profileDraft.trim() || profileDraft.trim() === scope.profile}
+              onClick={() => {
+                setCatalog(null);
+                setTypes([]);
+                saveScope({...scope, profile: profileDraft.trim(), space: '', types: []});
+              }}
+            >
+              使用此配置
+            </button>
+          </div>
+        </details>
+      </section>
+    </section>
+  );
+}
 
 const DOMAIN_LABELS = {
   room2: '小黑屋',
@@ -135,6 +281,7 @@ export function SettingsPage({
   sources,
   perform,
   reload,
+  onCatalogChanged,
   refreshKey = 0
 }) {
   const [tab, setTab] = useState(activeTab);
@@ -153,7 +300,7 @@ export function SettingsPage({
       <header className="page-head">
         <div>
           <h1>设置</h1>
-          <p>统一管理项目配置、本机 Agent 可用性、消息渠道、项目记忆与外部会话。</p>
+          <p>统一管理项目配置、需求来源、本机 Agent 可用性、消息渠道、项目记忆与外部会话。</p>
         </div>
       </header>
       <div className="segmented settings-tabs" role="group" aria-label="设置视图">
@@ -175,6 +322,7 @@ export function SettingsPage({
             reload={reload}
           />
         )}
+        {tab === 'sources' && <RequirementSourceSettings onChanged={onCatalogChanged}/>}
         {tab === 'agents' && (
           <AgentDiagnosticsPanel
             refreshKey={refreshKey}

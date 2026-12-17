@@ -1994,6 +1994,46 @@ label:has(>span)>textarea,label:has(>span)>select,label:has(>span)>input:not([ty
 .memory-recall-item p { margin: 0; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .memory-correction-box textarea { min-height: 64px; font-size: 13px; }
 
+.catalog-toolbar-panel {
+  padding: 14px 18px;
+}
+.catalog-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.catalog-meta-left {
+  display: flex;
+  align-items: center;
+  gap: 8px 18px;
+  flex-wrap: wrap;
+}
+.catalog-meta-left p.subtle { margin: 0; font-size: 12px; }
+.catalog-inline-types {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.catalog-inline-types legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.catalog-inline-types .row { gap: 12px; }
+.catalog-inline-types .check { margin: 0; font-size: 13px; }
+
 .catalog-group-head {
   display: flex;
   align-items: flex-end;

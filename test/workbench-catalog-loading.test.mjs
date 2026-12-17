@@ -170,6 +170,12 @@ test('post-development states hide inline 转开发 button while keeping 继续�
  assert.deepEqual(buttonsByTitle['开发中需求'],['忽略','查看需求','转开发']);
  assert.deepEqual(buttonsByTitle['已提测但有交付'],['忽略','查看需求','继续开发']);
 
+ // Verify inline source settings block is moved out to Settings and link triggers goSettings(null, 'sources').
+ assert.doesNotMatch(document.body.textContent,/多账号配置/);
+ assert.doesNotMatch(document.body.textContent,/本机 Meegle 配置/);
+ const sourceLink=[...document.querySelectorAll('button')].find(b=>b.textContent==='来源设置');
+ assert.ok(sourceLink);
+
  // Filter to dev_only hides post-dev items.
  const filter=document.querySelector('.catalog-state-filter');
  assert.ok(filter);
