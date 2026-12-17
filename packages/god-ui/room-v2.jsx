@@ -294,7 +294,7 @@ export function Room2StartForm({
 
       <form onSubmit={handleSubmit}>
         <fieldset className="room2-start-fieldset" disabled={busy}>
-          <div className="room2-start-grid">
+          <div className="room2-start-meta">
             <label>
               工程项目
               {projects.length ? (
@@ -324,37 +324,35 @@ export function Room2StartForm({
                 <option value="agy">AGY</option>
               </select>
             </label>
-          </div>
-
-          <div className="room2-start-grid">
-            <label>
-              执行目录
-              <div className="path-input-row">
-                <input
-                  value={directory}
-                  required
-                  placeholder="/path/to/workspace"
-                  onChange={e => { setDirectory(e.target.value); resetRetryState(); }}
-                />
-                {bridge && selectedProject && (
-                  <button type="button" disabled={choosingDir} onClick={chooseDirectory}>
-                    {choosingDir ? '选择中…' : '选择目录…'}
-                  </button>
-                )}
-              </div>
-            </label>
 
             <label>
               模型 ID（可选）
               <input
                 value={coordinatorModel}
-                placeholder="留空沿用本机默认模型"
+                placeholder="默认模型"
                 onChange={e => { setCoordinatorModel(e.target.value); resetRetryState(); }}
               />
             </label>
           </div>
 
-          <label>
+          <label className="room2-start-wide">
+            执行目录
+            <div className="path-input-row">
+              <input
+                value={directory}
+                required
+                placeholder="/path/to/workspace"
+                onChange={e => { setDirectory(e.target.value); resetRetryState(); }}
+              />
+              {bridge && selectedProject && (
+                <button type="button" disabled={choosingDir} onClick={chooseDirectory}>
+                  {choosingDir ? '选择中…' : '选择目录…'}
+                </button>
+              )}
+            </div>
+          </label>
+
+          <label className="room2-start-wide">
             小黑屋标题
             <input
               value={title}

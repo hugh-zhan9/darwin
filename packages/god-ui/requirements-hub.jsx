@@ -90,7 +90,7 @@ function GitHubRequirements({projects, open, perform, goSettings}) {
       <div className="panel">
         <form className="toolbar hub-toolbar" onSubmit={e => { e.preventDefault(); setSearch({query}); }}>
           <label>GitHub 来源<select value={sourceId} disabled={viewing} onChange={e => setSourceId(e.target.value)}>{sources.map(source => <option key={source.id} value={source.id}>{source.container} · {source.id}</option>)}</select></label>
-          <label>类型<select name="type" value={type} disabled={viewing} onChange={e => setType(e.target.value)}><option value="all">全部</option><option value="issue">Issue</option><option value="pr">PR</option></select></label>
+          <label className="toolbar-narrow">类型<select name="type" value={type} disabled={viewing} onChange={e => setType(e.target.value)}><option value="all">全部</option><option value="issue">Issue</option><option value="pr">PR</option></select></label>
           <label className="grow">关键词<input type="search" value={query} onChange={e => setQuery(e.target.value)}/></label>
           <button>搜索</button>
           {addButton}
@@ -169,16 +169,20 @@ function GitHubSourceEditor({source, projects, goSettings, close, saved}) {
       {probing ? '正在探测 gh…' : probe?.profile ? '已检测到 gh 登录：@' + probe.profile : probe?.error ?? '未检测到 gh 登录，请先运行 gh auth login。'}
     </span><button type="button" disabled={probing} onClick={() => probeGh(identity.host.trim())}>重新探测 gh</button></div>
     <form className="dialog-form" onSubmit={submit}>
-      <label>GitHub 仓库（owner/repo）<input name="container" list="github-repos-list" required placeholder="owner/repo" defaultValue={source.container}/></label>
+      <div className="form-grid">
+        <label>GitHub 仓库（owner/repo）<input name="container" list="github-repos-list" required placeholder="owner/repo" defaultValue={source.container}/></label>
+        <label>关联本机项目<select name="project" required defaultValue={source.project ?? projects[0]?.id}>
+          <option value="">选择工程项目</option>{projects.map(p => <option key={p.id}>{p.id}</option>)}
+        </select></label>
+      </div>
       <datalist id="github-repos-list">{probe?.repos?.map(repo => { const name = typeof repo === 'string' ? repo : repo.fullName; return <option key={name} value={name}/>; })}</datalist>
-      <label>关联本机项目<select name="project" required defaultValue={source.project ?? projects[0]?.id}>
-        <option value="">选择工程项目</option>{projects.map(p => <option key={p.id}>{p.id}</option>)}
-      </select></label>
       {!projects.length && <p className="subtle">尚未配置本机项目。 <button type="button" onClick={() => goSettings()}>配置工程项目</button></p>}
-      <fieldset><legend>工作项类型</legend><div className="row">{[['issue', 'Issue'], ['pr', 'PR']].map(([id, label]) =>
-        <label className="check" key={id}><input type="checkbox" name="types" value={id} defaultChecked={source.types?.includes(id) ?? true}/>{label}</label>
-      )}</div></fieldset>
-      <fieldset><legend>默认 Agent</legend><AgentPicker value={agent} onChange={setAgent}/></fieldset>
+      <div className="form-grid">
+        <fieldset className="field-group"><legend>工作项类型</legend><div className="row">{[['issue', 'Issue'], ['pr', 'PR']].map(([id, label]) =>
+          <label className="check" key={id}><input type="checkbox" name="types" value={id} defaultChecked={source.types?.includes(id) ?? true}/>{label}</label>
+        )}</div></fieldset>
+        <fieldset className="field-group"><legend>默认 Agent</legend><AgentPicker value={agent} onChange={setAgent}/></fieldset>
+      </div>
       <label className="check"><input type="checkbox" name="enabled" defaultChecked={source.enabled ?? true}/>启用此来源</label>
       <label className="check"><input type="checkbox" name="manualOnly" defaultChecked={source.manualOnly ?? true}/>仅手动触发（不在后台自动轮询）</label>
       <details><summary>高级与身份设置（gh 自动探测）</summary>
@@ -315,7 +319,7 @@ function DevelopmentDialog({preview, projects, close, open, perform, goSettings}
         </select></label>
         {collaboration === 'single' && <AgentPicker value={agent} onChange={setAgent}/>}
       </div>
-      <label>协作方式<select value={collaboration} onChange={e => setCollaboration(e.target.value)}><option value="single">普通交付</option><option value="room">小黑屋团队协作</option></select></label>
+      <label className="development-collab-field">协作方式<select value={collaboration} onChange={e => setCollaboration(e.target.value)}><option value="single">普通交付</option><option value="room">小黑屋团队协作</option></select></label>
       {projectId && <DirectoryPicker project={project} value={directory} onChange={setDirectory}/>}
       {projectId && !globalThis.webkit?.messageHandlers?.godDirectories && <label>执行目录<input value={directory} onChange={e => setDirectory(e.target.value)}/></label>}
       {!project && <p className="alert">未找到来源绑定的项目 {preview.projectId}。</p>}

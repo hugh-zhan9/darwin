@@ -1167,8 +1167,10 @@ export function AutomationPage({refreshKey = 0} = {}) {
       {editing && <Dialog title="发起自进化改进" close={() => setEditing(false)} busy={!!busy}>
         {notice}
         <form className="dialog-form" onSubmit={startEvolution}>
-          <label>目标<select name="target">{data.targets.map(target => <option key={target.name} value={target.name}>{getEvolutionKindLabel(target.name)}</option>)}</select></label>
-          <label>标题（可选）<input name="title" maxLength={120}/></label>
+          <div className="form-grid">
+            <label>目标<select name="target">{data.targets.map(target => <option key={target.name} value={target.name}>{getEvolutionKindLabel(target.name)}</option>)}</select></label>
+            <label>标题（可选）<input name="title" maxLength={120}/></label>
+          </div>
           <label>改进要求<textarea name="requirement" required maxLength={4000}/></label>
           <footer><button className="primary" disabled={!!busy}>发起改进</button></footer>
         </form>

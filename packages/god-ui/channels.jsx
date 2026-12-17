@@ -311,8 +311,10 @@ export function ChannelsPage({refreshKey = 0} = {}) {
       {saveError && <p className="alert" role="alert">{saveError.message}</p>}
       <form className="dialog-form" onSubmit={saveConfig}>
         <label className="check"><input type="checkbox" name="enabled" defaultChecked={editing.enabled}/>启用 Telegram 渠道</label>
-        <label>账号 ID<input name="accountId" required defaultValue={editing.accountId ?? 'default'}/></label>
-        <label>Owner 私聊 ID<input name="ownerChatId" placeholder="填写你的 Telegram Chat ID" defaultValue={editing.ownerChatId}/></label>
+        <div className="form-grid">
+          <label>账号 ID<input name="accountId" required defaultValue={editing.accountId ?? 'default'}/></label>
+          <label>Owner 私聊 ID<input name="ownerChatId" placeholder="填写你的 Telegram Chat ID" defaultValue={editing.ownerChatId}/></label>
+        </div>
         <label>允许的群 ID（逗号分隔，可选）<input name="allowedGroupIds" defaultValue={editing.allowedGroupIds?.join(', ')}/></label>
         <label>Bot Token<input name="botToken" type="password" autoComplete="new-password"
           placeholder={editing.tokenConfigured ? '已配置，留空保持不变' : '填入 TELEGRAM_BOT_TOKEN，将写入本机 .env'}/></label>

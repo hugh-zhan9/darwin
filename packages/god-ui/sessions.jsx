@@ -378,7 +378,7 @@ export function SessionsPage({projects, refreshKey = 0}) {
               {projects.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}
             </select>
           </label>
-          <label>Agent 实例
+          <label className="toolbar-wide">Agent 实例
             <select aria-label="历史实例" value={instance} onChange={e => { setInstance(e.target.value); reset(); }}>
               <option value="">请选择实例</option>
               {orderedInstances.map(i => <option key={i.id} value={i.id}>
@@ -412,7 +412,7 @@ export function SessionsPage({projects, refreshKey = 0}) {
           {selected?.resumable && <div className="nested-section">
             <h3>恢复到私聊会话</h3>
             <div className="toolbar">
-              <label>私聊入口
+              <label className="toolbar-wide">私聊入口
                 <select aria-label="恢复入口" value={entry} onChange={e => setEntry(e.target.value)}>
                   {entries.map(item => <option key={item.entryRef} value={item.entryRef}>{item.label}</option>)}
                 </select>
