@@ -342,6 +342,10 @@ export function bugWatchOverview(gateway, { watchId } = {}) {
   const { bugWatch } = gateway;
   return {
     available: Boolean(bugWatch),
+    meeglePreference: gateway.workflow?.catalog?.preferences?.() ?? null,
+    projectTargets: Object.fromEntries((gateway.workflow?.projects?.() ?? []).map(p => [p.id, {
+      releaseTargets: p.releaseTargets ?? [], environments: p.environments ?? [],
+    }])),
     agentCapabilities: agentCapabilities(gateway).backends,
     evolutionEnabled: Boolean(gateway.evolution),
     projects: Object.keys(gateway.config?.projects ?? {}),

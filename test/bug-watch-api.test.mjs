@@ -49,7 +49,7 @@ async function fixture(t, { monitor, runAgent } = {}) {
     assert.equal(response.status, expectedStatus, JSON.stringify(data));
     return data;
   }
-  return { api, config, dir, origin, cookie, store };
+  return { api, config, dir, origin, cookie, store, workflow };
 }
 
 test('paired Workbench returns an empty BugWatch overview with available projects', async t => {
@@ -58,9 +58,23 @@ test('paired Workbench returns an empty BugWatch overview with available project
   assert.deepEqual(agentCapabilities.map(row => row.id), overview.agents);
   assert.ok(agentCapabilities.every(row => row.domains.bugWatch && !row.available));
   assert.deepEqual(overview, {
-    evolutionEnabled: false,
+    evolutionEnabled: false, meeglePreference: null, projectTargets: {},
     available: true, projects: ['p'], agents: ['codex', 'claude', 'pi', 'agy'],
     defaultKnowledgeBaseDir: join(config.stateDir, 'knowledge'), watches: [], runs: [],
+  });
+});
+
+test('BugWatch prefill exposes only release targets and environments per workflow project', async t => {
+  const { api, workflow } = await fixture(t);
+  const preference = { profile: 'default', space: 'team', types: ['bug'], revision: 2 };
+  const releaseTargets = [{ id: 'qa', branch: 'develop' }], environments = ['test'];
+  workflow.catalog = { preferences: () => preference };
+  workflow.projects = () => [{ id: 'p', root: '/private', releaseTargets, environments }, { id: 'other' }];
+  const overview = await api();
+  assert.deepEqual(overview.projects, ['p']);
+  assert.deepEqual(overview.meeglePreference, preference);
+  assert.deepEqual(overview.projectTargets, {
+    p: { releaseTargets, environments }, other: { releaseTargets: [], environments: [] },
   });
 });
 

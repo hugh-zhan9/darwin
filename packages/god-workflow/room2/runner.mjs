@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { WorkbenchError, requireValue } from '../../god-core/errors.mjs';
 import { assertExecutable, canExecute } from '../../god-core/runtime-compat.mjs';
 import {
-  createRoom2Workspace, discoverRepositories, git, grantDirectory, grantRoom2Workspace,
-  projectDirectory, removeRoom2Workspace
+  createRoom2Workspace, diffSummary, discoverRepositories, git, grantDirectory, grantRoom2Workspace,
+  inspectRoom2Workspace, projectDirectory, removeRoom2Workspace, snapshotRepoBaseline
 } from '../../god-core/workspaces.mjs';
 import { safeError } from '../../../src/diagnostics.mjs';
 import { DEFAULT_ROOM2_BACKENDS, Room2McpBridge, buildRoom2Tools, createRoom2McpServer, createRoom2ToolExecutor, parseMentions } from './tools.mjs';
+import { getPlaybook } from './playbooks.mjs';
 import { buildInitialPrompt, buildWakeupPrompt } from './prompts.mjs';
 
 const supportedBackends = ['codex', 'claude', 'agy'];
@@ -17,6 +18,14 @@ const messageView = row => ({
   id: row.id, seq: row.seq, senderKind: row.sender_kind, senderName: row.sender_name,
   mentions: JSON.parse(row.mentions_json), kind: row.kind, body: row.body, createdAt: row.created_at
 });
+
+function worktreeSnapshot(room, member, removed) {
+  const { name, branch, base_commit, workspace_path } = member;
+  return {
+    name, branch, ...diffSummary(room.repoRoots[0], base_commit, 'refs/heads/' + branch),
+    merged: inspectRoom2Workspace(room.directory, workspace_path, branch).merged, removed, capturedAt: Date.now()
+  };
+}
 
 function validateText(text) {
   requireValue(typeof text === 'string' && text.trim() && text.length <= 20000 && !text.includes('\0'),
@@ -108,10 +117,12 @@ export class Room2Runner {
     this.w.track(this.schedule(id).catch(error => this.g.log?.('Room2 调度失败：' + safeError(error))));
   }
 
-  async start({ projectId, title, goal, directory, coordinatorBackend, coordinatorModel, sourceKey = null, requirementRef, notifyFeishu = false, requestKey }) {
+  async start({ projectId, title, goal, directory, playbookId, coordinatorBackend, coordinatorModel, sourceKey = null, requirementRef, notifyFeishu = false, requestKey }) {
     const project = this.w.project(projectId);
     requireValue(typeof title === 'string' && title.trim(), 'invalid_title', '请输入房间标题。', 400);
     validateText(goal);
+    const playbook = getPlaybook(playbookId);
+    requireValue(playbookId == null || playbookId === '' || playbook, 'invalid_playbook', '未知的小黑屋剧本。', 400);
     requirementRef = normalizeRequirementRef(requirementRef);
     const dir = projectDirectory(this.config, projectId, directory);
     grantDirectory(this.config, projectId, dir);
@@ -125,12 +136,14 @@ export class Room2Runner {
     const fallbackBackend = this.availableBackends()[0] ?? enabled[0];
     const backend = coordinatorBackend ?? (enabled.includes(project.executor) && this.g.agents.get(project.executor)?.available ? project.executor : fallbackBackend);
     const model = await this.resolveModel(backend, dir, coordinatorModel);
+    const repoBaselines = repoRoots.map(snapshotRepoBaseline);
     const op = this.db.operation('room2-start:' + projectId, requestKey,
-      { title, goal, directory: dir, coordinatorBackend, coordinatorModel, sourceKey, requirementRef, notifyFeishu: !!notifyFeishu }, () => {
+      { title, goal, directory: dir, playbookId: playbook?.id, coordinatorBackend, coordinatorModel, sourceKey, requirementRef, notifyFeishu: !!notifyFeishu }, () => {
         const roomId = randomUUID(), now = Date.now();
         this.db.save('delivery', {
           id: roomId, executionMode: 'room/v2', minReader: 4, roomId, project: projectId, title, stage: 'room',
           state: 'running', active: true, directory: dir, repositories: repoRoots, notifyFeishu: !!notifyFeishu,
+          repoBaselines, playbookId: playbook?.id ?? null, completionPolicy: playbook?.completionPolicy ?? null,
           summary: goal.slice(0, 200), sourceKey, ...(requirementRef ? { requirementRef } : {}), createdAt: now
         });
         this.sql.prepare(`INSERT INTO wb_room2_rooms
@@ -272,10 +285,16 @@ export class Room2Runner {
     const current = this.member(roomId, name);
     if (current.state === 'killed') return { name, state: 'killed', worktreeCleaned };
     requireValue(current.state !== 'working', 'member_busy', '成员已开始新轮次，未移除。');
-    if (worktreeCleaned) removeRoom2Workspace(this.config, room.repoRoots[0], room.directory, target.workspace_path, target.branch, { force });
+    const snapshot = worktreeCleaned && target.branch && target.base_commit && worktreeSnapshot(room, target, true);
     this.db.atomic(() => {
+      if (snapshot) {
+        const delivery = this.db.get('delivery', roomId);
+        const prior = (delivery.worktreeSnapshots ?? []).filter(item => item.name !== name);
+        this.db.update('delivery', roomId, delivery.revision, { worktreeSnapshots: [...prior, snapshot] });
+      }
       this.setMemberState(roomId, name, 'killed');
       this.insertMessage(roomId, { seq: this.lastMessage(roomId).seq + 1, senderKind: 'system', senderName: 'system', kind: 'notice', text, mentions: [] });
+      if (worktreeCleaned) removeRoom2Workspace(this.config, room.repoRoots[0], room.directory, target.workspace_path, target.branch, { force });
     });
     this.stopDispatch(roomId, name);
     this.bridge.revoke(roomId, name);
@@ -337,7 +356,8 @@ export class Room2Runner {
           return;
         }
         const prompt = (member.last_read_seq === 0 ? buildInitialPrompt : buildWakeupPrompt)({
-          room, member, members: this.members(roomId), messages, availableBackends: schemaBackends
+          room, member, members: this.members(roomId), messages, availableBackends: schemaBackends,
+          playbook: member.role === 'coordinator' ? getPlaybook(room.delivery.playbookId) : undefined
         });
         turn = { runId: run.id, turnId: null, posted: false, lastText: '', bridgeServer };
         this.store.updateRun(run.id, { sessionId });
@@ -499,6 +519,12 @@ export class Room2Runner {
       'forbidden', '只有主协调员可以标记房间完成。', 403);
     const busy = this.members(roomId).filter(m => m.name !== callerName && ['working', 'queued'].includes(m.state));
     requireValue(!busy.length, 'members_busy', `仍有成员正在执行（${busy.map(m => m.name).join('、')}），请等待完成或移除后再收口。`, 409);
+    if (this.room(roomId).delivery.completionPolicy?.requireVerifier) {
+      const verdict = this.sql.prepare(`SELECT 1 FROM wb_room2_messages msg
+        JOIN wb_room2_members m ON m.room_id=msg.room_id AND m.name=msg.sender_name
+        WHERE msg.room_id=? AND msg.sender_kind='member' AND msg.kind='verdict' AND m.role='verifier' LIMIT 1`).get(roomId);
+      requireValue(verdict, 'verifier_required', '当前剧本要求独立验收员（verifier）发布 verdict 结论后才能收口。', 409);
+    }
     this.markPostedInTurn(roomId, callerName);
     const view = this.complete(roomId, summary);
     return { roomId, state: view.room.state, summary: view.summary, lastSeq: view.room.lastSeq };
@@ -510,13 +536,36 @@ export class Room2Runner {
     const room = this.room(roomId);
     requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
     if (room.state === 'completed') return this.view(roomId);
+    const { delivery } = room;
+    const members = this.members(roomId);
+    const repos = (delivery.repoBaselines ?? []).map(({ repoRoot, head, dirty }) => {
+      const diff = diffSummary(repoRoot, head);
+      let dirtyAfter = null;
+      if (!diff.indeterminate) {
+        try { dirtyAfter = git(repoRoot, ['status', '--porcelain']) !== ''; } catch { dirtyAfter = null; }
+      }
+      return { repoRoot, ...diff, dirtyBefore: dirty, dirtyAfter };
+    });
+    const branches = members.filter(m => m.workspace_mode === 'worktree' && m.state !== 'killed')
+      .map(m => worktreeSnapshot(room, m, false));
+    const verdicts = this.sql.prepare(`SELECT msg.seq, msg.sender_name AS member, m.role, msg.body
+      FROM wb_room2_messages msg LEFT JOIN wb_room2_members m
+        ON msg.sender_kind='member' AND m.room_id=msg.room_id AND m.name=msg.sender_name
+      WHERE msg.room_id=? AND msg.kind='verdict' ORDER BY msg.seq`).all(roomId);
+    const handoffs = this.sql.prepare(`SELECT seq, sender_name AS member, body FROM wb_room2_messages
+      WHERE room_id=? AND kind='handoff' ORDER BY seq DESC LIMIT 10`).all(roomId).reverse();
+    const receipt = {
+      revision: (delivery.receipt?.revision ?? 0) + 1, summary: cleanSummary, completedAt: Date.now(),
+      playbookId: delivery.playbookId ?? null, repos, branches: [...branches, ...(delivery.worktreeSnapshots ?? [])],
+      verdicts, handoffs
+    };
     this.db.atomic(() => {
-      this.setRoomState(room, 'completed', { state: 'completed', active: false, summary: cleanSummary });
+      this.setRoomState(room, 'completed', { state: 'completed', active: false, summary: cleanSummary, receipt });
       this.insertMessage(roomId, {
         seq: this.lastMessage(roomId).seq + 1, senderKind: 'system', senderName: 'system', text: `房间已完成：${cleanSummary.slice(0, 500)}`, kind: 'notice', mentions: ['user']
       });
     });
-    this.stopQueued(roomId, this.members(roomId));
+    this.stopQueued(roomId, members);
     this.w.changed(roomId);
     return this.view(roomId);
   }
@@ -643,7 +692,7 @@ export class Room2Runner {
       state: room.state, hopCount: room.hop_count, revision: room.revision, lastSeq: this.lastMessage(roomId).seq,
       members: this.members(roomId).map(m => ({
         name: m.name, role: m.role, backend: m.backend, model: m.model, workspaceMode: m.workspace_mode,
-        workspacePath: m.workspace_path, branch: m.branch, state: m.state, lastReadSeq: m.last_read_seq, addedBy: m.added_by
+        workspacePath: m.workspace_path, branch: m.branch, baseCommit: m.base_commit, state: m.state, lastReadSeq: m.last_read_seq, addedBy: m.added_by
       }))
     };
   }

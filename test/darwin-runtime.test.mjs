@@ -206,7 +206,7 @@ test('all three modes allow read tools and read actions without confirming', asy
     read: [''], grep: [''], find: [''], ls: [''], darwin_tea: [''],
     darwin_history: ['list'], darwin_memory: ['recall', 'status'],
     darwin_issues: ['list', 'view'], darwin_delivery: ['list', 'status'],
-    darwin_room: ['list', 'templates', 'status'],
+    darwin_room: ['list', 'templates', 'playbooks', 'status'],
   };
   for (const mode of ['plan', 'auto-edit', 'full-auto']) {
     const guard = createPermissionGuard({ getMode: () => mode, confirm: () => assert.fail('read should not ask') });
@@ -1751,9 +1751,11 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
   mkdirSync(stateDir);
   writeFileSync(join(stateDir, 'workbench.json'), JSON.stringify({ origin, bootstrap: 'bootstrap' }));
   const requests = [];
-  t.mock.method(globalThis, 'fetch', async url => {
+  let startBody;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
     const { pathname } = new URL(url);
     requests.push(pathname);
+    if (pathname === '/api/rooms/v2/start') startBody = JSON.parse(options.body);
     if (pathname === '/api/pair') return Response.json({ csrf: 'csrf' }, { headers: { 'Set-Cookie': 'god_workbench=abc' } });
     return Response.json({
       '/api/tickets': { url: `${origin}/#ticket=pair-ticket` },
@@ -1768,6 +1770,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       '/api/room-templates': { items: [{ id: 'team', revision: 1 }] },
       '/api/rooms/prepare': { canStart: true, integrationDigest: 'digest', prepareHash: 'hash' },
       '/api/rooms/start': { deliveryId: 'new-delivery', roomId: 'new-room', state: 'ready' },
+      '/api/rooms/v2/playbooks': { playbooks: [{ id: 'investigate', name: '只读排查', guidance: '排查根因' }] },
       '/api/rooms/v2/start': { deliveryId: 'new-delivery', roomId: 'new-room', state: 'active' },
     }[pathname]);
   });
@@ -1870,6 +1873,9 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       input.write('\x1b[B'.repeat(3) + '\r');
       await speedChanged;
 
+      const playbooks = visible(output, /只读排查/);
+      input.write('/room playbooks\r');
+      assert.match(await playbooks, /investigate/);
       const rooms = visible(output, /选择要挂载的小黑屋（进行中）/);
       input.write('/room \r');
       assert.match(await rooms, /Existing room/);
@@ -1878,12 +1884,13 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       await roomStatus;
 
       const roomApproval = visible(output, /允许执行 darwin_room/);
-      input.write('/room New room\r');
-      assert.match(await roomApproval, /start · New room/);
+      input.write('/room --playbook investigate New room\r');
+      assert.match(await roomApproval, /start · New room · investigate/);
       assert.ok(!requests.includes('/api/sources/local'));
       const roomStarted = visible(output, /\?delivery=new-delivery/);
       input.write('y');
       assert.match(await roomStarted, /小黑屋已发起：New room/);
+      assert.deepEqual([startBody.title, startBody.goal, startBody.playbookId], ['New room', 'New room', 'investigate']);
       input.write('\x04');
     } else input.end();
     await done;

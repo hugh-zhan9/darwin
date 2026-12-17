@@ -149,6 +149,43 @@ export function grantRoom2Workspace(config, roomId, memberName, worktreePath) {
   return grantWorkspace(config, basename(worktreePath), worktreePath);
 }
 
+function resolveCommit(repoRoot, ref) {
+  if (!ref) return null;
+  try {
+    return git(repoRoot, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`]);
+  } catch (error) {
+    if (error.status !== 1) throw error;
+    return null;
+  }
+}
+
+export function snapshotRepoBaseline(repoRoot) {
+  return { repoRoot, head: resolveCommit(repoRoot, 'HEAD'), dirty: git(repoRoot, ['status', '--porcelain']) !== '' };
+}
+
+export function diffSummary(repoRoot, baseCommit, headRef = 'HEAD', maxFiles = 50) {
+  if (!existsSync(repoRoot)) return { baseCommit, headCommit: null, filesChanged: 0, insertions: 0, deletions: 0, truncated: false, files: [], indeterminate: true };
+  const headCommit = resolveCommit(repoRoot, headRef);
+  const summary = { baseCommit, headCommit, filesChanged: 0, insertions: 0, deletions: 0, truncated: false, files: [] };
+  const base = resolveCommit(repoRoot, baseCommit);
+  if (!base || !headCommit) return { ...summary, indeterminate: true };
+  const rows = git(repoRoot, ['diff', '--numstat', '-z', `${base}..${headCommit}`, '--']).split('\0');
+  for (let i = 0; i < rows.length - 1; i++) {
+    const [, added, deleted, filename] = /^([\d-]+)\t([\d-]+)\t(.*)$/s.exec(rows[i]);
+    // With -z, renames have an empty filename followed by the old and new paths.
+    if (!filename) i += 2;
+    const path = filename || rows[i];
+    const insertions = added === '-' ? 0 : Number(added);
+    const deletions = deleted === '-' ? 0 : Number(deleted);
+    summary.filesChanged++;
+    summary.insertions += insertions;
+    summary.deletions += deletions;
+    if (summary.files.length < maxFiles) summary.files.push({ path, insertions, deletions });
+    else summary.truncated = true;
+  }
+  return summary;
+}
+
 export function inspectRoom2Workspace(deliveryCwd, worktreePath, branch) {
   const dirty = existsSync(worktreePath) && git(worktreePath, ['status', '--porcelain']) !== '';
   const ref = `refs/heads/${branch}`;

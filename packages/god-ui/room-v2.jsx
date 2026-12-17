@@ -5,6 +5,13 @@ import { Dialog, Markdown } from './components.jsx';
 
 const BACKEND_LABELS = { codex: 'Codex', claude: 'Claude', agy: 'AGY' };
 const ROLE_LABELS = { coordinator: '协调员', worker: '协作者', verifier: '验收员' };
+const BUILTIN_PLAYBOOKS = [
+  { id: 'general', name: '通用协作', description: '单协调员起手，按需自主拆解与召集成员。', completionPolicy: { requireVerifier: false } },
+  { id: 'investigate', name: '只读排查', description: '只读定位根因并输出文件路径、行号与调用链证据，不修改代码。', completionPolicy: { requireVerifier: false } },
+  { id: 'feature-review', name: '开发 + 独立验收', description: '隔离 worktree 编写改动，合并后由独立验收员核验 diff 与测试。', completionPolicy: { requireVerifier: true } },
+  { id: 'compare-review', name: '双视角评审', description: '并行从架构风险与最小实现两个视角独立审阅并汇总结论。', completionPolicy: { requireVerifier: false } },
+];
+const PLAYBOOK_NAMES = Object.fromEntries(BUILTIN_PLAYBOOKS.map(p => [p.id, p.name]));
 const MEMBER_STATE_LABELS = {
   working: '工作中',
   queued: '排队中',
@@ -96,6 +103,7 @@ function pickDefaultBackend(project, ctxBackends) {
 
 export function Room2StartForm({
   projects = [],
+  playbooks = null,
   initialProjectId = '',
   initialDirectory = '',
   initialTitle = '',
@@ -108,6 +116,7 @@ export function Room2StartForm({
   onCancel,
 }) {
   const { backends: ctxBackends } = useAgentCapabilities();
+  const playbookList = Array.isArray(playbooks) && playbooks.length ? playbooks : BUILTIN_PLAYBOOKS;
   const initialProject = projects.find(p => p.id === initialProjectId) ?? projects[0];
   const [projectId, setProjectId] = useState(initialProjectId || initialProject?.id || '');
   const [directory, setDirectory] = useState(
@@ -115,7 +124,9 @@ export function Room2StartForm({
   );
   const [title, setTitle] = useState(initialTitle);
   const [goal, setGoal] = useState(initialGoal);
+  const [playbookId, setPlaybookId] = useState('');
   const [coordinatorBackend, setCoordinatorBackend] = useState(() => pickDefaultBackend(initialProject, ctxBackends));
+  const selectedPlaybook = playbookList.find(p => p.id === playbookId) ?? null;
   const [coordinatorModel, setCoordinatorModel] = useState('');
   const [notifyFeishu, setNotifyFeishu] = useState(initialNotify !== false);
   const [busy, setBusy] = useState(false);
@@ -191,6 +202,7 @@ export function Room2StartForm({
       directory: effectiveDirectory,
       coordinatorBackend,
       ...(coordinatorModel.trim() ? { coordinatorModel: coordinatorModel.trim() } : {}),
+      ...(playbookId ? { playbookId } : {}),
       ...(sourceKey ? { sourceKey } : {}),
       ...(requirementRef ? { requirementRef } : {}),
       notifyFeishu: effectiveNotify,
@@ -238,7 +250,7 @@ export function Room2StartForm({
         </div>
 
         <fieldset className="room2-start-fieldset" disabled={busy}>
-          <div className="room2-start-grid">
+          <div className="room2-start-meta">
             <label>
               协调员 Agent
               <AgentSelect
@@ -248,14 +260,33 @@ export function Room2StartForm({
               />
             </label>
             <label>
+              协作剧本
+              <select
+                aria-label="协作剧本"
+                value={playbookId}
+                onChange={e => { setPlaybookId(e.target.value); resetRetryState(); }}
+              >
+                <option value="">通用协作（默认）</option>
+                {playbookList.filter(p => p.id !== 'general').map(p => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            </label>
+            <label>
               模型 ID（可选）
               <input
                 value={coordinatorModel}
-                placeholder="留空沿用默认模型"
+                placeholder="默认模型"
                 onChange={e => { setCoordinatorModel(e.target.value); resetRetryState(); }}
               />
             </label>
           </div>
+          {selectedPlaybook && (
+            <p className="subtle room2-playbook-hint">
+              {selectedPlaybook.description}
+              {selectedPlaybook.completionPolicy?.requireVerifier ? ' · 要求独立验收员发布结论后方可收口。' : ''}
+            </p>
+          )}
         </fieldset>
 
         <footer className="room2-start-foot">
@@ -296,7 +327,7 @@ export function Room2StartForm({
 
       <form onSubmit={handleSubmit}>
         <fieldset className="room2-start-fieldset" disabled={busy}>
-          <div className="room2-start-meta">
+          <div className="room2-start-meta room2-start-meta-4">
             <label>
               工程项目
               {projects.length ? (
@@ -317,6 +348,20 @@ export function Room2StartForm({
             </label>
 
             <label>
+              协作剧本
+              <select
+                aria-label="协作剧本"
+                value={playbookId}
+                onChange={e => { setPlaybookId(e.target.value); resetRetryState(); }}
+              >
+                <option value="">通用协作（默认）</option>
+                {playbookList.filter(p => p.id !== 'general').map(p => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            </label>
+
+            <label>
               协调员 Agent
               <AgentSelect
                 domain="room2"
@@ -334,6 +379,12 @@ export function Room2StartForm({
               />
             </label>
           </div>
+          {selectedPlaybook && (
+            <p className="subtle room2-playbook-hint">
+              {selectedPlaybook.description}
+              {selectedPlaybook.completionPolicy?.requireVerifier ? ' · 要求独立验收员发布结论后方可收口。' : ''}
+            </p>
+          )}
 
           <label className="room2-start-wide">
             执行目录
@@ -396,6 +447,133 @@ export function Room2StartForm({
           </div>
         </footer>
       </form>
+    </section>
+  );
+}
+
+function Room2ReceiptCard({ receipt }) {
+  const [copiedBranch, setCopiedBranch] = useState(null);
+  const repos = receipt.repos ?? [];
+  const branches = receipt.branches ?? [];
+  const verdicts = receipt.verdicts ?? [];
+  const verifierVerdicts = verdicts.filter(v => v.role === 'verifier');
+  const totalFiles = repos.reduce((sum, r) => sum + (r.filesChanged || 0), 0);
+  const totalIns = repos.reduce((sum, r) => sum + (r.insertions || 0), 0);
+  const totalDel = repos.reduce((sum, r) => sum + (r.deletions || 0), 0);
+
+  function copyMerge(branch) {
+    const cmd = `git merge --no-ff ${branch}`;
+    void navigator.clipboard?.writeText?.(cmd);
+    setCopiedBranch(branch);
+    setTimeout(() => setCopiedBranch(cur => (cur === branch ? null : cur)), 2000);
+  }
+
+  return (
+    <section className="panel room2-receipt" aria-label="交付收口清单">
+      <header className="row between room2-receipt-head">
+        <div className="row">
+          <h2>交付收口清单</h2>
+          {receipt.revision && <span className="cap-chip">v{receipt.revision}</span>}
+          {receipt.playbookId && (
+            <span className="cap-chip">剧本：{PLAYBOOK_NAMES[receipt.playbookId] ?? receipt.playbookId}</span>
+          )}
+          {verifierVerdicts.length > 0 ? (
+            <span className="status success">已获独立验收（{verifierVerdicts.length}）</span>
+          ) : verdicts.length > 0 ? (
+            <span className="status neutral">成员自报结论（{verdicts.length}）</span>
+          ) : (
+            <span className="status neutral">无独立验收记录</span>
+          )}
+        </div>
+        <div className="row">
+          {(totalFiles > 0 || totalIns > 0 || totalDel > 0) && (
+            <span className="cap-chip enabled">
+              {totalFiles} 文件 · <span className="room2-diff-add">+{totalIns}</span> / <span className="room2-diff-del">-{totalDel}</span>
+            </span>
+          )}
+          {branches.length > 0 && <span className="cap-chip">{branches.length} 分支</span>}
+          {receipt.completedAt && <small className="subtle">{formatTime(receipt.completedAt)}</small>}
+        </div>
+      </header>
+
+      {receipt.summary && <p className="room2-receipt-summary">{receipt.summary}</p>}
+
+      {verdicts.length > 0 && (
+        <div className="room2-receipt-verdicts">
+          {verdicts.map(item => (
+            <div className="room2-receipt-verdict" key={item.seq}>
+              <div className="row between">
+                <div className="row">
+                  <strong>@{item.member}</strong>
+                  <span className={'cap-chip' + (item.role === 'verifier' ? ' enabled' : '')}>
+                    {item.role === 'verifier' ? '独立验收员' : '成员自报'}
+                  </span>
+                </div>
+                <span className="room2-msg-seq">#{item.seq}</span>
+              </div>
+              <p>{item.body}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {(repos.length > 0 || branches.length > 0) && (
+        <details className="subtle-details" style={{ margin: 0 }}>
+          <summary>
+            变更文件与分支明细（{repos.length} 仓库{branches.length ? ` · ${branches.length} 分支` : ''}）
+          </summary>
+          {repos.map((repo, idx) => (
+            <div className="room2-receipt-branch" key={repo.repoRoot || idx}>
+              <div className="row between">
+                <code>{repo.repoRoot}</code>
+                <small className="subtle">
+                  {repo.indeterminate
+                    ? '基线不可确定'
+                    : `${repo.filesChanged} 文件 (+${repo.insertions}/-${repo.deletions})${repo.dirtyAfter ? ' · 含未提交改动' : ''}`}
+                </small>
+              </div>
+              {repo.files?.length > 0 && (
+                <ul className="room2-receipt-files">
+                  {repo.files.map(file => (
+                    <li key={file.path}>
+                      <code>{file.path}</code>
+                      <span>
+                        <span className="room2-diff-add">+{file.insertions}</span>
+                        {' / '}
+                        <span className="room2-diff-del">-{file.deletions}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+          {branches.map(item => (
+            <div className="room2-receipt-branch" key={item.name + ':' + item.branch}>
+              <div className="row between">
+                <div className="row">
+                  <strong>@{item.name}</strong>
+                  <code className="room2-branch-pill">{item.branch}</code>
+                  <span className={'cap-chip' + (item.merged ? ' enabled' : '')}>
+                    {item.merged ? '已合并' : '未合并'}
+                  </span>
+                  {item.removed && <span className="cap-chip">工作区已清理</span>}
+                </div>
+                {!item.merged && !item.removed && (
+                  <button type="button" className="text-button" onClick={() => copyMerge(item.branch)}>
+                    {copiedBranch === item.branch ? '已复制命令' : '复制 merge 命令'}
+                  </button>
+                )}
+              </div>
+              {!item.indeterminate && (
+                <small className="subtle">
+                  {item.filesChanged} 文件 (+{item.insertions}/-{item.deletions})
+                </small>
+              )}
+            </div>
+          ))}
+        </details>
+      )}
     </section>
   );
 }
@@ -742,6 +920,9 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
           <div className="room2-title-row">
             <span className="cap-chip enabled">Swarm · room/v2</span>
             {roomProject && <span className="cap-chip">{roomProject}</span>}
+            {d.playbookId && (
+              <span className="cap-chip">剧本：{PLAYBOOK_NAMES[d.playbookId] ?? d.playbookId}</span>
+            )}
             {d.requirementRef?.objectId && (
               <span className="cap-chip">
                 来源 {d.requirementRef.type || '需求'} #{d.requirementRef.objectId}
@@ -779,6 +960,8 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
           </div>
         )}
       </header>
+
+      {d.receipt && <Room2ReceiptCard receipt={d.receipt} />}
 
       {roomState === 'active' && d.state === 'waiting' && (
         <section className="alert room2-hop-alert" role="status">

@@ -40,7 +40,7 @@ const interruptedSse = `OpenAI stream was interrupted. ${malformedSse}`;
 const readActions = {
   darwin_history: ['list'], darwin_memory: ['recall', 'status'],
   darwin_issues: ['list', 'view'], darwin_delivery: ['list', 'status'],
-  darwin_room: ['list', 'templates', 'status'],
+  darwin_room: ['list', 'templates', 'playbooks', 'status'],
 };
 export const commands = [
   { name: '/help', description: '查看命令与快捷键', takesArg: false },
@@ -819,7 +819,7 @@ export function formatApprovalPreview(toolName, args, config) {
       }).join('\n');
     }
     case 'darwin_room': {
-      const preview = [args.action, args.title ?? args.deliveryId, args.templateId, args.body, args.acceptance, args.text].filter(Boolean).join(' · ');
+      const preview = [args.action, args.title ?? args.deliveryId, args.playbookId, args.templateId, args.body, args.acceptance, args.text].filter(Boolean).join(' · ');
       return preview.length > 500 ? preview.slice(0, 499) + '…' : preview;
     }
     default: {
@@ -1829,6 +1829,11 @@ export async function runDarwinCli({
         case '/room': {
           const toolName = 'darwin_room';
           const tool = active.session.getToolDefinition(toolName);
+          if (value === 'playbooks') {
+            const result = await tool.execute('/room', { action: 'playbooks' }, signal);
+            show(result.content[0].text);
+            break;
+          }
           const controlMatch = /^(pause|resume|cancel|open|status)(?:\s+([\w-]+))?$/.exec(value);
           if (controlMatch) {
             const [, subAction, explicitId] = controlMatch;
@@ -1838,7 +1843,9 @@ export async function runDarwinCli({
             if (!entry) throw new Error(`当前会话未挂载该小黑屋（${deliveryId}），请先执行 /room 选择挂载。`);
             if (subAction === 'status') {
               await syncRoom(entry);
-              show(formatRoomStatus({ title: entry.title, state: entry.state, members: entry.members }, [], { url: entry.url, deliveryId }).replace(/\n\n暂无公开板消息。$/, ''));
+              const delivery = entry.executionMode === 'room/v2' && entry.state === 'completed'
+                ? await active.workbenchClient.get(`/api/deliveries/${encodeURIComponent(deliveryId)}`) : undefined;
+              show(formatRoomStatus({ title: entry.title, state: entry.state, members: entry.members }, [], { url: entry.url, deliveryId, delivery }).replace(/\n\n暂无公开板消息。$/, ''));
               break;
             }
             if (subAction === 'open') {
@@ -1864,15 +1871,18 @@ export async function runDarwinCli({
             break;
           }
           if (value) {
-            const args = { action: 'start', title: value };
+            const match = /^--playbook\s+(\S+)\s+(.+)$/s.exec(value);
+            if (!match && /^--playbook(?:\s|$)/.test(value)) throw new Error('用法：/room --playbook <id> <目标>');
+            const title = match ? match[2] : value;
+            const args = { action: 'start', title, ...(match ? { playbookId: match[1] } : {}) };
             const decision = await active.guard({ toolName, input: args });
             if (decision?.block) show(decision.reason);
             else {
               const started = await tool.execute('/room', args, signal);
               const banner = started.content[0].text;
               if (started.details?.deliveryId) {
-                if (ui) show(`已发起并关联小黑屋：${value}（${started.details.deliveryId.slice(0, 8)}）· 按 ↓ 或 Ctrl+G 随时切入查看`, { view: 'main' });
-                await mountRoom({ ...started.details, title: value }, { switchTo: Boolean(ui), banner });
+                if (ui) show(`已发起并关联小黑屋：${title}（${started.details.deliveryId.slice(0, 8)}）· 按 ↓ 或 Ctrl+G 随时切入查看`, { view: 'main' });
+                await mountRoom({ ...started.details, title }, { switchTo: Boolean(ui), banner });
                 if (!ui) show(banner);
               } else show(banner);
             }

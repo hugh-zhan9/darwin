@@ -320,7 +320,7 @@ test('room lists both execution modes without template actions and pages status 
   const get = t.mock.fn(async path => responses[path]);
   const room = tool('room', { workbenchClient: { origin, get } });
   assert.deepEqual((await room.execute('call', { action: 'list' })).details, rows.map(row => ({ ...row, url: `${origin}/?delivery=${row.id}` })));
-  assert.deepEqual(room.parameters.properties.action.enum, ['list', 'status', 'start', 'message']);
+  assert.deepEqual(room.parameters.properties.action.enum, ['list', 'playbooks', 'status', 'start', 'message']);
   assert.equal('templateId' in room.parameters.properties, false);
   assert.deepEqual(get.mock.calls.map(call => call.arguments), [['/api/deliveries']]);
   for (const [row, route] of [[rows[0], 'room'], [rows[1], 'room2']]) {
@@ -342,6 +342,33 @@ test('room lists both execution modes without template actions and pages status 
   }
 });
 
+test('room lists playbooks and displays the saved delivery receipt with independent verdicts', async () => {
+  const playbooks = [{ id: 'investigate', name: '只读排查', guidance: '检查调用链' }];
+  const receipt = {
+    repos: [{ filesChanged: 2, insertions: 4, deletions: 1 }, { filesChanged: 1, insertions: 2, deletions: 1 }],
+    branches: [{ branch: 'room/dev', removed: true, merged: true }],
+    verdicts: [{ role: 'verifier', member: 'qa', body: '需要修改\n补充测试' }, { role: 'worker', member: 'dev', body: 'PASS' }]
+  };
+  const room = tool('room', { workbenchClient: { async get(path) {
+    return {
+      '/api/rooms/v2/playbooks': { playbooks },
+      '/api/deliveries/d': { executionMode: 'room/v2', receipt },
+      '/api/deliveries/d/room2': { state: 'completed' },
+      '/api/deliveries/d/room2/messages': { messages: [] },
+    }[path];
+  } } });
+  assert.equal(room.parameters.properties.playbookId.type, 'string');
+  const list = await room.execute('call', { action: 'playbooks' });
+  assert.deepEqual(list.details, playbooks);
+  assert.match(list.content[0].text, /investigate.*只读排查.*检查调用链/);
+  const status = await room.execute('call', { action: 'status', deliveryId: 'd' });
+  const text = status.content[0].text;
+  assert.match(text, /改动 3 文件 \+6\/-2/);
+  assert.match(text, /room\/dev.*已合并.*已移除/);
+  assert.match(text, /独立验收：1 条.*qa.*需要修改 补充测试/);
+  assert.doesNotMatch(text, /PASS/);
+});
+
 test('room start posts directly to v2 with the goal and coordinator settings', async t => {
   const origin = 'http://127.0.0.1:3456';
   const started = { deliveryId: 'delivery-2', roomId: 'room-2', state: 'ready' };
@@ -349,7 +376,7 @@ test('room start posts directly to v2 with the goal and coordinator settings', a
   const post = t.mock.fn(async () => ({ ...started, created: true }));
   const room = tool('room', { workbenchClient: { origin, get, post } });
   const out = await room.execute('call', {
-    action: 'start', title: ' Local requirement ', body: ' Do it ', acceptance: ' It works ', backend: 'agy', model: 'agy-model',
+    action: 'start', title: ' Local requirement ', playbookId: 'general', body: ' Do it ', acceptance: ' It works ', backend: 'agy', model: 'agy-model',
   });
   const url = `${origin}/?delivery=${started.deliveryId}`;
   assert.deepEqual(out.details, { ...started, executionMode: 'room/v2', url });
@@ -360,7 +387,7 @@ test('room start posts directly to v2 with the goal and coordinator settings', a
   assert.match(requestKey, /^[0-9a-f-]{36}$/);
   assert.deepEqual([path, input], ['/api/rooms/v2/start', {
     projectId: 'project', title: 'Local requirement', goal: 'Do it\n\n验收标准：\nIt works', directory: '/repo',
-    coordinatorBackend: 'agy', coordinatorModel: 'agy-model',
+    playbookId: 'general', coordinatorBackend: 'agy', coordinatorModel: 'agy-model',
   }]);
 });
 

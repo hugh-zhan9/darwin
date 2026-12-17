@@ -7,7 +7,20 @@ import { requireValue } from '../god-core/errors.mjs';
 export function attention(w,d){
   if(d.executionMode==='room/v2'){
     const room=w.room2.status(d.id),last=w.room2.lastMessage(d.id);
-    if(room.state==='completed')return {kind:'room2_completed',seq:last?.seq??0,reason:d.summary||'小黑屋协作已完成。'};
+    if(room.state==='completed'){
+      let files=0,ins=0,del=0;
+      for(const repo of d.receipt?.repos??[]){
+        files+=repo.filesChanged;
+        ins+=repo.insertions;
+        del+=repo.deletions;
+      }
+      const count=d.receipt?.verdicts.filter(v=>v.role==='verifier').length??0;
+      const stats=[];
+      if(files)stats.push(`改动 ${files} 文件 +${ins}/-${del}`);
+      if(count)stats.push(`独立验收 ${count} 条`);
+      const reason=(d.summary||'小黑屋协作已完成。')+(stats.length?`（${stats.join('，')}）`:'');
+      return {kind:'room2_completed',seq:last?.seq??0,reason};
+    }
     if(room.state==='paused'&&last?.sender_kind==='system'&&JSON.parse(last.mentions_json).includes('user'))return {kind:'room2_hop_paused',seq:last.seq,reason:last.body};
     if(last&&last.sender_kind!=='user'&&JSON.parse(last.mentions_json).includes('user'))return {kind:'room2_mention_user',seq:last.seq,reason:`${last.sender_name}：${last.body}`};
     return null;

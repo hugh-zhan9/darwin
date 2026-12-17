@@ -1,8 +1,14 @@
 const memberStatus = members => members.map(member => `- ${member.name}（${member.role}）: ${member.state}`).join('\n');
 const unread = messages => messages.map(message => `[#${message.seq}] ${message.senderName} (${message.kind}): ${message.body}`).join('\n');
 
-export function buildInitialPrompt({ room, member, members, messages, availableBackends = ['codex', 'agy'] }) {
+export function buildInitialPrompt({ room, member, members, messages, playbook, availableBackends = ['codex', 'agy'] }) {
   const backendsLine = availableBackends.length ? availableBackends.join('、') : 'codex、agy';
+  const playbookSection = playbook ? [
+    '', '协作剧本：' + playbook.name, playbook.guidance,
+    ...playbook.suggestedRoster.map(m => `- 建议邀请 ${m.name}（${m.role} / ${m.workspaceMode}）：${m.brief}`),
+    ...(playbook.completionPolicy.requireVerifier ? ['必须等独立验收员（verifier）发布 kind=verdict 结论后才能收口。'] : []),
+    ''
+  ].join('\n') : '';
   return `你在小黑屋「${room.title}」中，与其它成员共同完成下列目标。
 房间目标：${room.goal}
 当前成员：${member.name}（${member.role}）
@@ -11,7 +17,7 @@ export function buildInitialPrompt({ room, member, members, messages, availableB
 交付目录：${room.directory}
 仓库：${room.repoRoots.join('、') || '无'}
 可用 Agent 后端：${backendsLine}（仅使用以上后端召集成员，不要选择未启用的后端）
-
+${playbookSection}
 成员状态
 ${memberStatus(members)}
 

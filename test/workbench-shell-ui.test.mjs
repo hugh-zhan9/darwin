@@ -10,7 +10,7 @@ import React, {act} from 'react';
 const dir = mkdtempSync('/tmp/darwin-shell-ui-');
 symlinkSync(resolve('node_modules'), join(dir, 'node_modules'));
 buildSync({
-  entryPoints: ['packages/god-ui/main.jsx', 'packages/god-ui/agent-select.jsx', 'packages/god-ui/automation.jsx'],
+  entryPoints: ['packages/god-ui/main.jsx', 'packages/god-ui/agent-select.jsx', 'packages/god-ui/automation.jsx', 'packages/god-ui/room-v2.jsx', 'packages/god-ui/bug-watch.jsx'],
   outdir: dir,
   outExtension: {'.js': '.mjs'},
   bundle: true,
@@ -41,6 +41,8 @@ const {createRoot} = await import('react-dom/client');
 const {App} = await import(pathToFileURL(join(dir, 'main.mjs')));
 const {AgentCapabilitiesContext, AgentSelect} = await import(pathToFileURL(join(dir, 'agent-select.mjs')));
 const {AutomationPage} = await import(pathToFileURL(join(dir, 'automation.mjs')));
+const {Room2StartForm, Room2Delivery} = await import(pathToFileURL(join(dir, 'room-v2.mjs')));
+const {BugWatchPanel} = await import(pathToFileURL(join(dir, 'bug-watch.mjs')));
 
 test.after(() => {
   delete globalThis.__DARWIN_NO_AUTO_MOUNT__;
@@ -142,4 +144,99 @@ test('AgentSelect preserves unavailable saved backend with diagnostic link and A
   await act(async () => root.render(React.createElement(AutomationPage, {})));
   const tabs = [...document.querySelectorAll('[aria-label="自动化视图"] button')].map(b => b.textContent);
   assert.deepEqual(tabs, ['定时任务', '缺陷哨兵']);
+});
+
+test('Room2StartForm sends selected playbookId and Room2Delivery renders structured delivery receipt', async t => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, options?.body && JSON.parse(options.body)]);
+    return {ok: true, json: async () => ({deliveryId: 'r2-1', messages: [], nextCursor: null})};
+  };
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => { await act(async () => root.unmount()); globalThis.fetch = originalFetch; });
+
+  await act(async () => root.render(React.createElement(Room2StartForm, {
+    compact: true,
+    initialProjectId: 'alpha',
+    initialDirectory: '/alpha',
+    initialTitle: '实现收口卡',
+    initialGoal: '补齐收口卡与测试',
+    onStarted: () => {}
+  })));
+  const playbookSelect = document.querySelector('select[aria-label="协作剧本"]');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set.call(playbookSelect, 'feature-review');
+    playbookSelect.dispatchEvent(new dom.window.Event('change', {bubbles: true}));
+  });
+  assert.match(document.body.textContent, /要求独立验收员发布结论后方可收口/);
+  await click('一键启动小黑屋');
+  assert.equal(calls[0][0], '/api/rooms/v2/start');
+  assert.equal(calls[0][1].playbookId, 'feature-review');
+
+  await act(async () => root.render(React.createElement(Room2Delivery, {
+    delivery: {
+      id: 'r2-1',
+      title: '实现收口卡',
+      project: 'alpha',
+      state: 'completed',
+      playbookId: 'feature-review',
+      room: {state: 'completed', directory: '/alpha', members: [], hopCount: 2},
+      members: [],
+      messages: [],
+      receipt: {
+        revision: 1,
+        summary: '已完成实现并通过验收。',
+        completedAt: Date.now(),
+        playbookId: 'feature-review',
+        repos: [{repoRoot: '/alpha', filesChanged: 2, insertions: 45, deletions: 8, files: [{path: 'src/a.mjs', insertions: 45, deletions: 8}]}],
+        branches: [{name: 'dev', branch: 'room/r2-1/dev', merged: false, removed: false, filesChanged: 2, insertions: 45, deletions: 8}],
+        verdicts: [{seq: 9, member: 'verifier', role: 'verifier', body: 'PASS: 全部测试通过'}]
+      }
+    },
+    refresh: () => {},
+    back: () => {},
+    perform: fn => fn()
+  })));
+  const receiptCard = document.querySelector('[aria-label="交付收口清单"]');
+  assert.ok(receiptCard);
+  assert.match(receiptCard.textContent, /已获独立验收（1）.*2 文件.*\+45.*-8.*已完成实现并通过验收.*PASS: 全部测试通过/s);
+});
+
+test('BugWatch WatchEditorDialog prefills Meegle space and project release target in one click', async t => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => ({
+    ok: true,
+    json: async () => url.startsWith('/api/automation/bug-watch') ? {
+      available: true,
+      projects: ['alpha'],
+      agents: ['codex', 'agy'],
+      meeglePreference: {profile: 'corp', space: 'space-99', types: ['story', 'issue']},
+      projectTargets: {
+        alpha: {
+          releaseTargets: [{id: 'rt-1', repoPath: 'svc/api', runnerId: 'runner-a', targetName: 'api-fat', environment: 'fat', endpoint: 'https://fat.example'}],
+          environments: []
+        }
+      },
+      watches: [],
+      runs: []
+    } : {}
+  });
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => { await act(async () => root.unmount()); globalThis.fetch = originalFetch; });
+
+  await act(async () => root.render(React.createElement(BugWatchPanel, {})));
+  await click('新建规则');
+  await click('一键填入 Meegle 空间');
+  const spaceInput = document.querySelector('input[placeholder="例如：66a1..."]');
+  assert.equal(spaceInput.value, 'space-99');
+  await click('部署后验收');
+  const presetSelect = document.querySelector('select[aria-label="从项目配置预填目标"]');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set.call(presetSelect, '0');
+    presetSelect.dispatchEvent(new dom.window.Event('change', {bubbles: true}));
+  });
+  await click('填入目标');
+  assert.equal(document.querySelector('input[placeholder="例如：services/order-api"]').value, 'svc/api');
+  assert.equal(document.querySelector('input[placeholder="例如：https://fat-order.internal"]').value, 'https://fat.example');
 });

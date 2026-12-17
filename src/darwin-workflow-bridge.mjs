@@ -187,7 +187,7 @@ export function formatRoomMessage(message, members) {
   return `${prefix}${header}\n${body}`;
 }
 
-export function formatRoomStatus(room, messages = [], { url, deliveryId } = {}) {
+export function formatRoomStatus(room, messages = [], { url, deliveryId, delivery } = {}) {
   const title = room?.title ? `小黑屋：${room.title}` : '小黑屋状态';
   const state = room?.state ? `（${roomStateLabel(room.state)}）` : '';
   const members = Array.isArray(room?.members) && room.members.length
@@ -199,6 +199,20 @@ export function formatRoomStatus(room, messages = [], { url, deliveryId } = {}) 
     : '';
   const lines = [`### ${title}${state}`];
   if (members) lines.push(`成员：${members}`);
+  if (delivery?.receipt) {
+    const { repos, branches, verdicts } = delivery.receipt;
+    let files = 0, ins = 0, del = 0;
+    for (const repo of repos) {
+      files += repo.filesChanged;
+      ins += repo.insertions;
+      del += repo.deletions;
+    }
+    const reviews = verdicts.filter(v => v.role === 'verifier');
+    const last = reviews.at(-1);
+    lines.push(`交付回执：改动 ${files} 文件 +${ins}/-${del}`);
+    lines.push(`分支：${branches.map(b => `${b.branch}（${b.merged ? '已合并' : '未合并'}${b.removed ? '，已移除' : ''}）`).join('、') || '无'}`);
+    lines.push(`独立验收：${reviews.length} 条${last ? ` · ${last.member}：${last.body.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`);
+  }
   if (url) lines.push(`工作台：${url}${deliveryId ? `（浏览器打开：darwin ui --delivery ${deliveryId}）` : ''}`);
   const recent = Array.isArray(messages) ? messages : [];
   if (recent.length) {
@@ -519,11 +533,15 @@ export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hinds
     {
       name: 'darwin_room', label: 'Darwin 小黑屋', description: '列出、查询状态、发起或向本机小黑屋多 Agent 协作室发消息。',
       parameters: { type: 'object', required: ['action'], properties: {
-        action: { type: 'string', enum: ['list', 'status', 'start', 'message'] },
-        deliveryId: string, title: string, body: { type: 'string' }, acceptance: { type: 'string' }, text: string,
+        action: { type: 'string', enum: ['list', 'playbooks', 'status', 'start', 'message'] },
+        deliveryId: string, title: string, playbookId: string, body: { type: 'string' }, acceptance: { type: 'string' }, text: string,
         backend: { type: 'string', enum: ['codex', 'agy'] }, model: string, mentions: strings,
       } },
-      async execute(_id, { action, deliveryId, title, body, acceptance, backend, model, text, mentions }) {
+      async execute(_id, { action, deliveryId, title, playbookId, body, acceptance, backend, model, text, mentions }) {
+        if (action === 'playbooks') {
+          const { playbooks } = await workbenchClient.get('/api/rooms/v2/playbooks');
+          return result(playbooks, playbooks.map(p => `- ${p.id} · ${p.name}：${p.guidance}`).join('\n'));
+        }
         const allowed = resolveAllowedRooms();
         if (action === 'list') {
           if (allowed !== null && allowed.size === 0) return result([], '当前会话暂无关联的小黑屋。');
@@ -542,7 +560,7 @@ export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hinds
           if (!projectId || !title?.trim()) throw new Error('发起小黑屋需要已配置的项目和 title。');
           const goal = [body?.trim(), acceptance?.trim() ? `验收标准：\n${acceptance.trim()}` : ''].filter(Boolean).join('\n\n') || title.trim();
           const started = await workbenchClient.post('/api/rooms/v2/start', {
-            projectId, title: title.trim(), goal, directory: cwd,
+            projectId, title: title.trim(), goal, directory: cwd, ...(playbookId ? { playbookId } : {}),
             ...(backend ? { coordinatorBackend: backend } : {}), ...(model ? { coordinatorModel: model } : {}), requestKey: randomUUID(),
           });
           const url = `${workbenchClient.origin}/?delivery=${encodeURIComponent(started.deliveryId)}`;
@@ -572,7 +590,7 @@ export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hinds
             messages = [...messages, ...page.messages].slice(-50);
           }
           const url = workbenchClient.origin ? `${workbenchClient.origin}/?delivery=${encodeURIComponent(targetId)}` : undefined;
-          return result({ room, messages }, formatRoomStatus(room, messages, { url, deliveryId: targetId }));
+          return result({ room, messages }, formatRoomStatus(room, messages, { url, deliveryId: targetId, delivery }));
         }
         if (roomV2) {
           const resolvedMentions = mentions ?? (/@\w/.test(text) ? undefined : ['coordinator']);

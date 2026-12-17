@@ -325,11 +325,12 @@ function WatchCard({watch, agentCapabilities, busy, onAction, onOpenKnowledge, o
   );
 }
 
-function WatchEditorDialog({mode, watch, projects, agents, agentCapabilities, defaultKnowledgeBaseDir, onSaved, onClose}) {
+function WatchEditorDialog({mode, watch, projects, agents, agentCapabilities, meeglePreference, projectTargets, defaultKnowledgeBaseDir, onSaved, onClose}) {
   const isEdit = mode === 'edit' && Boolean(watch);
   const [form, setForm] = useState(() => createInitialWatchForm(watch, projects, agents));
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState(null);
+  const [presetTargetIndex, setPresetTargetIndex] = useState('');
 
   const projectChoices = useMemo(() => {
     const list = [...(projects ?? [])];
@@ -348,6 +349,68 @@ function WatchEditorDialog({mode, watch, projects, agents, agentCapabilities, de
   const targetProtected = PROTECTED_BRANCHES.has(form.gitTargetBranch.trim().toLowerCase());
   const parsedLocalCmd = useMemo(() => parseCommandInput(form.localCommand), [form.localCommand]);
   const parsedAcceptanceCmd = useMemo(() => parseCommandInput(form.acceptanceCommand), [form.acceptanceCommand]);
+  const presetTargets = useMemo(() => {
+    const entry = projectTargets?.[form.projectId];
+    if (!entry) return [];
+    const items = [];
+    for (const row of entry.releaseTargets ?? []) {
+      items.push({
+        label: `命令目标 · ${row.id || row.targetName || row.repoPath || '未命名'} (${row.environment || 'test'})`,
+        environment: row.environment || '',
+        provider: 'command',
+        target: {
+          repoPath: row.repoPath || '',
+          job: '',
+          runnerId: row.runnerId || '',
+          targetName: row.targetName || '',
+          endpoint: row.endpoint || ''
+        }
+      });
+    }
+    for (const env of entry.environments ?? []) {
+      items.push({
+        label: `Flux · ${env.job || env.id || '未命名'} (${env.environment || 'test'})`,
+        environment: env.environment || '',
+        provider: 'flux',
+        target: {
+          repoPath: '',
+          job: env.job || '',
+          runnerId: '',
+          targetName: '',
+          endpoint: env.host || ''
+        }
+      });
+    }
+    return items;
+  }, [projectTargets, form.projectId]);
+
+  function applyMeeglePreference() {
+    if (!meeglePreference?.space) return;
+    setForm(prev => ({
+      ...prev,
+      meegleProfile: meeglePreference.profile || prev.meegleProfile,
+      meegleSpace: meeglePreference.space,
+      meegleBugType: meeglePreference.types?.includes('issue')
+        ? 'issue'
+        : (meeglePreference.types?.[0] || prev.meegleBugType || 'issue')
+    }));
+  }
+
+  function applyPresetTarget() {
+    const picked = presetTargets[Number(presetTargetIndex)];
+    if (!picked) return;
+    setForm(prev => {
+      const existing = prev.deployedTargets ?? [];
+      const firstEmpty = existing.length === 1 && Object.values(existing[0]).every(v => !String(v ?? '').trim());
+      return {
+        ...prev,
+        deployedEnvironment: prev.deployedEnvironment || picked.environment,
+        deployedProvider: picked.provider,
+        deployedTargets: firstEmpty ? [picked.target] : [...existing, picked.target]
+      };
+    });
+    setPresetTargetIndex('');
+  }
 
   function updateField(key, value) {
     setForm(prev => ({...prev, [key]: value}));
@@ -534,6 +597,14 @@ function WatchEditorDialog({mode, watch, projects, agents, agentCapabilities, de
               </label>
             </div>
 
+            {meeglePreference?.space && (
+              <div className="row between bug-prefill-bar">
+                <small className="subtle">检测到需求中心当前空间：<code>{meeglePreference.space}</code></small>
+                <button type="button" className="text-button" onClick={applyMeeglePreference}>
+                  一键填入 Meegle 空间
+                </button>
+              </div>
+            )}
             <div className="form-grid">
               <label>
                 Meegle 空间
@@ -668,7 +739,27 @@ function WatchEditorDialog({mode, watch, projects, agents, agentCapabilities, de
                   <div className="bug-targets-block">
                     <div className="row between">
                       <strong>发布目标配置</strong>
-                      <button type="button" onClick={addTarget}>+ 添加目标</button>
+                      <div className="row">
+                        {presetTargets.length > 0 && (
+                          <>
+                            <select
+                              aria-label="从项目配置预填目标"
+                              className="bug-preset-select"
+                              value={presetTargetIndex}
+                              onChange={e => setPresetTargetIndex(e.target.value)}
+                            >
+                              <option value="">从项目配置预填…</option>
+                              {presetTargets.map((item, idx) => (
+                                <option key={idx} value={String(idx)}>{item.label}</option>
+                              ))}
+                            </select>
+                            <button type="button" disabled={presetTargetIndex === ''} onClick={applyPresetTarget}>
+                              填入目标
+                            </button>
+                          </>
+                        )}
+                        <button type="button" onClick={addTarget}>+ 添加目标</button>
+                      </div>
                     </div>
                     <div className="bug-targets-list">
                       {form.deployedTargets.map((target, index) => (
@@ -1886,6 +1977,8 @@ export function BugWatchPanel({refreshKey = 0} = {}) {
           projects={data?.projects}
           agents={data?.agents}
           agentCapabilities={data?.agentCapabilities}
+          meeglePreference={data?.meeglePreference}
+          projectTargets={data?.projectTargets}
           defaultKnowledgeBaseDir={data?.defaultKnowledgeBaseDir}
           onSaved={handleMutationSaved}
           onClose={() => setEditor(null)}

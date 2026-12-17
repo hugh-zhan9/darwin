@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { git } from '../packages/god-core/workspaces.mjs';
+import { diffSummary, git, snapshotRepoBaseline } from '../packages/god-core/workspaces.mjs';
 import { AgyAgent } from '../src/agents/agy.mjs';
 import { isAllowedCwd } from '../src/config.mjs';
 import { Gateway } from '../src/gateway.mjs';
@@ -367,9 +367,24 @@ test('room/v2 guards dirty and committed-but-unmerged worktrees unless forced', 
   assert.equal(git(repo, ['rev-parse', branch]), git(workspacePath, ['rev-parse', 'HEAD']));
   assert.equal(room.member(roomId, worker.name).state, 'idle');
 
+  assert.equal(room.view(roomId).worktreeSnapshots, undefined);
+  const headCommit = git(workspacePath, ['rev-parse', 'HEAD']);
+  room.sql.exec(`CREATE TEMP TRIGGER reject_snapshot BEFORE UPDATE ON wb_deliveries
+    WHEN json_extract(NEW.data, '$.worktreeSnapshots') IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'snapshot write failed'); END`);
+  await assert.rejects(tool('member_kill', { ...kill, force: true }), /snapshot write failed/);
+  assert.equal(git(workspacePath, ['rev-parse', 'HEAD']), headCommit);
+  room.sql.exec('DROP TRIGGER reject_snapshot');
   assert.deepEqual(await tool('member_kill', { ...kill, force: true }), { name: worker.name, state: 'killed', worktreeCleaned: true });
   assertWorktreeRemoved(repo, worker);
   assert.equal(existsSync(join(repo, 'unmerged.txt')), false);
+  const { receipt, worktreeSnapshots } = room.complete(roomId, '强制移除');
+  assert.deepEqual(receipt.branches, worktreeSnapshots);
+  assert.equal(receipt.branches.length, 1);
+  const [snapshot] = receipt.branches;
+  assert.deepEqual([snapshot.name, snapshot.branch, snapshot.headCommit, snapshot.merged, snapshot.removed],
+    [worker.name, branch, headCommit, false, true]);
+  assert.deepEqual(snapshot.files, [{ path: 'unmerged.txt', insertions: 1, deletions: 0 }]);
 });
 
 test('room/v2 pauses at the third reciprocal mention with a two-hop limit and user input wakes the coordinator', { timeout: 10000 }, async t => {
@@ -713,4 +728,109 @@ test('room/v2 deduplicates requests and fallback output, and enforces member and
   assert.ok(!store.binding(chat));
   assert.ok(!store.route(coordinator));
   assert.equal(store.room2MemberBySession(coordinator).room_id, roomId);
+});
+
+test('feature-review prompts only the coordinator and requires a verifier verdict regardless of its wording', async t => {
+  const { room, workflow, codex, input } = fixture(t);
+  const { roomId } = await room.start({ ...input, playbookId: 'feature-review' });
+  await workflow.idle();
+  await assert.rejects(room.start({ ...input, playbookId: 'general' }), { code: 'idempotency_conflict' });
+  assert.match(codex.starts[0].prompt, /协作剧本：开发 \+ 独立验收/);
+  assert.match(codex.starts[0].prompt, /dev（worker \/ worktree）.*自测结果/);
+  assert.match(codex.starts[0].prompt, /verifier（verifier \/ inherit）.*kind=verdict/);
+  assert.match(codex.starts[0].prompt, /必须等独立验收员.*才能收口/);
+  const complete = () => room.completeByMember(roomId, 'coordinator', { summary: '  独立评审完成  ' });
+  const blocked = { code: 'verifier_required', status: 409 };
+  assert.throws(complete, blocked);
+  const post = (senderName, kind, text) => room.postMessage(roomId, { senderName, senderKind: 'member', kind, text });
+  await room.addMember(roomId, 'coordinator', { name: 'dev', workspaceMode: 'inherit', brief: '开发' });
+  await workflow.idle();
+  assert.doesNotMatch(codex.starts.at(-1).prompt, /协作剧本/);
+  const worker = post('dev', 'verdict', 'PASS');
+  await codex.finish(room.member(roomId, 'dev').session_id);
+  assert.throws(complete, blocked);
+  await room.addMember(roomId, 'coordinator', { name: 'qa', role: 'verifier', brief: '独立验收' });
+  await workflow.idle();
+  post('qa', 'chat', 'PASS');
+  await codex.finish(room.member(roomId, 'qa').session_id);
+  assert.throws(complete, blocked);
+  const review = post('qa', 'verdict', 'REJECT 缺少测试');
+  await room.killMember(roomId, 'coordinator', { name: 'qa' });
+  const handoffs = Array.from({ length: 12 }, (_, i) => {
+    const body = '交接 ' + i;
+    return { seq: post('dev', 'handoff', body).seq, member: 'dev', body };
+  });
+  assert.equal(complete().state, 'completed');
+  const { receipt } = room.view(roomId);
+  assert.equal(receipt.summary, '独立评审完成');
+  assert.equal(receipt.playbookId, 'feature-review');
+  assert.deepEqual(receipt.verdicts, [
+    { seq: worker.seq, member: 'dev', role: 'worker', body: 'PASS' },
+    { seq: review.seq, member: 'qa', role: 'verifier', body: 'REJECT 缺少测试' }
+  ]);
+  assert.deepEqual(receipt.handoffs, handoffs.slice(-10));
+});
+
+test('receipt freezes repository and live branch evidence until another completion', async t => {
+  const { room, workflow, input, codex, repo } = fixture(t);
+  const base = git(repo, ['rev-parse', 'HEAD']);
+  writeFileSync(join(repo, 'initial.txt'), 'pending\n');
+  const { roomId } = await room.start(input);
+  await workflow.idle();
+  assert.deepEqual(room.view(roomId).repoBaselines, [{ repoRoot: repo, head: base, dirty: true }]);
+  const dev = await room.addMember(roomId, 'coordinator', { name: 'dev', brief: '实现功能' });
+  await workflow.idle();
+  await codex.finish(room.member(roomId, 'dev').session_id);
+  assert.equal(room.status(roomId).members.find(m => m.name === 'dev').baseCommit, base);
+  commitFile(dev.workspacePath, 'feature.txt', 'hello\nworld\n');
+  const branchHead = git(dev.workspacePath, ['rev-parse', 'HEAD']);
+  commitFile(repo, 'initial.txt', 'ready\n');
+  const head = git(repo, ['rev-parse', 'HEAD']);
+  const { receipt } = room.complete(roomId, '第一次');
+  assert.equal(receipt.revision, 1);
+  assert.equal(receipt.playbookId, null);
+  assert.ok(receipt.completedAt > 0);
+  assert.deepEqual(receipt.repos, [{
+    repoRoot: repo, baseCommit: base, headCommit: head, dirtyBefore: true, dirtyAfter: false,
+    filesChanged: 1, insertions: 1, deletions: 0, truncated: false,
+    files: [{ path: 'initial.txt', insertions: 1, deletions: 0 }]
+  }]);
+  const [branch] = receipt.branches;
+  assert.deepEqual([branch.name, branch.branch, branch.headCommit, branch.merged, branch.removed, branch.insertions],
+    ['dev', dev.branch, branchHead, false, false, 2]);
+  git(repo, ['merge', '--no-edit', dev.branch]);
+  await room.killMember(roomId, 'user', { name: 'dev' });
+  assertWorktreeRemoved(repo, dev);
+  assert.deepEqual(room.complete(roomId, '重复').receipt, receipt);
+  room.postMessage(roomId, { senderKind: 'user', senderName: 'user', text: '继续' });
+  const next = room.complete(roomId, '第二次').receipt;
+  assert.equal(next.revision, 2);
+  assert.equal(next.repos[0].filesChanged, 2);
+  assert.equal(next.branches.length, 1);
+  assert.deepEqual(next.branches[0], { ...branch, removed: true, merged: true, capturedAt: next.branches[0].capturedAt });
+  assert.ok(next.branches[0].capturedAt >= receipt.completedAt);
+});
+
+test('repository evidence handles unborn HEAD, missing refs, binary files and truncated numstat totals', t => {
+  const { repo } = fixture(t);
+  const empty = join(dirname(repo), 'empty');
+  git(repo, ['init', '-q', empty]);
+  assert.deepEqual(snapshotRepoBaseline(empty), { repoRoot: empty, head: null, dirty: false });
+  assert.deepEqual(diffSummary(empty, null), {
+    baseCommit: null, headCommit: null, filesChanged: 0, insertions: 0, deletions: 0,
+    files: [], truncated: false, indeterminate: true
+  });
+  const { head } = snapshotRepoBaseline(repo);
+  assert.equal(diffSummary(repo, head, 'refs/heads/gone').indeterminate, true);
+  assert.equal(diffSummary(repo, null).indeterminate, true);
+  commitFile(repo, 'a.bin', Buffer.from([0, 1, 2]));
+  commitFile(repo, 'base.txt', 'line1\nline2\n');
+  const summary = diffSummary(repo, head, 'HEAD', 1);
+  assert.deepEqual(summary, {
+    baseCommit: head, headCommit: git(repo, ['rev-parse', 'HEAD']), filesChanged: 2,
+    insertions: 2, deletions: 1, truncated: true, files: [{ path: 'a.bin', insertions: 0, deletions: 0 }]
+  });
+  git(repo, ['mv', 'base.txt', '改名\t文件.txt']);
+  git(repo, ['commit', '-qm', 'rename']);
+  assert.equal(diffSummary(repo, summary.headCommit).files[0].path, '改名\t文件.txt');
 });

@@ -67,8 +67,18 @@ test('paired Workbench HTTP serves room/v2 detail, board pagination, notificatio
     assert.equal(response.status, status, `${path}: ${JSON.stringify(data)}`);
     return data;
   };
-  const input = { ...startInput(repo), requirementRef: { objectId: ' 42 ', title: ' 需求 ' } };
+  const { playbooks } = await request('/api/rooms/v2/playbooks');
+  assert.deepEqual(playbooks.map(p => [p.id, p.name, p.completionPolicy.requireVerifier]), [
+    ['general', '通用协作', false], ['investigate', '只读排查', false],
+    ['feature-review', '开发 + 独立验收', true], ['compare-review', '双视角评审', false]
+  ]);
+  assert.deepEqual(playbooks.map(p => p.suggestedRoster.map(m => [m.name, m.role, m.workspaceMode])), [
+    [], [['analyst', 'worker', 'inherit']], [['dev', 'worker', 'worktree'], ['verifier', 'verifier', 'inherit']],
+    [['impl-a', 'worker', 'inherit'], ['impl-b', 'worker', 'inherit']]
+  ]);
+  const input = { ...startInput(repo), playbookId: 'feature-review', requirementRef: { objectId: ' 42 ', title: ' 需求 ' } };
   const startPath = '/api/rooms/v2/start';
+  assert.equal((await request(startPath, { ...input, playbookId: 'unknown' }, 400)).error.code, 'invalid_playbook');
   assert.equal((await request(startPath, { ...input, unexpected: true }, 400)).error.code, 'invalid_request');
   for (const requirementRef of [null, [], '42', {}, { unknown: '42' }, { objectId: 42 }, { title: ' ' }, { sourceUrl: 'x'.repeat(301) }]) {
     assert.equal((await request(startPath, { ...input, requirementRef }, 400)).error.code, 'invalid_request');
@@ -82,6 +92,8 @@ test('paired Workbench HTTP serves room/v2 detail, board pagination, notificatio
   const deliveryPath = '/api/deliveries/' + deliveryId;
   const roomPath = deliveryPath + '/room2', messagesPath = roomPath + '/messages', actionsPath = roomPath + '/actions';
   const delivery = await request(deliveryPath);
+  assert.equal(delivery.playbookId, input.playbookId);
+  assert.deepEqual(delivery.completionPolicy, { requireVerifier: true });
   assert.deepEqual(delivery.requirementRef, { objectId: '42', title: '需求' });
   assert.deepEqual((await request('/api/deliveries')).deliveries[0].requirementRef, delivery.requirementRef);
   assert.deepEqual([delivery.executionMode, delivery.phaseLabel, delivery.notifyFeishu], ['room/v2', '小黑屋', false]);
@@ -141,7 +153,13 @@ test('paired Workbench HTTP serves room/v2 detail, board pagination, notificatio
   const summary = '接口联调完成';
   const completed = await request(actionsPath, { action: 'complete', summary });
   assert.deepEqual([completed.state, completed.room.state, completed.summary], ['completed', 'completed', summary]);
-  assert.equal((await request(deliveryPath)).state, 'completed');
+  const detail = await request(deliveryPath);
+  assert.equal(detail.state, 'completed');
+  assert.deepEqual(detail.receipt, completed.receipt);
+  assert.equal(detail.receipt.playbookId, 'feature-review');
+  assert.deepEqual(detail.receipt.verdicts, []);
+  assert.equal(detail.receipt.branches[0].removed, true);
+  assert.equal(detail.receipt.branches[0].baseCommit, detail.members.find(m => m.name === worker.name).baseCommit);
 
   const cancelledId = (await request(startPath, { ...input, requestKey: randomUUID() })).deliveryId;
   assert.notEqual(cancelledId, deliveryId);
@@ -149,6 +167,17 @@ test('paired Workbench HTTP serves room/v2 detail, board pagination, notificatio
   const cancelled = await request(`/api/deliveries/${cancelledId}/room2/actions`, { action: 'cancel' });
   assert.deepEqual([cancelled.state, cancelled.room.state], ['cancelled', 'cancelled']);
   assert.equal(cancelled.messages[0].body, input.goal);
+});
+
+test('Feishu completion counts repository changes once and only verifier verdicts', () => {
+  const w = { room2: { status: () => ({ state: 'completed' }), lastMessage: () => ({ seq: 10 }) } };
+  const receipt = { repos: [], branches: [{ filesChanged: 5 }], verdicts: [{ role: 'worker', body: 'PASS' }] };
+  const d = { executionMode: 'room/v2', summary: '已完成', receipt };
+  assert.equal(attention(w, d).reason, d.summary);
+  receipt.verdicts.push({ role: 'verifier', body: '需要修改' });
+  assert.equal(attention(w, d).reason, '已完成（独立验收 1 条）');
+  receipt.repos.push({ filesChanged: 2, insertions: 4, deletions: 1 }, { filesChanged: 1, insertions: 3, deletions: 0 });
+  assert.equal(attention(w, d).reason, '已完成（改动 3 文件 +7/-1，独立验收 1 条）');
 });
 
 test('room/v2 sends deduplicated Feishu attention cards and accepts replies from delivered cards', { timeout: 10000 }, async t => {
