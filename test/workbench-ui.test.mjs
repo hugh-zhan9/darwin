@@ -20,7 +20,7 @@ test('requirements UI can start reading local Meegle with no engineering project
  buildSync({entryPoints:['packages/god-ui/requirements.jsx'],outfile:join(dir,'requirements.mjs'),bundle:true,platform:'node',format:'esm',packages:'external'});
  const {Requirements}=await import(pathToFileURL(join(dir,'requirements.mjs')));
  const html=renderToStaticMarkup(React.createElement(Requirements,{projects:[],open(){},perform(){},goSettings(){}}));
- assert.match(html,/本地数据库/);assert.doesNotMatch(html,/<label>工程项目/);assert.doesNotMatch(html,/先关联飞书空间与仓库/);
+ assert.match(html,/来源设置/);assert.doesNotMatch(html,/<label>工程项目/);assert.doesNotMatch(html,/先关联飞书空间与仓库/);
  assert.match(html,/正在读取飞书空间和工作项类型/);assert.doesNotMatch(html,/从实际需求开始/);
 });
 

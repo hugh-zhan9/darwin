@@ -137,9 +137,37 @@ export class MeegleCatalog {
     if(!options.cached)return load();
     return structuredClone((await this.cachedRead(this.cacheKey(identity,scope),options.refresh,load)).value);
   }
-  async spaces(profile,options={}){return this.metadataRead(profile,['spaces'],options,async s=>{
-    const rows=[];for(let page=1;page<=20;page++){const r=await this.provider.business(s,'project','search',{page_num:page});requireValue(Array.isArray(r?.projects)&&r.pagination?.page_num===page&&typeof r.pagination.has_more==='boolean','source_invalid','飞书空间列表响应无效。',502);rows.push(...r.projects.map(p=>({id:p.project_key,name:p.name})));if(!r.pagination.has_more)return{host:s.host,profile:s.profile,account:s.account,spaces:rows};}throw new WorkbenchError('source_limit','可见空间超过读取预算，请缩小登录配置范围。');
-  });}
+  rememberSpaceNames(profile,rows){
+    if(!Array.isArray(rows)||!rows.length)return;
+    const db=this.w.g.store.db;
+    const saved=db.prepare("SELECT value FROM metadata WHERE key='workbench_meegle_space_names'").get()?.value;
+    const map=saved?JSON.parse(saved):{};
+    for(const row of rows)if(typeof row?.id==='string'&&typeof row?.name==='string'&&row.name.trim())map[`${profile}:${row.id}`]=row.name.trim();
+    db.prepare("INSERT INTO metadata(key,value) VALUES ('workbench_meegle_space_names',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(map));
+  }
+  spaceName(profile,spaceId){
+    if(typeof spaceId!=='string'||!spaceId)return '';
+    const db=this.w.g.store.db,key=`${profile}:${spaceId}`;
+    const saved=db.prepare("SELECT value FROM metadata WHERE key='workbench_meegle_space_names'").get()?.value;
+    if(saved){const name=JSON.parse(saved)[key];if(name)return name;}
+    for(const row of db.prepare('SELECT data FROM wb_catalog_cache ORDER BY synced_at DESC LIMIT 20').all()){
+      try{
+        const parsed=JSON.parse(row.data);
+        if(parsed?.profile===profile&&Array.isArray(parsed?.spaces)){
+          const hit=parsed.spaces.find(s=>s?.id===spaceId&&typeof s.name==='string'&&s.name.trim());
+          if(hit){this.rememberSpaceNames(profile,parsed.spaces);return hit.name.trim();}
+        }
+      }catch{}
+    }
+    return '';
+  }
+  async spaces(profile='default',options={}){
+    const result=await this.metadataRead(profile,['spaces'],options,async s=>{
+      const rows=[];for(let page=1;page<=20;page++){const r=await this.provider.business(s,'project','search',{page_num:page});requireValue(Array.isArray(r?.projects)&&r.pagination?.page_num===page&&typeof r.pagination.has_more==='boolean','source_invalid','飞书空间列表响应无效。',502);rows.push(...r.projects.map(p=>({id:p.project_key,name:p.name})));if(!r.pagination.has_more)return{host:s.host,profile:s.profile,account:s.account,spaces:rows};}throw new WorkbenchError('source_limit','可见空间超过读取预算，请缩小登录配置范围。');
+    });
+    if(result?.spaces)this.rememberSpaceNames(result.profile??profile,result.spaces);
+    return result;
+  }
   async readTypes(identity,space){const s={...identity,container:space};const r=await this.provider.business(s,'workitem','meta-types',{project_key:space});requireValue(Array.isArray(r?.list),'source_invalid','需求类型响应无效。',502);return r.list.map(t=>({id:t.type_key,name:t.name}));}
   async types(profile,space,options={}){return this.metadataRead(profile,['types',space],options,s=>this.readTypes(s,space));}
   async states(profile,space,type){const s={...await this.identity(profile),container:space,types:[type]};const fields=await this.provider.metadata(s,type),status=fields.find(f=>f.field_type==='_work_item_status');return (status?.option??[]).map(o=>({id:o.option_id,name:o.option_name??o.label??o.option_id}));}

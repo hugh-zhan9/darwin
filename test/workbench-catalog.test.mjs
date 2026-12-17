@@ -329,4 +329,7 @@ test('catalog ignore routes enforce pairing, origin, CSRF, validation and profil
  assert.deepEqual((await request('ignored?profile=work&space=space')).items.map(r=>r.sourceKey),['work']);
  assert.deepEqual(await request('unignore',{sourceKey:'key'}),{sourceKey:'key',ignored:false});
  assert.deepEqual(await request('ignored?space=space'),{items:[]});
+ f.w.catalog.savePreferences({profile:'default',space:'space',types:['story'],revision:0});
+ f.w.catalog.rememberSpaceNames('default',[{id:'space',name:'QS项目空间'}]);
+ assert.equal((await request('preferences')).spaceName,'QS项目空间');
 });

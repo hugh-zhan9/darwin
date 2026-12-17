@@ -74,7 +74,7 @@ export class WorkbenchServer {
         const [memories,documents]=await Promise.all([this.w.memory.listMemories(bankId,{limit}),this.w.memory.listDocuments(bankId,{limit})]);
         return json(res,200,{memories,documents});
       }
-      if(path==='/api/catalog/preferences')return json(res,200,this.w.catalog.preferences());
+      if(path==='/api/catalog/preferences'){const prefs=this.w.catalog.preferences(),spaceName=prefs.space?this.w.catalog.spaceName(prefs.profile,prefs.space):'';return json(res,200,spaceName?{...prefs,spaceName}:prefs);}
       if(path==='/api/catalog/ignored')return json(res,200,this.w.catalog.listIgnored({profile:url.searchParams.get('profile')??undefined,space:url.searchParams.get('space')??undefined}));
       if(path==='/api/projects'){const firstRoot=Object.values(this.g.config.projects??{})[0];return json(res,200,{projects:this.w.projects(),defaultRoot:firstRoot?dirname(firstRoot):homedir(),sources:this.g.store.sourceBindings().map(s=>select(s.config,['id','provider','project','host','container','types','account','profile','manualOnly','enabled','operatorPaused']))});}
       if(path==='/api/room-templates'){requireValue([...url.searchParams.keys()].every(k=>['cursor','limit'].includes(k)),'invalid_request','未知分页参数。',400);return json(res,200,this.w.rooms.templates.list({cursor:url.searchParams.get('cursor')??undefined,limit:url.searchParams.has('limit')?Number(url.searchParams.get('limit')):20}));}

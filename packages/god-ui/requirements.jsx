@@ -203,7 +203,7 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  <footer><button className="text-button" onClick={()=>goSettings(project)}>项目设置</button>{collaboration==='single'&&<button className="primary" disabled={!project||!directory||(autoRelease.enabled&&!autoRelease.environments.length)||preview.loading||!!preview.error} onClick={()=>perform(start,'正在核对需求并启动分析…')}>开始分析</button>}</footer>
  </>}</section>);
  const displayedTypes=types.length>0?types:(scope?.space&&scope?.types?.length?scope.types.filter(id=>KNOWN_MEEGLE_TYPE_LABELS[id]).map(id=>({id,name:KNOWN_MEEGLE_TYPE_LABELS[id]})):[]);
- const spaceName=scope?.space?(catalog?.spaces.find(s=>s.id===scope.space)?.name??scope.space):'';
+ const spaceName=scope?.space?(catalog?(catalog.spaces.find(s=>s.id===scope.space)?.name??scope.spaceName??scope.space):(scope.spaceName??'')):'';
  const scopeParts=[scope?.profile&&scope.profile!=='default'?scope.profile:'',spaceName].filter(Boolean);
  const setGroupPage=(type,nextPage)=>setPagesByType(prev=>({...prev,[type]:nextPage}));
  const setGroupViewMode=(type,mode)=>{setViewModeByType(prev=>({...prev,[type]:mode}));setGroupPage(type,1);};
@@ -215,7 +215,7 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
  <div className="catalog-meta-row">
   <div className="catalog-meta-left">
    {displayedTypes.length>0&&<fieldset className="requirement-types catalog-inline-types" disabled={metadataLoading&&!types.length}><legend>工作项类型</legend><div className="row">{displayedTypes.map(t=><label className="check" key={t.id}><input type="checkbox" checked={scope.types.includes(t.id)} onChange={e=>saveScope({...scope,types:e.target.checked?[...scope.types,t.id]:scope.types.filter(v=>v!==t.id)})}/>{t.name}</label>)}</div></fieldset>}
-   <p className="subtle">本地数据库 · 与我相关的未完成项{scopeParts.length?` · ${scopeParts.join(' / ')}`:''}</p>
+   {scopeParts.length>0&&<p className="subtle">{scopeParts.join(' / ')}</p>}
   </div>
   {goSettings&&<button type="button" className="text-button" onClick={()=>goSettings(null,'sources')}>来源设置</button>}
  </div>
@@ -244,7 +244,7 @@ export function Requirements({projects,open,perform,goSettings,error,active=true
    <div className="catalog-group-head">
     <div>
      <h2>{typeName}</h2>
-     {!group.error&&group.cache&&<p className="subtle">{group.cache.hit?'本地缓存':'已同步'} · {new Date(group.cache.syncedAt).toLocaleString('zh-CN')}{group.refreshing?' · 正在更新…':''}</p>}
+     {!group.error&&group.cache&&<p className="subtle">同步于 {new Date(group.cache.syncedAt).toLocaleString('zh-CN')}{group.refreshing?' · 正在更新…':''}</p>}
     </div>
     {!group.error&&<div className="catalog-group-filters">
      {viewMode==='active'&&availableStates.length>0&&<select className="catalog-state-filter" aria-label={`${typeName}状态筛选`} value={stateFilter} onChange={e=>setGroupStateFilter(group.type,e.target.value)}>

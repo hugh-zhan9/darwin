@@ -17,8 +17,8 @@ test('mounted catalog serves local DB cache without unsolicited remote refresh, 
  const response=value=>({ok:true,json:async()=>value});let spaces,refreshSpaces,refreshTypes,refresh,detail,identityChanged=false;const calls=[];
  globalThis.fetch=async(path,options)=>{
   const input=options?.body?JSON.parse(options.body):null;calls.push({path,input});
-  if(path.endsWith('/preferences'))return response({profile:'default',space:'s',types:['story'],revision:0});
-  if(path.endsWith('/spaces')){if(identityChanged)return{ok:false,json:async()=>({error:{code:'identity_changed',message:'登录身份已变化'}})};return new Promise(r=>{if(input.refresh)refreshSpaces=r;else if(spaces)r(response({spaces:[{id:'s',name:'Space'}],host:'h',account:'a'}));else spaces=r;});}
+  if(path.endsWith('/preferences'))return response({profile:'default',space:'660d9988',spaceName:'QS项目空间',types:['story'],revision:0});
+  if(path.endsWith('/spaces')){if(identityChanged)return{ok:false,json:async()=>({error:{code:'identity_changed',message:'登录身份已变化'}})};return new Promise(r=>{if(input.refresh)refreshSpaces=r;else if(spaces)r(response({spaces:[{id:'660d9988',name:'QS项目空间'}],host:'h',account:'a'}));else spaces=r;});}
   if(path.endsWith('/types'))return input.refresh?new Promise(r=>{refreshTypes=r;}):response([{id:'story',name:'需求'}]);
   if(path.endsWith('/requirements'))return input.refresh?new Promise(r=>{refresh=r;}):response({items:[{id:'42',title:'缓存需求',sourceKey:'42',ignored:false}],selectionId:'s',total:1,cache:{hit:true,syncedAt:1}});
   if(path.endsWith('/requirement'))return new Promise(r=>{detail=r;});
@@ -28,7 +28,8 @@ test('mounted catalog serves local DB cache without unsolicited remote refresh, 
  t.after(async()=>{await act(()=>root.unmount());Object.assign(globalThis,saved);dom.window.close();rmSync(dir,{recursive:true,force:true});});
  await act(async()=>root.render(React.createElement(Requirements,{projects:[],open(){},perform(){},goSettings(){}})));
  assert.match(document.body.textContent,/正在读取飞书空间和工作项类型/);assert.doesNotMatch(document.body.textContent,/从实际需求开始/);
- await act(async()=>spaces(response({spaces:[{id:'s',name:'Space'}],host:'h',account:'a'})));
+ assert.match(document.body.textContent,/QS项目空间/);assert.doesNotMatch(document.body.textContent,/660d9988/);
+ await act(async()=>spaces(response({spaces:[{id:'660d9988',name:'QS项目空间'}],host:'h',account:'a'})));
  await act(async()=>new Promise(r=>setTimeout(r,10)));
  assert.match(document.body.textContent,/缓存需求/);
  assert.equal(calls.filter(c=>c.path.endsWith('/requirements')).length,1);
@@ -52,7 +53,7 @@ test('mounted catalog serves local DB cache without unsolicited remote refresh, 
  assert.match(fieldset.textContent,/需求/);assert.equal(fieldset.disabled,false);
  await act(async()=>refreshTypes(response([{id:'story',name:'需求'}])));
  assert.equal(document.querySelector('.requirement-types'),fieldset);
- await act(async()=>refreshSpaces(response({spaces:[{id:'s',name:'Space'}],host:'h',account:'a'})));
+ await act(async()=>refreshSpaces(response({spaces:[{id:'660d9988',name:'QS项目空间'}],host:'h',account:'a'})));
  await act(async()=>new Promise(r=>setTimeout(r,10)));
  for(const suffix of ['/spaces','/types','/requirements'])assert.equal(calls.filter(c=>c.path.endsWith(suffix)).at(-1).input.refresh,true);
  const fresh=title=>response({items:[{id:'43',title,sourceKey:'43',ignored:false}],selectionId:'new',total:1,cache:{hit:false,syncedAt:Date.now()}});
