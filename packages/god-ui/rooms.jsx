@@ -57,7 +57,7 @@ export function RoomsPage({deliveries, projects = [], open, navigate}) {
 
   return <>
     <header className="page-head">
-      <div><h1>小黑屋</h1><p>多 Agent 团队协作室（Swarm · Codex · Claude · AGY）：一键启动或实时协作。</p></div>
+      <div><h1>小黑屋</h1><p>多 Agent 团队协作室（Swarm · Codex · AGY）：一键启动或实时协作。</p></div>
       <div className="row">
         <button className="primary" onClick={() => { setTab('deliveries'); setShowCreate(v => !v); }}>
           {showCreate ? '收起发起表单' : '直接发起小黑屋'}
@@ -91,18 +91,32 @@ export function RoomsPage({deliveries, projects = [], open, navigate}) {
         <p>点击右上角「直接发起小黑屋」即可启动 Swarm 协作室，或前往「需求中心」从任意需求发起。</p>
       </div>}
     </section>}
-    {tab === 'templates' && <section className="panel" aria-label="团队模板管理">
-      {feedback && (feedback.kind === 'error' ? <p className="alert" role="alert">{feedback.text}</p> : <p role="status">{feedback.text}</p>)}
-      {template && <fieldset className="room-controls" disabled={busy}>
-        <label>团队模板<select value={template.id} onChange={e => selectTemplate(e.target.value)}>
-          {templates.map(t => <option key={t.id} value={t.id}>{t.name} · {t.memberCount}人</option>)}
-        </select></label>
-        {cursor && <button type="button" onClick={() => loadTemplates(cursor)}>更多模板</button>}
-        <label>模板名称<input value={template.name} maxLength={200} onChange={e => setTemplate({...template, name: e.target.value})}/></label>
-        <TeamEditor members={template.members} onChange={members => setTemplate({...template, members})}/>
-        <div className="row">
-          <button type="button" className="primary" disabled={!template.name.trim()} onClick={() => saveTemplate(false)}>更新模板</button>
-          <button type="button" disabled={!template.name.trim()} onClick={() => saveTemplate(true)}>另存为新模板</button>
+    {tab === 'templates' && <section className="panel room-templates-panel" aria-label="团队模板管理">
+      {feedback && (feedback.kind === 'error'
+        ? <p className="alert room-tpl-alert" role="alert">{feedback.text}</p>
+        : <p className={'room-tpl-status ' + (feedback.kind === 'saved' ? 'is-saved' : 'is-pending')} role="status">
+            <span className="room-tpl-dot" aria-hidden="true"/>
+            <span>{feedback.text}</span>
+          </p>
+      )}
+      {template && <fieldset className="room-template-fieldset" disabled={busy}>
+        <div className="room-controls room-template-shell">
+          <label className="room-tpl-field">
+            <span className="room-tpl-label">团队模板</span>
+            <select value={template.id} onChange={e => selectTemplate(e.target.value)}>
+              {templates.map(t => <option key={t.id} value={t.id}>{t.name} · {t.memberCount}人</option>)}
+            </select>
+          </label>
+          <label className="room-tpl-field">
+            <span className="room-tpl-label">模板名称</span>
+            <input value={template.name} maxLength={200} placeholder="输入模板名称" onChange={e => setTemplate({...template, name: e.target.value})}/>
+          </label>
+          <div className="room-tpl-actions">
+            {cursor && <button type="button" onClick={() => loadTemplates(cursor)}>更多模板</button>}
+            <button type="button" disabled={!template.name.trim()} onClick={() => saveTemplate(true)}>另存为新模板</button>
+            <button type="button" className="primary" disabled={!template.name.trim()} onClick={() => saveTemplate(false)}>更新模板</button>
+          </div>
+          <TeamEditor members={template.members} onChange={members => setTemplate({...template, members})}/>
         </div>
       </fieldset>}
     </section>}

@@ -6,12 +6,13 @@ import {
   projectDirectory, removeRoom2Workspace
 } from '../../god-core/workspaces.mjs';
 import { safeError } from '../../../src/diagnostics.mjs';
-import { ROOM2_TOOLS, Room2McpBridge, createRoom2McpServer, createRoom2ToolExecutor, parseMentions } from './tools.mjs';
+import { DEFAULT_ROOM2_BACKENDS, Room2McpBridge, buildRoom2Tools, createRoom2McpServer, createRoom2ToolExecutor, parseMentions } from './tools.mjs';
 import { buildInitialPrompt, buildWakeupPrompt } from './prompts.mjs';
 
-const backends = ['codex', 'claude', 'agy'];
+const supportedBackends = ['codex', 'claude', 'agy'];
 const kinds = ['chat', 'brief', 'handoff', 'verdict', 'notice'];
-const stallNotice = '房间已空闲，请检查进展或收口。';
+const stallNoticePrefix = '房间已空闲';
+const stallNotice = '房间已空闲，请检查进展：若目标已完成请调用 room_complete(summary) 收口；若仍需推进或等待用户确认请明确说明。';
 const messageView = row => ({
   id: row.id, seq: row.seq, senderKind: row.sender_kind, senderName: row.sender_name,
   mentions: JSON.parse(row.mentions_json), kind: row.kind, body: row.body, createdAt: row.created_at
@@ -64,12 +65,26 @@ export class Room2Runner {
     if (patch) this.db.update('delivery', room.id, room.delivery.revision, patch);
   }
 
+  enabledBackends() {
+    if (Array.isArray(this.config.room2Backends) && this.config.room2Backends.length) {
+      const configured = [...new Set(this.config.room2Backends.filter(b => supportedBackends.includes(b)))];
+      if (configured.length) return configured;
+    }
+    return DEFAULT_ROOM2_BACKENDS;
+  }
+
+  availableBackends() {
+    return this.enabledBackends().filter(b => this.g.agents.get(b)?.available);
+  }
+
   async resolveModel(backend, cwd, model) {
+    const enabled = this.enabledBackends();
+    requireValue(enabled.includes(backend), 'agent_unavailable', `小黑屋当前仅启用 ${enabled.join('、')}，不支持 ${backend}。`, 400);
     const agent = this.g.agents.get(backend);
-    requireValue(backends.includes(backend) && agent?.available, 'agent_unavailable', '所选 Agent 不可用。');
+    requireValue(agent?.available, 'agent_unavailable', '所选 Agent 不可用。');
     requireValue(model === undefined || typeof model === 'string' && model.trim(), 'invalid_model', '模型无效。', 400);
-    const configured = await agent.configuredModel?.(cwd, model) ?? model ?? 'default';
-    return agent.resolveModel ? await agent.resolveModel(undefined, configured) : configured;
+    const configured = await agent.configuredModel?.(cwd, model) ?? model ?? '';
+    return configured ? (agent.resolveModel ? await agent.resolveModel(undefined, configured) : configured) : '';
   }
 
   queue(id) {
@@ -88,7 +103,9 @@ export class Room2Runner {
     const repoRoots = root ? [projectDirectory(this.config, projectId, root)] :
       discoverRepositories(this.config, projectId, dir).repositories.map(repo => repo.path);
     const branch = root ? git(dir, ['branch', '--show-current']) || null : null;
-    const backend = coordinatorBackend ?? (backends.includes(project.executor) ? project.executor : 'codex');
+    const enabled = this.enabledBackends();
+    const fallbackBackend = this.availableBackends()[0] ?? enabled[0];
+    const backend = coordinatorBackend ?? (enabled.includes(project.executor) && this.g.agents.get(project.executor)?.available ? project.executor : fallbackBackend);
     const model = await this.resolveModel(backend, dir, coordinatorModel);
     const op = this.db.operation('room2-start:' + projectId, requestKey,
       { title, goal, directory: dir, coordinatorBackend, coordinatorModel, sourceKey, notifyFeishu: !!notifyFeishu }, () => {
@@ -128,7 +145,7 @@ export class Room2Runner {
     return this.sql.prepare('SELECT * FROM wb_room2_messages WHERE room_id=? ORDER BY seq DESC LIMIT 1').get(roomId);
   }
 
-  postMessage(roomId, { senderKind, senderName, text, kind = 'chat', mentions, requestKey = randomUUID() }) {
+  postMessage(roomId, { senderKind, senderName, text, kind = 'chat', mentions, requestKey = randomUUID(), updateSummary = true }) {
     validateText(text);
     requireValue(kinds.includes(kind), 'invalid_kind', '公开板消息类型无效。', 400);
     requireValue(mentions === undefined || Array.isArray(mentions) && mentions.every(name => typeof name === 'string'),
@@ -151,7 +168,7 @@ export class Room2Runner {
       const hops = senderKind === 'user' ? 0 : room.hop_count + Number(senderKind === 'member' && targets.length > 0);
       const patch = {
         ...(resumed ? { state: 'running', active: true } : {}),
-        ...(['verdict', 'handoff', 'notice'].includes(kind) ? { summary: text.slice(0, 200) } : {})
+        ...(updateSummary && ['verdict', 'handoff', 'notice'].includes(kind) ? { summary: text.slice(0, 200) } : {})
       };
       if (state === 'active' && senderKind === 'member' && targets.length && hops > (this.config.room2MaxHops ?? 20)) {
         this.setRoomState(room, 'paused', { ...patch, state: 'paused' }, hops);
@@ -261,13 +278,14 @@ export class Room2Runner {
     const room = this.room(roomId), member = this.member(roomId, memberName), key = roomId + '/' + memberName;
     if (room.state !== 'active' || member.state !== 'queued' || this.dispatching.has(key)) return;
     const agent = this.g.agents.get(member.backend);
+    const explicitModel = member.model && member.model !== 'default' ? member.model : undefined;
     let run, turn, sessionId = member.session_id;
     const queued = () => !this.w.closed && !this.g.stopped && this.dispatching.get(key) === run.id &&
       this.room(roomId).state === 'active' && this.member(roomId, memberName).state === 'queued';
     try {
       run = this.g.runs.create({
         source: 'workflow', workflowId: roomId, executionMode: 'room/v2', minReader: 4, project: room.project,
-        backend: member.backend, model: member.model, cwd: member.workspace_path, access: 'write', sessionId: sessionId ?? null
+        backend: member.backend, model: explicitModel ?? null, cwd: member.workspace_path, access: 'write', sessionId: sessionId ?? null
       });
       this.dispatching.set(key, run.id);
       const job = this.g.runs.schedule(run, async () => {
@@ -276,9 +294,12 @@ export class Room2Runner {
         if (member.backend === 'agy') await this.bridge.ensureStarted();
         if (!queued()) return this.finishRun(run.id, 'cancelled');
         const bridgeServer = member.backend === 'agy' ? this.bridge.register(roomId, memberName).server : null;
+        const activeBackends = this.availableBackends();
+        const schemaBackends = activeBackends.length ? activeBackends : this.enabledBackends();
         if (!sessionId) {
           const session = await agent.create(member.workspace_path, 'write', {
-            model: member.model, ...(member.backend === 'codex' ? { extraTools: ROOM2_TOOLS } : {})
+            ...(explicitModel ? { model: explicitModel } : {}),
+            ...(member.backend === 'codex' ? { extraTools: buildRoom2Tools(schemaBackends) } : {})
           });
           if (!queued()) return this.finishRun(run.id, 'cancelled');
           sessionId = session.id;
@@ -295,7 +316,7 @@ export class Room2Runner {
           return;
         }
         const prompt = (member.last_read_seq === 0 ? buildInitialPrompt : buildWakeupPrompt)({
-          room, member, members: this.members(roomId), messages
+          room, member, members: this.members(roomId), messages, availableBackends: schemaBackends
         });
         turn = { runId: run.id, turnId: null, posted: false, lastText: '', bridgeServer };
         this.store.updateRun(run.id, { sessionId });
@@ -312,7 +333,7 @@ export class Room2Runner {
               .run(messages.at(-1).seq, Date.now(), roomId, memberName);
             this.g.runs.accepted(run.id, sessionId, turnId);
           });
-        }, member.model);
+        }, explicitModel);
         await turn.started;
       });
       await job.done;
@@ -341,8 +362,8 @@ export class Room2Runner {
     this.g.runs.finish(runId, status);
   }
 
-  notice(roomId, text, mentions = []) {
-    return this.postMessage(roomId, { senderKind: 'system', senderName: 'system', kind: 'notice', text, mentions });
+  notice(roomId, text, mentions = [], options = {}) {
+    return this.postMessage(roomId, { senderKind: 'system', senderName: 'system', kind: 'notice', text, mentions, ...options });
   }
 
   hasUnreadMention(member) {
@@ -367,7 +388,7 @@ export class Room2Runner {
     const { room_id: roomId, name } = member;
     const state = this.room(roomId).state;
     try {
-      if (state !== 'cancelled' && event.status === 'completed' && !turn.posted && turn.lastText.trim()) {
+      if (state !== 'cancelled' && state !== 'completed' && event.status === 'completed' && !turn.posted && turn.lastText.trim()) {
         const text = turn.lastText.replaceAll('\0', '�');
         for (let start = 0; start < text.length;) {
           let end = start + 20000;
@@ -451,14 +472,27 @@ export class Room2Runner {
     return this.view(roomId);
   }
 
+  completeByMember(roomId, callerName, { summary } = {}) {
+    const caller = this.member(roomId, callerName);
+    requireValue(caller && caller.state !== 'killed' && caller.role === 'coordinator',
+      'forbidden', '只有主协调员可以标记房间完成。', 403);
+    const busy = this.members(roomId).filter(m => m.name !== callerName && ['working', 'queued'].includes(m.state));
+    requireValue(!busy.length, 'members_busy', `仍有成员正在执行（${busy.map(m => m.name).join('、')}），请等待完成或移除后再收口。`, 409);
+    this.markPostedInTurn(roomId, callerName);
+    const view = this.complete(roomId, summary);
+    return { roomId, state: view.room.state, summary: view.summary, lastSeq: view.room.lastSeq };
+  }
+
   complete(roomId, summary) {
     validateText(summary);
+    const cleanSummary = summary.trim();
     const room = this.room(roomId);
     requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+    if (room.state === 'completed') return this.view(roomId);
     this.db.atomic(() => {
-      this.setRoomState(room, 'completed', { state: 'completed', active: false, summary });
+      this.setRoomState(room, 'completed', { state: 'completed', active: false, summary: cleanSummary });
       this.insertMessage(roomId, {
-        seq: this.lastMessage(roomId).seq + 1, senderKind: 'system', senderName: 'system', text: '房间已完成。', kind: 'notice', mentions: ['user']
+        seq: this.lastMessage(roomId).seq + 1, senderKind: 'system', senderName: 'system', text: `房间已完成：${cleanSummary.slice(0, 500)}`, kind: 'notice', mentions: ['user']
       });
     });
     this.stopQueued(roomId, this.members(roomId));
@@ -529,11 +563,25 @@ export class Room2Runner {
   checkStalls() {
     if (!this.stallMs || this.w.closed) return;
     for (const { id } of this.sql.prepare("SELECT id FROM wb_room2_rooms WHERE state='active'").all()) {
-      if (!canExecute(this.db.get('delivery', id)) || !this.members(id).every(m => ['killed', 'idle', 'stopped'].includes(m.state))) continue;
+      if (!canExecute(this.db.get('delivery', id))) continue;
+      const members = this.members(id);
+      if (members.find(m => m.name === 'coordinator')?.state !== 'idle') continue;
+      if (!members.every(m => ['killed', 'idle', 'stopped'].includes(m.state))) continue;
       const last = this.lastMessage(id);
-      if (Date.now() - last.created_at >= this.stallMs && !(last.sender_kind === 'system' && last.body === stallNotice)) {
-        this.notice(id, stallNotice, ['coordinator']);
+      if (Date.now() - last.created_at < this.stallMs) continue;
+      const lastMentions = JSON.parse(last.mentions_json);
+      if (last.sender_kind === 'system' && (last.body.startsWith(stallNoticePrefix) || lastMentions.includes('user'))) continue;
+      if (last.sender_kind === 'member' && last.sender_name === 'coordinator' && lastMentions.includes('user')) continue;
+      const lastStall = this.sql.prepare(
+        "SELECT seq FROM wb_room2_messages WHERE room_id=? AND sender_kind='system' AND body LIKE ? ORDER BY seq DESC LIMIT 1"
+      ).get(id, stallNoticePrefix + '%');
+      if (lastStall) {
+        const progressed = this.sql.prepare(
+          "SELECT 1 FROM wb_room2_messages WHERE room_id=? AND seq>? AND (sender_kind='user' OR (sender_kind='member' AND sender_name<>'coordinator') OR (sender_kind='system' AND body NOT LIKE ?)) LIMIT 1"
+        ).get(id, lastStall.seq, stallNoticePrefix + '%');
+        if (!progressed) continue;
       }
+      this.notice(id, stallNotice, ['coordinator'], { updateSummary: false });
     }
   }
 
@@ -550,7 +598,8 @@ export class Room2Runner {
     if (member.backend === 'agy') return { ...context, mcpServers: [turn.bridgeServer] };
     turn.executor ??= createRoom2ToolExecutor(this, { roomId, memberName });
     if (member.backend === 'codex') return { ...context, ...turn.executor };
-    turn.mcpServer ??= createRoom2McpServer(turn.executor);
+    const activeBackends = this.availableBackends();
+    turn.mcpServer ??= createRoom2McpServer(turn.executor, buildRoom2Tools(activeBackends.length ? activeBackends : this.enabledBackends()));
     return { ...context, extraTools: ['mcp__room2__*'], mcpServers: { room2: { type: 'sdk', name: 'room2', instance: turn.mcpServer } } };
   }
 

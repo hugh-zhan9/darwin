@@ -57,6 +57,7 @@ async function paired(t, gateway) {
 
 test('paired Workbench HTTP serves room/v2 detail, board pagination, notifications, and lifecycle actions', { timeout: 10000 }, async t => {
   const fixture = workbenchFixture(t), { gateway, w, repo, git } = fixture;
+  w.room2.config.room2Backends = ['codex', 'claude', 'agy'];
   const client = await paired(t, gateway);
   const request = async (path, body, status = 200) => {
     const response = await client.fetch(path, body === undefined ? undefined : {
@@ -148,6 +149,7 @@ test('room/v2 sends deduplicated Feishu attention cards and accepts replies from
   const fixture = workbenchFixture(t), { gateway, w, store, repo } = fixture;
   const { management, workbenchNotices } = gateway, room = w.room2;
   room.config.room2MaxHops = 2;
+  room.config.room2Backends = ['codex', 'claude', 'agy'];
   const cards = [];
   t.mock.method(gateway.messenger, 'card', async (target, card, valid) => {
     if (valid) assert.equal(valid(), true);
@@ -254,6 +256,7 @@ test('room/v2 sends deduplicated Feishu attention cards and accepts replies from
 
 test('JSDOM starts a Swarm, posts a member mention, and confirms force removal after the real HTTP conflict', { timeout: 10000 }, async t => {
   const fixture = workbenchFixture(t), { gateway, w, repo, dir } = fixture;
+  w.room2.config.room2Backends = ['codex', 'claude', 'agy'];
   const client = await paired(t, gateway);
   const dom = new JSDOM('<div id="root"></div>', { url: client.origin, pretendToBeVisual: true });
   Object.assign(globalThis, {
@@ -311,6 +314,8 @@ test('JSDOM starts a Swarm, posts a member mention, and confirms force removal a
   await act(async () => root.render(React.createElement(Room2StartForm, {
     projects: [{ id: 'p', root: repo, executor: 'codex' }], notifyFeishu: false, onStarted: id => { roomId = id; }
   })));
+  const backendOptions = [...document.querySelectorAll('.room2-start select option')].map(o => o.value).filter(v => ['codex', 'claude', 'agy'].includes(v));
+  assert.deepEqual(backendOptions, ['codex', 'agy']);
   await type(document.querySelector('.room2-start input[maxlength="200"]'), 'Swarm 联调');
   await type(document.querySelector('.room2-start textarea'), '交付并验证接口');
   await click('启动小黑屋');
@@ -344,6 +349,9 @@ test('JSDOM starts a Swarm, posts a member mention, and confirms force removal a
   assert.match(document.querySelector('.room2-members-grid').textContent, /@coordinator.*工作中/);
   const board = document.querySelector('[aria-label="公开消息板"]');
   assert.match(board.textContent, /公开协作板.*交付并验证接口.*请实现接口/s);
+  const briefMsg = [...board.querySelectorAll('.room2-msg')].find(el => el.textContent.includes('请实现接口'));
+  assert.ok(briefMsg);
+  assert.match(briefMsg.querySelector('.room2-backend-pill')?.textContent ?? '', /Codex/);
 
   await click('@worker-a', board);
   const composer = board.querySelector('textarea');
@@ -358,6 +366,18 @@ test('JSDOM starts a Swarm, posts a member mention, and confirms force removal a
   assert.match(board.querySelector('.room2-send-status').textContent, /已发布 #3 · 已唤醒 @worker-a/);
   assert.match(board.querySelector('.room2-board-stream').textContent, /请更新进度/);
   assert.equal(composer.value, '');
+
+  w.room2.postMessage(roomId, { senderKind: 'member', senderName: 'worker-a', kind: 'notice', text: '核验结论已整理' });
+  const updatedDelivery = await (await client.fetch(deliveryPath)).json();
+  await act(async () => root.render(React.createElement(Delivery, {
+    delivery: updatedDelivery, refresh() {}, back() {}, perform: fn => fn()
+  })));
+  await settle();
+  const memberNoticeMsg = [...board.querySelectorAll('.room2-msg')].find(el => el.textContent.includes('核验结论已整理'));
+  assert.ok(memberNoticeMsg);
+  assert.match(memberNoticeMsg.querySelector('.room2-backend-pill')?.textContent ?? '', /Claude/);
+  assert.equal(memberNoticeMsg.querySelector('.room2-kind-chip')?.textContent, '进展同步');
+  assert.equal(memberNoticeMsg.classList.contains('is-system-notice'), false);
 
   await w.idle();
   await finishMember(fixture, roomId, worker.name);

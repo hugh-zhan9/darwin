@@ -6,8 +6,8 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { PiMcp } from '../src/agents/pi-mcp.mjs';
 import { validateTask } from '../src/scheduler.mjs';
-import { createDarwinTools, createWorkbenchClient, expandSkillPrompt, formatSkillsForDisplay, formatSkillsSystemPrompt, loadDarwinSkills,
-  openDarwinMcp } from '../src/darwin-workflow-bridge.mjs';
+import { createDarwinTools, createWorkbenchClient, expandSkillPrompt, formatRoomMessage, formatRoomStatus, formatSkillsForDisplay, formatSkillsSystemPrompt, isRoomFailureMessage, loadDarwinSkills,
+  mentionsRoomUser, openDarwinMcp } from '../src/darwin-workflow-bridge.mjs';
 
 function temp(t) {
   const path = mkdtempSync(join(tmpdir(), 'darwin-workflow-'));
@@ -441,4 +441,173 @@ test('watch tasks are valid scheduler modules, use the configured directory and 
   assert.equal((await issues.execute('call', { ...changed, overwrite: true })).details.written, true);
   assert.match(readFileSync(path, 'utf8'), /0 6 \* \* \*/);
   await assert.rejects(issues.execute('call', { ...params, schedule: 'invalid' }), /cron/);
+});
+
+test('room formatters produce readable text instead of raw JSON and classify failure/user notices', async () => {
+  const errMsg = { seq: 2, senderKind: 'system', senderName: 'system', kind: 'notice', mentions: ['user'], body: '成员 coordinator 启动失败：AGY 执行连接失败' };
+  const memberMsg = { seq: 3, senderKind: 'member', senderName: 'coordinator', kind: 'chat', mentions: ['worker-a'], body: '请检查 runner.mjs' };
+  assert.equal(isRoomFailureMessage(errMsg), true);
+  assert.equal(mentionsRoomUser(errMsg), true);
+  assert.equal(isRoomFailureMessage(memberMsg), false);
+  assert.equal(mentionsRoomUser(memberMsg), false);
+  assert.equal(formatRoomMessage(errMsg), '⚠ #2 [系统 · 系统通知 → @你] 成员 coordinator 启动失败：AGY 执行连接失败');
+  assert.equal(formatRoomMessage(memberMsg), '#3 [coordinator → @worker-a]\n请检查 runner.mjs');
+  const memberNotice = { seq: 4, senderKind: 'member', senderName: 'coordinator', kind: 'notice', mentions: [], body: '已完成核验 1/2' };
+  assert.equal(
+    formatRoomMessage(memberNotice, [{ name: 'coordinator', backend: 'agy', model: 'gemini-4-neon-high' }]),
+    '#4 [coordinator (AGY · gemini-4-neon-high) · 进展同步]\n已完成核验 1/2',
+  );
+  const statusText = formatRoomStatus({
+    title: '协作排查', state: 'active',
+    members: [{ name: 'coordinator', backend: 'agy', model: 'default', state: 'working' }],
+  }, [errMsg, memberMsg, memberNotice], { url: 'http://127.0.0.1:55644/?delivery=d1', deliveryId: 'd1' });
+  assert.match(statusText, /### 小黑屋：协作排查（进行中）/);
+  assert.match(statusText, /成员：coordinator \[agy · working\]/);
+  assert.match(statusText, /#4 \[coordinator \(AGY\) · 进展同步\]/);
+  assert.doesNotMatch(statusText, /default/);
+  assert.match(statusText, /darwin ui --delivery d1/);
+  assert.doesNotMatch(statusText, /"senderKind"/);
+
+  const defaultRoom = tool('room', {
+    getDefaultRoomId: () => 'd-session',
+    workbenchClient: {
+      origin: 'http://127.0.0.1:55644',
+      async get(path) {
+        if (path === '/api/deliveries') return { deliveries: [{ id: 'd-session', roomId: 'd-session', executionMode: 'room/v2', title: '本会话房间', project: 'p', stage: 'room', state: 'running' }] };
+        if (path === '/api/deliveries/d-session') return { id: 'd-session', executionMode: 'room/v2' };
+        if (path === '/api/deliveries/d-session/room2') return { title: '本会话房间', state: 'active', members: [] };
+        return { messages: [], nextCursor: null };
+      },
+    },
+  });
+  const listed = await defaultRoom.execute('call', { action: 'list' });
+  assert.match(listed.content[0].text, /^共 1 个小黑屋：/);
+  const statusWithoutId = await defaultRoom.execute('call', { action: 'status' });
+  assert.match(statusWithoutId.content[0].text, /本会话房间/);
+});
+
+test('session-scoped room isolation restricts darwin_room and darwin_delivery to allowed rooms with zero leaks', async () => {
+  const allowed = new Set();
+  const requests = [];
+  const fakeClient = {
+    origin: 'http://127.0.0.1:55644',
+    async get(path) {
+      requests.push(`GET ${path}`);
+      if (path === '/api/deliveries') {
+        return {
+          deliveries: [
+            { id: 'room-a', roomId: 'room-a', executionMode: 'room/v2', title: '本会话房 A', project: 'p1', stage: 'room', state: 'active' },
+            { id: 'room-b', roomId: 'room-b', executionMode: 'room/v1', title: '同项目房 B', project: 'p1', stage: 'room', state: 'running' },
+            { id: 'room-c', roomId: 'room-c', executionMode: 'room/v2', title: '跨项目房 C', project: 'p2', stage: 'room', state: 'active' },
+            { id: 'del-d', executionMode: 'standard', title: '普通交付 D', project: 'p1', stage: 'plan', state: 'running' },
+          ],
+        };
+      }
+      if (path === '/api/deliveries/room-a') return { id: 'room-a', executionMode: 'room/v2', title: '本会话房 A', state: 'active' };
+      if (path === '/api/deliveries/room-a/room2') return { title: '本会话房 A', state: 'active', members: [] };
+      if (path === '/api/deliveries/room-a/room2/messages') return { messages: [], nextCursor: null };
+      if (path === '/api/deliveries/room-b') return { id: 'room-b', executionMode: 'room/v1', title: '同项目房 B', state: 'running' };
+      if (path === '/api/deliveries/del-d') return { id: 'del-d', executionMode: 'standard', title: '普通交付 D', state: 'running' };
+      if (path === '/api/deliveries/room-new') return { id: 'room-new', executionMode: 'room/v2', title: '新房', state: 'active' };
+      if (path === '/api/deliveries/room-new/room2') return { title: '新房', state: 'active', members: [] };
+      if (path === '/api/deliveries/room-new/room2/messages') return { messages: [], nextCursor: null };
+      throw new Error(`unexpected GET ${path}`);
+    },
+    async post(path) {
+      requests.push(`POST ${path}`);
+      if (path === '/api/rooms/v2/start') return { deliveryId: 'room-new', roomId: 'room-new', state: 'active' };
+      throw new Error(`unexpected POST ${path}`);
+    },
+  };
+  const tools = createDarwinTools({
+    cwd: '/tmp', projectId: 'p1', workbenchClient: fakeClient,
+    getDefaultRoomId: () => [...allowed].at(-1),
+    getAllowedRoomIds: () => allowed,
+    onRoomStarted: info => allowed.add(info.deliveryId),
+  });
+  const roomTool = tools.find(t => t.name === 'darwin_room');
+  const deliveryTool = tools.find(t => t.name === 'darwin_delivery');
+
+  // Empty session: list & status make zero HTTP requests.
+  const emptyList = await roomTool.execute('c', { action: 'list' });
+  assert.deepEqual(emptyList.details, []);
+  assert.match(emptyList.content[0].text, /当前会话暂无关联的小黑屋/);
+  await assert.rejects(() => roomTool.execute('c', { action: 'status' }), /尚未关联小黑屋/);
+  await assert.rejects(() => roomTool.execute('c', { action: 'status', deliveryId: 'room-b' }), /未关联该小黑屋/);
+  await assert.rejects(() => roomTool.execute('c', { action: 'message', deliveryId: 'room-c', text: 'hi' }), /未关联该小黑屋/);
+  assert.equal(requests.length, 0, 'blocked room queries must not hit workbench');
+
+  // Associate room-a: only room-a is visible; room-b and room-c are blocked across both tools.
+  allowed.add('room-a');
+  const scopedList = await roomTool.execute('c', { action: 'list' });
+  assert.deepEqual(scopedList.details.map(r => r.id), ['room-a']);
+  const okStatus = await roomTool.execute('c', { action: 'status' });
+  assert.match(okStatus.content[0].text, /本会话房 A/);
+  const reqCountBeforeBlocked = requests.length;
+  await assert.rejects(() => roomTool.execute('c', { action: 'status', deliveryId: 'room-b' }), /未关联该小黑屋/);
+  assert.equal(requests.length, reqCountBeforeBlocked);
+
+  const deliveries = await deliveryTool.execute('c', { action: 'list' });
+  assert.deepEqual(deliveries.details.deliveries.map(d => d.id), ['room-a', 'del-d']);
+  await assert.rejects(() => deliveryTool.execute('c', { action: 'status', deliveryId: 'room-b' }), /未关联该小黑屋/);
+  const normalDelivery = await deliveryTool.execute('c', { action: 'status', deliveryId: 'del-d' });
+  assert.equal(normalDelivery.details.id, 'del-d');
+
+  // Starting a room immediately authorizes it in the same turn via onRoomStarted.
+  const started = await roomTool.execute('c', { action: 'start', title: '新房' });
+  assert.equal(started.details.deliveryId, 'room-new');
+  const startedStatus = await roomTool.execute('c', { action: 'status', deliveryId: 'room-new' });
+  assert.match(startedStatus.content[0].text, /新房/);
+});
+
+test('Workbench client re-pairs on 401, mints delivery ticket URLs, and streams SSE events', async t => {
+  const stateDir = temp(t), origin = 'http://127.0.0.1:4567';
+  writeFileSync(join(stateDir, 'workbench.json'), JSON.stringify({ origin, bootstrap: 'bootstrap' }));
+  let pairCount = 0, sessionCalls = 0;
+  const encoder = new TextEncoder();
+  const client = createWorkbenchClient(stateDir, { fetchImpl: async (url, options) => {
+    const { pathname } = new URL(url);
+    if (pathname === '/api/tickets') return Response.json({ url: `${origin}/#ticket=ticket-${pairCount + 1}` });
+    if (pathname === '/api/pair') {
+      pairCount++;
+      return Response.json({ csrf: `csrf-${pairCount}` }, { headers: { 'Set-Cookie': `god_workbench=sess-${pairCount}; Path=/` } });
+    }
+    if (pathname === '/api/deliveries') {
+      if (options.headers.Cookie === 'god_workbench=sess-1' && pairCount === 1) {
+        return Response.json({ error: { code: 'pair_expired', message: 'expired' } }, { status: 401 });
+      }
+      return Response.json({ deliveries: [] });
+    }
+    if (pathname === '/api/session') {
+      sessionCalls++;
+      return Response.json({ csrf: `csrf-${pairCount}`, eventCursor: 10 });
+    }
+    if (pathname === '/api/events') {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: ready\ndata: {}\n\n'));
+          controller.enqueue(encoder.encode('id: 11\nevent: change\ndata: {"deliveryId":"room-1"}\n\n'));
+          options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true });
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({});
+  } });
+
+  assert.deepEqual(await client.get('/api/deliveries'), { deliveries: [] });
+  assert.equal(pairCount, 2);
+  assert.equal(await client.ticketUrl('room-1'), `${origin}/?delivery=room-1#ticket=ticket-3`);
+
+  const received = [];
+  const gotChange = Promise.withResolvers();
+  const sub = client.subscribe(evt => {
+    received.push(evt);
+    if (evt.event === 'change') gotChange.resolve(evt);
+  });
+  t.after(() => sub.stop());
+  assert.deepEqual(await gotChange.promise, { event: 'change', data: { deliveryId: 'room-1' } });
+  assert.equal(sessionCalls, 1);
+  sub.stop();
+  await sub.done;
 });

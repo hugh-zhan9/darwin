@@ -106,6 +106,13 @@ export function loadConfig(path, env = process.env, requireSecret = true) {
   if (config.defaultAgent !== undefined && !['codex', 'claude', 'pi', 'agy'].includes(config.defaultAgent)) {
     throw new Error('defaultAgent 必须为 codex、claude、pi 或 agy。');
   }
+  if (config.room2Backends !== undefined) {
+    if (!Array.isArray(config.room2Backends) || !config.room2Backends.length ||
+        config.room2Backends.some(b => !['codex', 'claude', 'agy'].includes(b))) {
+      throw new Error('room2Backends 必须是由 codex、claude、agy 组成的非空数组。');
+    }
+    config.room2Backends = [...new Set(config.room2Backends)];
+  }
   if (config.defaultMode !== undefined && !['auto-edit', 'full-auto', 'plan'].includes(config.defaultMode)) {
     throw new Error('defaultMode 必须为 auto-edit、full-auto 或 plan。');
   }

@@ -44,14 +44,14 @@ function simulatedAgent(backend, config, sessions) {
       accept(turn.id, 'input-accepted');
       return turn;
     },
-    async finish(id, text) {
+    async finish(id, text, status = 'completed') {
       const session = await agent.read(id), turn = session.turns.at(-1);
       assert.equal(turn.status, 'inProgress');
       const event = { sessionId: id, runId: turn.id };
       if (text !== undefined) await agent.eventHandler({ ...event, type: 'message', text });
-      turn.status = 'completed';
+      turn.status = status;
       session.status.type = 'idle';
-      await agent.eventHandler({ ...event, type: 'completed', status: 'completed' });
+      await agent.eventHandler({ ...event, type: 'completed', status });
     },
     close() {}
   };
@@ -105,7 +105,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         assert.equal(hello.serverInfo.name, 'room2');
         assert.equal(hello.protocolVersion, '2025-03-26');
         const { tools } = await mcp('tools/list', {});
-        assert.deepEqual(tools.map(tool => tool.name).sort(), ['board_post', 'board_read', 'member_add', 'member_kill', 'room_status']);
+        assert.deepEqual(tools.map(tool => tool.name).sort(), ['board_post', 'board_read', 'member_add', 'member_kill', 'room_complete', 'room_status']);
         result = { sessionId: 'native-verifier' };
         break;
       }
@@ -200,8 +200,39 @@ function assertWorktreeRemoved(repo, member) {
   assert.equal(git(repo, ['branch', '--list', member.branch]), '');
 }
 
-test('room/v2 swarm merges Codex and Claude worktrees, then verifies via the real AGY HTTP MCP bridge', { timeout: 20000 }, async t => {
+test('room/v2 defaults to codex and agy only and rejects claude in start, member_add, tool schema and prompt', { timeout: 20000 }, async t => {
   const f = fixture(t, { withAgy: true });
+  const { room, workflow, codex, claude } = f;
+
+  await assert.rejects(
+    room.start({ ...f.input, coordinatorBackend: 'claude', requestKey: 'reject-claude-start' }),
+    error => error.code === 'agent_unavailable' && /codex、agy/.test(error.message)
+  );
+  assert.equal(claude.created.length, 0);
+
+  const { roomId } = await room.start({ ...f.input, coordinatorBackend: 'codex', requestKey: 'default-codex-agy' });
+  await workflow.idle();
+  assert.equal(codex.created.length, 1);
+  const memberAddSchema = codex.created[0].options.extraTools.find(tool => tool.name === 'member_add');
+  assert.deepEqual(memberAddSchema.inputSchema.properties.backend.enum, ['codex', 'agy']);
+  assert.match(codex.starts[0].prompt, /可用 Agent 后端：codex、agy/);
+
+  const coordinator = room.member(roomId, 'coordinator').session_id;
+  const coordTool = codex.context(coordinator).callTool;
+  await assert.rejects(
+    coordTool('member_add', { name: 'pm', backend: 'claude', workspaceMode: 'inherit', brief: '调研需求' }),
+    error => error.code === 'agent_unavailable' && /codex、agy/.test(error.message)
+  );
+  assert.equal(claude.created.length, 0);
+  assert.equal(room.member(roomId, 'pm'), undefined);
+
+  const worker = await coordTool('member_add', { name: 'pm', backend: 'codex', workspaceMode: 'inherit', brief: '调研需求' });
+  assert.equal(worker.backend, 'codex');
+  await workflow.idle();
+});
+
+test('room/v2 swarm merges Codex and Claude worktrees, then verifies via the real AGY HTTP MCP bridge', { timeout: 20000 }, async t => {
+  const f = fixture(t, { withAgy: true, room2Backends: ['codex', 'claude', 'agy'] });
   const { room, workflow, repo, codex, claude, agy } = f;
   assert.ok(agy.available);
 
@@ -388,6 +419,59 @@ test('room/v2 pauses at the third reciprocal mention with a two-hop limit and us
   assert.match(codex.starts.at(-1).prompt, /@coordinator 继续/);
 });
 
+test('room/v2 leaves the model unset on a failed probe and when resuming legacy default rows', async t => {
+  const { room, workflow, input, codex, store } = fixture(t);
+  codex.configuredModel = async () => null;
+  codex.resolveModel = t.mock.fn((_id, model) => model);
+  const start = t.mock.method(codex, 'start');
+  const { roomId } = await room.start(input);
+  await workflow.idle();
+  const member = room.member(roomId, 'coordinator');
+  assert.equal(member.model, '');
+  assert.equal(codex.resolveModel.mock.callCount(), 0);
+  assert.equal(Object.hasOwn(codex.created[0].options, 'model'), false);
+  assert.equal(start.mock.calls[0].arguments[3], undefined);
+  assert.equal(store.runRecord(member.active_run_id).model, null);
+  await codex.finish(member.session_id);
+
+  store.db.prepare("UPDATE wb_room2_members SET model='default' WHERE room_id=? AND name='coordinator'").run(roomId);
+  room.postMessage(roomId, { senderKind: 'user', senderName: 'user', text: '@coordinator 继续' });
+  await workflow.idle();
+  assert.equal(start.mock.calls[1].arguments[3], undefined);
+  await codex.finish(member.session_id);
+  assert.deepEqual(store.runsForSession(member.session_id).map(run => [run.state, run.model]), [['completed', null], ['completed', null]]);
+});
+
+for (const [failure, state] of [['launch', 'stopped'], ['turn', 'idle']]) {
+  test(`room/v2 checkStalls does not retry a coordinator after ${failure} failure`, async t => {
+    const { room, workflow, input, codex } = fixture(t, { room2StallMs: 60000 });
+    const start = t.mock.method(codex, 'start');
+    if (failure === 'launch') start.mock.mockImplementation(async () => { throw new Error('launch failed'); });
+    const { roomId } = await room.start(input);
+    await workflow.idle();
+    if (failure === 'turn') await codex.finish(room.member(roomId, 'coordinator').session_id, undefined, 'failed');
+    const notice = room.listMessages(roomId).at(-1);
+    assert.deepEqual([notice.senderKind, notice.kind, notice.mentions], ['system', 'notice', ['user']]);
+    assert.equal(room.member(roomId, 'coordinator').state, state);
+
+    t.mock.timers.enable({ apis: ['Date'], now: notice.createdAt });
+    async function checkNoRetry() {
+      const before = room.status(roomId).lastSeq;
+      t.mock.timers.tick(room.stallMs + 1);
+      room.checkStalls();
+      await workflow.idle();
+      assert.equal(room.status(roomId).lastSeq, before);
+      assert.equal(start.mock.callCount(), 1);
+      assert.equal(room.member(roomId, 'coordinator').state, state);
+    }
+    await checkNoRetry();
+    if (state === 'stopped') {
+      room.postMessage(roomId, { senderKind: 'user', senderName: 'user', text: '稍后处理' });
+      await checkNoRetry();
+    }
+  });
+}
+
 test('room/v2 checkStalls posts one coordinator notice even if that notice also becomes old', { timeout: 10000 }, async t => {
   const stallMs = 60000;
   const { room, workflow, input, codex, store } = fixture(t, { room2StallMs: stallMs });
@@ -414,6 +498,96 @@ test('room/v2 checkStalls posts one coordinator notice even if that notice also 
   room.checkStalls();
   await workflow.idle();
   assert.deepEqual(room.listMessages(roomId, { afterSeq: before }).map(m => m.id), [notice.id]);
+});
+
+test('room/v2 coordinator completes the room via room_complete while blocking non-coordinators and busy workers', async t => {
+  const { room, workflow, input, codex } = fixture(t);
+  const { roomId } = await room.start(input);
+  await workflow.idle();
+  const coordinator = room.member(roomId, 'coordinator').session_id;
+  await codex.context(coordinator).callTool('member_add', { name: 'worker-a', workspaceMode: 'inherit', brief: '调研关系' });
+  await workflow.idle();
+  const worker = room.member(roomId, 'worker-a').session_id;
+
+  await assert.rejects(
+    codex.context(worker).callTool('room_complete', { summary: '越权收口' }),
+    { code: 'forbidden' }
+  );
+  await assert.rejects(
+    codex.context(coordinator).callTool('room_complete', { summary: '成员未结束' }),
+    { code: 'members_busy' }
+  );
+
+  await codex.finish(worker, '产品与研发是同向闭环协作关系。');
+  await codex.context(coordinator).callTool('member_kill', { name: 'worker-a', reason: '调研完成' });
+  const done = await codex.context(coordinator).callTool('room_complete', { summary: '  已完成产品与研发关系探讨并收口。  ' });
+  assert.equal(done.state, 'completed');
+  assert.equal(done.summary, '已完成产品与研发关系探讨并收口。');
+  await codex.finish(coordinator, '不应重复发到公开板的收尾文本');
+  await workflow.idle();
+
+  const view = room.view(roomId);
+  assert.equal(view.state, 'completed');
+  assert.equal(view.room.state, 'completed');
+  assert.equal(view.summary, '已完成产品与研发关系探讨并收口。');
+  assert.equal(view.messages.some(m => m.body.includes('不应重复发到公开板')), false);
+  assert.match(view.messages.at(-1).body, /房间已完成：已完成产品与研发关系探讨并收口/);
+
+  // Idempotent repeat completion does not append duplicate completion notices.
+  const countBefore = view.room.lastSeq;
+  assert.equal(room.complete(roomId, '重复收口').room.lastSeq, countBefore);
+
+  // Follow-up user message re-opens the completed room seamlessly.
+  room.postMessage(roomId, { senderKind: 'user', senderName: 'user', text: '@coordinator 再补充一个案例' });
+  await workflow.idle();
+  assert.equal(room.view(roomId).state, 'running');
+  assert.equal(room.status(roomId).state, 'active');
+  await codex.finish(coordinator);
+});
+
+test('room/v2 checkStalls does not loop when coordinator replies after a stall notice and preserves delivery summary', { timeout: 10000 }, async t => {
+  const stallMs = 60000;
+  const { room, workflow, input, codex, store } = fixture(t, { room2StallMs: stallMs });
+  const { roomId } = await room.start(input);
+  await workflow.idle();
+  const coordinator = room.member(roomId, 'coordinator').session_id;
+  await codex.context(coordinator).callTool('board_post', { kind: 'verdict', text: '最终结论已发布。' });
+  await codex.finish(coordinator);
+  assert.equal(room.view(roomId).summary, '最终结论已发布。');
+
+  const backdate = store.db.prepare('UPDATE wb_room2_messages SET created_at=? WHERE room_id=? AND seq=?');
+  backdate.run(Date.now() - stallMs - 1, roomId, room.status(roomId).lastSeq);
+
+  // First stall check nudges coordinator once without clobbering delivery.summary.
+  room.checkStalls();
+  await workflow.idle();
+  assert.equal(room.view(roomId).summary, '最终结论已发布。');
+  const firstNotice = room.listMessages(roomId).at(-1);
+  assert.match(firstNotice.body, /房间已空闲.*room_complete/);
+
+  // Coordinator replies without calling room_complete or waking any worker -> must NOT trigger another stall loop.
+  await codex.context(coordinator).callTool('board_post', { kind: 'chat', text: '已收口，等待用户后续指示。' });
+  await codex.finish(coordinator);
+  const seqAfterReply = room.status(roomId).lastSeq;
+  backdate.run(Date.now() - stallMs - 1, roomId, seqAfterReply);
+  const startsBefore = codex.starts.length;
+  room.checkStalls();
+  await workflow.idle();
+  assert.equal(room.status(roomId).lastSeq, seqAfterReply);
+  assert.equal(codex.starts.length, startsBefore);
+
+  // Once the user posts a new message, stall detection resumes for the new round.
+  room.postMessage(roomId, { senderKind: 'user', senderName: 'user', text: '@coordinator 补充一个问题' });
+  await workflow.idle();
+  await codex.finish(coordinator, '已补充说明。');
+  const seqAfterFollowup = room.status(roomId).lastSeq;
+  backdate.run(Date.now() - stallMs - 1, roomId, seqAfterFollowup);
+  room.checkStalls();
+  await workflow.idle();
+  const secondNotice = room.listMessages(roomId).at(-1);
+  assert.ok(secondNotice.seq > seqAfterFollowup);
+  assert.match(secondNotice.body, /房间已空闲/);
+  await codex.finish(coordinator);
 });
 
 test('room/v2 recovery settles stale runs, regrants worktrees and delivers an unread mention once', { timeout: 10000 }, async t => {

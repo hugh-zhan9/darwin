@@ -44,6 +44,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     reply(msg.id, behavior === 'bad-resume' ? { sessionId: 'wrong-id' } : {});
   } else if (['session/set_model', 'session/set_mode', 'session/close'].includes(msg.method)) {
     reply(msg.id);
+    if (behavior === 'slow-exit' && msg.method === 'session/close') setTimeout(() => {}, 1000);
   } else if (msg.method === 'session/prompt') {
     const text = msg.params.prompt[0].text;
     if (text === 'inspect-permissions') {
@@ -257,6 +258,17 @@ test('AGY auto-detects and caches the native default without prompting or creati
   assert.deepEqual(store.agySessions(cwd), []);
 });
 
+test('AGY model probing accepts a close reply after six seconds without waiting for process exit', async t => {
+  const { agent, cwd, calls } = fixture(t, { behavior: 'slow-exit', timeoutMs: 9000 });
+  const spawn = t.mock.method(agent, 'spawnFn');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const probe = agent.configuredModel(cwd);
+  t.mock.timers.tick(6001);
+  assert.equal(await probe, 'gemini-default');
+  assert.equal(calls().at(-1).method, 'session/close');
+  assert.equal(spawn.mock.calls[0].result.killed, true);
+});
+
 test('AGY model probing returns null for an invalid ID or an unresponsive handshake', async t => {
   const invalid = fixture(t, { behavior: 'bad-model' });
   assert.equal(await invalid.agent.configuredModel(invalid.cwd), null);
@@ -264,6 +276,16 @@ test('AGY model probing returns null for an invalid ID or an unresponsive handsh
 
   const unresponsive = fixture(t, { behavior: 'timeout', timeoutMs: 200 });
   assert.equal(await unresponsive.agent.configuredModel(unresponsive.cwd), null);
+});
+
+test('AGY ignores legacy persisted default model placeholder when starting without an explicit model', async t => {
+  const { agent, cwd, calls, store } = fixture(t);
+  agent.context = () => ({ mode: 'write', active: true });
+  const { id } = await agent.create(cwd, 'write', { model: 'default' });
+  await agent.start(id, prompt('task'));
+  await agent.runs.get(id).done;
+  assert.equal(calls().some(row => row.method === 'session/set_model'), false);
+  assert.equal(store.agySession(id.slice(4)).last_model, 'gemini-default');
 });
 
 test('managed AGY saves process group and tool transitions, and refuses closure without tool terminal evidence', { skip: process.platform === 'win32' }, async t => {

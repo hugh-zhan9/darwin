@@ -12,20 +12,28 @@ const tool = (name, description, properties, required) => ({
   name, description, inputSchema: { type: 'object', properties, ...(required ? { required } : {}), additionalProperties: false }
 });
 
-export const ROOM2_TOOLS = [
-  tool('board_post', '向公开板发消息，用 @成员名 唤醒对方。', {
-    text: string, kind: choice('chat', 'brief', 'handoff', 'verdict', 'notice'), mentions: { type: 'array', items: string }
-  }, ['text']),
-  tool('board_read', '按消息序号读取公开板。', {
-    afterSeq: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 }
-  }),
-  tool('member_add', '邀请成员并交给对方一项任务。', {
-    name: string, role: choice('worker', 'verifier'), backend: choice('codex', 'claude', 'agy'),
-    model: string, workspaceMode: choice('inherit', 'worktree'), brief: string
-  }, ['name', 'brief']),
-  tool('member_kill', '移除成员并清理其私有工作区。', { name: string, reason: string, force: { type: 'boolean' } }, ['name']),
-  tool('room_status', '查看房间和当前成员状态。', {})
-];
+export const DEFAULT_ROOM2_BACKENDS = ['codex', 'agy'];
+
+export function buildRoom2Tools(allowedBackends = DEFAULT_ROOM2_BACKENDS) {
+  const backends = Array.isArray(allowedBackends) && allowedBackends.length ? [...new Set(allowedBackends)] : DEFAULT_ROOM2_BACKENDS;
+  return [
+    tool('board_post', '向公开板发消息，用 @成员名 唤醒对方。', {
+      text: string, kind: choice('chat', 'brief', 'handoff', 'verdict', 'notice'), mentions: { type: 'array', items: string }
+    }, ['text']),
+    tool('board_read', '按消息序号读取公开板。', {
+      afterSeq: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 }
+    }),
+    tool('member_add', `邀请成员并交给对方一项任务。可选后端仅限：${backends.join('、')}。`, {
+      name: string, role: choice('worker', 'verifier'), backend: choice(...backends),
+      model: string, workspaceMode: choice('inherit', 'worktree'), brief: string
+    }, ['name', 'brief']),
+    tool('member_kill', '移除成员并清理其私有工作区。', { name: string, reason: string, force: { type: 'boolean' } }, ['name']),
+    tool('room_complete', '目标已完成并收口时，将小黑屋标记为已完成并写入最终总结（仅 coordinator 可调用）。', { summary: string }, ['summary']),
+    tool('room_status', '查看房间和当前成员状态。', {})
+  ];
+}
+
+export const ROOM2_TOOLS = buildRoom2Tools();
 
 export function parseMentions(text, explicitMentions, validNames, senderName) {
   const names = [...text.matchAll(/(?:^|[\s([{"'，。！？：；、])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)].map(match => match[1].toLowerCase());
@@ -46,6 +54,7 @@ export function createRoom2ToolExecutor(runner, { roomId, memberName }) {
         case 'board_read': return runner.listMessages(roomId, args);
         case 'member_add': return runner.addMember(roomId, memberName, args);
         case 'member_kill': return runner.killMember(roomId, memberName, args);
+        case 'room_complete': return runner.completeByMember(roomId, memberName, args);
         case 'room_status': return runner.status(roomId);
         default: throw new WorkbenchError('unknown_tool', '未知房间工具。', 400);
       }
@@ -61,9 +70,9 @@ async function callMcpTool(executor, { name, arguments: args }) {
   }
 }
 
-export function createRoom2McpServer(executor) {
+export function createRoom2McpServer(executor, tools = ROOM2_TOOLS) {
   const instance = new McpServer({ name: 'room2', version: '1.0.0' }, { capabilities: { tools: {} } });
-  instance.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ROOM2_TOOLS }));
+  instance.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   instance.server.setRequestHandler(CallToolRequestSchema, request => callMcpTool(executor, request.params));
   return instance;
 }
@@ -141,7 +150,11 @@ export class Room2McpBridge {
         };
         break;
       }
-      case 'tools/list': result = { tools: ROOM2_TOOLS }; break;
+      case 'tools/list': {
+        const active = this.runner.availableBackends?.();
+        result = { tools: buildRoom2Tools(active?.length ? active : this.runner.enabledBackends?.()) };
+        break;
+      }
       case 'tools/call':
         if (typeof params?.name !== 'string') return reply({ id, error: { code: -32602, message: 'Invalid params' } });
         result = await callMcpTool(createRoom2ToolExecutor(this.runner, identity), params);

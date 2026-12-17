@@ -10,8 +10,8 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { parse } from '../bin/darwin.mjs';
-import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissionGuard, formatApprovalPreview, formatResumeSession, formatSessionTime,
-  listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli, summarizeToolResult } from '../src/darwin-runtime.mjs';
+import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissionGuard, extractPromptImages, formatApprovalPreview, formatResumeSession, formatSessionTime,
+  isSlashCommand, listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli, summarizeToolResult } from '../src/darwin-runtime.mjs';
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
 import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
@@ -613,6 +613,90 @@ test('native workflows send their prompts and /exec restores execution mode afte
   }
 });
 
+test('malformed OpenAI SSE uses Pi retry policy without replaying tools', { timeout: 10_000 }, async t => {
+  const { cwd, dir, config, stateDir } = fixture(t);
+  const piDir = join(dir, 'pi');
+  mkdirSync(piDir);
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = piDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  });
+  const requests = [];
+  let replies;
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(replies.shift() ?? 'data: {"type":"error","code":"unexpected","message":"extra request"}\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.magpieDefaultModel = { provider: 'magpie', id: 'fixture' };
+  config.magpieProviders = { magpie: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    models: [{ id: 'fixture', api: 'openai-responses' }] } };
+  const frame = event => 'data: ' + JSON.stringify(event) + '\n\n';
+  const call = (index, name, args) => frame({ type: 'response.output_item.done', output_index: index,
+    item: { type: 'function_call', id: 'fc_' + index, call_id: 'call_' + index, name, arguments: JSON.stringify(args) } });
+  const complete = frame({ type: 'response.completed', response: { status: 'completed' } });
+  const broken = call(1, 'write', { path: 'unsafe.txt', content: 'discard me' }) + call(2, 'ls', { path: '.' })
+    + 'data: {"type":\n\n';
+  async function run({ cancel, ...retry }, ...responses) {
+    requests.length = 0;
+    replies = responses;
+    writeFileSync(join(piDir, 'settings.json'), JSON.stringify({ retry: { baseDelayMs: 1, maxRetries: 1, ...retry } }));
+    const tools = [], retries = [];
+    const active = await createDarwinSession({ cwd, config, stateDir, onEvent(event) {
+      if (event.type === 'tool_execution_start') tools.push(event.toolName);
+      if (event.type === 'auto_retry_start') {
+        retries.push(event.attempt);
+        if (cancel) setImmediate(() => active.session.abort());
+      }
+    } });
+    try {
+      await active.session.prompt('Read fixture.txt');
+      assert.equal(existsSync(join(cwd, 'unsafe.txt')), false);
+      return { tools, retries, last: active.session.messages.at(-1), trace: formatTraceDisplay(active.tracePath) };
+    } finally { await active.dispose(); }
+  }
+  writeFileSync(join(cwd, 'fixture.txt'), 'successful read');
+  const success = await run({ enabled: true }, call(0, 'read', { path: 'fixture.txt' }) + complete, broken,
+    frame({ type: 'response.output_item.done', output_index: 0,
+      item: { type: 'message', id: 'msg_1', content: [{ type: 'output_text', text: 'Recovered' }] } }) + complete);
+  assert.equal(success.last.stopReason, 'stop', success.last.errorMessage);
+  assert.equal(success.last.content[0].text, 'Recovered');
+  assert.deepEqual(success.tools, ['read']);
+  assert.deepEqual(success.retries, [1]);
+  assert.equal(requests.length, 3);
+  assert.match(JSON.stringify(requests[1].input), /successful read/);
+  assert.deepEqual(requests[2].input, requests[1].input);
+  assert.match(success.trace, /malformed server-sent event JSON/);
+
+  for (const enabled of [true, false]) {
+    const failed = await run({ enabled }, broken, broken);
+    assert.equal(requests.length, enabled ? 2 : 1);
+    assert.deepEqual(failed.tools, []);
+    assert.equal(failed.last.stopReason, 'error');
+    assert.match(failed.last.errorMessage, /malformed server-sent event JSON/);
+    assert.ok(!failed.last.content.some(block => block.type === 'toolCall'));
+  }
+  const denied = await run({ enabled: true }, frame({ type: 'error', code: 'invalid_request', message: 'denied' }));
+  assert.equal(requests.length, 1);
+  assert.match(denied.last.errorMessage, /denied/);
+
+  const cancelled = await run({ enabled: true, cancel: true, baseDelayMs: 2000 }, broken);
+  assert.deepEqual(cancelled.retries, [1]);
+  assert.equal(requests.length, 1);
+
+  config.magpieProviders.magpie.models[0].api = 'openai-completions';
+  const chat = await run({ enabled: true }, 'data: {\n\n',
+    frame({ choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n');
+  assert.deepEqual(chat.retries, [1]);
+  assert.equal(chat.last.stopReason, 'stop', chat.last.errorMessage);
+});
+
 test('formats trace responses, assistant diagnostics and abort events', t => {
   const { dir } = fixture(t);
   const path = join(dir, 'trace.jsonl');
@@ -903,7 +987,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   assert.match(replayLog, /Run the fixture[\s\S]*SDK stream[\s\S]*已恢复会话/);
   await resumedComposer;
 
-  const thinking = visible(output, /Pondering…/);
+  const thinking = visible(output, /思考中…/);
   const approval = visible(output, /允许执行 bash？/);
   input.write('TUI tool fixture\r');
   assert.doesNotMatch(await thinking, /Fixture private reasoning/);
@@ -923,7 +1007,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   assert.equal([...finalFrame.matchAll(/bash  touch needs-approval\.txt/g)].length, 1);
   assert.match(finalFrame, /✓ read  DARWIN\.md/);
   assert.match(finalFrame, /└ 用户取消了该操作。/);
-  assert.doesNotMatch(finalFrame, /Pondering…|Fixture private reasoning/);
+  assert.doesNotMatch(finalFrame, /思考中…|Fixture private reasoning/);
 
   const cleared = visible(output, /已开启新会话/);
   const clearedIdle = visible(output, /Shift\+Tab 模式/);
@@ -933,7 +1017,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   const outputApproval = visible(output, /允许执行 bash？/);
   input.write('TUI output fixture\r');
   await outputApproval;
-  const running = visible(output, /\[\d{2}:\d{2}:\d{2}\] printf 'compile started\\n';[^\x1b]*  running\x1b\[K/);
+  const running = visible(output, /\[\d{2}:\d{2}:\d{2}\] printf 'compile started\\n';[^\x1b]*  运行中\x1b\[K/);
   input.write('y');
   await running;
   const commandView = visible(output, /Darwin · 命令：/);
@@ -1391,19 +1475,19 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
       output.rows++;
       output.emit('resize');
       const waiting = await repaint;
-      assert.match(waiting, /Pondering…\s+·\s+Esc to interrupt/);
+      assert.match(waiting, /思考中…\s+·\s+Esc 中断/);
       assert.match(waiting, timer);
       if (index === 0) {
         const speedChanged = visible(output, /fixture\/fixture \(ultrafast\)/);
         input.write('/ultrafast\r');
         await speedChanged;
-        const modeChanged = visible(output, /Auto-edit\s+·\s+fixture\/fixture \(ultrafast\)/);
+        const modeChanged = visible(output, /自动编辑\s+·\s+fixture\/fixture \(ultrafast\)/);
         input.write('/plan off\r');
         await modeChanged;
         const unknown = visible(output, /未知命令。使用 \/help 查看可用命令。/);
         input.write('/mode\r');
         await unknown;
-        const planning = visible(output, /Plan\s+·\s+fixture\/fixture \(ultrafast\)/);
+        const planning = visible(output, /规划只读\s+·\s+fixture\/fixture \(ultrafast\)/);
         input.write('/plan Refine the plan\r');
         await planning;
       } else {
@@ -1432,7 +1516,7 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
     assert.match(idle, /Tool rounds complete/);
     assert.match(idle, /Shift\+Tab 模式/);
     assert.match(idle, /\/resume\s+查看或恢复历史会话/);
-    assert.doesNotMatch(idle, /Pondering…|Esc to interrupt/);
+    assert.doesNotMatch(idle, /思考中…|Esc 中断/);
     assert.doesNotMatch(idle, timer);
 
     const [previous] = await SessionManager.list(cwd, join(stateDir, 'cli-sessions'));
@@ -1454,26 +1538,42 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
 });
 
 for (const promote of [false, true]) {
-  test(promote ? 'TUI promotes a queued message into the current turn on empty Enter'
+  test(promote ? 'TUI aborts an in-flight stream immediately when promoting a queued message on empty Enter'
     : 'TUI sends a queued message after the current turn finishes', { timeout: 5000 }, async t => {
     const { cwd, configPath, config } = fixture(t);
     const requests = [];
     const requested = Promise.withResolvers();
     const release = Promise.withResolvers();
+    let abortedFirst = false;
     const server = createServer(async (req, res) => {
       const parts = [];
       for await (const chunk of req) parts.push(chunk);
       const index = requests.push(JSON.parse(Buffer.concat(parts))) - 1;
       const first = index === 0;
       if (first) {
+        res.on('close', () => { if (!res.writableEnded) abortedFirst = true; });
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (promote) {
+          res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+            choices: [{ index: 0, delta: { role: 'assistant', content: 'Old streaming text...' }, finish_reason: null }] }) + '\n\n');
+          requested.resolve();
+          await Promise.race([release.promise, once(res, 'close')]);
+          if (!res.writableEnded) res.end();
+          return;
+        }
         requested.resolve();
         await release.promise;
+        for (const [chunk, finish_reason] of [[{ role: 'assistant', tool_calls: [{ index: 0, id: 'call_read', type: 'function',
+          function: { name: 'read', arguments: JSON.stringify({ path: 'fixture.txt' }) } }] }, null], [{}, 'tool_calls']]) {
+          res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+            choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+        }
+        res.end('data: [DONE]\n\n');
+        return;
       }
-      const delta = first ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_read', type: 'function',
-        function: { name: 'read', arguments: JSON.stringify({ path: 'fixture.txt' }) } }] }
-        : { role: 'assistant', content: index === 1 ? 'Original answer finished' : 'Queued answer finished' };
+      const delta = { role: 'assistant', content: index === 1 && !promote ? 'Original answer finished' : 'Queued answer finished' };
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      for (const [chunk, finish_reason] of [[delta, null], [{}, first ? 'tool_calls' : 'stop']]) {
+      for (const [chunk, finish_reason] of [[delta, null], [{}, 'stop']]) {
         res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
           choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
       }
@@ -1497,8 +1597,10 @@ for (const promote of [false, true]) {
     const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
     try {
       await ready;
+      const streamed = promote ? visible(output, /Old streaming text\.\.\./) : undefined;
       input.write('Original task\r');
       await requested.promise;
+      if (streamed) await streamed;
       const pending = visible(output, /▸ Queued follow-up  \(再按回车立即插队\)/);
       input.write('Queued follow-up\r');
       await pending;
@@ -1509,25 +1611,27 @@ for (const promote of [false, true]) {
       assert.equal(requests.length, 1);
 
       if (promote) {
+        // Notice we DO NOT resolve `release` yet: empty Enter must abort the old stream and finish the promoted turn immediately!
         const echoed = visible(output, /❯ Queued follow-up/);
+        const answered = visible(output, /Queued answer finished/);
+        const idle = visible(output, /Shift\+Tab 模式/);
         input.write('\r');
         await echoed;
-        const promotedFrame = visible(output, /\x1b\[2J/);
-        output.rows++;
-        output.emit('resize');
-        assert.doesNotMatch(await promotedFrame, /再按回车立即插队/);
-      }
-
-      const idle = visible(output, /Shift\+Tab 模式/);
-      release.resolve();
-      await idle;
-      assert.equal(requests.length, promote ? 2 : 3);
-      const messages = requests.at(-1).messages;
-      assert.equal(messages.at(-1).role, 'user');
-      assert.match(JSON.stringify(messages.at(-1).content), /Queued follow-up/);
-      if (promote) {
-        assert.equal(messages.at(-2).role, 'tool');
+        await answered;
+        await idle;
+        assert.equal(abortedFirst, true);
+        assert.equal(requests.length, 2);
+        const messages = requests.at(-1).messages;
+        assert.equal(messages.at(-1).role, 'user');
+        assert.match(JSON.stringify(messages.at(-1).content), /Queued follow-up/);
       } else {
+        const idle = visible(output, /Shift\+Tab 模式/);
+        release.resolve();
+        await idle;
+        assert.equal(requests.length, 3);
+        const messages = requests.at(-1).messages;
+        assert.equal(messages.at(-1).role, 'user');
+        assert.match(JSON.stringify(messages.at(-1).content), /Queued follow-up/);
         assert.equal(requests[1].messages.at(-1).role, 'tool');
         assert.doesNotMatch(JSON.stringify(requests[1].messages), /Queued follow-up/);
         assert.match(JSON.stringify(messages.at(-2)), /Original answer finished/);
@@ -1539,6 +1643,100 @@ for (const promote of [false, true]) {
     }
   });
 }
+
+test('TUI steers without killing a running tool and clears Pi steering queue on Escape abort', { timeout: 10000 }, async t => {
+  const { cwd, configPath, config } = fixture(t);
+  const requests = [];
+  const hold1 = join(cwd, 'release-tool-1');
+  const hold2 = join(cwd, 'release-tool-2');
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const index = requests.push(JSON.parse(Buffer.concat(parts))) - 1;
+    const delta = index === 0
+      ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_bash_1', type: 'function',
+        function: { name: 'bash', arguments: JSON.stringify({ command: `printf 'tool-1-running\\n'; for i in $(seq 1 200); do [ -f ${JSON.stringify(hold1)} ] && break; sleep 0.02; done; printf 'tool-1-done\\n'` }) } }] }
+      : index === 1
+        ? { role: 'assistant', content: 'Steered after tool' }
+        : index === 2
+          ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_bash_2', type: 'function',
+            function: { name: 'bash', arguments: JSON.stringify({ command: `printf 'tool-2-running\\n'; for i in $(seq 1 200); do [ -f ${JSON.stringify(hold2)} ] && break; sleep 0.02; done; printf 'tool-2-done\\n'` }) } }] }
+          : { role: 'assistant', content: 'Fresh turn clean' };
+    const isTool = index === 0 || index === 2;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [chunk, finish_reason] of [[delta, null], [{}, isTool ? 'tool_calls' : 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+        choices: [{ index: 0, delta: chunk, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.defaultMode = 'full-auto';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
+  try {
+    await ready;
+    const running1 = visible(output, /tool-1-running/);
+    input.write('Start job one\r');
+    await running1;
+    const queued = visible(output, /▸ Steer during tool  \(再按回车立即插队\)/);
+    input.write('Steer during tool\r');
+    await queued;
+    const echoed = visible(output, /❯ Steer during tool/);
+    input.write('\r');
+    await echoed;
+    const finished = visible(output, /Steered after tool/);
+    const idle1 = visible(output, /Shift\+Tab 模式/);
+    writeFileSync(hold1, 'go');
+    await finished;
+    await idle1;
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].messages.at(-2).role, 'tool');
+    assert.equal(requests[1].messages.at(-1).role, 'user');
+    assert.match(JSON.stringify(requests[1].messages.at(-1).content), /Steer during tool/);
+
+    // Phase 2: steer during tool 2, then press Esc to abort -> next turn must NOT leak the ghost steered message!
+    const running2 = visible(output, /tool-2-running/);
+    input.write('Start job two\r');
+    await running2;
+    const queued2 = visible(output, /▸ Ghost steer  \(再按回车立即插队\)/);
+    input.write('Ghost steer\r');
+    await queued2;
+    const echoed2 = visible(output, /❯ Ghost steer/);
+    input.write('\r');
+    await echoed2;
+    const idleAfterAbort = visible(output, /Shift\+Tab 模式/);
+    input.write('\x1b');
+    await idleAfterAbort;
+
+    const freshDone = visible(output, /Fresh turn clean/);
+    const idleFinal = visible(output, /Shift\+Tab 模式/);
+    input.write('Fresh turn\r');
+    await freshDone;
+    await idleFinal;
+    const lastMessages = requests.at(-1).messages;
+    assert.equal(lastMessages.at(-1).role, 'user');
+    assert.match(JSON.stringify(lastMessages.at(-1).content), /Fresh turn/);
+    assert.doesNotMatch(JSON.stringify(lastMessages), /Ghost steer/);
+  } finally {
+    writeFileSync(hold1, 'go');
+    writeFileSync(hold2, 'go');
+    input.end();
+    await done;
+  }
+});
 
 test('TUI shows slash command help, lists skills and MCP, and lists, inspects and starts rooms', { timeout: 5000 }, async t => {
   const { cwd, dir, stateDir, configPath, config } = fixture(t);
@@ -1560,12 +1758,17 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
     return Response.json({
       '/api/tickets': { url: `${origin}/#ticket=pair-ticket` },
       '/api/deliveries': { deliveries: [{ id: 'existing', title: 'Existing room', project: 'example', state: 'running', stage: 'design', executionMode: 'room/v1' }] },
+      '/api/deliveries/existing': { id: 'existing', title: 'Existing room', project: 'example', state: 'running', stage: 'design', executionMode: 'room/v1' },
       '/api/deliveries/existing/room': { members: [{ name: 'Fixture coordinator' }] },
       '/api/deliveries/existing/room/messages': { messages: [], nextCursor: null },
+      '/api/deliveries/new-delivery': { id: 'new-delivery', title: 'New room', project: 'example', state: 'running', stage: 'room', executionMode: 'room/v2' },
+      '/api/deliveries/new-delivery/room2': { roomId: 'new-room', title: 'New room', state: 'active', members: [{ name: 'coordinator', backend: 'codex', model: '', state: 'queued' }] },
+      '/api/deliveries/new-delivery/room2/messages': { messages: [], nextCursor: null },
       '/api/sources/local': { id: 'local-requirement', sourceId: 'local-example' },
       '/api/room-templates': { items: [{ id: 'team', revision: 1 }] },
       '/api/rooms/prepare': { canStart: true, integrationDigest: 'digest', prepareHash: 'hash' },
       '/api/rooms/start': { deliveryId: 'new-delivery', roomId: 'new-room', state: 'ready' },
+      '/api/rooms/v2/start': { deliveryId: 'new-delivery', roomId: 'new-room', state: 'active' },
     }[pathname]);
   });
   for (const [key, value] of Object.entries({ HOME: dir, PI_CODING_AGENT_DIR: join(dir, 'pi') })) {
@@ -1584,7 +1787,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
     input.isRaw = false;
     output.columns = 140;
     output.rows = 40;
-    const ready = visible(output, plain ? /darwin> / : /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab 模式/);
+    const ready = visible(output, plain ? /darwin> / : /自动编辑\s+·\s+fixture\/chat\s+·\s+上下文 0%[\s\S]*Shift\+Tab 模式/);
     const welcome = plain ? undefined : visible(output, /1 个技能 · 0 个 MCP/);
     const done = runDarwinCli({ cwd, configPath, plain, input, output,
       env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
@@ -1596,15 +1799,15 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
         const enabled = visible(output, new RegExp(`fixture/chat \\(${tier}\\)[^\\x1b]*Shift\\+Tab 模式`));
         input.write(`/${tier}\r`);
         await enabled;
-        const restored = visible(output, /fixture\/chat\s+·\s+ctx 0%[^\x1b]*Shift\+Tab 模式/);
+        const restored = visible(output, /fixture\/chat\s+·\s+上下文 0%[^\x1b]*Shift\+Tab 模式/);
         input.write(`/${tier}\r`);
         await restored;
       }
       for (const [keys, pattern] of [
-        ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
+        ['\x1b[Z', /全自动\s+·\s+fixture\/chat/],
         ['/plan\r', /已进入 Plan 规划模式，计划文件：/],
-        ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
-        ['\x1b[Z', /Auto-edit\s+·\s+fixture\/chat/],
+        ['\x1b[Z', /全自动\s+·\s+fixture\/chat/],
+        ['\x1b[Z', /自动编辑\s+·\s+fixture\/chat/],
         ['/plan\r', /已进入 Plan 规划模式，计划文件：/],
         ['/plan\r', /已退出 Plan 模式，恢复为 auto-edit/],
         ['/plan on\r', /已进入 Plan 规划模式，计划文件：/],
@@ -1626,15 +1829,15 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const skillList = visible(output, /• display-fixture — Runtime skill evidence/);
       input.write('ills disp\r');
       const skills = await skillList;
-      assert.match(skills, /已加载技能（共 1 个）[\s\S]*### 项目技能/);
+      assert.match(skills, /已加载技能（共 1 个）[\s\S]*项目技能/);
       assert.doesNotMatch(skills, /SKILL\.md|Darwin skills|Use the relevant skill|Model-only body/);
       const helpShown = visible(output, /Esc 中断/);
       input.write('/help\r');
       const help = await helpShown;
-      assert.match(help, /### 常用对话与特色[\s\S]*\/clarify —[\s\S]*\/split —[\s\S]*\/spec —[\s\S]*\/plan —[\s\S]*\/exec —[\s\S]*\/fix —[\s\S]*### 会话与系统[\s\S]*\/skills —[\s\S]*\/mcp —/);
+      assert.match(help, /常用对话与特色[\s\S]*\/clarify —[\s\S]*\/split —[\s\S]*\/spec —[\s\S]*\/plan —[\s\S]*\/exec —[\s\S]*\/fix —[\s\S]*会话与系统[\s\S]*\/skills —[\s\S]*\/mcp —/);
       assert.doesNotMatch(help, /\/mode —/);
       assert.match(help, /\/room — 查看或发起小黑屋多 Agent 协作/);
-      assert.match(help, /### 快捷键：Shift\+Tab 切权限 · Ctrl\+O 展开工具详情 · Ctrl\+J 换行 · ↑\/↓ 历史 · PgUp\/PgDn\/滚轮翻页 · Esc 中断/);
+      assert.match(help, /快捷键：Shift\+Tab 切权限 · Ctrl\+O 展开工具详情 · Ctrl\+J 换行 · ↑\/↓ 历史 · PgUp\/PgDn\/滚轮翻页 · Esc 中断/);
       const mcpShown = visible(output, /尚未配置 MCP 服务器/);
       input.write('/mcp\r');
       assert.match(await mcpShown, /config\.json 中配置 mcpServers/);
@@ -1642,7 +1845,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const skillMenu = visible(output, /技能列表（共 1 个）/);
       input.write('/skills\r');
       assert.match(await skillMenu, /display-fixture[\s\S]*Runtime skill evidence/);
-      const detail = visible(output, /## 技能：display-fixture/);
+      const detail = visible(output, /技能：display-fixture/);
       input.write('\r');
       assert.match(await detail, /SKILL\.md[\s\S]*Model-only body/);
 
@@ -1667,7 +1870,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       input.write('\x1b[B'.repeat(3) + '\r');
       await speedChanged;
 
-      const rooms = visible(output, /查看进行中的小黑屋/);
+      const rooms = visible(output, /选择要挂载的小黑屋（进行中）/);
       input.write('/room \r');
       assert.match(await rooms, /Existing room/);
       const roomStatus = visible(output, /Fixture coordinator/);
@@ -1685,5 +1888,341 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
     } else input.end();
     await done;
     assert.equal(input.isRaw, false);
+  }
+});
+
+test('isSlashCommand and extractPromptImages separate file paths from commands and attach local images to prompts', { timeout: 10000 }, async t => {
+  assert.equal(isSlashCommand('/help'), true);
+  assert.equal(isSlashCommand('/room 目标'), true);
+  assert.equal(isSlashCommand('/unknown'), true);
+  assert.equal(isSlashCommand('/var/folders/wv/otty-paste/image-123.png 啥意思'), false);
+  assert.equal(isSlashCommand('/Users/demo/a.ts'), false);
+  assert.equal(isSlashCommand('/'), false);
+
+  const { cwd, dir, configPath, config } = fixture(t);
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const imgDir = join(dir, 'my folder');
+  mkdirSync(imgDir, { recursive: true });
+  const imgPath = join(imgDir, 'shot.png');
+  const plainImg = join(dir, 'paste.png');
+  const oversized = join(dir, 'huge.png');
+  writeFileSync(imgPath, pngBytes);
+  writeFileSync(plainImg, pngBytes);
+  writeFileSync(oversized, pngBytes);
+
+  const extracted = extractPromptImages(
+    `'${imgPath}' ${plainImg} /nonexistent/missing.png https://example.com/remote.png`,
+    { cwd, homeDir: dir },
+  );
+  assert.deepEqual(extracted.names, ['shot.png', 'paste.png']);
+  assert.equal(extracted.images.length, 2);
+  assert.deepEqual(extracted.images.map(img => img.mimeType), ['image/png', 'image/png']);
+  assert.equal(extracted.warnings.length, 0);
+
+  const escapedPath = imgPath.replaceAll(' ', '\\ ');
+  assert.deepEqual(extractPromptImages(`${escapedPath} 啥意思`, { cwd, homeDir: dir }).names, ['shot.png']);
+  const over = extractPromptImages(oversized, { cwd, homeDir: dir, maxBytes: 10 });
+  assert.equal(over.images.length, 0);
+  assert.match(over.warnings[0], /图片过大/);
+
+  const seenBodies = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seenBodies.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [delta, finish_reason] of [[{ role: 'assistant', content: '我看到图片了' }, null], [{}, 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'vision',
+        choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/vision';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'vision', input: ['text', 'image'] }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir } });
+  try {
+    await ready;
+    const attached = visible(output, /已附带 1 张图片：paste\.png/);
+    const reply = visible(output, /我看到图片了/);
+    input.write(`${plainImg} 啥意思呢？我看不懂\r`);
+    await attached;
+    await reply;
+    assert.equal(seenBodies.length, 1);
+    const userMsg = seenBodies[0].messages.findLast(m => m.role === 'user');
+    assert.ok(Array.isArray(userMsg.content), 'multimodal prompt should send content blocks');
+    assert.ok(userMsg.content.some(part => part.type === 'image_url' && part.image_url?.url?.startsWith('data:image/png;base64,')));
+    assert.ok(userMsg.content.some(part => part.type === 'text' && part.text.includes('啥意思呢？')));
+
+    const unknown = visible(output, /未知命令。使用 \/help 查看可用命令。/);
+    input.write('/notacommand\r');
+    await unknown;
+  } finally {
+    input.end();
+    await done;
+  }
+});
+
+test('TUI mounts /room as a live view, forwards direct messages, streams SSE errors to main, and controls room state', { timeout: 10000 }, async t => {
+  const { cwd, dir, configPath, stateDir, config } = fixture(t);
+  config.defaultModel = 'fixture/chat';
+  config.modelProviders = { fixture: { baseUrl: 'https://example.invalid/v1', apiKeyEnv: 'FIXTURE_KEY', models: [{ id: 'chat' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  mkdirSync(stateDir, { recursive: true });
+  const origin = 'http://127.0.0.1:4568';
+  writeFileSync(join(stateDir, 'workbench.json'), JSON.stringify({ origin, bootstrap: 'bootstrap' }));
+
+  const encoder = new TextEncoder();
+  let sseController;
+  const sseConnected = Promise.withResolvers();
+  const roomState = {
+    roomId: 'room-live', title: '实时协作', state: 'active',
+    members: [{ name: 'coordinator', backend: 'agy', model: '', state: 'working' }],
+  };
+  const board = [
+    { id: 'm1', seq: 1, senderKind: 'user', senderName: 'user', kind: 'brief', mentions: ['coordinator'], body: '实时协作' },
+  ];
+  const postedMessages = [];
+  const postedActions = [];
+
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    const parsed = new URL(url);
+    const { pathname, searchParams } = parsed;
+    if (pathname === '/api/tickets') return Response.json({ url: `${origin}/#ticket=live-ticket` });
+    if (pathname === '/api/pair') return Response.json({ csrf: 'csrf' }, { headers: { 'Set-Cookie': 'god_workbench=live; Path=/' } });
+    if (pathname === '/api/session') return Response.json({ csrf: 'csrf', eventCursor: 1 });
+    if (pathname === '/api/events') {
+      const stream = new ReadableStream({
+        start(controller) {
+          sseController = controller;
+          controller.enqueue(encoder.encode('event: ready\ndata: {}\n\n'));
+          sseConnected.resolve();
+          options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true });
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (pathname === '/api/rooms/v2/start') {
+      return Response.json({ deliveryId: 'room-live', roomId: 'room-live', state: 'active', created: true });
+    }
+    if (pathname === '/api/deliveries/room-live') {
+      return Response.json({ id: 'room-live', executionMode: 'room/v2', title: roomState.title, state: roomState.state });
+    }
+    if (pathname === '/api/deliveries/room-live/room2') {
+      return Response.json(roomState);
+    }
+    if (pathname === '/api/deliveries/room-live/room2/messages') {
+      if (options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        postedMessages.push(body);
+        const seq = board.length + 1;
+        board.push({ id: `m${seq}`, seq, senderKind: 'user', senderName: 'user', kind: 'chat', mentions: body.mentions ?? [], body: body.text });
+        return Response.json({ id: `m${seq}`, seq, woken: ['coordinator'], queued: [] });
+      }
+      const afterSeq = Number(searchParams.get('afterSeq') ?? 0);
+      return Response.json({ messages: board.filter(m => m.seq > afterSeq), nextCursor: null });
+    }
+    if (pathname === '/api/deliveries/room-live/room2/actions') {
+      const body = JSON.parse(options.body);
+      postedActions.push(body);
+      roomState.state = body.action === 'pause' ? 'paused' : body.action === 'cancel' ? 'cancelled' : 'active';
+      return Response.json({ id: 'room-live', state: roomState.state });
+    }
+    return Response.json({});
+  });
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir } });
+  try {
+    await ready;
+    const approval = visible(output, /允许执行 darwin_room/);
+    input.write('/room 实时协作\r');
+    await approval;
+
+    const enteredRoom = visible(output, /小黑屋：\[小黑屋\] 实时协作/);
+    const initialMsg = visible(output, /#1 \[你 · 任务说明 → @coordinator\]/);
+    input.write('y');
+    await enteredRoom;
+    await initialMsg;
+    await sseConnected.promise;
+
+    const sentEcho = visible(output, /#2 \[你 → @coordinator\]/);
+    input.write('先查日志\r');
+    await sentEcho;
+    assert.equal(postedMessages.length, 1);
+    assert.equal(postedMessages[0].text, '先查日志');
+    assert.deepEqual(postedMessages[0].mentions, ['coordinator']);
+
+    const backMain = visible(output, /已发起并关联小黑屋：实时协作/);
+    input.write('/agents main\r');
+    await backMain;
+
+    // Push a live SSE failure event while user is on main view -> main must alert immediately!
+    roomState.members[0].state = 'stopped';
+    board.push({
+      id: 'm3', seq: 3, senderKind: 'system', senderName: 'system', kind: 'notice',
+      mentions: ['user'], body: '成员 coordinator 启动失败：AGY 执行连接失败',
+    });
+    const mainAlert = visible(output, /⚠ 小黑屋「实时协作」报错：成员 coordinator 启动失败/);
+    const footerError = visible(output, /✗ \[小黑屋\] 实时协作/);
+    sseController.enqueue(encoder.encode('id: 2\nevent: change\ndata: {"deliveryId":"room-live"}\n\n'));
+    await mainAlert;
+    await footerError;
+
+    const paused = visible(output, /已暂停小黑屋（room-live）/);
+    input.write('/room pause room-live\r');
+    await paused;
+    const cancelled = visible(output, /已取消小黑屋（room-live）/);
+    input.write('/room cancel room-live\r');
+    await cancelled;
+    assert.deepEqual(postedActions, [{ action: 'pause' }, { action: 'cancel' }]);
+  } finally {
+    input.end();
+    await done;
+  }
+});
+
+test('createDarwinSession injects session-associated rooms into system prompt for main model turns', { timeout: 5000 }, async t => {
+  const { cwd, stateDir, config } = fixture(t);
+  const prompts = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    prompts.push(JSON.parse(Buffer.concat(chunks)));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const [delta, finish_reason] of [[{ role: 'assistant', content: '已读取当前会话关联的小黑屋' }, null], [{}, 'stop']]) {
+      res.write('data: ' + JSON.stringify({ id: 'f', object: 'chat.completion.chunk', created: 1, model: 'chat', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
+    }
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const active = await createDarwinSession({
+    cwd, stateDir, env: { FIXTURE_KEY: 'synthetic' },
+    config: { ...config, defaultModel: 'fixture/chat', modelProviders: { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY', models: [{ id: 'chat' }] } } },
+    getSessionRooms: () => [{ deliveryId: 'room-session-1', title: '查询 youfi', state: 'active' }],
+  });
+  t.after(() => active.dispose());
+  await active.session.prompt('小黑屋里有什么结论？');
+  assert.match(prompts[0].messages[0].content, /本 CLI 会话已关联的小黑屋[\s\S]*deliveryId=room-session-1[\s\S]*查询 youfi/);
+});
+
+test('switching sessions via /clear discards delayed old-room sync responses and blocks unmounted /room status', { timeout: 10000 }, async t => {
+  const { cwd, dir, configPath, stateDir, config } = fixture(t);
+  config.defaultModel = 'fixture/chat';
+  config.modelProviders = { fixture: { baseUrl: 'https://example.invalid/v1', apiKeyEnv: 'FIXTURE_KEY', models: [{ id: 'chat' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  mkdirSync(stateDir, { recursive: true });
+  const origin = 'http://127.0.0.1:4569';
+  writeFileSync(join(stateDir, 'workbench.json'), JSON.stringify({ origin, bootstrap: 'bootstrap' }));
+
+  const encoder = new TextEncoder();
+  let sseController;
+  const sseConnected = Promise.withResolvers();
+  let delayedFetchStarted = Promise.withResolvers();
+  let releaseDelayedFetch = Promise.withResolvers();
+  let msgCalls = 0;
+
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    const { pathname } = new URL(url);
+    if (pathname === '/api/tickets') return Response.json({ url: `${origin}/#ticket=race-ticket` });
+    if (pathname === '/api/pair') return Response.json({ csrf: 'csrf' }, { headers: { 'Set-Cookie': 'god_workbench=race; Path=/' } });
+    if (pathname === '/api/session') return Response.json({ csrf: 'csrf', eventCursor: 1 });
+    if (pathname === '/api/events') {
+      const stream = new ReadableStream({
+        start(controller) {
+          sseController = controller;
+          controller.enqueue(encoder.encode('event: ready\ndata: {}\n\n'));
+          sseConnected.resolve();
+          options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true });
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (pathname === '/api/rooms/v2/start') {
+      return Response.json({ deliveryId: 'room-old', roomId: 'room-old', state: 'active', created: true });
+    }
+    if (pathname === '/api/deliveries/room-old') {
+      return Response.json({ id: 'room-old', executionMode: 'room/v2', title: '旧房间 A', state: 'active' });
+    }
+    if (pathname === '/api/deliveries/room-old/room2') {
+      return Response.json({ roomId: 'room-old', title: '旧房间 A', state: 'active', members: [{ name: 'coordinator', backend: 'agy', state: 'working' }] });
+    }
+    if (pathname === '/api/deliveries/room-old/room2/messages') {
+      msgCalls++;
+      if (msgCalls === 1) {
+        return Response.json({ messages: [{ id: 'm1', seq: 1, senderKind: 'user', senderName: 'user', kind: 'brief', mentions: ['coordinator'], body: '旧房间目标' }], nextCursor: null });
+      }
+      // Second call (from SSE change): hold until after /clear switches session!
+      delayedFetchStarted.resolve();
+      await releaseDelayedFetch.promise;
+      return Response.json({
+        messages: [{ id: 'm2', seq: 2, senderKind: 'system', senderName: 'system', kind: 'notice', mentions: ['user'], body: '成员 coordinator 启动失败：旧房间延迟泄漏' }],
+        nextCursor: null,
+      });
+    }
+    return Response.json({});
+  });
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir } });
+  try {
+    await ready;
+    const approval = visible(output, /允许执行 darwin_room/);
+    input.write('/room 旧房间 A\r');
+    await approval;
+    const entered = visible(output, /旧房间目标/);
+    input.write('y');
+    await entered;
+    await sseConnected.promise;
+
+    // Trigger SSE refresh on old room, wait until its message fetch is in-flight.
+    sseController.enqueue(encoder.encode('id: 2\nevent: change\ndata: {"deliveryId":"room-old"}\n\n'));
+    await delayedFetchStarted.promise;
+
+    // Switch to a brand new session via /clear, capture all output after /clear.
+    const cleared = visible(output, /已开启新会话/);
+    input.write('/clear\r');
+    await cleared;
+    let newSessionOutput = '';
+    const capture = chunk => { newSessionOutput += String(chunk); };
+    output.on('data', capture);
+
+    // Release the stale delayed response from old room A — must be completely ignored!
+    releaseDelayedFetch.resolve();
+    await new Promise(r => setTimeout(r, 40));
+    assert.doesNotMatch(newSessionOutput, /旧房间延迟泄漏|旧房间 A/);
+
+    // Explicit /room status on unmounted old room must be rejected in the new session.
+    const blocked = visible(output, /当前会话未挂载该小黑屋（room-old）/);
+    input.write('/room status room-old\r');
+    await blocked;
+    output.off('data', capture);
+  } finally {
+    input.end();
+    await done;
   }
 });

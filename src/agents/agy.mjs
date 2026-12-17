@@ -152,7 +152,7 @@ export class AgyAgent {
       child = this.spawnFn(this.executable, ['acp', '--stdio'], { cwd: directory, env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
       const detected = await new Promise((resolve, reject) => {
         let currentModel;
-        timer = setTimeout(() => resolve(null), Math.min(this.timeoutMs, 6000));
+        timer = setTimeout(() => resolve(null), this.timeoutMs);
         child.on('error', reject);
         child.on('close', code => { exited = true; resolve(code === 0 ? currentModel : null); });
         child.stdin.on('error', reject);
@@ -164,8 +164,9 @@ export class AgyAgent {
           if (!line.trim()) return;
           try {
             const response = JSON.parse(line);
-            if (Object.hasOwn(response, 'method') || ![1, 2].includes(response.id)) return;
+            if (Object.hasOwn(response, 'method') || ![1, 2, 3].includes(response.id)) return;
             if (response.error) throw new Error(response.error.message);
+            if (response.id === 3) return resolve(currentModel);
             if (response.id === 1) child.stdin.write(rpc(2, 'session/new', { cwd: directory, mcpServers: [] }));
             else {
               const sessionId = response.result?.sessionId;
@@ -352,7 +353,8 @@ export class AgyAgent {
           : typeof sessionRes?.sessionId !== 'string' || !sessionRes.sessionId) throw new Error('AGY 返回了无效的会话 ID。');
         run.nativeSessionId = resuming ? row.native_id : sessionRes.sessionId;
         if (run.interrupted) return;
-        const targetModel = model ?? row.last_model ?? this.config.agyModel;
+        const persistedModel = row.last_model && row.last_model !== 'default' ? row.last_model : undefined;
+        const targetModel = model ?? persistedModel ?? this.config.agyModel;
         if (targetModel) await request('session/set_model', { sessionId: run.nativeSessionId, modelId: targetModel });
         effectiveModel = targetModel ?? sessionRes?.models?.currentModelId ?? null;
         this.store.saveAgy({ id: row.id, native_id: run.nativeSessionId, materialized: 1, state: 'active', run_status: 'inProgress', last_model: effectiveModel });

@@ -30,9 +30,30 @@ const MSG_KIND_LABELS = {
   brief: '分工',
   handoff: '交接',
   verdict: '验收结论',
-  notice: '系统通知',
+  notice: '进展同步',
 };
 const UNCERTAIN_CODES = ['connection_lost', 'operation_unconfirmed', 'invalid_response'];
+
+function cleanModel(model) {
+  if (!model || model === 'default') return '';
+  return String(model);
+}
+
+function formatAgentBadge(member) {
+  if (!member) return '';
+  const backend = BACKEND_LABELS[member.backend] ?? member.backend ?? '';
+  const model = cleanModel(member.model);
+  return [backend, model].filter(Boolean).join(' · ');
+}
+
+function messageKindLabel(kind, senderKind) {
+  if (kind === 'notice') return senderKind === 'system' ? '系统通知' : '进展同步';
+  return MSG_KIND_LABELS[kind] ?? kind;
+}
+
+function isSystemFailureBody(body) {
+  return /启动失败|执行结束（(?:failed|interrupted|unknown)|后端连接中断|执行连接失败/.test(String(body || ''));
+}
 
 function extractMentions(text) {
   const found = [];
@@ -69,7 +90,7 @@ function mergeMessages(existing, incoming) {
 }
 
 function pickDefaultBackend(project) {
-  return ['codex', 'claude', 'agy'].includes(project?.executor) ? project.executor : 'codex';
+  return ['codex', 'agy'].includes(project?.executor) ? project.executor : 'codex';
 }
 
 export function Room2StartForm({
@@ -221,7 +242,6 @@ export function Room2StartForm({
                 onChange={e => { setCoordinatorBackend(e.target.value); resetRetryState(); }}
               >
                 <option value="codex">Codex</option>
-                <option value="claude">Claude</option>
                 <option value="agy">AGY</option>
               </select>
             </label>
@@ -301,7 +321,6 @@ export function Room2StartForm({
                 onChange={e => { setCoordinatorBackend(e.target.value); resetRetryState(); }}
               >
                 <option value="codex">Codex</option>
-                <option value="claude">Claude</option>
                 <option value="agy">AGY</option>
               </select>
             </label>
@@ -804,11 +823,14 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
             const isKilled = member.state === 'killed';
             const isWorking = member.state === 'working';
             const isCoordinator = member.role === 'coordinator';
+            const backendKey = member.backend || 'default';
+            const modelName = cleanModel(member.model);
             return (
               <article
                 key={member.name}
                 className={
                   'room2-member-card' +
+                  ` room2-backend-${backendKey}` +
                   (isWorking ? ' is-working' : '') +
                   (isKilled ? ' is-killed' : '')
                 }
@@ -829,9 +851,12 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
                 </div>
 
                 <div className="room2-member-meta">
-                  <span>{BACKEND_LABELS[member.backend] ?? member.backend}</span>
-                  <span>·</span>
-                  <span>{member.model || '默认模型'}</span>
+                  <span className={`room2-backend-pill is-${backendKey}`}>
+                    {BACKEND_LABELS[member.backend] ?? member.backend}
+                  </span>
+                  <span className="room2-member-model" title={modelName || '默认模型'}>
+                    {modelName || '默认模型'}
+                  </span>
                 </div>
 
                 {(member.workspaceMode === 'worktree' || member.branch) && (
@@ -908,6 +933,11 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
             messages.map(msg => {
               const kind = msg.kind || 'chat';
               const senderMember = msg.senderKind === 'member' ? memberMap.get(msg.senderName) : null;
+              const backendKey = senderMember?.backend || '';
+              const agentBadge = formatAgentBadge(senderMember);
+              const isSystemNotice = msg.senderKind === 'system' && kind === 'notice';
+              const isSystemError = msg.senderKind === 'system' && isSystemFailureBody(msg.body);
+              const kindLabel = messageKindLabel(kind, msg.senderKind);
               const senderLabel =
                 msg.senderKind === 'user'
                   ? '我'
@@ -917,23 +947,47 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
               return (
                 <article
                   key={msg.id ?? `seq-${msg.seq}`}
-                  className={`room2-msg room2-msg-${kind} room2-sender-${msg.senderKind}`}
+                  className={[
+                    'room2-msg',
+                    `room2-msg-${kind}`,
+                    `room2-sender-${msg.senderKind}`,
+                    backendKey ? `room2-backend-${backendKey}` : '',
+                    isSystemNotice ? 'is-system-notice' : '',
+                    isSystemError ? 'is-system-error' : '',
+                  ].filter(Boolean).join(' ')}
                 >
                   <header className="room2-msg-head">
                     <div className="row room2-msg-who">
                       <span className="room2-msg-seq">#{msg.seq}</span>
-                      <strong>{senderLabel}</strong>
+                      <span
+                        className={`room2-msg-avatar is-${msg.senderKind}${backendKey ? ` is-${backendKey}` : ''}`}
+                        aria-hidden="true"
+                      />
+                      <strong className="room2-msg-sender">{senderLabel}</strong>
+                      {senderMember && agentBadge && (
+                        <span
+                          className={`room2-backend-pill is-${backendKey || 'default'}`}
+                          title={`${BACKEND_LABELS[senderMember.backend] ?? senderMember.backend} · ${cleanModel(senderMember.model) || '默认模型'}`}
+                        >
+                          {agentBadge}
+                        </span>
+                      )}
                       {senderMember && (
                         <span className="cap-chip">{ROLE_LABELS[senderMember.role] ?? senderMember.role}</span>
                       )}
-                      <span className={`room2-kind-chip is-${kind}`}>
-                        {MSG_KIND_LABELS[kind] ?? kind}
+                      <span className={`room2-kind-chip is-${kind}${isSystemNotice ? ' is-system' : ''}`}>
+                        {kindLabel}
                       </span>
-                      {(msg.mentions ?? []).map(target => (
-                        <span key={target} className="room2-mention-chip">@{target}</span>
-                      ))}
+                      {(msg.mentions ?? []).length > 0 && (
+                        <span className="room2-mentions-group">
+                          <span className="room2-mention-arrow" aria-hidden="true">→</span>
+                          {msg.mentions.map(target => (
+                            <span key={target} className="room2-mention-chip">@{target}</span>
+                          ))}
+                        </span>
+                      )}
                     </div>
-                    <time className="subtle">{formatTime(msg.createdAt)}</time>
+                    <time className="subtle room2-msg-time">{formatTime(msg.createdAt)}</time>
                   </header>
                   <div className="room2-msg-body">
                     <Markdown text={msg.body || ''} />
@@ -948,17 +1002,22 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
           <form className="room2-composer" onSubmit={submitMessage}>
             <div className="room2-mention-bar" role="group" aria-label="快捷提及成员">
               <span className="subtle">快捷 @：</span>
-              {mentionChips.map(name => (
-                <button
-                  key={name}
-                  type="button"
-                  className="room2-mention-btn"
-                  disabled={sending || !!unconfirmedPost}
-                  onClick={() => insertMention(name)}
-                >
-                  @{name}
-                </button>
-              ))}
+              {mentionChips.map(name => {
+                const target = memberMap.get(name);
+                const hint = target ? formatAgentBadge(target) : '';
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    className="room2-mention-btn"
+                    title={hint || undefined}
+                    disabled={sending || !!unconfirmedPost}
+                    onClick={() => insertMention(name)}
+                  >
+                    @{name}
+                  </button>
+                );
+              })}
             </div>
 
             {sendError && <p className="alert" role="alert">{sendError.message}</p>}
