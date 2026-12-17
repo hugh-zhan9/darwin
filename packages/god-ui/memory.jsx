@@ -35,30 +35,35 @@ export function MemoryPage({projects, refreshKey = 0}) {
 
   return <>
     <header className="page-head"><div><h1>项目记忆</h1><p>查询历史上下文，记录已确认的经验与事实纠偏。</p></div></header>
-    <div className="toolbar">
-      <label>工程项目<select value={projectId} onChange={e => {
-        const val = e.target.value;
-        setSelection(val);
-        if (!val) setSettingsOpen(true);
-      }}>
-        {projects.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}
-        <option value="">指定 Bank ID</option>
-      </select></label>
-      {status ? (
-        <span className={'status ' + (status.online ? 'success' : 'attention')}>
-          <span className={'dot-live ' + (status.online ? 'online' : 'offline')}/>
-          {status.online ? '记忆服务在线' : '记忆服务离线'}
-        </span>
-      ) : !error ? (
-        <span className="status neutral" role="status">正在检测服务…</span>
-      ) : null}
-      <button type="button" aria-expanded={settingsOpen} aria-pressed={settingsOpen} onClick={() => setSettingsOpen(open => !open)}>
-        记忆设置
-      </button>
+    <div className="toolbar memory-topbar">
+      <label className="memory-project-field">
+        <span className="memory-field-label">工程项目</span>
+        <select value={projectId} onChange={e => {
+          const val = e.target.value;
+          setSelection(val);
+          if (!val) setSettingsOpen(true);
+        }}>
+          {projects.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}
+          <option value="">指定 Bank ID</option>
+        </select>
+      </label>
+      <div className="memory-topbar-meta">
+        {status ? (
+          <span className={'status ' + (status.online ? 'success' : 'attention')}>
+            <span className={'dot-live ' + (status.online ? 'online' : 'offline')}/>
+            {status.online ? '记忆服务在线' : '记忆服务离线'}
+          </span>
+        ) : !error ? (
+          <span className="status neutral" role="status">正在检测服务…</span>
+        ) : null}
+        <button type="button" aria-expanded={settingsOpen} aria-pressed={settingsOpen} onClick={() => setSettingsOpen(open => !open)}>
+          记忆设置
+        </button>
+      </div>
     </div>
     {error && <p role="alert" className="alert">{error.message}</p>}
     {settingsOpen && (
-      <section className="panel" aria-label="记忆设置">
+      <section className="panel memory-settings-panel" aria-label="记忆设置">
         {projectId && policy && <MemoryPolicy key={projectId} projectId={projectId} policy={policy} overrides={status.projectOverrides[projectId]}
           saved={(result, patch) => setStatus(current => ({
             ...current, projects: {...current.projects, [projectId]: result},
@@ -75,8 +80,11 @@ export function MemoryPage({projects, refreshKey = 0}) {
               </li>)}</ul> : <p className="subtle">未发现可用的 Bank。</p>}
             </>
           )}
-          <form className="memory-policy" onSubmit={e => { e.preventDefault(); setSelection(''); setBank(e.currentTarget.elements.bank.value.trim()); }}>
-            <label>指定 Bank ID<input name="bank" list="memory-banks" required defaultValue={bank} placeholder="输入自定义 Bank ID"/></label>
+          <form className="memory-policy memory-bank-picker" onSubmit={e => { e.preventDefault(); setSelection(''); setBank(e.currentTarget.elements.bank.value.trim()); }}>
+            <label>
+              <span className="memory-field-label">指定 Bank ID</span>
+              <input name="bank" list="memory-banks" required defaultValue={bank} placeholder="输入自定义 Bank ID"/>
+            </label>
             <datalist id="memory-banks">{status?.banks.map(item => <option key={item.bank_id} value={item.bank_id}/>)}</datalist>
             <button>使用 Bank</button>
           </form>
@@ -84,10 +92,12 @@ export function MemoryPage({projects, refreshKey = 0}) {
       </section>
     )}
     <section className="memory-content">
-      <div className="segmented" aria-label="记忆操作" role="group">
-        {tabs.map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}
+      <div className="memory-nav-row">
+        <div className="segmented" aria-label="记忆操作" role="group">
+          {tabs.map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}
+        </div>
+        <p className="subtle memory-bank">当前记忆库 · {bankId ? <code>{bankId}</code> : '未选择'}</p>
       </div>
-      <p className="subtle memory-bank">当前记忆库 · {bankId ? <code>{bankId}</code> : '未选择'}</p>
       <div key={projectId + ':' + bankId}>
         {tab === 'search' && <MemorySearch scope={scope} ready={Boolean(projectId || bankId)}/>}
         {tab === 'browse' && <MemoryBrowse bankId={bankId} refreshKey={refreshKey}/>}
@@ -114,16 +124,29 @@ function MemoryPolicy({projectId, policy, overrides, saved}) {
     } catch (e) { setNotice({error: true, text: e.message}); }
     finally { setBusy(false); }
   }
-  return <form onSubmit={save}><h3>项目记忆策略</h3>
-    <fieldset className="dialog-content" disabled={busy}>
-      <label>启用状态<select name="enabled" defaultValue={String(overrides?.enabled ?? 'inherit')}>
-        <option value="inherit">继承全局设置</option><option value="true">启用</option><option value="false">禁用</option>
-      </select></label>
-      <label>自定义 Bank ID<input name="bankId" defaultValue={overrides?.bankId ?? ''} placeholder="留空则继承"/></label>
-      <p className="subtle">当前生效 · {policy.enabled ? '已启用' : '已禁用'} · <code>{policy.bankId}</code></p>
-      <label className="check"><input type="checkbox" name="autoRecall" defaultChecked={policy.autoRecall}/>分析 / 设计前自动召回</label>
-      <label className="check"><input type="checkbox" name="autoRetain" defaultChecked={policy.autoRetain}/>决策 / 交付后自动沉淀</label>
-      <button className="primary">保存策略</button>
+  return <form className="memory-policy-form" onSubmit={save}>
+    <div className="memory-policy-head">
+      <h3>项目记忆策略</h3>
+      <span className="subtle">当前生效 · {policy.enabled ? '已启用' : '已禁用'} · <code>{policy.bankId}</code></span>
+    </div>
+    <fieldset className="memory-fieldset" disabled={busy}>
+      <div className="memory-policy-grid">
+        <label>
+          <span className="memory-field-label">启用状态</span>
+          <select name="enabled" defaultValue={String(overrides?.enabled ?? 'inherit')}>
+            <option value="inherit">继承全局设置</option><option value="true">启用</option><option value="false">禁用</option>
+          </select>
+        </label>
+        <label>
+          <span className="memory-field-label">自定义 Bank ID</span>
+          <input name="bankId" defaultValue={overrides?.bankId ?? ''} placeholder="留空则继承"/>
+        </label>
+        <button className="primary">保存策略</button>
+      </div>
+      <div className="memory-policy-checks">
+        <label className="check"><input type="checkbox" name="autoRecall" defaultChecked={policy.autoRecall}/>分析 / 设计前自动召回</label>
+        <label className="check"><input type="checkbox" name="autoRetain" defaultChecked={policy.autoRetain}/>决策 / 交付后自动沉淀</label>
+      </div>
     </fieldset>
     {notice && <p className={notice.error ? 'alert' : 'subtle'} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
   </form>;
@@ -143,17 +166,22 @@ function MemorySearch({scope, ready}) {
     finally { setBusy(false); }
   }
   return <>
-    <form className="panel memory-form" onSubmit={submit}>
-      <label>查询词<input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="例如：这个项目为什么这样设计？" required/></label>
-      <div className="row">
-        <button value="search" className="primary" disabled={!ready || !query.trim() || busy}>语义搜索</button>
-        <button value="reflect" disabled={!ready || !query.trim() || busy}>深度总结</button>
+    <form className="panel memory-form memory-search-form" onSubmit={submit}>
+      <div className="memory-search-row">
+        <label className="memory-search-field">
+          <span className="memory-field-label">查询词</span>
+          <input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="例如：这个项目为什么这样设计？" required/>
+        </label>
+        <div className="row memory-search-actions">
+          <button value="search" className="primary" disabled={!ready || !query.trim() || busy}>语义搜索</button>
+          <button value="reflect" disabled={!ready || !query.trim() || busy}>深度总结</button>
+        </div>
       </div>
     </form>
     {busy && <p role="status">正在查询记忆…</p>}
     {error && <p className="alert" role="alert">{error.message}</p>}
     {result?.results && <MemoryRecords items={result.results}/>}
-    {result?.text !== undefined && <article className="panel"><h2>深度总结</h2><Markdown text={result.text}/></article>}
+    {result?.text !== undefined && <article className="panel memory-reflect"><h2>深度总结</h2><Markdown text={result.text}/></article>}
   </>;
 }
 
@@ -207,13 +235,29 @@ function MemoryRetain({scope, ready}) {
     } catch (e) { setNotice({error: true, text: e.message}); }
     finally { setBusy(false); }
   }
-  return <form className="panel memory-form" onSubmit={submit}>
-    <fieldset className="dialog-content" disabled={busy || !ready}>
-      <label>类型<select name="kind"><option value="note">经验 / 决策笔记</option><option value="correction">事实纠偏</option></select></label>
-      <label>标题<input name="title" required/></label>
-      <label>正文<textarea name="content" required/></label>
-      <label>标签（逗号分隔）<input name="tags"/></label>
-      <button className="primary">写入记忆</button>
+  return <form className="panel memory-form memory-retain-form" onSubmit={submit}>
+    <fieldset className="memory-fieldset" disabled={busy || !ready}>
+      <div className="memory-retain-top">
+        <label>
+          <span className="memory-field-label">类型</span>
+          <select name="kind"><option value="note">经验 / 决策笔记</option><option value="correction">事实纠偏</option></select>
+        </label>
+        <label>
+          <span className="memory-field-label">标题</span>
+          <input name="title" placeholder="简洁概括一条经验或纠偏结论" required/>
+        </label>
+      </div>
+      <label>
+        <span className="memory-field-label">正文</span>
+        <textarea name="content" placeholder="写明背景、根因、决策或需要遵守的约定" required/>
+      </label>
+      <div className="memory-retain-foot">
+        <label className="memory-tags-field">
+          <span className="memory-field-label">标签（逗号分隔）</span>
+          <input name="tags" placeholder="例如：architecture, room2"/>
+        </label>
+        <button className="primary">写入记忆</button>
+      </div>
     </fieldset>
     {notice && <p className={notice.error ? 'alert' : 'subtle'} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
   </form>;
