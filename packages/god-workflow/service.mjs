@@ -22,7 +22,7 @@ import {AutoRelease,autoReleaseIntent} from './auto-release.mjs';
 import {PersonalSchedules} from './personal-schedules.mjs';
 import { MeegleCatalog } from '../god-integrations/meegle-catalog.mjs';
 import { GitHubCatalog } from '../god-integrations/github-catalog.mjs';
-import { HindsightMemory } from '../god-integrations/hindsight.mjs';
+import { HindsightMemory, memoryRecallRecord } from '../god-integrations/hindsight.mjs';
 import { LocalSourceProvider } from '../../src/sources/local.mjs';
 import { sourceObjectKey } from '../god-core/ownership.mjs';
 import { Releases } from './releases.mjs';
@@ -433,9 +433,16 @@ export class Workflow extends EventEmitter {
     const ready = await agent.resume(session.id);
     requireValue(ready.id === session.id && (ready.cwd === session.cwd || isNativeExecution(a) && ready.cwd === cwd) && (ready.status.type === 'idle' || isNativeExecution(a) && ready.status.type === 'systemError' && ready.turns?.[0]?.status === 'failed') && !this.g.activeTurn(ready) && this.valid(id), 'session_not_ready', '原生会话未确认空闲，未提交任务。');
     const snapshot = this.db.get('snapshot', d.snapshotId);
-    const memoryContext = ['analyze', 'design'].includes(a.stage)
-      ? await this.memory.recallContextForStage(d.project, { title: snapshot.fact.title, body: snapshot.fact.body, stage: a.stage }) : null;
+    let memoryContext, details;
+    if (['analyze', 'design'].includes(a.stage)) {
+      const args = { title: snapshot.fact.title, body: snapshot.fact.body, stage: a.stage };
+      if (this.memory.recallStageDetails) {
+        details = await this.memory.recallStageDetails(d.project, args);
+        memoryContext = details.text;
+      } else memoryContext = await this.memory.recallContextForStage(d.project, args);
+    }
     requireValue(this.valid(id), 'stale_action', '提交前需求已变化。');
+    if (details && details.status !== 'disabled') this.update(d.id, { memoryRecall: memoryRecallRecord(a.stage, details) });
     this.startupProgress(id,'正在核对最新需求');
     await this.sourceCurrent(this.row(d.id)); requireValue(this.valid(id), 'stale_action', '提交前需求已变化。');
     assertMethodCurrent(d,a,{native:isNativeExecution(a)});

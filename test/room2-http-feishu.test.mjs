@@ -46,7 +46,7 @@ async function paired(t, gateway) {
   assert.match(cookie, /^god_workbench=.+$/);
   assert.ok(csrf);
   return {
-    origin, csrf,
+    origin, csrf, server,
     fetch(path, options) {
       return nativeFetch(origin + path, {
         ...options, headers: { ...options?.headers, Origin: origin, Cookie: cookie }
@@ -54,6 +54,101 @@ async function paired(t, gateway) {
     }
   };
 }
+
+test('room_activity SSE sanitizes agent events without writing or advancing the change stream', { timeout: 10000 }, async t => {
+  const fixture = workbenchFixture(t), { gateway, w, threads, store, repo } = fixture;
+  const client = await paired(t, gateway);
+  const { roomId } = await w.room2.start(startInput(repo));
+  await w.idle();
+  const member = w.room2.member(roomId, 'coordinator');
+  const sessionId = member.session_id, runId = threads.get(sessionId).turns.at(-1).id;
+  const send = event => gateway.agents.get(member.backend).eventHandler({ sessionId, runId, ...event });
+  const count = () => store.db.prepare('SELECT COUNT(*) AS n FROM wb_events').get().n;
+  const before = count(), cursor = client.server.cursor();
+  const response = await client.fetch('/api/events?after=' + cursor);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function frame() {
+    while (!buffer.includes('\n\n')) {
+      const { done, value } = await reader.read();
+      assert.equal(done, false);
+      buffer += value;
+    }
+    const end = buffer.indexOf('\n\n'), block = buffer.slice(0, end);
+    buffer = buffer.slice(end + 2);
+    return block;
+  }
+  const expected = activity => 'event: room_activity\ndata: ' + JSON.stringify({ roomId, member: 'coordinator', activity });
+  assert.equal(await frame(), 'event: ready\ndata: {}');
+  const raw = 'curl --token sk-secret /Users/private/secret.txt';
+  for (const [event, kind, label] of [
+    [{ type: 'progress', text: '正在处理：commandExecution\n' + raw }, 'command', '正在执行命令'],
+    [{ type: 'tool_progress', tool_name: 'Read', args: raw }, 'read', '正在查阅代码'],
+    [{ type: 'item', item: { type: 'fileChange', path: raw } }, 'edit', '正在编辑文件'],
+    [{ type: 'progress', text: 'Claude 正在执行：mcp__room2__board_post' }, 'room', '正在同步小黑屋'],
+    [{ type: 'tool', name: raw }, 'tool', '正在调用工具'],
+    [{ type: 'delta', text: raw }, 'writing', '正在撰写回复'],
+    [{ type: 'thinking', text: raw }, 'thinking', '正在思考分析']
+  ]) {
+    await send(event);
+    const { activity } = w.room2.status(roomId).members[0];
+    assert.ok(Number.isSafeInteger(activity.since));
+    assert.deepEqual(activity, { kind, label, since: activity.since });
+    assert.equal(await frame(), expected(activity));
+    await send(event); // Same category is throttled, the next category must still arrive immediately.
+  }
+  await send({ type: 'unknown', text: raw });
+  w.room2.config.room2ActivityThrottleMs = 0;
+  await send({ type: 'thinking', text: raw });
+  assert.equal(await frame(), expected(w.room2.status(roomId).members[0].activity));
+  assert.equal(count(), before);
+  assert.equal([...client.server.streams][0].cursor, cursor);
+  await finishMember(fixture, roomId, 'coordinator');
+  assert.equal(await frame(), expected(null));
+  assert.equal(w.room2.status(roomId).members[0].activity, null);
+  assert.match(await frame(), new RegExp('^id: ' + (cursor + 1) + '\\nevent: change'));
+  await reader.cancel();
+});
+
+test('room/v2 clears member activity on stop and backend disconnect', async t => {
+  const { gateway, w, threads, repo } = workbenchFixture(t);
+  const events = [];
+  w.on('room_activity', payload => events.push(payload));
+  for (const action of ['pause', 'disconnect']) {
+    const { roomId } = await w.room2.start(startInput(repo));
+    await w.idle();
+    const { session_id: sessionId } = w.room2.member(roomId, 'coordinator');
+    const agent = gateway.agents.get('codex');
+    await agent.eventHandler({ sessionId, runId: threads.get(sessionId).turns.at(-1).id, type: 'tool', name: 'Bash' });
+    assert.equal(events.at(-1).activity.kind, 'command');
+    if (action === 'pause') await w.room2.pause(roomId);
+    else await agent.eventHandler({ type: 'disconnected' });
+    assert.deepEqual(events.at(-1), { roomId, member: 'coordinator', activity: null });
+    assert.equal(w.room2.status(roomId).members[0].activity, null);
+  }
+});
+
+test('Workbench exposes stage recall errors and forwards only valid correction document IDs', async t => {
+  const { gateway, w, start } = workbenchFixture(t);
+  const client = await paired(t, gateway);
+  const retained = [];
+  w.memory = {
+    async recallStageDetails() { return { status: 'error', items: [], text: null, error: 'Unavailable' }; },
+    async retain(input) { retained.push(input); return { success: true }; }
+  };
+  const delivery = await start();
+  const { memoryRecall } = await (await client.fetch('/api/deliveries/' + delivery.id)).json();
+  assert.ok(Number.isSafeInteger(memoryRecall.at));
+  assert.deepEqual(memoryRecall, { stage: 'analyze', status: 'error', items: [], error: 'Unavailable', at: memoryRecall.at });
+  const retain = documentId => client.fetch('/api/memory/retain', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-God-Csrf': client.csrf },
+    body: JSON.stringify({ title: 'Fact', content: 'Corrected', kind: 'correction', documentId })
+  });
+  for (const id of ['', ' ', 1, 'x'.repeat(201)]) assert.equal((await retain(id)).status, 400);
+  for (const id of [' correction:1 ', 'correction:1', 'x'.repeat(200), null]) assert.equal((await retain(id)).status, 200);
+  assert.deepEqual(retained.map(r => r.documentId), ['correction:1', 'correction:1', 'x'.repeat(200), undefined]);
+  assert.ok(!Object.hasOwn(retained.at(-1), 'documentId'));
+});
 
 test('paired Workbench HTTP serves room/v2 detail, board pagination, notifications, and lifecycle actions', { timeout: 10000 }, async t => {
   const fixture = workbenchFixture(t), { gateway, w, repo, git } = fixture;

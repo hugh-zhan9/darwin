@@ -39,7 +39,8 @@ function DarwinMark() {
   return <img className="brand-mark brand-finch" src="/darwin-finch.png" alt="Darwin" width="30" height="30"/>;
 }
 
-function DeliveryRow({d, open, setCancelTarget}) {
+function DeliveryRow({d, open, setCancelTarget, liveActivity}) {
+  const activeEntry = liveActivity ? Object.entries(liveActivity).find(([, act]) => act?.label) : null;
   return <div className="item-row">
     <div>
       <h3>{d.title}</h3>
@@ -48,6 +49,12 @@ function DeliveryRow({d, open, setCancelTarget}) {
         {d.requirementRef?.objectId ? ` · 来源 #${d.requirementRef.objectId}` : ''}
         {' · '}{d.summary || d.phaseLabel || stageLabels[d.stage] || d.stage}
       </small>
+      {activeEntry && d.state === 'running' && (
+        <div className="room2-live-pulse">
+          <span className="room2-live-dot" aria-hidden="true"/>
+          <span>@{activeEntry[0]} · {activeEntry[1].label}</span>
+        </div>
+      )}
     </div>
     <div className="row">
       <State value={d.state}/>
@@ -62,7 +69,7 @@ function DeliveryRow({d, open, setCancelTarget}) {
   </div>;
 }
 
-function Home({deliveries, attention, open, navigate, quickStartRoom, perform}) {
+function Home({deliveries, attention, roomActivities, open, navigate, quickStartRoom, perform}) {
   const [filter, setFilter] = useState(null);
   const [cancelTarget, setCancelTarget] = useState(null);
   const activeFilter = filter ?? (attention.length > 0 ? 'attention' : 'all');
@@ -92,7 +99,7 @@ function Home({deliveries, attention, open, navigate, quickStartRoom, perform}) 
         {' '}<span className="count-badge">{visible.length}</span>
       </h2>
       {visible.length ? <div className="list-surface">
-        {visible.map(d => <DeliveryRow key={d.id} d={d} open={open} setCancelTarget={setCancelTarget}/>)}
+        {visible.map(d => <DeliveryRow key={d.id} d={d} open={open} setCancelTarget={setCancelTarget} liveActivity={roomActivities?.[d.id]}/>)}
       </div> : deliveries.length ? (
         <p className="section-empty">
           {activeFilter === 'all' ? '当前没有活跃中的交付，历史记录已收进下方归档。' : '当前筛选下没有交付记录。'}
@@ -141,6 +148,7 @@ export function App() {
   const [roomsAutoCreate, setRoomsAutoCreate] = useState(0);
   const [selected, setSelected] = useState(() => new URLSearchParams(location.search).get('delivery'));
   const [projects, setProjects] = useState([]), [sources, setSources] = useState([]), [deliveries, setDeliveries] = useState([]);
+  const [roomActivities, setRoomActivities] = useState({});
   const [agentCaps, setAgentCaps] = useState({backends: null, defaultAgent: 'codex'});
   const [defaultRoot, setDefaultRoot] = useState('');
   const [detail, setDetail] = useState(null), [epoch, setEpoch] = useState(0);
@@ -217,8 +225,24 @@ export function App() {
     const connectionError = {code: 'connection_lost', message: '实时连接中断；已保存的工作保留。可以只刷新查询，或通过本机入口重新连接。'};
     let timer;
     const changed = () => { clearTimeout(timer); timer = setTimeout(refresh, 100); };
+    const onReset = () => {
+      setRoomActivities({});
+      changed();
+    };
+    const onRoomActivity = event => {
+      try {
+        const {roomId, member, activity} = JSON.parse(event.data || '{}');
+        if (!roomId || !member) return;
+        setRoomActivities(prev => {
+          const current = {...(prev[roomId] ?? {})};
+          current[member] = activity?.label ? activity : null;
+          return {...prev, [roomId]: current};
+        });
+      } catch { /* ignore malformed activity frame */ }
+    };
     events.addEventListener('change', changed);
-    events.addEventListener('reset', changed);
+    events.addEventListener('reset', onReset);
+    events.addEventListener('room_activity', onRoomActivity);
     events.onopen = () => { setConnected(true); setError(old => old === connectionError ? null : old); };
     events.onerror = () => {
       setConnected(false); setError(connectionError);
@@ -332,13 +356,13 @@ export function App() {
             <a className="button primary" href={nativeLink}>打开 Darwin 应用</a>
             <details><summary>开发与浏览器入口</summary><p>在终端运行 <code>darwin ui</code>。配对链接只在本机使用，请勿转发。</p></details>
           </div> : <fieldset className="work-content" disabled={!!busy}>
-            {page === 'home' && <Home {...{deliveries, attention, open, navigate, quickStartRoom, perform}}/>}
+            {page === 'home' && <Home {...{deliveries, attention, roomActivities, open, navigate, quickStartRoom, perform}}/>}
             <div hidden={page !== 'requirements'}><RequirementsHub active={page === 'requirements'} {...{error, projects, open, perform}}
               goSettings={project => goSettings(project, 'projects')}/></div>
             {page === 'rooms' && <RoomsPage deliveries={deliveries} projects={projects} open={open} navigate={navigate} autoCreateToken={roomsAutoCreate}/>}
             {page === 'automation' && <AutomationPage refreshKey={epoch}/>}
             {page === 'settings' && <SettingsPage activeTab={settingsTab} onTabChange={setSettingsTab} initialProject={settingsProject} projects={projects} defaultRoot={defaultRoot} sources={sources} perform={perform} reload={refresh} refreshKey={epoch}/>}
-            {page === 'delivery' && (detail ? <Delivery busy={busy} error={error} delivery={detail} project={projects.find(p => p.id === detail.project)}
+            {page === 'delivery' && (detail ? <Delivery busy={busy} error={error} delivery={detail} liveActivities={roomActivities[detail.id]} project={projects.find(p => p.id === detail.project)}
               perform={perform} refresh={refresh} back={() => navigate('home')}/> : <p>正在读取交付记录…</p>)}
           </fieldset>}
           {busy && <BusyNotice label={busy} refresh={refresh}/>}

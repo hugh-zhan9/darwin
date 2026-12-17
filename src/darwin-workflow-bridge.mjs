@@ -193,7 +193,7 @@ export function formatRoomStatus(room, messages = [], { url, deliveryId, deliver
   const members = Array.isArray(room?.members) && room.members.length
     ? room.members.map(member => {
       const model = member.model && member.model !== 'default' ? member.model : undefined;
-      const detail = [member.backend, model, member.state].filter(Boolean).join(' · ');
+      const detail = [member.backend, model, member.state, member.state === 'working' && member.activity?.label].filter(Boolean).join(' · ');
       return detail ? `${member.name} [${detail}]` : member.name;
     }).join('、')
     : '';
@@ -348,7 +348,7 @@ export function createWorkbenchClient(stateDir, { fetchImpl = fetch } = {}) {
                 else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
               }
               if (eventId !== undefined && /^\d+$/.test(eventId)) cursor = Number(eventId);
-              if (eventName === 'change' || eventName === 'reset') {
+              if (eventName === 'change' || eventName === 'reset' || eventName === 'room_activity') {
                 let data = null;
                 if (dataLines.length) { try { data = JSON.parse(dataLines.join('\n')); } catch {} }
                 onEvent({ event: eventName, data });

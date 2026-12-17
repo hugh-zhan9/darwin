@@ -1,6 +1,7 @@
 import {TestDelivery} from './test-delivery.jsx';
 import {RoomPanel} from './room.jsx';
 import {Room2Delivery} from './room-v2.jsx';
+import {MemoryRecallChip} from './memory-chip.jsx';
 import {ContinuityPanel} from './continuity.jsx';
 import {DeliveryProgress,progressView} from './delivery-progress.jsx';
 import {stageNames,stageTabs,selectStage} from './stage-navigation.mjs';
@@ -84,7 +85,7 @@ function ReleaseDetails({row,perform,changed}){
 }
 export function Delivery(props){
  if(props.delivery?.executionMode==='room/v2'){
-  return <Room2Delivery delivery={props.delivery} refresh={props.refresh} back={props.back} perform={props.perform}/>;
+  return <Room2Delivery delivery={props.delivery} liveActivities={props.liveActivities} refresh={props.refresh} back={props.back} perform={props.perform}/>;
  }
  const original=props.delivery,d={...original,executionStage:original.stage,stage:original.displayStage??original.stage};
  return <DeliveryView key={d.executionMode==='room/v1'?d.id:JSON.stringify([d.id,d.snapshotId,d.materialDigest,d.stage,d.questions])} {...props} delivery={d}/>;
@@ -119,6 +120,7 @@ function DeliveryView({delivery:d,project,perform,refresh,back,error,busy}){
  return <div className={focus?'delivery focused':'delivery'}>
  <div className="delivery-topbar row between"><button className="text-button" onClick={back}>← 工作台</button><div className="row"><label className="check delivery-notify-toggle"><input type="checkbox" checked={d.notifyFeishu===true} onChange={e=>action('notifications',{enabled:e.target.checked})}/>飞书提醒</label><button onClick={()=>setFocus(v=>!v)}>{focus?'退出专注':'专注阅读'}</button>{!['completed','cancelled'].includes(d.state)&&<button type="button" className="text-button" onClick={()=>begin('cancel')}>取消任务</button>}</div></div>
  <header className="page-head delivery-head"><div><h1>{d.title}</h1><p>{d.project} · {sourceLabel(d)} · 来源版本 {String(d.requirement.version??'内容快照')}</p></div><div className="row"><State value={d.state} stage={d.stage}/>{showHeaderPrimary&&<button className="primary" onClick={runPrimary}>{primary.label}</button>}</div></header>
+ <MemoryRecallChip projectId={d.project} memoryRecall={d.memoryRecall}/>
 
  <TestDelivery delivery={d} perform={perform} refresh={refresh} busy={busy}/>
  {!(d.autoRelease?.enabled&&d.autoRelease.mode==='test_pipeline')&&<DeliveryProgress delivery={d}/>}

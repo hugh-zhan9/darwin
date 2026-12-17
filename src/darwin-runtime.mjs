@@ -985,13 +985,15 @@ export async function runDarwinCli({
       status: agent.status === 'idle' ? 'done' : agent.status, startedAt: agent.startedAt, finishedAt: agent.finishedAt,
     })), ...[...mountedRooms.values()].map(room => {
       const working = ['active', 'running'].includes(room.state) && room.members.some(m => ['working', 'queued'].includes(m.state));
+      const activityLabel = working && room.members.filter(m => m.state === 'working' && m.activity?.label)
+        .map(m => `${m.name} · ${m.activity.label}`).join('、');
       const status = room.hasError ? 'error'
         : room.state === 'completed' ? 'done'
         : working ? 'running'
         : 'idle';
       const meta = room.hasError ? `报错 · ${room.lastError || '需处理'}`
         : room.unreadUserMentions > 0 ? `@你 (${room.unreadUserMentions})`
-        : `${roomStateLabel(room.state)}${room.members.length ? ` · ${room.members.length} 成员` : ''}`;
+        : activityLabel || `${roomStateLabel(room.state)}${room.members.length ? ` · ${room.members.length} 成员` : ''}`;
       return {
         id: room.viewId, kind: 'room', label: `[小黑屋] ${clipInline(room.title, 36)}`,
         meta, status, attention: room.hasError || room.unreadUserMentions > 0,
@@ -1018,6 +1020,16 @@ export async function runDarwinCli({
     const gen = sessionGen;
     roomSubscription = active.workbenchClient.subscribe(({ event, data }) => {
       if (closed || gen !== sessionGen) return;
+      if (event === 'room_activity') {
+        const entry = mountedRooms.get(`room:${data?.roomId}`);
+        entry?.pendingActivity?.set(data.member, data.activity);
+        const member = entry?.members.find(m => m.name === data.member);
+        if (member) {
+          member.activity = data.activity;
+          syncAgents();
+        }
+        return;
+      }
       if (event === 'reset' || !data?.deliveryId) {
         for (const entry of mountedRooms.values()) void syncRoom(entry, { gen });
         return;
@@ -1071,6 +1083,8 @@ export async function runDarwinCli({
     }
     const signal = roomAbort.signal;
     entry.syncing = (async () => {
+      // Activity can arrive after the status snapshot, while board pages are still loading.
+      entry.pendingActivity = new Map();
       try {
         const snapshot = await fetchRoomUpdate(entry, { signal });
         if (!snapshot || isStale()) return;
@@ -1080,7 +1094,12 @@ export async function runDarwinCli({
         if (deliveryState) entry.state = deliveryState;
         if (room?.title) entry.title = room.title;
         if (room?.state) entry.state = room.state;
-        if (Array.isArray(room?.members)) entry.members = room.members;
+        if (Array.isArray(room?.members)) {
+          entry.members = room.members;
+          for (const member of entry.members) {
+            if (entry.pendingActivity.has(member.name)) member.activity = entry.pendingActivity.get(member.name);
+          }
+        }
         if (['completed', 'cancelled', 'failed', 'interrupted'].includes(entry.state)) entry.finishedAt ??= Date.now();
         else entry.finishedAt = undefined;
         if (!entry.headerShown) {
@@ -1119,6 +1138,7 @@ export async function runDarwinCli({
         if (isStale() || error?.name === 'AbortError' || signal.aborted) return;
         if (initial) throw error;
       } finally {
+        entry.pendingActivity = null;
         entry.syncing = null;
         if (entry.resyncNeeded && !isStale()) {
           entry.resyncNeeded = false;

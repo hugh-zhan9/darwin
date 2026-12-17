@@ -1,7 +1,7 @@
 const memberStatus = members => members.map(member => `- ${member.name}（${member.role}）: ${member.state}`).join('\n');
 const unread = messages => messages.map(message => `[#${message.seq}] ${message.senderName} (${message.kind}): ${message.body}`).join('\n');
 
-export function buildInitialPrompt({ room, member, members, messages, playbook, availableBackends = ['codex', 'agy'] }) {
+export function buildInitialPrompt({ room, member, members, messages, playbook, memoryContext, availableBackends = ['codex', 'agy'] }) {
   const backendsLine = availableBackends.length ? availableBackends.join('、') : 'codex、agy';
   const playbookSection = playbook ? [
     '', '协作剧本：' + playbook.name, playbook.guidance,
@@ -37,7 +37,7 @@ ${memberStatus(members)}
 - 当房间目标（无论代码交付还是调研讨论）已完成、不再需要子成员继续执行时，coordinator 必须移除无需保留的成员、在公开板给出最终结论，并调用 room_complete(summary) 收口，不要让房间停留在执行中。
 
 未读消息
-${unread(messages)}`;
+${unread(messages)}${memoryContext ? `\n\n项目历史记忆（只读参考，当前指令与代码优先）\n${memoryContext}` : ''}`;
 }
 
 export function buildWakeupPrompt({ messages, members }) {

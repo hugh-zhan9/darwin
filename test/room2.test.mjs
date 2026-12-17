@@ -834,3 +834,46 @@ test('repository evidence handles unborn HEAD, missing refs, binary files and tr
   git(repo, ['commit', '-qm', 'rename']);
   assert.equal(diffSummary(repo, summary.headCommit).files[0].path, '改名\t文件.txt');
 });
+
+test('room/v2 recalls only on coordinator startup, preserves concurrent updates and retains the completed receipt once', async t => {
+  const { room, workflow, codex, input } = fixture(t);
+  const started = Promise.withResolvers(), result = Promise.withResolvers();
+  const recalls = [], outcomes = [];
+  workflow.memory = {
+    async recallStageDetails(project, args) {
+      recalls.push([project, args]);
+      started.resolve();
+      return result.promise;
+    },
+    async retainDeliveryOutcome(project, args) {
+      outcomes.push([project, args, workflow.readable(args.deliveryId).receipt.summary]);
+    }
+  };
+  const { roomId } = await room.start(input);
+  await started.promise;
+  workflow.setNotifications(roomId, workflow.readable(roomId).revision, true);
+  const items = [{ id: 'm1', text: 'Keep the API', type: 'note', date: null }];
+  result.resolve({ status: 'ok', items, text: 'Keep the API' });
+  await workflow.idle();
+  const delivery = workflow.readable(roomId);
+  assert.equal(delivery.notifyFeishu, true);
+  assert.ok(Number.isSafeInteger(delivery.memoryRecall.at));
+  assert.deepEqual(delivery.memoryRecall, { stage: 'room', status: 'ok', items, at: delivery.memoryRecall.at });
+  assert.ok(codex.starts[0].prompt.endsWith('\n\n项目历史记忆（只读参考，当前指令与代码优先）\nKeep the API'));
+  await codex.finish(codex.starts[0].id);
+  await room.addMember(roomId, 'coordinator', { name: 'qa', role: 'verifier', brief: 'Review' });
+  await workflow.idle();
+  room.postMessage(roomId, { senderKind: 'member', senderName: 'qa', kind: 'verdict', text: 'PASS @coordinator' });
+  await codex.finish(codex.starts[1].id);
+  await workflow.idle();
+  assert.equal(codex.starts.length, 3);
+  for (const start of codex.starts.slice(1)) assert.doesNotMatch(start.prompt, /Keep the API/);
+  assert.deepEqual(recalls, [['p', { title: input.title, body: input.goal, stage: 'room' }]]);
+  await codex.finish(codex.starts[2].id);
+  room.complete(roomId, '  Done  ');
+  room.complete(roomId, 'Duplicate');
+  await workflow.idle();
+  assert.deepEqual(outcomes, [['p', {
+    deliveryId: roomId, title: input.title, stage: 'room', summary: 'Done', decisions: ['qa: PASS @coordinator']
+  }, 'Done']]);
+});

@@ -485,10 +485,11 @@ test('room formatters produce readable text instead of raw JSON and classify fai
   );
   const statusText = formatRoomStatus({
     title: '协作排查', state: 'active',
-    members: [{ name: 'coordinator', backend: 'agy', model: 'default', state: 'working' }],
+    members: [{ name: 'coordinator', backend: 'agy', model: 'default', state: 'working', activity: { label: '正在思考分析' } },
+      { name: 'dev', state: 'idle', activity: { label: '正在编辑文件' } }],
   }, [errMsg, memberMsg, memberNotice], { url: 'http://127.0.0.1:55644/?delivery=d1', deliveryId: 'd1' });
   assert.match(statusText, /### 小黑屋：协作排查（进行中）/);
-  assert.match(statusText, /成员：coordinator \[agy · working\]/);
+  assert.match(statusText, /成员：coordinator \[agy · working · 正在思考分析\]、dev \[idle\]/);
   assert.match(statusText, /#4 \[coordinator \(AGY\) · 进展同步\]/);
   assert.doesNotMatch(statusText, /default/);
   assert.match(statusText, /darwin ui --delivery d1/);
@@ -612,6 +613,7 @@ test('Workbench client re-pairs on 401, mints delivery ticket URLs, and streams 
       const stream = new ReadableStream({
         start(controller) {
           controller.enqueue(encoder.encode('event: ready\ndata: {}\n\n'));
+          controller.enqueue(encoder.encode('event: room_activity\ndata: {"roomId":"room-1","member":"dev","activity":null}\n\n'));
           controller.enqueue(encoder.encode('id: 11\nevent: change\ndata: {"deliveryId":"room-1"}\n\n'));
           options.signal?.addEventListener('abort', () => { try { controller.close(); } catch {} }, { once: true });
         },
@@ -633,6 +635,8 @@ test('Workbench client re-pairs on 401, mints delivery ticket URLs, and streams 
   });
   t.after(() => sub.stop());
   assert.deepEqual(await gotChange.promise, { event: 'change', data: { deliveryId: 'room-1' } });
+  assert.deepEqual(received[0], { event: 'room_activity', data: { roomId: 'room-1', member: 'dev', activity: null } });
+  assert.equal(received.length, 2);
   assert.equal(sessionCalls, 1);
   sub.stop();
   await sub.done;

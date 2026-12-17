@@ -30,9 +30,11 @@ globalThis.history = dom.window.history;
 globalThis.DOMParser = dom.window.DOMParser;
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.window.scrollTo = () => {};
+const eventSources = [];
 class FakeEventSource {
-  constructor() { this.listeners = new Map(); }
+  constructor() { this.listeners = new Map(); eventSources.push(this); }
   addEventListener(type, fn) { this.listeners.set(type, fn); }
+  emit(type, data) { this.listeners.get(type)?.({data: JSON.stringify(data)}); }
   close() {}
 }
 globalThis.EventSource = FakeEventSource;
@@ -239,4 +241,63 @@ test('BugWatch WatchEditorDialog prefills Meegle space and project release targe
   await click('填入目标');
   assert.equal(document.querySelector('input[placeholder="例如：services/order-api"]').value, 'svc/api');
   assert.equal(document.querySelector('input[placeholder="例如：https://fat-order.internal"]').value, 'https://fat.example');
+});
+
+test('room_activity SSE updates Home pulse without refetching projects or deliveries, and MemoryRecallChip submits idempotent corrections', async t => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    calls.push([url, options?.body && JSON.parse(options.body)]);
+    const json = value => ({ok: true, json: async () => value});
+    if (url === '/api/session') return json({csrf: 'c1', eventCursor: 0});
+    if (url === '/api/projects') return json({projects: [{id: 'alpha', root: '/alpha'}], defaultRoot: '/alpha', sources: []});
+    if (url === '/api/deliveries') return json({
+      deliveries: [{id: 'r-live', title: '实时脉搏房', project: 'alpha', executionMode: 'room/v2', phaseLabel: '小黑屋', state: 'running', summary: '执行中'}]
+    });
+    if (url === '/api/agents') return json({backends: [], defaultAgent: 'codex', observedAt: null});
+    if (url === '/api/memory/retain') return json({ok: true});
+    return json({});
+  };
+  dom.reconfigure({url: 'http://localhost/'});
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => { await act(async () => root.unmount()); globalThis.fetch = originalFetch; });
+
+  await act(async () => root.render(React.createElement(App)));
+  const beforeCount = calls.filter(([u]) => u === '/api/projects' || u === '/api/deliveries').length;
+  const es = eventSources.at(-1);
+  await act(async () => es.emit('room_activity', {roomId: 'r-live', member: 'dev', activity: {kind: 'edit', label: '正在编辑文件', since: Date.now()}}));
+  assert.match(document.body.textContent, /@dev · 正在编辑文件/);
+  assert.equal(calls.filter(([u]) => u === '/api/projects' || u === '/api/deliveries').length, beforeCount);
+
+  await act(async () => root.render(React.createElement(Room2Delivery, {
+    delivery: {
+      id: 'r-live',
+      title: '记忆闭环房',
+      project: 'alpha',
+      state: 'running',
+      room: {state: 'active', directory: '/alpha', members: [{name: 'dev', role: 'worker', backend: 'codex', state: 'working'}]},
+      members: [{name: 'dev', role: 'worker', backend: 'codex', state: 'working'}],
+      messages: [],
+      memoryRecall: {status: 'ok', items: [{id: 'mem-7', type: 'experience', text: '旧规则：必须手动重启'}]}
+    },
+    liveActivities: {dev: {kind: 'command', label: '正在执行命令', since: Date.now()}},
+    refresh: () => {},
+    back: () => {},
+    perform: fn => fn()
+  })));
+  assert.match(document.body.textContent, /正在执行命令/);
+  assert.match(document.body.textContent, /已引用 1 条项目记忆/);
+  await click('纠正');
+  const textarea = document.querySelector('.memory-correction-box textarea');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set.call(textarea, '新规则：自动热重启即可');
+    textarea.dispatchEvent(new dom.window.Event('input', {bubbles: true}));
+  });
+  await click('提交纠偏');
+  const retainCall = calls.find(([u]) => u === '/api/memory/retain');
+  assert.ok(retainCall);
+  assert.equal(retainCall[1].kind, 'correction');
+  assert.equal(retainCall[1].documentId, 'darwin:correction:mem-7');
+  assert.equal(retainCall[1].content, '新规则：自动热重启即可');
+  assert.match(document.body.textContent, /已记录纠偏/);
 });

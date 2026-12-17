@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, requestKey } from './api.mjs';
 import { AgentSelect, pickPreferredAgent, useAgentCapabilities } from './agent-select.jsx';
 import { Dialog, Markdown } from './components.jsx';
+import { MemoryRecallChip } from './memory-chip.jsx';
 
 const BACKEND_LABELS = { codex: 'Codex', claude: 'Claude', agy: 'AGY' };
 const ROLE_LABELS = { coordinator: '协调员', worker: '协作者', verifier: '验收员' };
@@ -578,7 +579,7 @@ function Room2ReceiptCard({ receipt }) {
   );
 }
 
-export function Room2Delivery({ delivery: d, refresh, back, perform }) {
+export function Room2Delivery({ delivery: d, liveActivities = null, refresh, back, perform }) {
   const [roomSnapshot, setRoomSnapshot] = useState(null);
   const [messages, setMessages] = useState(() => d.messages ?? []);
   const [syncing, setSyncing] = useState(false);
@@ -959,6 +960,7 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
             </div>
           </div>
         )}
+        <MemoryRecallChip projectId={roomProject} memoryRecall={d.memoryRecall} />
       </header>
 
       {d.receipt && <Room2ReceiptCard receipt={d.receipt} />}
@@ -1055,6 +1057,18 @@ export function Room2Delivery({ delivery: d, refresh, back, perform }) {
                     {modelName || '默认模型'}
                   </span>
                 </div>
+
+                {isWorking && (() => {
+                  const live = liveActivities && Object.hasOwn(liveActivities, member.name)
+                    ? liveActivities[member.name]
+                    : member.activity;
+                  return live?.label ? (
+                    <div className="room2-member-activity" role="status">
+                      <span className="room2-live-dot" aria-hidden="true" />
+                      <span>{live.label}</span>
+                    </div>
+                  ) : null;
+                })()}
 
                 {(member.workspaceMode === 'worktree' || member.branch) && (
                   <div className="room2-branch-row" title={member.workspacePath || ''}>

@@ -1947,6 +1947,53 @@ label:has(>span)>textarea,label:has(>span)>select,label:has(>span)>input:not([ty
 .agent-unavail-note .text-button { padding: 0; font-size: 12px; }
 .home-archive { margin-top: 18px; }
 
+/* Live member activity pulse & in-flow Hindsight memory chip */
+.room2-live-pulse, .room2-member-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 530;
+}
+.room2-live-pulse { margin-top: 4px; }
+.room2-member-activity {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--soft);
+  width: fit-content;
+  max-width: 100%;
+}
+.room2-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: 0 0 6px;
+  background: var(--accent);
+  animation: pulse 1.8s ease-out infinite;
+}
+.memory-recall-bar.is-error {
+  padding: 7px 11px;
+  border-radius: var(--control-radius);
+  border: 1px solid color-mix(in srgb, var(--warning-ink) 28%, var(--line));
+  background: var(--warning);
+  color: var(--warning-ink);
+  font-size: 12px;
+  margin: 8px 0;
+}
+.memory-recall-chip { margin: 8px 0 0; }
+.memory-recall-list { display: grid; gap: 10px; margin-top: 10px; }
+.memory-recall-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+  display: grid;
+  gap: 6px;
+}
+.memory-recall-item p { margin: 0; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-correction-box textarea { min-height: 64px; font-size: 13px; }
+
 @media (max-width: 720px) {
   .toolbar > label,
   .toolbar > label.toolbar-narrow,

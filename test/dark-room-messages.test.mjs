@@ -83,7 +83,7 @@ test('room HTTP preserves pairing, origin, CSRF, body limits, strict DTO and inv
  const saved=await raw(path,{method:'POST',headers,body:JSON.stringify(input)});assert.equal(saved.status,200);assert.equal(saved.value.state,'saved');
  const messages=await raw(path,{headers});assert.equal(messages.value.messages[0].text,'question');assert.equal(messages.value.messages[0].requestKey,input.requestKey);assert.equal((await raw(path+'?limit=101',{headers})).status,400);
  const detail=await raw('/api/deliveries/'+f.id+'/room',{headers});assert.equal(detail.status,200);assert.equal(detail.value.teamSnapshot,undefined);assert.ok(detail.value.members.every(m=>Array.isArray(m.questions)&&Array.isArray(m.execution)));assert.equal(detail.value.roomRepairGroups,undefined);
- const denied=await raw('/api/rooms/start',{method:'POST',headers,body:'{}'});assert.equal(denied.status,400);assert.equal(denied.value.error.retryAutomatically,false);
+ const denied=await raw('/api/rooms/start',{method:'POST',headers,body:'{}'});assert.equal(denied.status,410);assert.equal(denied.value.error.code,'room_v1_retired');assert.equal(denied.value.error.retryAutomatically,false);
 });
 
 test('room notifications use original private owner switch and deduplicate string questions',async t=>{

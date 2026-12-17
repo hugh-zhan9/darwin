@@ -6,6 +6,7 @@ import {
   inspectRoom2Workspace, projectDirectory, removeRoom2Workspace, snapshotRepoBaseline
 } from '../../god-core/workspaces.mjs';
 import { safeError } from '../../../src/diagnostics.mjs';
+import { memoryRecallRecord } from '../../god-integrations/hindsight.mjs';
 import { DEFAULT_ROOM2_BACKENDS, Room2McpBridge, buildRoom2Tools, createRoom2McpServer, createRoom2ToolExecutor, parseMentions } from './tools.mjs';
 import { getPlaybook } from './playbooks.mjs';
 import { buildInitialPrompt, buildWakeupPrompt } from './prompts.mjs';
@@ -18,6 +19,24 @@ const messageView = row => ({
   id: row.id, seq: row.seq, senderKind: row.sender_kind, senderName: row.sender_name,
   mentions: JSON.parse(row.mentions_json), kind: row.kind, body: row.body, createdAt: row.created_at
 });
+
+function sanitizeActivity(event) {
+  const since = Date.now();
+  if (event.type === 'message' || event.type === 'delta') return { kind: 'writing', label: '正在撰写回复', since };
+  if (event.type === 'thinking') return { kind: 'thinking', label: '正在思考分析', since };
+  if (!['tool', 'progress', 'tool_progress', 'item'].includes(event.type)) return null;
+
+  // Codex prefixes progress with the item type, Claude and AGY with the tool name.
+  const source = event.toolName ?? event.tool_name ?? event.tool?.name ?? event.tool ?? event.name ??
+    event.item?.tool ?? event.item?.name ?? event.item?.type ?? event.text ?? '';
+  const tool = String(source).replace(/^(?:正在处理：(?:mcpToolCall\s+)?|\w+ 正在执行：)/, '').trim();
+  if (/^(?:mcp__room2__)?(?:board_post|board_read|member_add|member_kill|room_status|room_complete)\b/i.test(tool))
+    return { kind: 'room', label: '正在同步小黑屋', since };
+  if (/^(?:read|search|grep|view)/i.test(tool)) return { kind: 'read', label: '正在查阅代码', since };
+  if (/^(?:edit|write|fileChange|apply_patch)/i.test(tool)) return { kind: 'edit', label: '正在编辑文件', since };
+  if (/^(?:bash|commandExecution|exec)/i.test(tool)) return { kind: 'command', label: '正在执行命令', since };
+  return { kind: 'tool', label: '正在调用工具', since };
+}
 
 function worktreeSnapshot(room, member, removed) {
   const { name, branch, base_commit, workspace_path } = member;
@@ -348,6 +367,16 @@ export class Room2Runner {
         } else await agent.resume(sessionId);
         if (!queued()) return this.finishRun(run.id, 'cancelled');
 
+        let memoryContext;
+        if (member.role === 'coordinator' && member.last_read_seq === 0 && this.w.memory?.recallStageDetails) {
+          const details = await this.w.memory.recallStageDetails(room.project, { title: room.title, body: room.goal, stage: 'room' });
+          if (!queued()) return this.finishRun(run.id, 'cancelled');
+          if (details.status !== 'disabled') this.db.atomic(() => {
+            const delivery = this.db.get('delivery', roomId);
+            this.db.update('delivery', roomId, delivery.revision, { memoryRecall: memoryRecallRecord('room', details) });
+          });
+          memoryContext = details.text;
+        }
         const messages = this.readMessages(roomId, member.last_read_seq, -1);
         if (!messages.length) {
           this.setMemberState(roomId, memberName, 'idle');
@@ -356,10 +385,10 @@ export class Room2Runner {
           return;
         }
         const prompt = (member.last_read_seq === 0 ? buildInitialPrompt : buildWakeupPrompt)({
-          room, member, members: this.members(roomId), messages, availableBackends: schemaBackends,
+          room, member, members: this.members(roomId), messages, availableBackends: schemaBackends, memoryContext,
           playbook: member.role === 'coordinator' ? getPlaybook(room.delivery.playbookId) : undefined
         });
-        turn = { runId: run.id, turnId: null, posted: false, lastText: '', bridgeServer };
+        turn = { runId: run.id, turnId: null, posted: false, lastText: '', bridgeServer, activity: null, lastActivityEmitAt: 0 };
         this.store.updateRun(run.id, { sessionId });
         this.setMemberState(roomId, memberName, 'working', run.id);
         this.turns.set(sessionId, turn);
@@ -381,7 +410,7 @@ export class Room2Runner {
     } catch (error) {
       if (turn ? this.turns.get(sessionId) !== turn : run && this.dispatching.get(key) !== run.id) return;
       this.setMemberState(roomId, memberName, 'stopped');
-      if (turn) this.turns.delete(sessionId);
+      if (turn) this.clearTurn(sessionId, roomId, memberName);
       this.bridge.revoke(roomId, memberName);
       if (run) this.finishRun(run.id, 'failed');
       if (!this.w.closed && this.room(roomId).state !== 'cancelled') {
@@ -419,14 +448,30 @@ export class Room2Runner {
     }
   }
 
+  clearTurn(sessionId, roomId, member) {
+    if (this.turns.delete(sessionId)) this.w.emit('room_activity', { roomId, member, activity: null });
+  }
+
   async event(agent, event) {
     const member = this.store.room2MemberBySession(event.sessionId);
     const turn = this.turns.get(event.sessionId);
     if (!member || !turn || member.backend !== agent.id || turn.runId !== member.active_run_id ||
       turn.turnId !== event.runId || turn.stopping) return;
     if (event.type === 'message' && event.text) turn.lastText = event.text;
-    if (event.type !== 'completed') return;
     const { room_id: roomId, name } = member;
+    if (event.type !== 'completed') {
+      const activity = sanitizeActivity(event);
+      if (!activity) return;
+      const now = activity.since;
+      if (activity.kind === turn.activity?.kind) {
+        if (now - turn.lastActivityEmitAt < (this.config.room2ActivityThrottleMs ?? 2000)) return;
+        activity.since = turn.activity.since;
+      }
+      turn.activity = activity;
+      turn.lastActivityEmitAt = now;
+      this.w.emit('room_activity', { roomId, member: name, activity });
+      return;
+    }
     const state = this.room(roomId).state;
     try {
       if (state !== 'cancelled' && state !== 'completed' && event.status === 'completed' && !turn.posted && turn.lastText.trim()) {
@@ -444,7 +489,7 @@ export class Room2Runner {
           [name === 'coordinator' ? 'user' : 'coordinator']);
       }
     } finally {
-      this.turns.delete(event.sessionId);
+      this.clearTurn(event.sessionId, roomId, name);
       this.bridge.revoke(roomId, name);
       const current = this.member(roomId, name);
       const requeue = !!current && current.state !== 'killed' && this.room(roomId).state === 'active' && this.hasUnreadMention(current);
@@ -482,7 +527,7 @@ export class Room2Runner {
         turn.stopping = false;
         throw error;
       }
-      this.turns.delete(sessionId);
+      this.clearTurn(sessionId, roomId, name);
     }
     this.bridge.revoke(roomId, name);
     this.setMemberState(roomId, name, 'stopped');
@@ -567,6 +612,10 @@ export class Room2Runner {
     });
     this.stopQueued(roomId, members);
     this.w.changed(roomId);
+    if (this.w.memory?.retainDeliveryOutcome) this.w.track(this.w.memory.retainDeliveryOutcome(room.project, {
+      deliveryId: roomId, title: room.title, stage: 'room', summary: cleanSummary,
+      decisions: receipt.verdicts.map(v => `${v.member}: ${v.body}`)
+    }));
     return this.view(roomId);
   }
 
@@ -594,7 +643,7 @@ export class Room2Runner {
       .filter(m => canExecute(this.db.get('delivery', m.room_id)));
     for (const { room_id: roomId, name, session_id: sessionId } of members) {
       this.setMemberState(roomId, name, 'stopped');
-      this.turns.delete(sessionId);
+      this.clearTurn(sessionId, roomId, name);
       this.bridge.revoke(roomId, name);
     }
     for (const member of members) {
@@ -692,7 +741,8 @@ export class Room2Runner {
       state: room.state, hopCount: room.hop_count, revision: room.revision, lastSeq: this.lastMessage(roomId).seq,
       members: this.members(roomId).map(m => ({
         name: m.name, role: m.role, backend: m.backend, model: m.model, workspaceMode: m.workspace_mode,
-        workspacePath: m.workspace_path, branch: m.branch, baseCommit: m.base_commit, state: m.state, lastReadSeq: m.last_read_seq, addedBy: m.added_by
+        workspacePath: m.workspace_path, branch: m.branch, baseCommit: m.base_commit, state: m.state, lastReadSeq: m.last_read_seq, addedBy: m.added_by,
+        activity: this.turns.get(m.session_id)?.activity ?? null
       }))
     };
   }

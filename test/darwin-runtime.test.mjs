@@ -1993,6 +1993,7 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
   const encoder = new TextEncoder();
   let sseController;
   const sseConnected = Promise.withResolvers();
+  const initialBoard = Promise.withResolvers();
   const roomState = {
     roomId: 'room-live', title: '实时协作', state: 'active',
     members: [{ name: 'coordinator', backend: 'agy', model: '', state: 'working' }],
@@ -2002,6 +2003,7 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
   ];
   const postedMessages = [];
   const postedActions = [];
+  let roomReads = 0;
 
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     const parsed = new URL(url);
@@ -2027,6 +2029,7 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
       return Response.json({ id: 'room-live', executionMode: 'room/v2', title: roomState.title, state: roomState.state });
     }
     if (pathname === '/api/deliveries/room-live/room2') {
+      roomReads++;
       return Response.json(roomState);
     }
     if (pathname === '/api/deliveries/room-live/room2/messages') {
@@ -2037,7 +2040,9 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
         board.push({ id: `m${seq}`, seq, senderKind: 'user', senderName: 'user', kind: 'chat', mentions: body.mentions ?? [], body: body.text });
         return Response.json({ id: `m${seq}`, seq, woken: ['coordinator'], queued: [] });
       }
+      roomReads++;
       const afterSeq = Number(searchParams.get('afterSeq') ?? 0);
+      if (!afterSeq) await initialBoard.promise;
       return Response.json({ messages: board.filter(m => m.seq > afterSeq), nextCursor: null });
     }
     if (pathname === '/api/deliveries/room-live/room2/actions') {
@@ -2065,10 +2070,24 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
 
     const enteredRoom = visible(output, /小黑屋：\[小黑屋\] 实时协作/);
     const initialMsg = visible(output, /#1 \[你 · 任务说明 → @coordinator\]/);
+    const initialStatus = visible(output, /成员：coordinator/);
     input.write('y');
+    await sseConnected.promise;
+    sseController.enqueue(encoder.encode('event: room_activity\ndata: {"roomId":"room-live","member":"coordinator","activity":{"kind":"edit","label":"正在编辑文件","since":0}}\n\n'));
+    await new Promise(resolve => setImmediate(resolve));
+    initialBoard.resolve();
     await enteredRoom;
     await initialMsg;
-    await sseConnected.promise;
+    assert.match(await initialStatus, /working · 正在编辑文件/);
+
+    const reads = roomReads;
+    const activity = visible(output, /coordinator · 正在查阅代码/);
+    sseController.enqueue(encoder.encode('event: room_activity\ndata: {"roomId":"room-live","member":"coordinator","activity":{"kind":"read","label":"正在查阅代码","since":1}}\n\n'));
+    await activity;
+    const cleared = visible(output, /进行中 · 1 成员/);
+    sseController.enqueue(encoder.encode('event: room_activity\ndata: {"roomId":"room-live","member":"coordinator","activity":null}\n\n'));
+    await cleared;
+    assert.equal(roomReads, reads);
 
     const sentEcho = visible(output, /#2 \[你 → @coordinator\]/);
     input.write('先查日志\r');
