@@ -1,6 +1,6 @@
 // Each type retains its own authenticated selection and provider pagination.
 export const identityFailure=error=>['identity_changed','identity_unverified','auth_required'].includes(error?.code);
-export async function readCatalogGroups(request,scope,query,isCurrent=()=>true,onUpdate=()=>{},force=false) {
+export async function readCatalogGroups(request,scope,query,isCurrent=()=>true,onUpdate=()=>{},force=false,{backgroundRefresh=true}={}) {
  const groups=[],updates=[];
  let identityError;
  const publish=()=>{if(identityError)for(let i=0;i<groups.length;i++)groups[i]={type:groups[i].type,query,items:[],error:identityError};if(isCurrent())onUpdate([...groups]);};
@@ -9,8 +9,9 @@ export async function readCatalogGroups(request,scope,query,isCurrent=()=>true,o
   const input={profile:scope.profile,space:scope.space,type,query,excludeCompleted:true,relatedToMe:true,cached:true,refresh:force,account:scope.account,host:scope.host};
   try{
    const page=await request('/catalog/requirements',input),index=groups.length;
-   groups.push({...page,type,query,refreshing:!!page.cache?.hit});publish();
-   if(page.cache?.hit&&isCurrent())updates.push((async()=>{
+   const shouldRefresh=backgroundRefresh&&!force&&!!page.cache?.hit;
+   groups.push({...page,type,query,refreshing:shouldRefresh});publish();
+   if(shouldRefresh&&isCurrent())updates.push((async()=>{
     try{const latest=await request('/catalog/requirements',{...input,refresh:true});groups[index]={...latest,type,query};}
     catch(error){if(identityFailure(error))identityError=error;groups[index]=identityFailure(error)?{type,query,items:[],error}:{...groups[index],refreshing:false,updateError:error};}
     publish();

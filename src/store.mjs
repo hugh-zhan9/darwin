@@ -154,6 +154,23 @@ export class Store {
         INSERT OR IGNORE INTO metadata VALUES ('room_schema','2');
         UPDATE metadata SET value='2' WHERE key='room_schema';
         CREATE TABLE IF NOT EXISTS wb_catalog_details (cache_key TEXT PRIMARY KEY, data TEXT NOT NULL, synced_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0));
+        CREATE TABLE IF NOT EXISTS wb_catalog_cache (
+          cache_key TEXT PRIMARY KEY,
+          data TEXT NOT NULL,
+          synced_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          bytes INTEGER NOT NULL CHECK(bytes>=0)
+        );
+        CREATE TABLE IF NOT EXISTS wb_catalog_ignored (
+          source_key TEXT PRIMARY KEY,
+          profile TEXT NOT NULL,
+          space TEXT NOT NULL,
+          work_item_type TEXT NOT NULL,
+          object_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          platform_state TEXT NOT NULL DEFAULT '',
+          ignored_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS evolution_records (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS external_drafts (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS external_actions (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
