@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,8 +10,8 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { parse } from '../bin/darwin.mjs';
-import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissionGuard, extractPromptImages, formatApprovalPreview, formatResumeSession, formatSessionTime,
-  isSlashCommand, listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveResumeSession, resolveServiceTier, runDarwinCli, shortSessionId, summarizeToolResult } from '../src/darwin-runtime.mjs';
+import { buildDarwinSystemPrompt, cliSettingsPath, commands, createDarwinSession, createPermissionGuard, extractPromptImages, formatApprovalPreview, formatResumeSession, formatSessionTime,
+  isSlashCommand, listProjectFiles, loadCliSettings, loadRuntimeConfig, localizedCommands, parseCliArgs, registerDarwinProviders, resolveResumeSession, resolveServiceTier, runDarwinCli, saveCliSettings, shortSessionId, summarizeToolResult } from '../src/darwin-runtime.mjs';
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
 import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
@@ -42,8 +42,10 @@ function visible(output, pattern) {
 
 test('formats session times by local calendar day', () => {
   const now = new Date(2026, 2, 9, 8, 5);
-  assert.equal(formatSessionTime(new Date(2026, 2, 9, 7, 4), now), '今天 07:04');
-  assert.equal(formatSessionTime(new Date(2026, 2, 8, 22, 6), now), '昨天 22:06');
+  assert.equal(formatSessionTime(new Date(2026, 2, 9, 7, 4), now), 'Today 07:04');
+  assert.equal(formatSessionTime(new Date(2026, 2, 8, 22, 6), now), 'Yesterday 22:06');
+  assert.equal(formatSessionTime(new Date(2026, 2, 9, 7, 4), now, 'zh'), '今天 07:04');
+  assert.equal(formatSessionTime(new Date(2026, 2, 8, 22, 6), now, 'zh'), '昨天 22:06');
   assert.equal(formatSessionTime(new Date(2026, 0, 3, 12, 0), now), '01-03 12:00');
   assert.equal(formatSessionTime(new Date(2025, 11, 31, 23, 59), now), '2025-12-31 23:59');
   assert.equal(formatSessionTime('not a date', now), '');
@@ -56,10 +58,14 @@ test('formats resume items with compact display metadata and a full searchable I
   const created = new Date(2026, 2, 8, 22, 6);
   assert.deepEqual(formatResumeSession({ id, firstMessage: '  First\n\t message  ', created, modified: now, messageCount: 4 },
     { currentId: id, now }), {
+    value: id, label: 'First message', description: 'Today 08:05 · 4 msgs · 12345678', badge: 'current', searchText: id,
+  });
+  assert.deepEqual(formatResumeSession({ id, firstMessage: '  First\n\t message  ', created, modified: now, messageCount: 4 },
+    { currentId: id, now, language: 'zh' }), {
     value: id, label: 'First message', description: '今天 08:05 · 4 条 · 12345678', badge: '当前', searchText: id,
   });
   assert.deepEqual(formatResumeSession({ id, name: 'Named session', firstMessage: 'Ignored', created, messageCount: 0 }, { now }), {
-    value: id, label: 'Named session', description: '昨天 22:06 · 12345678', badge: undefined, searchText: id,
+    value: id, label: 'Named session', description: 'Yesterday 22:06 · 12345678', badge: undefined, searchText: id,
   });
 });
 
@@ -69,7 +75,7 @@ test('marks only argument-taking slash commands for composer completion', () => 
   assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
     ['/clarify', '/split', '/spec', '/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
-    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/session', '/resume', '/clear', '/exit']);
+    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/session', '/setting', '/resume', '/clear', '/exit']);
 });
 
 test('resolveResumeSession supports exact IDs, unique prefixes and UUIDv7 short suffixes', () => {
@@ -137,15 +143,20 @@ test('lists shallow project files outside Git and respects Git tracking and excl
 test('summarizes tool results and keeps bounded, readable output for details', () => {
   const result = text => ({ content: [{ type: 'text', text }], details: { internal: true } });
   assert.deepEqual(summarizeToolResult('bash', result('first\n\n  second\nlast\n'), false), {
+    preview: 'last (3 lines)', details: ['first\n\n  second\nlast'],
+  });
+  assert.deepEqual(summarizeToolResult('bash', result('first\n\n  second\nlast\n'), false, { language: 'zh' }), {
     preview: 'last（共 3 行）', details: ['first\n\n  second\nlast'],
   });
   assert.equal(summarizeToolResult('bash', 'first\nsecond', false).preview, 'first · second');
-  assert.deepEqual(summarizeToolResult('bash', result('\n '), false), { preview: '（无输出）', details: [] });
+  assert.deepEqual(summarizeToolResult('bash', result('\n '), false), { preview: '(no output)', details: [] });
+  assert.deepEqual(summarizeToolResult('bash', result('\n '), false, { language: 'zh' }), { preview: '（无输出）', details: [] });
   assert.deepEqual(summarizeToolResult('bash', result('build started\n\x1b[31mError: missing file\x1b[0m\nCommand exited with code 1'), true), {
     preview: 'Error: missing file', details: ['build started\nError: missing file\nCommand exited with code 1'],
   });
   assert.deepEqual(summarizeToolResult('read', result('# Heading\nbody'), false), { preview: '# Heading', details: ['# Heading\nbody'] });
-  assert.equal(summarizeToolResult('grep', result('a.js:1:alpha\nb.js:4:beta'), false).preview, '2 条 · a.js:1:alpha');
+  assert.equal(summarizeToolResult('grep', result('a.js:1:alpha\nb.js:4:beta'), false).preview, '2 items · a.js:1:alpha');
+  assert.equal(summarizeToolResult('grep', result('a.js:1:alpha\nb.js:4:beta'), false, { language: 'zh' }).preview, '2 条 · a.js:1:alpha');
   assert.deepEqual(summarizeToolResult('bash', 'external result\nnext line', false), {
     preview: 'external result · next line', details: ['external result\nnext line'],
   });
@@ -153,7 +164,7 @@ test('summarizes tool results and keeps bounded, readable output for details', (
   const long = summarizeToolResult('bash', ('line\n').repeat(24) + 'x'.repeat(150), false);
   assert.equal(long.details[0].split('\n').length, 24);
   assert.equal(long.preview.length, 120);
-  assert.match(long.preview, /（共 25 行）$/);
+  assert.match(long.preview, / \(25 lines\)$/);
 });
 
 test('formats bounded approval previews for bash, edit, and write', () => {
@@ -581,11 +592,11 @@ test('native workflows send their prompts and /exec restores execution mode afte
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 210;
   output.rows = 40;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env, resumeId, mode: 'full-auto' });
   async function command(text, pattern) {
     const reply = visible(output, pattern);
-    const idle = visible(output, /Shift\+Tab 模式/);
+    const idle = visible(output, /Shift\+Tab mode/);
     input.write(text + '\r');
     const frame = await reply;
     await idle;
@@ -594,15 +605,15 @@ test('native workflows send their prompts and /exec restores execution mode afte
   try {
     await ready;
     assert.ok((await command('/plan path', /cli-plans\/[\da-f-]+\.md/)).includes(planPath));
-    assert.ok((await command('/plan show', /当前会话尚未生成计划文件/)).includes(planPath));
+    assert.ok((await command('/plan show', /No plan file created in this session yet/)).includes(planPath));
     assert.equal(requests.length, 1);
-    assert.ok((await command('/plan', /已进入 Plan 规划模式，计划文件：/)).includes(planPath));
+    assert.ok((await command('/plan', /Entered Plan mode, plan file: /)).includes(planPath));
     await command('Prepare fixture plan', /Fixture reply 3/);
     assert.equal(readFileSync(planPath, 'utf8'), plan);
     assert.equal(existsSync(projectFile), false);
     assert.match(JSON.stringify(requests[2].filter(message => message.role === 'tool')), /仅允许写入计划文件/);
-    assert.ok((await command('/plan show', /Fixture plan deliverable/)).includes(`计划文件：${planPath}`));
-    const execNotice = visible(output, /已退出 Plan 模式，切换为 full-auto 并开始执行计划：/);
+    assert.ok((await command('/plan show', /Fixture plan deliverable/)).includes(`Plan file: ${planPath}`));
+    const execNotice = visible(output, /Exited Plan mode, switched to full-auto, executing plan: /);
     await command('/exec', /Fixture reply 4/);
     assert.ok((await execNotice).includes(planPath));
     assert.ok(requests[3][0].content.includes(`本会话已有计划文件：${planPath}（可直接 read 核对或使用 /exec 按计划执行）。`));
@@ -611,8 +622,8 @@ test('native workflows send their prompts and /exec restores execution mode afte
     const sent = JSON.stringify(requests[3].at(-1).content);
     assert.ok(sent.includes(planPath));
     assert.match(sent, /darwin_subagent/);
-    assert.ok((await command('/plan on', /已进入 Plan 规划模式，计划文件：/)).includes(planPath));
-    assert.ok((await command('/plan off', /已退出 Plan 模式，当前为 full-auto；计划文件：/)).includes(planPath));
+    assert.ok((await command('/plan on', /Entered Plan mode, plan file: /)).includes(planPath));
+    assert.ok((await command('/plan off', /Exited Plan mode \(now full-auto\); plan file: /)).includes(planPath));
 
     for (const [name, request, builder] of [
       ['/clarify', 'Clarify the contract', clarifyPrompt],
@@ -620,7 +631,7 @@ test('native workflows send their prompts and /exec restores execution mode afte
       ['/spec', 'Specify the interface', specPrompt],
     ]) {
       const count = requests.length;
-      await command(`${name} `, new RegExp(`用法：${name} <`));
+      await command(`${name} `, new RegExp(`Usage: ${name} <`));
       assert.equal(requests.length, count);
       await command(`${name} ${request}`, new RegExp(`Fixture reply ${count + 1}`));
       assert.ok(JSON.stringify(requests.at(-1).at(-1).content).includes(JSON.stringify(builder(request)).slice(1, -1)));
@@ -841,7 +852,7 @@ test('traces retries, tool calls and Plan blocks, and shows SDK and tool-free cl
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 180;
   output.rows = 40;
-  const ready = visible(output, /已恢复会话/);
+  const ready = visible(output, /Resumed session/);
   const sdkWarning = /⚠ models\.json error:/;
   const startupWarning = visible(output, sdkWarning);
   const done = runDarwinCli({ cwd, configPath, input, output, env, resumeId: active.session.sessionId });
@@ -851,7 +862,7 @@ test('traces retries, tool calls and Plan blocks, and shows SDK and tool-free cl
     const pathShown = visible(output, new RegExp(`${active.session.sessionId}\\.jsonl`));
     input.write('/trace path\r');
     assert.ok((await pathShown).includes(tracePath));
-    const invalid = visible(output, /用法：\/trace/);
+    const invalid = visible(output, /Usage: \/trace/);
     input.write('/trace 101\r');
     await invalid;
     input.write('Hold a model request\r');
@@ -862,9 +873,9 @@ test('traces retries, tool calls and Plan blocks, and shows SDK and tool-free cl
     assert.ok(frame.includes(tracePath));
     assert.match(frame, /\[调工具\] read/);
 
-    const warning = /⚠ 本轮未调用任何工具，输入 \/trace 查看详情/;
+    const warning = /⚠ No tool was called in this turn\. Use \/trace for details\./;
     const readReply = visible(output, /已读取完成/);
-    const idle = visible(output, /Shift\+Tab 模式/);
+    const idle = visible(output, /Shift\+Tab mode/);
     releaseReply.resolve();
     await readReply;
     await idle;
@@ -877,7 +888,7 @@ test('traces retries, tool calls and Plan blocks, and shows SDK and tool-free cl
 
     const claim = visible(output, /已调用 darwin_subagent 派发任务/);
     const warned = visible(output, warning);
-    const idleAfterClaim = visible(output, /Shift\+Tab 模式/);
+    const idleAfterClaim = visible(output, /Shift\+Tab mode/);
     input.write('Dispatch a fixture task\r');
     await claim;
     await warned;
@@ -985,82 +996,82 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   output.columns = 220;
   output.rows = 32;
   t.after(() => input.end());
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { ...env, TERM: 'xterm', NO_COLOR: '1' } });
   await ready;
-  const resumeMenu = visible(output, /恢复会话（共 1 条）[\s\S]*Run the fixture/);
+  const resumeMenu = visible(output, /Resume session \(1\)[\s\S]*Run the fixture/);
   input.write('/resume\r');
   const menu = await resumeMenu;
-  assert.match(menu, /今天 \d{2}:\d{2} · \d+ 条/);
+  assert.match(menu, /Today \d{2}:\d{2} · \d+ msgs/);
   assert.ok(menu.includes(shortSessionId(sessions[0].id)));
   let replayLog = '';
   const capture = chunk => { replayLog += chunk.toString(); };
   output.on('data', capture);
-  const resumed = visible(output, /已恢复会话/);
+  const resumed = visible(output, /Resumed session/);
   input.write('\r');
   const resumedScreen = await resumed;
-  const resumedComposer = visible(output, /Shift\+Tab 模式/);
+  const resumedComposer = visible(output, /Shift\+Tab mode/);
   output.off('data', capture);
   assert.ok(resumedScreen.includes(sessions[0].id));
-  assert.match(replayLog, /Run the fixture[\s\S]*SDK stream[\s\S]*已恢复会话/);
+  assert.match(replayLog, /Run the fixture[\s\S]*SDK stream[\s\S]*Resumed session/);
   await resumedComposer;
 
-  const thinking = visible(output, /思考中…/);
-  const approval = visible(output, /允许执行 bash？/);
+  const thinking = visible(output, /Thinking…/);
+  const approval = visible(output, /Allow bash\?/);
   input.write('TUI tool fixture\r');
   assert.doesNotMatch(await thinking, /Fixture private reasoning/);
   const card = await approval;
-  assert.match(card, /允许一次[\s\S]*本会话允许此类工具[\s\S]*本会话不再询问 bash[\s\S]*拒绝/);
+  assert.match(card, /Allow once[\s\S]*Allow for this session[\s\S]*Do not ask again for bash[\s\S]*Decline/);
   assert.match(card, /touch needs-approval\.txt/);
   const answer = visible(output, /SDK stream/);
-  const compose = visible(output, /Shift\+Tab 模式/);
+  const compose = visible(output, /Shift\+Tab mode/);
   input.write('n');
   await answer;
   await compose;
   assert.equal(existsSync(join(cwd, 'needs-approval.txt')), false);
-  const repaint = visible(output, /✗ 运行了 1 条命令 \(touch needs-approval\.txt/);
+  const repaint = visible(output, /✗ Ran 1 command \(touch needs-approval\.txt/);
   output.rows++;
   output.emit('resize');
   const finalFrame = await repaint;
   assert.equal([...finalFrame.matchAll(/touch needs-approval\.txt/g)].length, 1);
-  assert.match(finalFrame, /● 查阅了 1 个文件 \(DARWIN\.md\)/);
+  assert.match(finalFrame, /● Explored 1 file \(DARWIN\.md\)/);
   assert.match(finalFrame, /用户取消了该操作。/);
-  assert.match(finalFrame, /▸ 思考了 /);
-  assert.doesNotMatch(finalFrame, /思考中…|Fixture private reasoning/);
+  assert.match(finalFrame, /▸ Thought for /);
+  assert.doesNotMatch(finalFrame, /Thinking…|Fixture private reasoning/);
   const expandedReasoning = visible(output, /Fixture private reasoning/);
   input.write('\x0f');
   const expandedFrame = await expandedReasoning;
   assert.match(expandedFrame, /✓ read  DARWIN\.md/);
   assert.match(expandedFrame, /✗ bash  touch needs-approval\.txt[\s\S]*└ 用户取消了该操作。/);
-  assert.match(expandedFrame, /▾ 思考了 [\s\S]*│ Fixture private reasoning/);
-  const foldedBack = visible(output, /▸ 思考了 /);
+  assert.match(expandedFrame, /▾ Thought for [\s\S]*│ Fixture private reasoning/);
+  const foldedBack = visible(output, /▸ Thought for /);
   input.write('\x0f');
   await foldedBack;
 
-  const cleared = visible(output, /已开启新会话/);
-  const clearedIdle = visible(output, /Shift\+Tab 模式/);
+  const cleared = visible(output, /Started new session/);
+  const clearedIdle = visible(output, /Shift\+Tab mode/);
   input.write('/clear\r');
   await cleared;
   await clearedIdle;
-  const outputApproval = visible(output, /允许执行 bash？/);
+  const outputApproval = visible(output, /Allow bash\?/);
   input.write('TUI output fixture\r');
   await outputApproval;
-  const running = visible(output, /\[\d{2}:\d{2}:\d{2}\] printf 'compile started\\n';[^\x1b]*  运行中\x1b\[K/);
+  const running = visible(output, /\[\d{2}:\d{2}:\d{2}\] printf 'compile started\\n';[^\x1b]*  running\x1b\[K/);
   input.write('y');
   await running;
-  const commandView = visible(output, /Darwin · 命令：/);
+  const commandView = visible(output, /Darwin · Cmd: /);
   const partial = visible(output, / {2}compile started\x1b\[K/);
   input.write('\x07\x1b[B\r');
   assert.ok((await commandView).includes(`$ ${outputCommand}`));
   await partial;
   const requestCount = requests.length;
-  const readOnly = visible(output, /命令输出视图为只读/);
+  const readOnly = visible(output, /Command output view is read-only/);
   input.write('Do not send this\r');
   await readOnly;
   assert.equal(requests.length, requestCount);
 
-  const commandComplete = visible(output, /✓ 命令完成 · \d+\.\ds/);
-  const outputIdle = visible(output, /Shift\+Tab 模式/);
+  const commandComplete = visible(output, /✓ Command done · \d+\.\ds/);
+  const outputIdle = visible(output, /Shift\+Tab mode/);
   writeFileSync(join(cwd, 'resume-command'), '');
   await commandComplete;
   await outputIdle;
@@ -1070,10 +1081,10 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   const commandScreen = await commandRepaint;
   assert.equal([...commandScreen.matchAll(/ {2}compile started\x1b\[K/g)].length, 1);
   assert.match(commandScreen, / {2}compile complete\x1b\[K/);
-  const idleReadOnly = visible(output, /命令输出视图为只读/);
+  const idleReadOnly = visible(output, /Command output view is read-only/);
   input.write('Still read-only\r');
   await idleReadOnly;
-  const selecting = visible(output, /↑\/↓ 选择代理 · Enter 切换 · Esc 取消/);
+  const selecting = visible(output, /↑\/↓ select view · Enter switch · Esc cancel/);
   input.write('\x1b');
   await selecting;
   const mainView = visible(output, /❯ TUI output fixture/);
@@ -1084,13 +1095,13 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   output.emit('resize');
   const outputFrame = await outputRepaint;
   assert.ok(outputFrame.includes(outputCommand));
-  assert.match(outputFrame, /✓ \[\d{2}:\d{2}:\d{2}\] printf [^\x1b]*→ +compile complete（共 3 行） +\d+\.\ds/);
-  assert.match(outputFrame, /● 运行了 1 条命令 \(printf /);
+  assert.match(outputFrame, /✓ \[\d{2}:\d{2}:\d{2}\] printf [^\x1b]*→ +compile complete \(3 lines\) +\d+\.\ds/);
+  assert.match(outputFrame, /● Ran 1 command \(printf /);
   const expanded = visible(output, / {8}warning detail\x1b\[K/);
   input.write('\x0f');
   const details = await expanded;
   assert.ok(details.includes(`$ ${outputCommand}`));
-  assert.match(details, /└ compile complete（共 3 行）/);
+  assert.match(details, /└ compile complete \(3 lines\)/);
   assert.match(details, / {6}compile started[\s\S]* {8}warning detail[\s\S]* {6}compile complete/);
   assert.doesNotMatch(details, /"content"|"type": "text"/);
   input.write('\x04');
@@ -1157,7 +1168,7 @@ test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 40;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
   async function screen() {
     const frame = visible(output, /\x1b\[2J/);
@@ -1169,16 +1180,16 @@ test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t
     await ready;
     await t.test('background agents appear in the footer and wake main for reports and results', async () => {
       const launched = visible(output, /Main launched workers/);
-      const composer = visible(output, /Shift\+Tab 模式/);
+      const composer = visible(output, /Shift\+Tab mode/);
       input.write('Start background work\r');
       await launched;
       await composer;
       const running = await screen();
-      assert.match(running, /Ctrl\+G 子代理[\s\S]*Scout-A[\s\S]*Scout-B/);
+      assert.match(running, /Ctrl\+G agents[\s\S]*Scout-A[\s\S]*Scout-B/);
 
-      const progress = visible(output, /\[子代理 Scout-A \(sub-1\)\] Alpha found a dependency/);
+      const progress = visible(output, /\[Agent Scout-A \(sub-1\)\] Alpha found a dependency/);
       const progressReply = visible(output, /Main received alpha progress/);
-      const progressIdle = visible(output, /Shift\+Tab 模式/);
+      const progressIdle = visible(output, /Shift\+Tab mode/);
       release.alpha.resolve();
       await progress;
       await progressReply;
@@ -1189,9 +1200,9 @@ test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t
         ['Scout-A', release.alphaResult, /Main received alpha completion/],
         ['Scout-B', release.beta, /Main received beta completion/],
       ]) {
-        const completion = visible(output, new RegExp(`✓ 子代理「${role}」完成`));
+        const completion = visible(output, new RegExp(`✓ Agent "${role}" done`));
         const reply = visible(output, answer);
-        const idle = visible(output, /Shift\+Tab 模式/);
+        const idle = visible(output, /Shift\+Tab mode/);
         releaseResult.resolve();
         await completion;
         await reply;
@@ -1201,11 +1212,11 @@ test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t
     });
 
     await t.test('switching views keeps transcripts separate and follow-ups go to the selected agent', async () => {
-      const alpha = visible(output, /Darwin · 子代理：Scout-A/);
+      const alpha = visible(output, /Darwin · Agent: Scout-A/);
       input.write('\x07\x1b[B\r');
       await alpha;
       const child = await screen();
-      assert.match(child, /Inspect alpha[\s\S]*\[汇报主线程\] Alpha found a dependency[\s\S]*Alpha isolated result/);
+      assert.match(child, /Inspect alpha[\s\S]*\[Notify main\] Alpha found a dependency[\s\S]*Alpha isolated result/);
       assert.doesNotMatch(child, /Main launched workers|Beta isolated result/);
 
       const mainCount = requests.main.length;
@@ -1221,7 +1232,7 @@ test('TUI integrates persistent subagent sessions', { timeout: 10_000 }, async t
       const back = visible(output, /Main launched workers/);
       input.write('/agents main\r');
       await back;
-      await visible(output, /Shift\+Tab 模式/);
+      await visible(output, /Shift\+Tab mode/);
       const main = await screen();
       assert.doesNotMatch(main, /Continue alpha only|Alpha follow-up result/);
       const mainReply = visible(output, /Main follow-up reply/);
@@ -1303,15 +1314,15 @@ test('read-only child transcripts persist separately and resume with their origi
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 32;
-  const ready = visible(output, /Shift\+Tab 模式/);
-  const startup = visible(output, /已恢复会话/);
+  const ready = visible(output, /Shift\+Tab mode/);
+  const startup = visible(output, /Resumed session/);
   const done = runDarwinCli({ cwd, configPath, input, output, env, continueLast: true });
   try {
     assert.ok((await startup).includes(sid));
     await ready;
     const replayed = visible(output, /Child follow-up reply/);
     input.write(`/agents ${agent.id}\r`);
-    assert.match(await replayed, /Darwin · 子代理：Archivist[\s\S]*Investigate saved data[\s\S]*Original child findings[\s\S]*Follow up/);
+    assert.match(await replayed, /Darwin · Agent: Archivist[\s\S]*Investigate saved data[\s\S]*Original child findings[\s\S]*Follow up/);
     assert.equal(childRequests.length, 2);
   } finally {
     input.end();
@@ -1378,15 +1389,15 @@ test('CLI integrates external subagent profiles and existing sessions', { timeou
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 40;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, externalAgentFactory,
     env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
   try {
     await ready;
     await t.test('batch spawn inherits the external profile, respects task overrides and requires approval', async () => {
-      const approval = visible(output, /允许执行 darwin_subagent？/);
+      const approval = visible(output, /Allow darwin_subagent\?/);
       const reply = visible(output, /Main received spawn result/);
-      const idle = visible(output, /Shift\+Tab 模式/);
+      const idle = visible(output, /Shift\+Tab mode/);
       input.write('Spawn profile fixture\r');
       assert.match(await approval, /\(write\) · codex-sol · codex · Inspect fixture/);
       assert.equal(sessions.length, 0);
@@ -1403,7 +1414,7 @@ test('CLI integrates external subagent profiles and existing sessions', { timeou
 
     await t.test('the connect tool sends a message to the supplied external session and returns its reply', async () => {
       const reply = visible(output, /Main received connect reply/);
-      const idle = visible(output, /Shift\+Tab 模式/);
+      const idle = visible(output, /Shift\+Tab mode/);
       input.write('Tool connect fixture\r');
       await reply;
       await idle;
@@ -1414,19 +1425,19 @@ test('CLI integrates external subagent profiles and existing sessions', { timeou
     });
 
     await t.test('/connect selects the external view and sends user input only to that session', async () => {
-      const attached = visible(output, /已连接 codex 会话（sub-3 · ext-uuid-2）/);
+      const attached = visible(output, /Connected codex session \(sub-3 · ext-uuid-2\)/);
       input.write('/connect codex ext-uuid-2\r');
       await attached;
-      await visible(output, /Shift\+Tab 模式/);
+      await visible(output, /Shift\+Tab mode/);
       const frame = visible(output, /\x1b\[2J/);
       output.rows++;
       output.emit('resize');
-      assert.match(await frame, /Darwin · 子代理：\[codex\] codex \(ext-uuid\)[\s\S]*● \[codex\] codex \(ext-uuid\)/);
+      assert.match(await frame, /Darwin · Agent: \[codex\] codex \(ext-uuid\)[\s\S]*● \[codex\] codex \(ext-uuid\)/);
 
       const trace = visible(output, /cli-logs\/[\da-f-]+\.jsonl/);
       input.write('/trace path\r');
       await trace;
-      const usage = visible(output, /用法：\/trace/);
+      const usage = visible(output, /Usage: \/trace/);
       input.write('/trace 0\r');
       await usage;
 
@@ -1489,12 +1500,12 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 32;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
   try {
     await ready;
     input.write('/plan Run two tool rounds\r');
-    const composer = visible(output, /Shift\+Tab 模式/);
+    const composer = visible(output, /Shift\+Tab mode/);
     const completed = visible(output, /Tool rounds complete/);
     const timer = /[\u2800-\u28ff] \d+\.\d+s/;
     for (const [index, round] of rounds.entries()) {
@@ -1504,23 +1515,23 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
       output.rows++;
       output.emit('resize');
       const waiting = await repaint;
-      assert.match(waiting, /思考中…\s+·\s+Esc 中断/);
+      assert.match(waiting, /Thinking…\s+·\s+Esc stop/);
       assert.match(waiting, timer);
       if (index === 0) {
         const speedChanged = visible(output, /fixture\/fixture \(ultrafast\)/);
         input.write('/ultrafast\r');
         await speedChanged;
-        const modeChanged = visible(output, /自动编辑\s+·\s+fixture\/fixture \(ultrafast\)/);
+        const modeChanged = visible(output, /Auto-edit\s+·\s+fixture\/fixture \(ultrafast\)/);
         input.write('/plan off\r');
         await modeChanged;
-        const unknown = visible(output, /未知命令。使用 \/help 查看可用命令。/);
+        const unknown = visible(output, /Unknown command\. Use \/help to list available commands\./);
         input.write('/mode\r');
         await unknown;
-        const planning = visible(output, /规划只读\s+·\s+fixture\/fixture \(ultrafast\)/);
+        const planning = visible(output, /Plan\s+·\s+fixture\/fixture \(ultrafast\)/);
         input.write('/plan Refine the plan\r');
         await planning;
       } else {
-        const picker = visible(output, /恢复会话（共 1 条）/);
+        const picker = visible(output, /Resume session \(1\)/);
         input.write('/resume\r');
         await picker;
       }
@@ -1543,18 +1554,18 @@ test('TUI runs slash commands between tool rounds and clears a busy session safe
     output.emit('resize');
     const idle = await repaint;
     assert.match(idle, /Tool rounds complete/);
-    assert.match(idle, /Shift\+Tab 模式/);
-    assert.match(idle, /\/resume\s+查看或恢复历史会话/);
-    assert.doesNotMatch(idle, /思考中…|Esc 中断/);
+    assert.match(idle, /Shift\+Tab mode/);
+    assert.match(idle, /\/resume\s+List or resume a saved session/);
+    assert.doesNotMatch(idle, /Thinking…|Esc stop/);
     assert.doesNotMatch(idle, timer);
 
     const [previous] = await SessionManager.list(cwd, join(stateDir, 'cli-sessions'));
     input.write('\x03');
     input.write('Hold until clear\r');
     await heldRequest.promise;
-    const cleared = visible(output, /已开启新会话 [\da-f-]+/);
+    const cleared = visible(output, /Started new session [\da-f-]+/);
     input.write('/clear\r');
-    const newSession = /已开启新会话 ([\da-f-]+)/.exec(await cleared)[1];
+    const newSession = /Started new session ([\da-f-]+)/.exec(await cleared)[1];
     await interrupted.promise;
     assert.notEqual(newSession, previous.id);
     assert.equal(requests.length, 4);
@@ -1622,7 +1633,7 @@ for (const promote of [false, true]) {
     input.setRawMode = value => { input.isRaw = value; };
     output.columns = 140;
     output.rows = 32;
-    const ready = visible(output, /Shift\+Tab 模式/);
+    const ready = visible(output, /Shift\+Tab mode/);
     const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
     try {
       await ready;
@@ -1630,7 +1641,7 @@ for (const promote of [false, true]) {
       input.write('Original task\r');
       await requested.promise;
       if (streamed) await streamed;
-      const pending = visible(output, /▸ Queued follow-up  \(再按回车立即插队\)/);
+      const pending = visible(output, /▸ Queued follow-up  \(Enter to steer now\)/);
       input.write('Queued follow-up\r');
       await pending;
       const queuedFrame = visible(output, /\x1b\[2J/);
@@ -1643,7 +1654,7 @@ for (const promote of [false, true]) {
         // Notice we DO NOT resolve `release` yet: empty Enter must abort the old stream and finish the promoted turn immediately!
         const echoed = visible(output, /❯ Queued follow-up/);
         const answered = visible(output, /Queued answer finished/);
-        const idle = visible(output, /Shift\+Tab 模式/);
+        const idle = visible(output, /Shift\+Tab mode/);
         input.write('\r');
         await echoed;
         await answered;
@@ -1654,7 +1665,7 @@ for (const promote of [false, true]) {
         assert.equal(messages.at(-1).role, 'user');
         assert.match(JSON.stringify(messages.at(-1).content), /Queued follow-up/);
       } else {
-        const idle = visible(output, /Shift\+Tab 模式/);
+        const idle = visible(output, /Shift\+Tab mode/);
         release.resolve();
         await idle;
         assert.equal(requests.length, 3);
@@ -1713,21 +1724,21 @@ test('TUI steers without killing a running tool and clears Pi steering queue on 
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 32;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
   try {
     await ready;
     const running1 = visible(output, /tool-1-running/);
     input.write('Start job one\r');
     await running1;
-    const queued = visible(output, /▸ Steer during tool  \(再按回车立即插队\)/);
+    const queued = visible(output, /▸ Steer during tool  \(Enter to steer now\)/);
     input.write('Steer during tool\r');
     await queued;
     const echoed = visible(output, /❯ Steer during tool/);
     input.write('\r');
     await echoed;
     const finished = visible(output, /Steered after tool/);
-    const idle1 = visible(output, /Shift\+Tab 模式/);
+    const idle1 = visible(output, /Shift\+Tab mode/);
     writeFileSync(hold1, 'go');
     await finished;
     await idle1;
@@ -1740,18 +1751,18 @@ test('TUI steers without killing a running tool and clears Pi steering queue on 
     const running2 = visible(output, /tool-2-running/);
     input.write('Start job two\r');
     await running2;
-    const queued2 = visible(output, /▸ Ghost steer  \(再按回车立即插队\)/);
+    const queued2 = visible(output, /▸ Ghost steer  \(Enter to steer now\)/);
     input.write('Ghost steer\r');
     await queued2;
     const echoed2 = visible(output, /❯ Ghost steer/);
     input.write('\r');
     await echoed2;
-    const idleAfterAbort = visible(output, /Shift\+Tab 模式/);
+    const idleAfterAbort = visible(output, /Shift\+Tab mode/);
     input.write('\x1b');
     await idleAfterAbort;
 
     const freshDone = visible(output, /Fresh turn clean/);
-    const idleFinal = visible(output, /Shift\+Tab 模式/);
+    const idleFinal = visible(output, /Shift\+Tab mode/);
     input.write('Fresh turn\r');
     await freshDone;
     await idleFinal;
@@ -1819,8 +1830,8 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
     input.isRaw = false;
     output.columns = 140;
     output.rows = 40;
-    const ready = visible(output, plain ? /darwin> / : /自动编辑\s+·\s+fixture\/chat\s+·\s+上下文 0%[\s\S]*Shift\+Tab 模式/);
-    const welcome = plain ? undefined : visible(output, /1 个技能 · 0 个 MCP/);
+    const ready = visible(output, plain ? /darwin> / : /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab mode/);
+    const welcome = plain ? undefined : visible(output, /1 skill · 0 MCP/);
     const done = runDarwinCli({ cwd, configPath, plain, input, output,
       env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
     await ready;
@@ -1828,25 +1839,25 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       await welcome;
       assert.equal(input.isRaw, true);
       for (const tier of ['fast', 'ultrafast']) {
-        const enabled = visible(output, new RegExp(`fixture/chat \\(${tier}\\)[^\\x1b]*Shift\\+Tab 模式`));
+        const enabled = visible(output, new RegExp(`fixture/chat \\(${tier}\\)[^\\x1b]*Shift\\+Tab mode`));
         input.write(`/${tier}\r`);
         await enabled;
-        const restored = visible(output, /fixture\/chat\s+·\s+上下文 0%[^\x1b]*Shift\+Tab 模式/);
+        const restored = visible(output, /fixture\/chat\s+·\s+ctx 0%[^\x1b]*Shift\+Tab mode/);
         input.write(`/${tier}\r`);
         await restored;
       }
       for (const [keys, pattern] of [
-        ['\x1b[Z', /全自动\s+·\s+fixture\/chat/],
-        ['/plan\r', /已进入 Plan 规划模式，计划文件：/],
-        ['\x1b[Z', /全自动\s+·\s+fixture\/chat/],
-        ['\x1b[Z', /自动编辑\s+·\s+fixture\/chat/],
-        ['/plan\r', /已进入 Plan 规划模式，计划文件：/],
-        ['/plan\r', /已退出 Plan 模式，恢复为 auto-edit/],
-        ['/plan on\r', /已进入 Plan 规划模式，计划文件：/],
-        ['/plan off\r', /已退出 Plan 模式，当前为 auto-edit/],
+        ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
+        ['/plan\r', /Entered Plan mode, plan file: /],
+        ['\x1b[Z', /Full-auto\s+·\s+fixture\/chat/],
+        ['\x1b[Z', /Auto-edit\s+·\s+fixture\/chat/],
+        ['/plan\r', /Entered Plan mode, plan file: /],
+        ['/plan\r', /Exited Plan mode \(restored auto-edit\)/],
+        ['/plan on\r', /Entered Plan mode, plan file: /],
+        ['/plan off\r', /Exited Plan mode \(now auto-edit\)/],
       ]) {
         const changed = visible(output, pattern);
-        const composer = keys.startsWith('/') ? visible(output, /Shift\+Tab 模式/) : undefined;
+        const composer = keys.startsWith('/') ? visible(output, /Shift\+Tab mode/) : undefined;
         input.write(keys);
         await changed;
         await composer;
@@ -1855,7 +1866,7 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       input.write('@SKILL');
       await fileCompletion;
       input.write('\x03');
-      const completion = visible(output, /\/skills\s+查看或搜索已加载技能/);
+      const completion = visible(output, /\/skills\s+List or search loaded skills/);
       input.write('/sk');
       await completion;
       const skillList = visible(output, /• display-fixture — Runtime skill evidence/);
@@ -1863,41 +1874,41 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const skills = await skillList;
       assert.match(skills, /已加载技能（共 1 个）[\s\S]*项目技能/);
       assert.doesNotMatch(skills, /SKILL\.md|Darwin skills|Use the relevant skill|Model-only body/);
-      const helpShown = visible(output, /Esc 中断/);
+      const helpShown = visible(output, /Esc stop/);
       input.write('/help\r');
       const help = await helpShown;
-      assert.match(help, /常用对话与特色[\s\S]*\/clarify —[\s\S]*\/split —[\s\S]*\/spec —[\s\S]*\/plan —[\s\S]*\/exec —[\s\S]*\/fix —[\s\S]*会话与系统[\s\S]*\/skills —[\s\S]*\/mcp —/);
+      assert.match(help, /Core & Workflows[\s\S]*\/clarify —[\s\S]*\/split —[\s\S]*\/spec —[\s\S]*\/plan —[\s\S]*\/exec —[\s\S]*\/fix —[\s\S]*Session & System[\s\S]*\/skills —[\s\S]*\/mcp —[\s\S]*\/setting —/);
       assert.doesNotMatch(help, /\/mode —/);
-      assert.match(help, /\/room — 查看或发起小黑屋多 Agent 协作/);
-      assert.match(help, /快捷键：Shift\+Tab 切权限 · Ctrl\+O 展开工具详情 · Ctrl\+J 换行 · ↑\/↓ 历史 · PgUp\/PgDn\/滚轮翻页 · Esc 中断/);
-      const mcpShown = visible(output, /尚未配置 MCP 服务器/);
+      assert.match(help, /\/room — Inspect or start multi-agent room collaboration/);
+      assert.match(help, /Shortcuts: Shift\+Tab mode · Ctrl\+O details · Ctrl\+J newline · ↑\/↓ history · PgUp\/PgDn scroll · Esc stop/);
+      const mcpShown = visible(output, /No MCP servers configured/);
       input.write('/mcp\r');
-      assert.match(await mcpShown, /config\.json 中配置 mcpServers/);
+      assert.match(await mcpShown, /Add mcpServers in config\.json/);
 
-      const skillMenu = visible(output, /技能列表（共 1 个）/);
+      const skillMenu = visible(output, /Skills \(1\)/);
       input.write('/skills\r');
       assert.match(await skillMenu, /display-fixture[\s\S]*Runtime skill evidence/);
       const detail = visible(output, /技能：display-fixture/);
       input.write('\r');
       assert.match(await detail, /SKILL\.md[\s\S]*Model-only body/);
 
-      const modelMenu = visible(output, /选择模型/);
+      const modelMenu = visible(output, /Select model/);
       input.write('/model\r');
-      assert.match(await modelMenu, /fixture\/chat[^\x1b]*当前/);
+      assert.match(await modelMenu, /fixture\/chat[^\x1b]*current/);
       const changedModel = visible(output, /fixture\/other\s+·/);
       input.write('other\r');
       await changedModel;
 
-      const thinkingMenu = visible(output, /关闭推理/);
+      const thinkingMenu = visible(output, /Disable reasoning/);
       input.write('/thinking\r');
-      assert.match(await thinkingMenu, /思考深度[\s\S]*off  \[当前\][\s\S]*high/);
-      const thinkingChanged = visible(output, /思考深度：high/);
+      assert.match(await thinkingMenu, /Thinking level[\s\S]*off  \[current\][\s\S]*high/);
+      const thinkingChanged = visible(output, /Thinking level: high/);
       input.write('\x1b[B\r');
       await thinkingChanged;
 
-      const speedMenu = visible(output, /默认，不附加 service_tier/);
+      const speedMenu = visible(output, /Default, no service_tier override/);
       input.write('/speed\r');
-      assert.match(await speedMenu, /速度档位[\s\S]*default  \[当前\][\s\S]*ultrafast/);
+      assert.match(await speedMenu, /Speed tier[\s\S]*default  \[current\][\s\S]*ultrafast/);
       const speedChanged = visible(output, /fixture\/other \(high · ultrafast\)/);
       input.write('\x1b[B'.repeat(3) + '\r');
       await speedChanged;
@@ -1905,14 +1916,14 @@ test('TUI shows slash command help, lists skills and MCP, and lists, inspects an
       const playbooks = visible(output, /只读排查/);
       input.write('/room playbooks\r');
       assert.match(await playbooks, /investigate/);
-      const rooms = visible(output, /选择要挂载的小黑屋（进行中）/);
+      const rooms = visible(output, /Attach room \(active\)/);
       input.write('/room \r');
       assert.match(await rooms, /Existing room/);
       const roomStatus = visible(output, /Fixture coordinator/);
       input.write('\r');
       await roomStatus;
 
-      const roomApproval = visible(output, /允许执行 darwin_room/);
+      const roomApproval = visible(output, /Allow darwin_room\?/);
       input.write('/room --playbook investigate New room\r');
       assert.match(await roomApproval, /start · New room · investigate/);
       assert.ok(!requests.includes('/api/sources/local'));
@@ -1986,11 +1997,11 @@ test('isSlashCommand and extractPromptImages separate file paths from commands a
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 32;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir } });
   try {
     await ready;
-    const attached = visible(output, /▸ 📎 已附带 1 个附件  \(Ctrl\+O 展开\)/);
+    const attached = visible(output, /▸ 📎 1 attached  \(Ctrl\+O to expand\)/);
     const reply = visible(output, /我看到图片了/);
     input.write(`${plainImg} 啥意思呢？我看不懂\r`);
     await attached;
@@ -2005,7 +2016,7 @@ test('isSlashCommand and extractPromptImages separate file paths from commands a
     assert.ok(userMsg.content.some(part => part.type === 'image_url' && part.image_url?.url?.startsWith('data:image/png;base64,')));
     assert.ok(userMsg.content.some(part => part.type === 'text' && part.text.includes('啥意思呢？')));
 
-    const unknown = visible(output, /未知命令。使用 \/help 查看可用命令。/);
+    const unknown = visible(output, /Unknown command\. Use \/help to list available commands\./);
     input.write('/notacommand\r');
     await unknown;
   } finally {
@@ -2093,15 +2104,15 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 32;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir } });
   try {
     await ready;
-    const approval = visible(output, /允许执行 darwin_room/);
+    const approval = visible(output, /Allow darwin_room\?/);
     input.write('/room 实时协作\r');
     await approval;
 
-    const enteredRoom = visible(output, /小黑屋：\[小黑屋\] 实时协作/);
+    const enteredRoom = visible(output, /Room: \[Room\] 实时协作/);
     const initialMsg = visible(output, /#1 \[你 · 任务说明 → @coordinator\]/);
     const initialStatus = visible(output, /成员：coordinator/);
     input.write('y');
@@ -2117,7 +2128,7 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
     const activity = visible(output, /coordinator · 正在查阅代码/);
     sseController.enqueue(encoder.encode('event: room_activity\ndata: {"roomId":"room-live","member":"coordinator","activity":{"kind":"read","label":"正在查阅代码","since":1}}\n\n'));
     await activity;
-    const cleared = visible(output, /进行中 · 1 成员/);
+    const cleared = visible(output, /active · 1 member/);
     sseController.enqueue(encoder.encode('event: room_activity\ndata: {"roomId":"room-live","member":"coordinator","activity":null}\n\n'));
     await cleared;
     assert.equal(roomReads, reads);
@@ -2129,7 +2140,7 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
     assert.equal(postedMessages[0].text, '先查日志');
     assert.deepEqual(postedMessages[0].mentions, ['coordinator']);
 
-    const backMain = visible(output, /已发起并关联小黑屋：实时协作/);
+    const backMain = visible(output, /Started & attached room: 实时协作/);
     input.write('/agents main\r');
     await backMain;
 
@@ -2139,16 +2150,16 @@ test('TUI mounts /room as a live view, forwards direct messages, streams SSE err
       id: 'm3', seq: 3, senderKind: 'system', senderName: 'system', kind: 'notice',
       mentions: ['user'], body: '成员 coordinator 启动失败：AGY 执行连接失败',
     });
-    const mainAlert = visible(output, /⚠ 小黑屋「实时协作」报错：成员 coordinator 启动失败/);
-    const footerError = visible(output, /✗ \[小黑屋\] 实时协作/);
+    const mainAlert = visible(output, /⚠ Room "实时协作" error: 成员 coordinator 启动失败/);
+    const footerError = visible(output, /✗ \[Room\] 实时协作/);
     sseController.enqueue(encoder.encode('id: 2\nevent: change\ndata: {"deliveryId":"room-live"}\n\n'));
     await mainAlert;
     await footerError;
 
-    const paused = visible(output, /已暂停小黑屋（room-live）/);
+    const paused = visible(output, /Paused room \(room-live\)\./);
     input.write('/room pause room-live\r');
     await paused;
-    const cancelled = visible(output, /已取消小黑屋（room-live）/);
+    const cancelled = visible(output, /Cancelled room \(room-live\)\./);
     input.write('/room cancel room-live\r');
     await cancelled;
     assert.deepEqual(postedActions, [{ action: 'pause' }, { action: 'cancel' }]);
@@ -2246,11 +2257,11 @@ test('switching sessions via /clear discards delayed old-room sync responses and
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 32;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir } });
   try {
     await ready;
-    const approval = visible(output, /允许执行 darwin_room/);
+    const approval = visible(output, /Allow darwin_room\?/);
     input.write('/room 旧房间 A\r');
     await approval;
     const entered = visible(output, /旧房间目标/);
@@ -2263,7 +2274,7 @@ test('switching sessions via /clear discards delayed old-room sync responses and
     await delayedFetchStarted.promise;
 
     // Switch to a brand new session via /clear, capture all output after /clear.
-    const cleared = visible(output, /已开启新会话/);
+    const cleared = visible(output, /Started new session/);
     input.write('/clear\r');
     await cleared;
     let newSessionOutput = '';
@@ -2276,7 +2287,7 @@ test('switching sessions via /clear discards delayed old-room sync responses and
     assert.doesNotMatch(newSessionOutput, /旧房间延迟泄漏|旧房间 A/);
 
     // Explicit /room status on unmounted old room must be rejected in the new session.
-    const blocked = visible(output, /当前会话未挂载该小黑屋（room-old）/);
+    const blocked = visible(output, /Room \(room-old\) is not attached to this session/);
     input.write('/room status room-old\r');
     await blocked;
     output.off('data', capture);
@@ -2327,38 +2338,38 @@ test('TUI /session prints full session details and /resume + --resume accept uni
   output.rows = 32;
   let transcript = '';
   output.on('data', chunk => { transcript += chunk.toString(); });
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env });
   try {
     await ready;
     // /session displays full UUID, short resume hint, and session file path.
-    const sessionInfo = visible(output, /恢复命令：darwin --resume /);
-    const afterSession = visible(output, /Shift\+Tab 模式/);
+    const sessionInfo = visible(output, /Resume:  darwin --resume /);
+    const afterSession = visible(output, /Shift\+Tab mode/);
     input.write('/session\r');
     const infoFrame = await sessionInfo;
     await afterSession;
-    assert.match(infoFrame, /当前会话：[0-9a-f-]{36}/);
-    assert.match(infoFrame, /会话文件：.*cli-sessions/);
+    assert.match(infoFrame, /Session: [0-9a-f-]{36}/);
+    assert.match(infoFrame, /File:    .*cli-sessions/);
 
     // /resume <shortId> switches to the first saved session even when both UUIDv7s share the same minute prefix.
-    const resumed = visible(output, new RegExp(`已恢复会话 ${firstId}`));
-    const afterResume = visible(output, /Shift\+Tab 模式/);
+    const resumed = visible(output, new RegExp(`Resumed session ${firstId}`));
+    const afterResume = visible(output, /Shift\+Tab mode/);
     input.write(`/resume ${firstShort}\r`);
     await resumed;
     await afterResume;
     assert.match(transcript, /First saved session message/);
-    assert.ok(transcript.includes(`会话 ${firstId}`));
+    assert.ok(transcript.includes(`session ${firstId}`));
 
     // /session now reports the resumed session's exact ID and file.
-    const secondInfo = visible(output, new RegExp(`当前会话：${firstId}`));
-    const afterSecondInfo = visible(output, /Shift\+Tab 模式/);
+    const secondInfo = visible(output, new RegExp(`Session: ${firstId}`));
+    const afterSecondInfo = visible(output, /Shift\+Tab mode/);
     input.write('/session\r');
     const secondFrame = await secondInfo;
     await afterSecondInfo;
     assert.ok(secondFrame.includes(firstFile));
 
     // /resume with the current session's short ID tells the user they are already in it.
-    const alreadyHere = visible(output, new RegExp(`当前已在会话 ${firstId}`));
+    const alreadyHere = visible(output, new RegExp(`Already in session ${firstId}`));
     input.write(`/resume ${firstShort}\r`);
     await alreadyHere;
   } finally {
@@ -2427,11 +2438,11 @@ test('parsePlanSteps extracts vertical slices and checkboxes, and darwin_steps u
   input.setRawMode = value => { input.isRaw = value; };
   output.columns = 140;
   output.rows = 32;
-  const ready = visible(output, /Shift\+Tab 模式/);
+  const ready = visible(output, /Shift\+Tab mode/);
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
   try {
     await ready;
-    const checklist = visible(output, /1\/3 步[\s\S]*└ ✓ 检查端口连通性[\s\S]*● 排查服务日志[\s\S]*○ 验证修复结果/);
+    const checklist = visible(output, /1\/3 steps[\s\S]*└ ✓ 检查端口连通性[\s\S]*● 排查服务日志[\s\S]*○ 验证修复结果/);
     const reply = visible(output, /步骤已更新。/);
     input.write('按步骤排查\r');
     const frame = await checklist;
@@ -2440,5 +2451,88 @@ test('parsePlanSteps extracts vertical slices and checkboxes, and darwin_steps u
   } finally {
     input.end();
     await done;
+  }
+});
+
+test('loadCliSettings and saveCliSettings default to English, honor config fallback, and persist language with 0600 mode', t => {
+  const { stateDir } = fixture(t);
+  assert.deepEqual(loadCliSettings(stateDir), { language: 'en' });
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'zh' }), { language: 'zh' });
+  assert.deepEqual(loadCliSettings(stateDir, { language: 'zh-CN' }), { language: 'zh' });
+
+  const saved = saveCliSettings(stateDir, { language: 'zh' });
+  const file = cliSettingsPath(stateDir);
+  assert.deepEqual(saved, { path: file, settings: { language: 'zh' } });
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).language, 'zh');
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+  // Persisted setting overrides config fallback.
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en' }), { language: 'zh' });
+
+  // Corrupted file falls back safely.
+  writeFileSync(file, '{not json');
+  assert.deepEqual(loadCliSettings(stateDir), { language: 'en' });
+  assert.equal(localizedCommands('en').find(c => c.name === '/setting')?.description, 'Configure Darwin CLI settings (default language, etc.)');
+  assert.equal(localizedCommands('zh').find(c => c.name === '/setting')?.description, '配置 Darwin CLI 设置（默认语言等）');
+});
+
+test('TUI defaults to English, switches language live via /setting, and persists preference across restarts', { timeout: 10000 }, async t => {
+  const { cwd, configPath, stateDir, config } = fixture(t);
+  config.defaultModel = 'fixture/chat';
+  config.modelProviders = { fixture: { baseUrl: 'https://example.invalid/v1', apiKeyEnv: 'FIXTURE_KEY', models: [{ id: 'chat' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' };
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab mode/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env });
+  try {
+    await ready;
+    // Direct switch to Chinese updates status bar and command menu immediately and persists to stateDir.
+    const switchedZh = visible(output, /自动编辑\s+·\s+fixture\/chat\s+·\s+上下文 0%[\s\S]*Shift\+Tab 模式/);
+    input.write('/setting lang zh\r');
+    await switchedZh;
+    assert.equal(loadCliSettings(stateDir).language, 'zh');
+
+    // Interactive /setting picker opens in Chinese and switches live back to English.
+    const settingsMenu = visible(output, /设置[\s\S]*默认语言[\s\S]*中文 \(zh\)/);
+    input.write('/setting\r');
+    await settingsMenu;
+    const langMenu = visible(output, /选择默认界面语言[\s\S]*English \(en\)[\s\S]*中文 \(zh\)  \[当前\]/);
+    input.write('\r');
+    await langMenu;
+    const switchedEn = visible(output, /Auto-edit\s+·\s+fixture\/chat\s+·\s+ctx 0%[\s\S]*Shift\+Tab mode/);
+    input.write('\r');
+    await switchedEn;
+    assert.equal(loadCliSettings(stateDir).language, 'en');
+
+    // Switch back to Chinese via shorthand `/setting zh`, then close and restart to verify persistence.
+    const savedZh = visible(output, /默认语言已切换为 中文 \(zh\)/);
+    input.write('/setting zh\r');
+    await savedZh;
+    assert.equal(loadCliSettings(stateDir).language, 'zh');
+  } finally {
+    input.end();
+    await done;
+  }
+
+  // Second launch in the same stateDir boots directly in Chinese!
+  const input2 = new PassThrough();
+  const output2 = new PassThrough();
+  input2.isTTY = output2.isTTY = true;
+  input2.setRawMode = value => { input2.isRaw = value; };
+  output2.columns = 140;
+  output2.rows = 32;
+  const readyZh = visible(output2, /自动编辑\s+·\s+fixture\/chat\s+·\s+上下文 0%[\s\S]*Shift\+Tab 模式/);
+  const done2 = runDarwinCli({ cwd, configPath, input: input2, output: output2, env });
+  try {
+    await readyZh;
+  } finally {
+    input2.end();
+    await done2;
   }
 });

@@ -1,6 +1,7 @@
 // Darwin's terminal presentation only. No filesystem, model, or permission actions.
 import { homedir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
+import { DEFAULT_LANGUAGE, normalizeLanguage, uiText } from './darwin-i18n.mjs';
 
 const CSI='\x1b[';
 const resetStyle=CSI+'0m';
@@ -16,7 +17,7 @@ const SYNC_START=CSI+'?2026h', SYNC_END=CSI+'?2026l';
 const pasteStart=CSI+'200~',pasteEnd=CSI+'201~';
 const spinner='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏', spinnerMs=80;
 const spinnerAt=ms=>spinner[Math.floor(ms/spinnerMs)%spinner.length];
-const displayLimit=65_536, truncation='\n[内容过长已截断]';
+const displayLimit=65_536;
 const unsafe=/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u200e-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu;
 const grapheme=new Intl.Segmenter(undefined,{granularity:'grapheme'});
 const clusters=text=>[...grapheme.segment(text)].map(x=>x.segment);
@@ -57,7 +58,7 @@ export function canUseDarwinTui({input=process.stdin,output=process.stdout,env=p
     typeof env.TERM==='string'&&env.TERM.length>0&&!['dumb','unknown'].includes(env.TERM.toLowerCase())&&output.columns>=48&&output.rows>=12;
 }
 
-const toneLabel={user:'❯ ',assistant:'◆ ',approval:'待确认  '};
+const toneLabel={user:'❯ ',assistant:'◆ ',approval:'Approval  '};
 const slashToken=/^(❯ )(\/skill\s+[\w.-]+|\/[\w.-]+)(?=$|\s)/;
 const wrappedCache=new WeakMap();
 const diffTone=text=>/^(?:\+\+\+|---|@@)/.test(text)?'heading':text.startsWith('+')?'added':text.startsWith('-')?'danger':'plain';
@@ -178,7 +179,7 @@ function pushTableRows(rows,{headerCells,bodyRows,prefix,columns,width}){
   makeBorder('└','┴','┘');
 }
 
-function rowsFor(entry,width,now=Date.now()){
+function rowsFor(entry,width,now=Date.now(),t=uiText()){
   const toolState=entry.tool;
   const preview=toolState?.status==='running'?'':toolState?.preview;
   let display=entry.text;
@@ -188,9 +189,9 @@ function rowsFor(entry,width,now=Date.now()){
     display=running?`${spinnerAt(ms)} ${display}  ${elapsed}`:
       `${toolState.status==='error'?'✗':'✓'} ${display}  (${elapsed})`;
   }
+  const prefix=entry.tone==='approval'?t.approvalLabel:Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'  ';
   let cached=wrappedCache.get(entry);
-  if(cached?.width===width&&cached.text===display&&cached.tone===entry.tone&&cached.preview===preview)return cached.rows;
-  const prefix=Object.hasOwn(toneLabel,entry.tone)?toneLabel[entry.tone]:'  ';
+  if(cached?.width===width&&cached.text===display&&cached.tone===entry.tone&&cached.preview===preview&&cached.prefix===prefix)return cached.rows;
   const columns=cells(prefix);
   const rows=[];
   const markdown=entry.tone==='assistant'||entry.tone==='notice', tool=entry.tone==='tool';
@@ -266,7 +267,7 @@ function rowsFor(entry,width,now=Date.now()){
       rows.push([(rows.length?' '.repeat(columns):prefix)+gutter+part,style]);
   }
   if(preview)rows.push(['    └ '+clip(preview,Math.max(1,width-6)),toolState.status==='error'?'danger':'muted']);
-  wrappedCache.set(entry,{width,text:display,tone:entry.tone,preview,rows});
+  wrappedCache.set(entry,{width,text:display,tone:entry.tone,preview,prefix,rows});
   return rows;
 }
 function clipPath(text,max){
@@ -333,11 +334,6 @@ const modeTones={
   'Full-auto':'danger','全自动':'danger',
   'Bypass permissions':'danger','跳过确认':'danger',
 };
-const commandDescriptions={'/help':'全部命令','/plan':'开关 Plan 只读规划模式','/model':'查看或切换模型',
-  '/clarify':'分轮澄清需求','/split':'拆分任务','/spec':'制定技术方案','/exec':'按计划执行',
-  '/compact':'压缩会话上下文','/diff':'查看工作区差异','/tea':'双视角只读茶话','/alt':'管理备选方案',
-  '/deliver':'发起研发交付','/room':'查看或发起小黑屋多 Agent 协作','/fix':'按编号快修 Issue','/skills':'查看可用技能','/mcp':'查看 MCP 工具',
-  '/session':'查看当前会话 ID 与路径','/resume':'查看或恢复会话','/clear':'开启新会话','/exit':'退出 Darwin','/quit':'退出 Darwin'};
 
 function fuzzy(query,text){
   const haystack=text.toLowerCase();
@@ -346,13 +342,13 @@ function fuzzy(query,text){
   return true;
 }
 
-function completions(before,after,commands,files){
+function completions(before,after,commands,files,t=uiText()){
   if(!after&&/^\/[\w.-]*$/.test(before)){
     const matches=commands.flatMap(command=>{
       const [name,description,takesArg]=typeof command==='string'?[command]:Array.isArray(command)?command:
         [command?.name,command?.description,command?.takesArg];
       return typeof name==='string'&&/^\/[\w.-]{1,40}$/.test(name)&&name.startsWith(before)?
-        [{name,description:line(description??commandDescriptions[name]),takesArg:takesArg===true}]:[];
+        [{name,description:line(description??t.commands[name]),takesArg:takesArg===true}]:[];
     }).sort((a,b)=>Number(b.name===before)-Number(a.name===before));
     return matches.length?{matches,replace:0}:null;
   }
@@ -382,10 +378,10 @@ const visibleAgents=(header,agentNav=-1)=>{
 const uuidV7Re=/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const shortSessionId=id=>id.length>8?(uuidV7Re.test(id)?id.slice(-8):id.slice(0,8)):id;
 
-function buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth}){
+function buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth,t=uiText()}){
   const fullRight=navLabel?[baseRight,navLabel].filter(Boolean).join(sep):baseRight;
-  const fullSession=sessionId?'会话 '+sessionId:'';
-  const shortSession=sessionId?'会话 '+shortSessionId(sessionId):'';
+  const fullSession=sessionId?t.sessionPrefix+sessionId:'';
+  const shortSession=sessionId?t.sessionPrefix+shortSessionId(sessionId):'';
   const minCwd=cwd?Math.min(4,cells(cwd)):0;
   const tryFit=(sessionTag,rightText,{requireFullCwd=false,cwdMin=0}={})=>{
     const rightWidth=rightText?cells(rightText):0;
@@ -477,41 +473,41 @@ function toolFoldKind(entry){
 function spanRow(spans,baseStyle='plain'){
   return [spansPlain(spans),baseStyle,undefined,undefined,spans];
 }
-function renderFoldedToolGroup(group,contentWidth,{showHint=false}={}){
+function renderFoldedToolGroup(group,contentWidth,{showHint=false,t=uiText()}={}){
   const items=group.entries.map(e=>e.tool);
   const count=items.length;
-  const failed=items.filter(t=>t.status==='error').length;
+  const failed=items.filter(item=>item.status==='error').length;
   const icon=failed===count?'✗':'●';
   const iconKind=failed===count?'danger':failed>0?'warn':'added';
-  const hint=showHint?'  (Ctrl+O 展开)':'';
+  const hint=showHint?t.expandHint:'';
   let verb, subject, detailParts;
   if(group.kind==='command'){
-    verb='运行了';
-    subject=` ${count} 条命令`;
+    verb=t.ranVerb;
+    subject=t.ranSubject(count);
     if(count===1){
       const cmd=line(items[0].summary||'bash');
       const errNote=items[0].status==='error'&&items[0].preview?` · ${line(items[0].preview)}`:'';
       detailParts=[cmd+errNote];
     }else{
       const counts=new Map();
-      for(const t of items){
-        const tok=bashBriefToken(t.summary);
+      for(const item of items){
+        const tok=bashBriefToken(item.summary);
         counts.set(tok,(counts.get(tok)??0)+1);
       }
       detailParts=[...counts.entries()].map(([tok,n])=>n>1?`${tok} ×${n}`:tok);
-      if(failed)detailParts.push(`${failed} 条失败`);
+      if(failed)detailParts.push(t.failedCount(failed));
     }
   }else{
-    const allReads=items.every(t=>t.label==='read');
+    const allReads=items.every(item=>item.label==='read');
     const seen=[], seenSet=new Set();
-    for(const t of items){
-      const name=exploreTargetLabel(t);
+    for(const item of items){
+      const name=exploreTargetLabel(item);
       if(!seenSet.has(name)){seenSet.add(name);seen.push(name);}
     }
-    verb=allReads?'查阅了':'探索了';
-    subject=allReads?` ${seen.length} 个文件`:` ${count} 项`;
+    verb=t.exploredVerb(allReads);
+    subject=t.exploredSubject(allReads,allReads?seen.length:count);
     detailParts=seen;
-    if(failed)detailParts=[...detailParts,`${failed} 项失败`];
+    if(failed)detailParts=[...detailParts,t.failedCount(failed)];
   }
   const sepText=group.kind==='command'?' · ':', ';
   const rawDetail=detailParts.join(sepText);
@@ -534,7 +530,7 @@ function renderFoldedToolGroup(group,contentWidth,{showHint=false}={}){
     ...(fitsHint?[{text:hint,kind:'muted'}]:[]),
   ]);
 }
-function renderFoldedBurst(burst,contentWidth){
+function renderFoldedBurst(burst,contentWidth,t=uiText()){
   const groups=[];
   for(const entry of burst){
     const kind=toolFoldKind(entry);
@@ -544,7 +540,7 @@ function renderFoldedBurst(burst,contentWidth){
   }
   const rows=[];
   if(groups.length>3){
-    rows.push(renderFoldedToolGroup(groups[0],contentWidth));
+    rows.push(renderFoldedToolGroup(groups[0],contentWidth,{t}));
     const middle=groups.slice(1,-2);
     let explores=0, commandsCount=0;
     for(const g of middle){
@@ -552,24 +548,25 @@ function renderFoldedBurst(burst,contentWidth){
       else explores+=g.entries.length;
     }
     const total=explores+commandsCount;
-    const breakdown=[explores?`${explores} 次探索`:'',commandsCount?`${commandsCount} 条命令`:''].filter(Boolean).join('，');
-    rows.push(spanRow([{text:`  … 省略了 ${total} 个操作${breakdown?`（${breakdown}）`:''}`,kind:'muted'}],'muted'));
-    rows.push(renderFoldedToolGroup(groups.at(-2),contentWidth));
-    rows.push(renderFoldedToolGroup(groups.at(-1),contentWidth,{showHint:true}));
+    const joiner=t.langName.startsWith('中文')?'，':', ';
+    const breakdown=[explores?t.readsCount(explores):'',commandsCount?t.commandsCount(commandsCount):''].filter(Boolean).join(joiner);
+    rows.push(spanRow([{text:t.moreActions(total,breakdown),kind:'muted'}],'muted'));
+    rows.push(renderFoldedToolGroup(groups.at(-2),contentWidth,{t}));
+    rows.push(renderFoldedToolGroup(groups.at(-1),contentWidth,{showHint:true,t}));
   }else{
-    for(let i=0;i<groups.length;i++)rows.push(renderFoldedToolGroup(groups[i],contentWidth,{showHint:i===groups.length-1}));
+    for(let i=0;i<groups.length;i++)rows.push(renderFoldedToolGroup(groups[i],contentWidth,{showHint:i===groups.length-1,t}));
   }
   return rows;
 }
-function renderCollapsibleEntry(entry,showDetails,contentWidth){
+function renderCollapsibleEntry(entry,showDetails,contentWidth,t=uiText()){
   if(entry.tone==='thinking'){
     const meta=entry.meta??{};
     const dur=Number.isFinite(meta.durationMs)?formatDuration(meta.durationMs):'';
     const tok=formatTokens(meta.tokens);
     const hasDetails=Boolean(entry.details?.length);
     const arrow=showDetails&&hasDetails?'▾':'▸';
-    const label=dur?`思考了 ${dur}${tok?'，'+tok:''}`:tok?`思考过程（${tok}）`:(entry.text||'思考过程');
-    const hint=!showDetails&&hasDetails?'  (Ctrl+O 展开)':'';
+    const label=dur?t.thoughtFor(dur,tok):t.thoughtProcess(tok)||entry.text;
+    const hint=!showDetails&&hasDetails?t.expandHint:'';
     const rows=[spanRow([
       {text:`  ${arrow} ${label}`,kind:'muted'},
       ...(hint&&cells(`  ${arrow} ${label}${hint}`)<=contentWidth?[{text:hint,kind:'muted'}]:[]),
@@ -587,8 +584,8 @@ function renderCollapsibleEntry(entry,showDetails,contentWidth){
     const count=list.length||entry.details?.length||1;
     const hasDetails=Boolean(entry.details?.length);
     const arrow=showDetails&&hasDetails?'▾':'▸';
-    const label=`📎 已附带 ${count} 个附件`;
-    const hint=!showDetails&&hasDetails?'  (Ctrl+O 展开)':'';
+    const label=t.attached(count);
+    const hint=!showDetails&&hasDetails?t.expandHint:'';
     const rows=[spanRow([
       {text:`  ${arrow} ${label}`,kind:'muted'},
       ...(hint&&cells(`  ${arrow} ${label}${hint}`)<=contentWidth?[{text:hint,kind:'muted'}]:[]),
@@ -603,7 +600,7 @@ function renderCollapsibleEntry(entry,showDetails,contentWidth){
   }
   return null;
 }
-function renderStepsBlock(steps,stepsActivity,contentWidth,room,now,stepsSince){
+function renderStepsBlock(steps,stepsActivity,contentWidth,room,now,stepsSince,t=uiText()){
   if(!Array.isArray(steps)||!steps.length||room<1)return [];
   const total=steps.length;
   const doneCount=steps.filter(s=>s.status==='done').length;
@@ -613,21 +610,21 @@ function renderStepsBlock(steps,stepsActivity,contentWidth,room,now,stepsSince){
   const allDone=steps.every(s=>s.status==='done'||s.status==='skipped');
   const icon=activeStep?spinnerAt(Math.max(0,now-(stepsSince??now))):allDone?'✓':hasFailed?'✗':'○';
   const iconKind=activeStep?'activity':allDone?'added':hasFailed?'danger':'muted';
-  const subtitle=line(stepsActivity)||(allDone?'已完成':hasFailed&&!activeStep?'存在失败步骤':'');
+  const subtitle=line(stepsActivity)||(allDone?t.stepsDone:hasFailed&&!activeStep?t.stepsFailed:'');
   if(room===1){
     const brief=activeStep?line(activeStep.title):subtitle;
     const tail=brief?' · '+brief:'';
     return [spanRow([
       {text:'  ',kind:'plain'},
       {text:icon,kind:iconKind},
-      {text:` ${doneCount}/${total} 步`,kind:'plain'},
+      {text:t.stepsCount(doneCount,total),kind:'plain'},
       ...(tail?[{text:tail,kind:'muted'}]:[]),
     ])];
   }
   const rows=[spanRow([
     {text:'  ',kind:'plain'},
     {text:icon,kind:iconKind},
-    {text:` ${doneCount}/${total} 步`,kind:'plain'},
+    {text:t.stepsCount(doneCount,total),kind:'plain'},
     ...(subtitle?[{text:' · '+subtitle,kind:'muted'}]:[]),
   ])];
   const maxVisible=room-1;
@@ -657,12 +654,13 @@ function renderStepsBlock(steps,stepsActivity,contentWidth,room,now,stepsSince){
       {text:title,kind:titleKind},
     ]));
   }
-  if(hidden>0)rows.push(spanRow([{text:`    … 还有 ${hidden} 步`,kind:'muted'}],'muted'));
+  if(hidden>0)rows.push(spanRow([{text:t.stepsMore(hidden),kind:'muted'}],'muted'));
   return rows;
 }
 
-function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=false,
+function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=false,language,
   kind='compose',draft=[],caret=draft.length,commands=[],menu,suggestionIndex=0,suggestionStart,picker,agentNav=-1,now=Date.now(),activitySince=now,activity,steps=[],stepsActivity='',stepsSince=now,stream=null}={}){
+  const t=uiText(language??header.language);
   const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
   const contentWidth=w-1;
   const normal=kind==='compose', composing=normal||kind==='busy', dq=composing?'❯ ':'? ';
@@ -678,14 +676,14 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   const index=beforeRows.length-1, col=cells(beforeRows.at(-1))+cells(dq)+1;
   const maxDraft=composing?Math.min(4,Math.max(1,h-8)):1;
   const first=Math.max(0,index-maxDraft+1);
-  const matches=composing&&h>=5?(menu===undefined?completions(before,after,commands):menu)?.matches??[]:[];
+  const matches=composing&&h>=5?(menu===undefined?completions(before,after,commands,undefined,t):menu)?.matches??[]:[];
   const suggestions=matches.map(({name})=>name);
   const agents=picker?[]:visibleAgents(header,agentNav);
   const activeAgentId=header.activeAgentId||'main';
   const subagent=agents.length>0&&activeAgentId!=='main';
   const activeAgent=agents.find(agent=>agent.id===activeAgentId);
-  const placeholderText=activeAgent?.kind==='room'?'向小黑屋发言（默认 @coordinator，/room 管理）…':
-    activeAgent?.kind==='command'?'命令输出为只读 · 按 Esc 返回选择':'输入任务或 / 查看命令…';
+  const placeholderText=activeAgent?.kind==='room'?t.placeholderRoom:
+    activeAgent?.kind==='command'?t.placeholderCommand:t.placeholderMain;
   const showPlaceholder=normal&&h>=5&&draftUnits.length===0;
   const draftTone=showPlaceholder?'muted':'plain';
   const draftLines=all.slice(first,first+maxDraft).map((value,i)=>{
@@ -703,14 +701,14 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   const streaming=header.streaming===true, thinking=header.thinking===true||header.modelPending===true;
   const elapsed=Math.max(0,now-activitySince);
   const baseRight=streaming||thinking?`${spinnerAt(elapsed)} ${(elapsed/1000).toFixed(1)}s`:
-    composing?[...(normal&&header.canCyclePermission===true?['Shift+Tab 模式']:[]),'Ctrl+O 详情'].join(sep):'';
+    composing?[...(normal&&header.canCyclePermission===true?[t.modeShiftTab]:[]),t.detailsShortcut].join(sep):'';
   const navLabel=agents.length&&agentNav<0&&composing&&!streaming&&!thinking?
-    (subagent?(activeAgent?.kind==='room'?'Esc 切换视图':'Esc 选择代理'):(agents.some(agent=>agent.kind==='room')?'↓/Ctrl+G 小黑屋':'Ctrl+G 子代理')):'';
-  const status=buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth});
+    (subagent?(activeAgent?.kind==='room'?t.navEscRoom:t.navEscAgent):(agents.some(agent=>agent.kind==='room')?t.navRoom:t.navAgents)):'';
+  const status=buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth,t});
   const statusRow=[status,agentMode?modeTones[access]:'muted',modeLabel.length];
   const {attempt,maxRetries}=header.modelRetry??{};
   const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
-  const runtime=streaming?'输出中':thinking?(retry?'… 重试中 '+attempt+'/'+maxRetries:'思考中…'):
+  const runtime=streaming?t.streaming:thinking?(retry?t.retrying(attempt,maxRetries):t.thinking):
     kind==='busy'&&/^(?:Running|Working|运行中|处理中|思考中)/i.test(state)?state:'';
   // Shrinking a live terminal never clears the draft or exits raw mode. The
   // start-up gate chooses readline for already-small terminals.
@@ -722,17 +720,16 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
       tail:rows,cursorInTail:cursorRow,column:Math.min(w,col),suggestions,hasWelcome:false};
   }
   const frameBox=h>=6, rule=['─'.repeat(contentWidth),'rule'];
-  const viewPrefix=activeAgent?.kind==='command'?'命令：':activeAgent?.kind==='room'?'小黑屋：':'子代理：';
+  const viewPrefix=activeAgent?.kind==='command'?t.viewCommand:activeAgent?.kind==='room'?t.viewRoom:t.viewSubagent;
   const topSession=sessionId&&!subagent?(
-    cells([brand,cwd,'会话 '+sessionId].filter(Boolean).join(' · '))<=contentWidth?'会话 '+sessionId:
-      sessionId.length>8&&cells([brand,cwd,'会话 '+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=contentWidth?'会话 '+shortSessionId(sessionId):''
+    cells([brand,cwd,t.sessionPrefix+sessionId].filter(Boolean).join(' · '))<=contentWidth?t.sessionPrefix+sessionId:
+      sessionId.length>8&&cells([brand,cwd,t.sessionPrefix+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=contentWidth?t.sessionPrefix+shortSessionId(sessionId):''
   ):'';
   const location=subagent?viewPrefix+line(activeAgent?.label??activeAgentId)+
-    (agentNav<0?' · Esc 返回选择':''):[cwd,topSession].filter(Boolean).join(' · ');
+    (agentNav<0?t.escSwitchHint:''):[cwd,topSession].filter(Boolean).join(' · ');
   let top=h<5?[]:[[[brand,location].filter(Boolean).join(' · '),'accent',brand.length]];
-  const approvalHint='输入确认 · Esc 拒绝 · PgUp 查看详情';
-  const contextual=frameBox&&(agentNav>=0?'↑/↓ 选择代理 · Enter 切换 · Esc 取消':kind==='approval'?approvalHint:kind==='select'?'Esc 返回':runtime?[runtime,
-    kind==='busy'&&draftUnits.length?'Ctrl+C 清空':'Esc 中断'].join(sep):'');
+  const contextual=frameBox&&(agentNav>=0?t.agentNavHint:kind==='approval'?t.approvalHint:kind==='select'?t.selectBackHint:runtime?[runtime,
+    kind==='busy'&&draftUnits.length?t.ctrlCClear:t.escInterrupt].join(sep):'');
   const footer=[
     ...(frameBox&&!picker?[rule]:[]),
     ...(!picker?draftLines:[]),
@@ -750,7 +747,7 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
     const {status,ts,startedAt,finishedAt}=activity;
     const running=status==='running', failed=status==='error';
     const duration=startedAt==null?'':(Math.max(0,(running?now:finishedAt??startedAt)-startedAt)/1000).toFixed(1)+'s';
-    const state=[running?'运行中':failed?'失败':'',duration].filter(Boolean).join(' ');
+    const state=[running?t.activityRunning:failed?t.activityFailed:'',duration].filter(Boolean).join(' ');
     const right=cells(state)+16<=contentWidth?state:'';
     const clock=ts??startedAt;
     const command=line(activity.command), label=line(activity.label);
@@ -782,12 +779,12 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
     h>=logo.length+1+footer.length+hintRows){
     const infoWidth=contentWidth-logoGutter;
     const welcomeCwd=sessionId?(
-      cells([cwd,'会话 '+sessionId].filter(Boolean).join(' · '))<=infoWidth?[cwd,'会话 '+sessionId].filter(Boolean).join(' · '):
-        cells([cwd,'会话 '+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=infoWidth?[cwd,'会话 '+shortSessionId(sessionId)].filter(Boolean).join(' · '):cwd
+      cells([cwd,t.sessionPrefix+sessionId].filter(Boolean).join(' · '))<=infoWidth?[cwd,t.sessionPrefix+sessionId].filter(Boolean).join(' · '):
+        cells([cwd,t.sessionPrefix+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=infoWidth?[cwd,t.sessionPrefix+shortSessionId(sessionId)].filter(Boolean).join(' · '):cwd
     ):cwd;
     const welcome=[`Darwin CLI ${line(header.version)||'0.1.0'}`,
-      [model||'未选择模型',line(header.metaSummary)].filter(Boolean).join(' · '),welcomeCwd,
-      (access?'● '+access+' · ':'')+'Shift+Tab 切换权限','/tea 茶话 · /deliver 交付 · /fix 快修 · /help 命令'];
+      [model||t.welcomeNoModel,line(header.metaSummary)].filter(Boolean).join(' · '),welcomeCwd,
+      (access?'● '+access+' · ':'')+t.welcomeShiftTab,t.welcomeQuick];
     top=[['','plain'],...logo.map(({plain},i)=>['  '+plain+'   '+
       (cells(welcome[i])<=infoWidth?welcome[i]:clip(welcome[i],infoWidth-1).trimEnd()+'…'),'logo',i])];
     hasWelcome=true;
@@ -826,13 +823,13 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
     });
     const keys=picker.searchable?'':picker.items.map(item=>item.key).filter(key=>key&&clusters(key).length===1).join('/');
     const range=picker.choices.length>visible.length?`${start+1}–${start+visible.length}/${picker.choices.length} · `:'';
-    const filterText='筛选: '+picker.query;
+    const filterText=t.pickerFilter+picker.query;
     hints=[...(divider?[rule]:[]),...(title?[[line(picker.title),'accent']]:[]),
       ...preview.map(text=>['  '+text,diffTone(text)]),...(filter?[[filterText,'plain']]:[]),
       ...(gapTop?[['','plain']]:[]),
-      ...(choices.length?choices:[['  无匹配选项','muted']]),
+      ...(choices.length?choices:[[t.pickerEmpty,'muted']]),
       ...(gapBottom?[['','plain']]:[]),
-      ...(help?[['  '+range+(keys?keys+' 直选 · ':'')+'↑↓ 选择 · Enter 确认 · Esc 取消','muted']]:[]),
+      ...(help?[['  '+range+(keys?t.pickerDirect(keys):'')+t.pickerHelp,'muted']]:[]),
       ...(bottomDivider?[rule]:[])];
     pickerRow=Number(divider)+Number(title)+preview.length+(filter?0:Number(gapTop)+picker.selected-start);
     if(filter)pickerColumn=cells(clip(filterText,contentWidth))+1;
@@ -852,7 +849,7 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
       hints=[...visible.map(({name,description},i)=>{
         const active=start+i===selected, label=(active?'❯ ':'  ')+line(name);
         return [label+(description?' '.repeat(nameWidth-cells(line(name))+2)+description:''),active?'accent':'muted',label.length];
-      }),['  '+range+'↑↓ 选择 · Tab 补全 · Esc 收起','muted']];
+      }),['  '+range+t.menuHint,'muted']];
     }else{
       const label='❯ '+line(matches[selected].name);
       hints=[[`${label}  ·  ${selected+1}/${matches.length}  ·  ↑↓ · Tab · Esc`,'accent',label.length]];
@@ -860,11 +857,11 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   }
   if(activeSteps.length){
     const stepRoom=Math.max(0,h-top.length-footer.length-hints.length-Number(showQueued)-(entries.length?2:1));
-    const stepRows=renderStepsBlock(activeSteps,stepsActivity,contentWidth,h>=12?stepRoom:Math.min(1,stepRoom),now,stepsSince);
+    const stepRows=renderStepsBlock(activeSteps,stepsActivity,contentWidth,h>=12?stepRoom:Math.min(1,stepRoom),now,stepsSince,t);
     if(stepRows.length)hints=[...stepRows,...hints];
   }
   if(showQueued){
-    const suffix=queued.length>1?`  (共 ${queued.length} 条排队 · 再按回车立即插队)`:'  (再按回车立即插队)';
+    const suffix=queued.length>1?t.queuedMany(queued.length):t.queuedSingle;
     const latest=queued.at(-1);
     const budget=Math.max(4,contentWidth-cells('  ▸ ')-cells(suffix));
     const shown=cells(latest)<=budget?latest:clip(latest,budget-1)+'…';
@@ -884,17 +881,17 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
       if(i&&entries[i-1].tone!=='tool')history.push(['','plain']);
       const burst=[entry];
       while(i+1<entries.length&&toolFoldKind(entries[i+1]))burst.push(entries[++i]);
-      for(const row of renderFoldedBurst(burst,contentWidth))history.push(row);
+      for(const row of renderFoldedBurst(burst,contentWidth,t))history.push(row);
       if(stillStable)stableHistoryRows=history.length;
       continue;
     }
     const needGap=i&&!(entry.tone==='tool'&&entries[i-1].tone==='tool')&&!(entry.tone==='attachment'&&entries[i-1].tone==='user');
     if(needGap)history.push(['','plain']);
-    const special=renderCollapsibleEntry(entry,showDetails,contentWidth);
+    const special=renderCollapsibleEntry(entry,showDetails,contentWidth,t);
     if(special){
       for(const row of special)history.push(row);
     }else{
-      for(const row of rowsFor(entry,contentWidth,now))history.push(row);
+      for(const row of rowsFor(entry,contentWidth,now,t))history.push(row);
       if(showDetails&&entry.details?.length)for(const detail of entry.details)
         for(const text of wrap(scrub(detail),Math.max(1,contentWidth-6)))history.push(['      '+text,'plain']);
     }
@@ -908,7 +905,8 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
 
 // Returns the text plane, style metadata, and cursor without control sequences.
 export function renderDarwinFrame(options={}){
-  const {offset=0}=options;
+  const {offset=0,language,header={}}=options;
+  const t=uiText(language??header.language);
   const layout=buildDarwinLayout(options);
   const {w,h,contentWidth,compact,top,history,hints,footer,tail,cursorInTail,column,suggestions}=layout;
   if(compact){
@@ -920,7 +918,7 @@ export function renderDarwinFrame(options={}){
   const boundedOffset=Math.min(maxOffset,Math.max(0,offset));
   const end=history.length-boundedOffset;
   const recent=history.slice(Math.max(0,end-bodyHeight),end);
-  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip('历史记录 · PgDn 返回最新',contentWidth),'muted'];
+  if(boundedOffset&&bodyHeight>1)recent[bodyHeight-1]=[clip(t.scrollbackHint,contentWidth),'muted'];
   // Keep the transcript under the header and pad the middle, never the prompt.
   const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??['','plain']);
   const paintedRows=[...top,...body,...hints,...footer];
@@ -930,12 +928,15 @@ export function renderDarwinFrame(options={}){
     column,maxOffset,suggestions};
 }
 
-export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[],files,env=process.env}={}){
+export function createDarwinTui({input=process.stdin,output=process.stdout,commands=[],files,env=process.env,language=DEFAULT_LANGUAGE}={}){
   const color=!env.NO_COLOR;
   const background=Number(String(env.COLORFGBG??'').split(';').at(-1));
   const light=background===7||background===15||background>=244&&background<=255;
   const ansiStyle=light?lightStyle:darkStyle;
   const userAccent=ansiStyle.user.split(';',3).join(';')+';'+ansiStyle.accent;
+  let lang=normalizeLanguage(language)??DEFAULT_LANGUAGE;
+  let commandList=commands;
+  const textOf=()=>uiText(lang);
   let header={},draft=[],caret=0,closed=false,pending=null;
   let streamTimer,spinnerTimer,activitySince;
   const views=new Map();
@@ -959,7 +960,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const text=(pending?.kind==='compose'||inputKind()==='busy')&&!suggestionsHidden&&(output.rows||24)>=5?draft.join(''):'';
     if(text===menuDraft&&caret===menuCaret)return;
     menuDraft=text;menuCaret=caret;
-    const next=text?completions(draft.slice(0,caret).join(''),draft.slice(caret).join(''),commands,files):null;
+    const next=text?completions(draft.slice(0,caret).join(''),draft.slice(caret).join(''),commandList,files,textOf()):null;
     if(next?.matches.length!==menu?.matches.length||Boolean(next?.replace)!==Boolean(menu?.replace)||
       next?.matches.some(({name},i)=>name!==menu.matches[i].name)){suggestionIndex=0;suggestionStart=0;}
     menu=next;
@@ -1055,7 +1056,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     refreshMenu();
     const shownViewId=agentNav>=0?header.agents?.[agentNav]?.id??activeView:activeView;
     const view=getView(shownViewId);
-    const layout=buildDarwinLayout({columns:output.columns,rows:output.rows,
+    const layout=buildDarwinLayout({columns:output.columns,rows:output.rows,language:lang,
       header:shownViewId===activeView?header:{...header,activeAgentId:shownViewId},entries:view.entries,showDetails,
       kind:inputKind(),draft,caret,menu,suggestionIndex,suggestionStart,activitySince,agentNav,activity:view.activity,
       steps:view.steps,stepsActivity:view.stepsActivity,stepsSince:view.stepsSince,
@@ -1076,7 +1077,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       const bodyHeight=Math.max(0,h-top.length-tail.length);
       const end=history.length-view.offset;
       const recent=history.slice(Math.max(0,end-bodyHeight),end);
-      if(bodyHeight>1&&recent.length)recent[recent.length-1]=[clip('历史记录 · PgDn 返回最新',contentWidth),'muted'];
+      if(bodyHeight>1&&recent.length)recent[recent.length-1]=[clip(textOf().scrollbackHint,contentWidth),'muted'];
       const body=Array.from({length:bodyHeight},(_,i)=>recent[i]??['','plain']);
       const rows=[...top,...body,...tail];
       const rendered=rows.map(spec=>styleRow(spec,contentWidth));
@@ -1159,7 +1160,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   function append(text,{tone='notice',details=[],view='main',meta,attachments}={},tool,{deferPaint=false}={}){
     const transcript=getView(view), {entries}=transcript;
     const body=scrub(text);
-    const display=body.length>displayLimit?body.slice(0,displayLimit)+truncation:body;
+    const display=body.length>displayLimit?body.slice(0,displayLimit)+textOf().truncation:body;
     const entry={text:display,tone,tool,meta,attachments,details:Array.isArray(details)?details.slice(0,12).map(text=>scrub(text).slice(0,1500)):[]};
     entry.weight=display.length+entry.details.reduce((total,detail)=>total+detail.length,0);
     const previous=tool&&entries.find(entry=>entry.tool&&entry.tool.id===tool.id);
@@ -1211,7 +1212,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const list=Array.isArray(attachments)?attachments.filter(Boolean):[];
     if(!list.length)return null;
     const details=list.map((item,i)=>{
-      const name=line(typeof item==='string'?item:item.name||item.path||'附件');
+      const name=line(typeof item==='string'?item:item.name||item.path||'attachment');
       const info=typeof item==='string'?'':[item.mimeType,item.bytes!=null?formatBytes(item.bytes):''].filter(Boolean).join(' · ');
       return `${i+1}. ${name}${info?`  (${info})`:''}`;
     });
@@ -1279,7 +1280,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(!text)return;
     const body=transcript.streamText+scrub(transcript.streamCR&&text.startsWith('\n')?text.slice(1):text);
     transcript.streamCR=text.endsWith('\r');
-    transcript.streamText=body.length>displayLimit?body.slice(0,displayLimit)+truncation:body;
+    transcript.streamText=body.length>displayLimit?body.slice(0,displayLimit)+textOf().truncation:body;
     streamTimer??=setTimeout(paint,16);
   }
   function streamEnd({view='main',redraw=false}={}){
@@ -1580,6 +1581,14 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       }else{
         agentNav=-1;
       }
+      paint();
+    },
+    setLanguage(nextLang,nextCommands){
+      const resolved=normalizeLanguage(nextLang);
+      if(resolved)lang=resolved;
+      if(Array.isArray(nextCommands))commandList=nextCommands;
+      menuDraft=undefined;
+      forceRedraw=true;
       paint();
     },
     append,upsertTool,appendThinking,appendAttachments,setSteps,setStepsActivity,setActivity,toggleDetails,streamStart,streamDelta,streamEnd,
