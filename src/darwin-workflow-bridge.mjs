@@ -390,7 +390,7 @@ function result(details, text = typeof details === 'string' ? details : JSON.str
   return { content: [{ type: 'text', text }], details };
 }
 
-export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hindsight, runTea, runSubagent, notifyMain,
+export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hindsight, runTea, runSubagent, notifyMain, onStepsUpdate,
   getDefaultRoomId, getAllowedRoomIds, onRoomStarted,
   runGh = async (args, options) => (await runFile('gh', args, options)).stdout,
   workbenchClient = createWorkbenchClient(stateDir),
@@ -432,6 +432,31 @@ export function createDarwinTools({ cwd, config = {}, stateDir, projectId, hinds
       execute(_id, { message }) {
         notifyMain(message);
         return result({ delivered: true }, '已发送给主线程。');
+      },
+    }] : []),
+    ...(onStepsUpdate ? [{
+      name: 'darwin_steps', label: '步骤清单',
+      description: '更新终端实时步骤清单（3–12 个有序步骤，每次传完整列表；传空数组清空）。',
+      parameters: { type: 'object', required: ['steps'], properties: {
+        steps: {
+          type: 'array', maxItems: 12,
+          items: {
+            type: 'object', required: ['title', 'status'],
+            properties: {
+              title: string,
+              status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'skipped', 'failed'] },
+            },
+          },
+        },
+      } },
+      execute(_id, { steps = [] }) {
+        const normalized = Array.isArray(steps) ? steps.filter(s => s && typeof s.title === 'string' && s.title.trim()).slice(0, 12).map(s => ({
+          title: s.title.trim(),
+          status: ['pending', 'in_progress', 'done', 'skipped', 'failed'].includes(s.status) ? s.status : 'pending',
+        })) : [];
+        onStepsUpdate(normalized);
+        const done = normalized.filter(s => s.status === 'done').length;
+        return result({ count: normalized.length, done }, normalized.length ? `已更新步骤清单（${done}/${normalized.length} 完成）。` : '已清空步骤清单。');
       },
     }] : []),
     {

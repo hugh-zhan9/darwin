@@ -337,7 +337,7 @@ const commandDescriptions={'/help':'全部命令','/plan':'开关 Plan 只读规
   '/clarify':'分轮澄清需求','/split':'拆分任务','/spec':'制定技术方案','/exec':'按计划执行',
   '/compact':'压缩会话上下文','/diff':'查看工作区差异','/tea':'双视角只读茶话','/alt':'管理备选方案',
   '/deliver':'发起研发交付','/room':'查看或发起小黑屋多 Agent 协作','/fix':'按编号快修 Issue','/skills':'查看可用技能','/mcp':'查看 MCP 工具',
-  '/resume':'查看或恢复会话','/clear':'开启新会话','/exit':'退出 Darwin','/quit':'退出 Darwin'};
+  '/session':'查看当前会话 ID 与路径','/resume':'查看或恢复会话','/clear':'开启新会话','/exit':'退出 Darwin','/quit':'退出 Darwin'};
 
 function fuzzy(query,text){
   const haystack=text.toLowerCase();
@@ -353,7 +353,7 @@ function completions(before,after,commands,files){
         [command?.name,command?.description,command?.takesArg];
       return typeof name==='string'&&/^\/[\w.-]{1,40}$/.test(name)&&name.startsWith(before)?
         [{name,description:line(description??commandDescriptions[name]),takesArg:takesArg===true}]:[];
-    }).sort((a,b)=>Number(b.name===before)-Number(a.name===before)).slice(0,6);
+    }).sort((a,b)=>Number(b.name===before)-Number(a.name===before));
     return matches.length?{matches,replace:0}:null;
   }
   const mention=files&&(!after||/^\s/.test(after))&&/(?:^|\s)@(\S*)$/.exec(before);
@@ -361,21 +361,308 @@ function completions(before,after,commands,files){
   const matches=[];
   for(const path of files())if(fuzzy(mention[1],path)){
     matches.push({name:path});
-    if(matches.length===6)break;
+    if(matches.length===60)break;
   }
   return matches.length?{matches,replace:clusters('@'+mention[1]).length}:null;
 }
+
+const isActiveAgent=agent=>agent.id!=='main'&&(agent.kind==='command'?agent.status==='running':
+  agent.kind==='room'||agent.status==='running'||agent.status==='queued'||agent.attention===true);
 
 const visibleAgents=(header,agentNav=-1)=>{
   const list=Array.isArray(header.agents)&&header.agents.length>1?header.agents:[];
   if(!list.length)return [];
   const activeId=header.activeAgentId||'main';
-  const active=list.some(agent=>agent.id!=='main'&&(agent.kind==='room'||agent.status==='running'||agent.status==='queued'||agent.status==='error'||agent.attention===true));
-  return active||activeId!=='main'||agentNav>=0?list:[];
+  if(activeId!=='main'||agentNav>=0)return list;
+  if(!list.some(isActiveAgent))return [];
+  const passive=list.filter(agent=>!(agent.kind==='command'&&agent.status!=='running'));
+  return passive.length>1?passive:[];
 };
 
+const uuidV7Re=/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const shortSessionId=id=>id.length>8?(uuidV7Re.test(id)?id.slice(-8):id.slice(0,8)):id;
+
+function buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth}){
+  const fullRight=navLabel?[baseRight,navLabel].filter(Boolean).join(sep):baseRight;
+  const fullSession=sessionId?'会话 '+sessionId:'';
+  const shortSession=sessionId?'会话 '+shortSessionId(sessionId):'';
+  const minCwd=cwd?Math.min(4,cells(cwd)):0;
+  const tryFit=(sessionTag,rightText,{requireFullCwd=false,cwdMin=0}={})=>{
+    const rightWidth=rightText?cells(rightText):0;
+    if(rightWidth&&cells(left)+rightWidth+(left?2:0)>contentWidth)return null;
+    const avail=contentWidth-cells(left)-(rightWidth?rightWidth+2:0);
+    const needSession=sessionTag?cells(sessionTag)+(left?sep.length:0):0;
+    if(sessionTag&&avail<needSession)return null;
+    const parts=left?[left]:[];
+    if(cwd){
+      const cwdBudget=avail-needSession-(parts.length||sessionTag?sep.length:0);
+      const needed=requireFullCwd?cells(cwd):Math.min(cwdMin,cells(cwd));
+      if(cwdBudget>=needed&&cwdBudget>=minCwd)parts.push(clipPath(cwd,cwdBudget));
+      else if(requireFullCwd||cwdMin>0)return null;
+    }
+    if(sessionTag)parts.push(sessionTag);
+    const text=parts.join(sep);
+    return rightWidth?text+' '.repeat(contentWidth-cells(text)-rightWidth)+rightText:text;
+  };
+  if(!sessionId){
+    const rightText=fullRight&&cells(left)+cells(fullRight)+(left?2:0)<=contentWidth?fullRight:
+      baseRight&&cells(left)+cells(baseRight)+(left?2:0)<=contentWidth?baseRight:'';
+    return tryFit('',rightText)??left;
+  }
+  const compactMin=cwd?Math.min(8,cells(cwd)):0;
+  return (
+    tryFit(fullSession,fullRight,{requireFullCwd:true})??
+    tryFit(fullSession,fullRight,{cwdMin:compactMin})??
+    tryFit(shortSession,fullRight,{requireFullCwd:true})??
+    tryFit(shortSession,fullRight)??
+    tryFit(fullSession,baseRight,{requireFullCwd:true})??
+    tryFit(fullSession,baseRight,{cwdMin:compactMin})??
+    tryFit(shortSession,baseRight,{requireFullCwd:true})??
+    tryFit(shortSession,baseRight)??
+    tryFit(fullSession,'')??
+    tryFit(shortSession,'')??
+    tryFit('',baseRight)??
+    tryFit('','')??
+    left
+  );
+}
+
+function formatDuration(ms){
+  const sec=Math.max(0,ms)/1000;
+  if(sec<10)return sec.toFixed(1)+'s';
+  if(sec<60)return Math.round(sec)+'s';
+  const m=Math.floor(sec/60), s=Math.round(sec%60);
+  return s?`${m}m ${s}s`:`${m}m`;
+}
+function formatTokens(n){
+  if(!Number.isFinite(n)||n<=0)return '';
+  return n>=1000?`${(n/1000).toFixed(1)}k tokens`:`${Math.round(n)} tokens`;
+}
+function formatBytes(n){
+  if(!Number.isFinite(n)||n<0)return '';
+  if(n<1024)return `${n} B`;
+  if(n<1024*1024)return `${(n/1024).toFixed(1)} KB`;
+  return `${(n/(1024*1024)).toFixed(1)} MB`;
+}
+
+const subcommandBins=new Set(['git','npm','pnpm','yarn','npx','docker','kubectl','tailscale','go','cargo','uv','gh','darwin','lark-cli','flux','brew','make','python','python3','node']);
+function bashBriefToken(cmd){
+  let text=line(cmd).trim();
+  while(/^[A-Za-z_][\w]*=(?:'[^']*'|"[^"]*"|\S+)\s+/.test(text))text=text.replace(/^[A-Za-z_][\w]*=(?:'[^']*'|"[^"]*"|\S+)\s+/,'');
+  text=text.replace(/^(?:sudo|env)\s+/,'');
+  const firstPart=text.split(/\s*(?:&&|\|\||;|\|)\s*/)[0]?.trim()||'';
+  const tokens=firstPart.split(/\s+/).filter(Boolean);
+  if(!tokens.length)return 'bash';
+  const bin=tokens[0].split('/').at(-1)||tokens[0];
+  const sub=tokens[1];
+  if(subcommandBins.has(bin)&&sub&&/^[a-zA-Z][\w:-]{0,20}$/.test(sub)&&!['in','do','then','else','fi'].includes(sub))return `${bin} ${sub}`;
+  return bin;
+}
+function exploreTargetLabel(tool){
+  const summary=line(tool.summary).trim();
+  if(!summary)return tool.label;
+  if(tool.label==='read'){
+    const cleaned=summary.replace(/:\d+(?:-\d+)?$/,'');
+    return cleaned.split('/').filter(Boolean).at(-1)||cleaned;
+  }
+  return summary.length>28?clip(summary,27)+'…':summary;
+}
+function toolFoldKind(entry){
+  const t=entry.tool;
+  if(!t||t.status==='running')return null;
+  if(t.label==='bash')return 'command';
+  if(t.label==='read'||t.label==='grep'||t.label==='find'||t.label==='ls')return 'explore';
+  return null;
+}
+function spanRow(spans,baseStyle='plain'){
+  return [spansPlain(spans),baseStyle,undefined,undefined,spans];
+}
+function renderFoldedToolGroup(group,contentWidth,{showHint=false}={}){
+  const items=group.entries.map(e=>e.tool);
+  const count=items.length;
+  const failed=items.filter(t=>t.status==='error').length;
+  const icon=failed===count?'✗':'●';
+  const iconKind=failed===count?'danger':failed>0?'warn':'added';
+  const hint=showHint?'  (Ctrl+O 展开)':'';
+  let verb, subject, detailParts;
+  if(group.kind==='command'){
+    verb='运行了';
+    subject=` ${count} 条命令`;
+    if(count===1){
+      const cmd=line(items[0].summary||'bash');
+      const errNote=items[0].status==='error'&&items[0].preview?` · ${line(items[0].preview)}`:'';
+      detailParts=[cmd+errNote];
+    }else{
+      const counts=new Map();
+      for(const t of items){
+        const tok=bashBriefToken(t.summary);
+        counts.set(tok,(counts.get(tok)??0)+1);
+      }
+      detailParts=[...counts.entries()].map(([tok,n])=>n>1?`${tok} ×${n}`:tok);
+      if(failed)detailParts.push(`${failed} 条失败`);
+    }
+  }else{
+    const allReads=items.every(t=>t.label==='read');
+    const seen=[], seenSet=new Set();
+    for(const t of items){
+      const name=exploreTargetLabel(t);
+      if(!seenSet.has(name)){seenSet.add(name);seen.push(name);}
+    }
+    verb=allReads?'查阅了':'探索了';
+    subject=allReads?` ${seen.length} 个文件`:` ${count} 项`;
+    detailParts=seen;
+    if(failed)detailParts=[...detailParts,`${failed} 项失败`];
+  }
+  const sepText=group.kind==='command'?' · ':', ';
+  const rawDetail=detailParts.join(sepText);
+  const headWidth=cells(`  ${icon} ${verb}${subject}`);
+  const hintWidth=cells(hint);
+  const detailBudget=contentWidth-headWidth-hintWidth-3; // " ()"
+  let detailText='';
+  if(rawDetail&&detailBudget>=6){
+    const clipped=cells(rawDetail)<=detailBudget?rawDetail:clip(rawDetail,Math.max(1,detailBudget-1)).trimEnd()+'…';
+    detailText=` (${clipped})`;
+  }
+  const fitsHint=hint&&headWidth+cells(detailText)+hintWidth<=contentWidth;
+  return spanRow([
+    {text:'  ',kind:'plain'},
+    {text:icon,kind:iconKind},
+    {text:' ',kind:'plain'},
+    {text:verb,kind:'boldWarn'},
+    {text:subject,kind:'plain'},
+    ...(detailText?[{text:detailText,kind:'muted'}]:[]),
+    ...(fitsHint?[{text:hint,kind:'muted'}]:[]),
+  ]);
+}
+function renderFoldedBurst(burst,contentWidth){
+  const groups=[];
+  for(const entry of burst){
+    const kind=toolFoldKind(entry);
+    const prev=groups.at(-1);
+    if(prev&&prev.kind===kind)prev.entries.push(entry);
+    else groups.push({kind,entries:[entry]});
+  }
+  const rows=[];
+  if(groups.length>3){
+    rows.push(renderFoldedToolGroup(groups[0],contentWidth));
+    const middle=groups.slice(1,-2);
+    let explores=0, commandsCount=0;
+    for(const g of middle){
+      if(g.kind==='command')commandsCount+=g.entries.length;
+      else explores+=g.entries.length;
+    }
+    const total=explores+commandsCount;
+    const breakdown=[explores?`${explores} 次探索`:'',commandsCount?`${commandsCount} 条命令`:''].filter(Boolean).join('，');
+    rows.push(spanRow([{text:`  … 省略了 ${total} 个操作${breakdown?`（${breakdown}）`:''}`,kind:'muted'}],'muted'));
+    rows.push(renderFoldedToolGroup(groups.at(-2),contentWidth));
+    rows.push(renderFoldedToolGroup(groups.at(-1),contentWidth,{showHint:true}));
+  }else{
+    for(let i=0;i<groups.length;i++)rows.push(renderFoldedToolGroup(groups[i],contentWidth,{showHint:i===groups.length-1}));
+  }
+  return rows;
+}
+function renderCollapsibleEntry(entry,showDetails,contentWidth){
+  if(entry.tone==='thinking'){
+    const meta=entry.meta??{};
+    const dur=Number.isFinite(meta.durationMs)?formatDuration(meta.durationMs):'';
+    const tok=formatTokens(meta.tokens);
+    const hasDetails=Boolean(entry.details?.length);
+    const arrow=showDetails&&hasDetails?'▾':'▸';
+    const label=dur?`思考了 ${dur}${tok?'，'+tok:''}`:tok?`思考过程（${tok}）`:(entry.text||'思考过程');
+    const hint=!showDetails&&hasDetails?'  (Ctrl+O 展开)':'';
+    const rows=[spanRow([
+      {text:`  ${arrow} ${label}`,kind:'muted'},
+      ...(hint&&cells(`  ${arrow} ${label}${hint}`)<=contentWidth?[{text:hint,kind:'muted'}]:[]),
+    ],'muted')];
+    if(showDetails&&hasDetails){
+      for(const detail of entry.details){
+        for(const text of wrap(scrub(detail),Math.max(1,contentWidth-8)))
+          rows.push(spanRow([{text:'      │ ',kind:'table'},{text,kind:'quote'}],'quote'));
+      }
+    }
+    return rows;
+  }
+  if(entry.tone==='attachment'){
+    const list=Array.isArray(entry.attachments)?entry.attachments:[];
+    const count=list.length||entry.details?.length||1;
+    const hasDetails=Boolean(entry.details?.length);
+    const arrow=showDetails&&hasDetails?'▾':'▸';
+    const label=`📎 已附带 ${count} 个附件`;
+    const hint=!showDetails&&hasDetails?'  (Ctrl+O 展开)':'';
+    const rows=[spanRow([
+      {text:`  ${arrow} ${label}`,kind:'muted'},
+      ...(hint&&cells(`  ${arrow} ${label}${hint}`)<=contentWidth?[{text:hint,kind:'muted'}]:[]),
+    ],'muted')];
+    if(showDetails&&hasDetails){
+      for(const detail of entry.details){
+        for(const text of wrap(scrub(detail),Math.max(1,contentWidth-6)))
+          rows.push(spanRow([{text:'      '+text,kind:'muted'}],'muted'));
+      }
+    }
+    return rows;
+  }
+  return null;
+}
+function renderStepsBlock(steps,stepsActivity,contentWidth,room,now,stepsSince){
+  if(!Array.isArray(steps)||!steps.length||room<1)return [];
+  const total=steps.length;
+  const doneCount=steps.filter(s=>s.status==='done').length;
+  const activeIndex=steps.findIndex(s=>s.status==='in_progress');
+  const activeStep=activeIndex>=0?steps[activeIndex]:null;
+  const hasFailed=steps.some(s=>s.status==='failed');
+  const allDone=steps.every(s=>s.status==='done'||s.status==='skipped');
+  const icon=activeStep?spinnerAt(Math.max(0,now-(stepsSince??now))):allDone?'✓':hasFailed?'✗':'○';
+  const iconKind=activeStep?'activity':allDone?'added':hasFailed?'danger':'muted';
+  const subtitle=line(stepsActivity)||(allDone?'已完成':hasFailed&&!activeStep?'存在失败步骤':'');
+  if(room===1){
+    const brief=activeStep?line(activeStep.title):subtitle;
+    const tail=brief?' · '+brief:'';
+    return [spanRow([
+      {text:'  ',kind:'plain'},
+      {text:icon,kind:iconKind},
+      {text:` ${doneCount}/${total} 步`,kind:'plain'},
+      ...(tail?[{text:tail,kind:'muted'}]:[]),
+    ])];
+  }
+  const rows=[spanRow([
+    {text:'  ',kind:'plain'},
+    {text:icon,kind:iconKind},
+    {text:` ${doneCount}/${total} 步`,kind:'plain'},
+    ...(subtitle?[{text:' · '+subtitle,kind:'muted'}]:[]),
+  ])];
+  const maxVisible=room-1;
+  let shown=steps, hidden=0;
+  if(steps.length>maxVisible){
+    const slotCount=Math.max(1,maxVisible-1);
+    const pivot=activeIndex>=0?activeIndex:steps.findIndex(s=>s.status==='pending');
+    const anchor=pivot>=0?pivot:steps.length-1;
+    const start=Math.max(0,Math.min(anchor-Math.floor(slotCount/2),steps.length-slotCount));
+    shown=steps.slice(start,start+slotCount);
+    hidden=steps.length-shown.length;
+  }
+  for(let i=0;i<shown.length;i++){
+    const step=shown[i];
+    const lead=i===0?'  └ ':'    ';
+    const [sIcon,sIconKind,titleKind]=step.status==='in_progress'?['●','warn','warn']:
+      step.status==='done'?['✓','added','muted']:
+        step.status==='failed'?['✗','danger','danger']:
+          step.status==='skipped'?['–','muted','muted']:['○','muted','plain'];
+    const titleBudget=Math.max(4,contentWidth-cells(lead)-2);
+    const rawTitle=line(step.title);
+    const title=cells(rawTitle)<=titleBudget?rawTitle:clip(rawTitle,titleBudget-1).trimEnd()+'…';
+    rows.push(spanRow([
+      {text:lead,kind:i===0?'rule':'plain'},
+      {text:sIcon,kind:sIconKind},
+      {text:' ',kind:'plain'},
+      {text:title,kind:titleKind},
+    ]));
+  }
+  if(hidden>0)rows.push(spanRow([{text:`    … 还有 ${hidden} 步`,kind:'muted'}],'muted'));
+  return rows;
+}
+
 function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=false,
-  kind='compose',draft=[],caret=draft.length,commands=[],menu,suggestionIndex=0,picker,agentNav=-1,now=Date.now(),activitySince=now,activity,stream=null}={}){
+  kind='compose',draft=[],caret=draft.length,commands=[],menu,suggestionIndex=0,suggestionStart,picker,agentNav=-1,now=Date.now(),activitySince=now,activity,steps=[],stepsActivity='',stepsSince=now,stream=null}={}){
   const w=Math.min(360,Math.max(2,columns||80)),h=Math.max(1,rows||24);
   const contentWidth=w-1;
   const normal=kind==='compose', composing=normal||kind==='busy', dq=composing?'❯ ':'? ';
@@ -406,27 +693,20 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
     const style=!showPlaceholder&&first+i===0&&slashToken.test(text)?'slashDraft':i===0?draftTone:'plain';
     return [text,style];
   });
-  const state=line(header.state), access=line(header.mode), model=line(header.model), cwd=compactHome(header.cwd);
+  const state=line(header.state), access=line(header.mode), model=line(header.model), cwd=compactHome(header.cwd), sessionId=line(header.sessionId);
   const agentMode=Object.hasOwn(modeTones,access);
   const accessLabel=kind==='approval'||!agentMode?line(header.permissions)||access:access;
   const modeLabel=accessLabel?'● '+accessLabel:'';
   const context=line(header.context), fixed=[modeLabel,context].filter(Boolean);
   const modelWidth=contentWidth-cells(fixed.join(sep))-(fixed.length?sep.length:0);
-  let left=clip([modeLabel,clipPath(model,Math.max(0,modelWidth)),context].filter(Boolean).join(sep),contentWidth);
+  const left=clip([modeLabel,clipPath(model,Math.max(0,modelWidth)),context].filter(Boolean).join(sep),contentWidth);
   const streaming=header.streaming===true, thinking=header.thinking===true||header.modelPending===true;
   const elapsed=Math.max(0,now-activitySince);
-  let right=streaming||thinking?`${spinnerAt(elapsed)} ${(elapsed/1000).toFixed(1)}s`:
+  const baseRight=streaming||thinking?`${spinnerAt(elapsed)} ${(elapsed/1000).toFixed(1)}s`:
     composing?[...(normal&&header.canCyclePermission===true?['Shift+Tab 模式']:[]),'Ctrl+O 详情'].join(sep):'';
-  if(agents.length&&agentNav<0&&composing&&!streaming&&!thinking){
-    const hasRoom=agents.some(agent=>agent.kind==='room');
-    const navLabel=subagent?(activeAgent?.kind==='room'?'Esc 切换视图':'Esc 选择代理'):(hasRoom?'↓/Ctrl+G 小黑屋':'Ctrl+G 子代理');
-    const withNavigation=[right,navLabel].filter(Boolean).join(sep);
-    if(cells(left)+cells(withNavigation)+(left?2:0)<=contentWidth)right=withNavigation;
-  }
-  const rightWidth=right&&cells(left)+cells(right)+(left?2:0)<=contentWidth?cells(right):0;
-  const pathWidth=contentWidth-cells(left)-(left?sep.length:0)-(rightWidth?rightWidth+2:0);
-  if(cwd&&pathWidth>=Math.min(4,cells(cwd)))left=[left,clipPath(cwd,pathWidth)].filter(Boolean).join(sep);
-  const status=rightWidth?left+' '.repeat(contentWidth-cells(left)-rightWidth)+right:left;
+  const navLabel=agents.length&&agentNav<0&&composing&&!streaming&&!thinking?
+    (subagent?(activeAgent?.kind==='room'?'Esc 切换视图':'Esc 选择代理'):(agents.some(agent=>agent.kind==='room')?'↓/Ctrl+G 小黑屋':'Ctrl+G 子代理')):'';
+  const status=buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth});
   const statusRow=[status,agentMode?modeTones[access]:'muted',modeLabel.length];
   const {attempt,maxRetries}=header.modelRetry??{};
   const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
@@ -443,8 +723,12 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   }
   const frameBox=h>=6, rule=['─'.repeat(contentWidth),'rule'];
   const viewPrefix=activeAgent?.kind==='command'?'命令：':activeAgent?.kind==='room'?'小黑屋：':'子代理：';
+  const topSession=sessionId&&!subagent?(
+    cells([brand,cwd,'会话 '+sessionId].filter(Boolean).join(' · '))<=contentWidth?'会话 '+sessionId:
+      sessionId.length>8&&cells([brand,cwd,'会话 '+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=contentWidth?'会话 '+shortSessionId(sessionId):''
+  ):'';
   const location=subagent?viewPrefix+line(activeAgent?.label??activeAgentId)+
-    (agentNav<0?' · Esc 返回选择':''):cwd;
+    (agentNav<0?' · Esc 返回选择':''):[cwd,topSession].filter(Boolean).join(' · ');
   let top=h<5?[]:[[[brand,location].filter(Boolean).join(' · '),'accent',brand.length]];
   const approvalHint='输入确认 · Esc 拒绝 · PgUp 查看详情';
   const contextual=frameBox&&(agentNav>=0?'↑/↓ 选择代理 · Enter 切换 · Esc 取消':kind==='approval'?approvalHint:kind==='select'?'Esc 返回':runtime?[runtime,
@@ -457,7 +741,8 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   ];
   const queued=Array.isArray(header.queued)?header.queued.map(line).filter(Boolean):[];
   const showQueued=!picker&&!suggestions.length&&frameBox&&queued.length>0;
-  const hintRows=suggestions.length?2:Number(Boolean(contextual))+Number(showQueued);
+  const activeSteps=Array.isArray(steps)&&steps.length&&!picker&&!suggestions.length&&frameBox?steps:[];
+  const hintRows=suggestions.length?2:Number(Boolean(contextual))+Number(showQueued)+(activeSteps.length?Math.min(activeSteps.length+1,6):0);
   const selected=agentNav>=0?agentNav:Math.max(0,agents.findIndex(agent=>agent.id===activeAgentId));
   const available=h-top.length-footer.length-hintRows-1;
   let limit=Math.max(0,Math.min(5,available)), start=Math.max(0,selected-limit+1);
@@ -495,16 +780,21 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   let hasWelcome=false;
   if(!entries.length&&!picker&&!subagent&&h>=12&&contentWidth>=logoGutter+'Darwin CLI 0.1.0'.length&&
     h>=logo.length+1+footer.length+hintRows){
-    const welcome=[`Darwin CLI ${line(header.version)||'0.1.0'}`,
-      [model||'未选择模型',line(header.metaSummary)].filter(Boolean).join(' · '),cwd,
-      (access?'● '+access+' · ':'')+'Shift+Tab 切换权限','/tea 茶话 · /deliver 交付 · /fix 快修 · /help 命令'];
     const infoWidth=contentWidth-logoGutter;
+    const welcomeCwd=sessionId?(
+      cells([cwd,'会话 '+sessionId].filter(Boolean).join(' · '))<=infoWidth?[cwd,'会话 '+sessionId].filter(Boolean).join(' · '):
+        cells([cwd,'会话 '+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=infoWidth?[cwd,'会话 '+shortSessionId(sessionId)].filter(Boolean).join(' · '):cwd
+    ):cwd;
+    const welcome=[`Darwin CLI ${line(header.version)||'0.1.0'}`,
+      [model||'未选择模型',line(header.metaSummary)].filter(Boolean).join(' · '),welcomeCwd,
+      (access?'● '+access+' · ':'')+'Shift+Tab 切换权限','/tea 茶话 · /deliver 交付 · /fix 快修 · /help 命令'];
     top=[['','plain'],...logo.map(({plain},i)=>['  '+plain+'   '+
       (cells(welcome[i])<=infoWidth?welcome[i]:clip(welcome[i],infoWidth-1).trimEnd()+'…'),'logo',i])];
     hasWelcome=true;
   }
   let hints=contextual?[[contextual,'muted']]:[];
   let pickerRow=0,pickerColumn=1;
+  let nextSuggestionStart=0, suggestionPageSize=1;
   if(picker){
     const room=h-top.length-footer.length-(h>=8?1:0);
     const divider=frameBox&&room>=5, title=room>=2, filter=picker.searchable&&room>=3, help=room>=4;
@@ -548,18 +838,30 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
     if(filter)pickerColumn=cells(clip(filterText,contentWidth))+1;
   }else if(suggestions.length){
     const selected=Math.min(suggestionIndex,matches.length-1);
-    if(h>=12){
-      const count=Math.min(6,h-top.length-footer.length-(entries.length?2:1)), start=Math.max(0,selected-count+1);
+    const room=h-top.length-footer.length-(entries.length?2:1);
+    if(h>=12&&room>=1){
+      const count=Math.min(6,room);
+      let start=typeof suggestionStart==='number'?Math.max(0,Math.min(suggestionStart,Math.max(0,matches.length-count))):
+        Math.max(0,selected-count+1);
+      if(selected<start)start=selected;
+      else if(selected>=start+count)start=selected-count+1;
+      nextSuggestionStart=start;suggestionPageSize=count;
       const visible=matches.slice(start,start+count);
       const nameWidth=Math.max(...visible.map(({name})=>cells(line(name))));
+      const range=matches.length>visible.length?`${start+1}–${start+visible.length}/${matches.length} · `:'';
       hints=[...visible.map(({name,description},i)=>{
         const active=start+i===selected, label=(active?'❯ ':'  ')+line(name);
         return [label+(description?' '.repeat(nameWidth-cells(line(name))+2)+description:''),active?'accent':'muted',label.length];
-      }),['  ↑↓ 选择 · Tab 补全 · Esc 收起','muted']];
+      }),['  '+range+'↑↓ 选择 · Tab 补全 · Esc 收起','muted']];
     }else{
       const label='❯ '+line(matches[selected].name);
       hints=[[`${label}  ·  ${selected+1}/${matches.length}  ·  ↑↓ · Tab · Esc`,'accent',label.length]];
     }
+  }
+  if(activeSteps.length){
+    const stepRoom=Math.max(0,h-top.length-footer.length-hints.length-Number(showQueued)-(entries.length?2:1));
+    const stepRows=renderStepsBlock(activeSteps,stepsActivity,contentWidth,h>=12?stepRoom:Math.min(1,stepRoom),now,stepsSince);
+    if(stepRows.length)hints=[...stepRows,...hints];
   }
   if(showQueued){
     const suffix=queued.length>1?`  (共 ${queued.length} 条排队 · 再按回车立即插队)`:'  (再按回车立即插队)';
@@ -571,18 +873,37 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   }
   const history=[];
   let stableHistoryRows=0, stillStable=true;
-  for(const [i,entry] of entries.entries()){
-    if(stillStable&&(entry===stream||entry.tool?.status==='running'))stillStable=false;
-    if(i&&(entry.tone!=='tool'||entries[i-1].tone!=='tool'))history.push(['','plain']);
-    for(const row of rowsFor(entry,contentWidth,now))history.push(row);
-    if(showDetails&&entry.details?.length)for(const detail of entry.details)
-      for(const text of wrap(scrub(detail),Math.max(1,contentWidth-6)))history.push(['      '+text,'plain']);
+  let trailingFoldStart=entries.length;
+  if(!showDetails){
+    while(trailingFoldStart>0&&toolFoldKind(entries[trailingFoldStart-1]))trailingFoldStart--;
+  }
+  for(let i=0;i<entries.length;i++){
+    const entry=entries[i];
+    if(stillStable&&(entry===stream||entry.tool?.status==='running'||(!showDetails&&i>=trailingFoldStart)))stillStable=false;
+    if(!showDetails&&toolFoldKind(entry)){
+      if(i&&entries[i-1].tone!=='tool')history.push(['','plain']);
+      const burst=[entry];
+      while(i+1<entries.length&&toolFoldKind(entries[i+1]))burst.push(entries[++i]);
+      for(const row of renderFoldedBurst(burst,contentWidth))history.push(row);
+      if(stillStable)stableHistoryRows=history.length;
+      continue;
+    }
+    const needGap=i&&!(entry.tone==='tool'&&entries[i-1].tone==='tool')&&!(entry.tone==='attachment'&&entries[i-1].tone==='user');
+    if(needGap)history.push(['','plain']);
+    const special=renderCollapsibleEntry(entry,showDetails,contentWidth);
+    if(special){
+      for(const row of special)history.push(row);
+    }else{
+      for(const row of rowsFor(entry,contentWidth,now))history.push(row);
+      if(showDetails&&entry.details?.length)for(const detail of entry.details)
+        for(const text of wrap(scrub(detail),Math.max(1,contentWidth-6)))history.push(['      '+text,'plain']);
+    }
     if(stillStable)stableHistoryRows=history.length;
   }
   const tail=[...hints,...footer];
   const cursorInTail=picker?pickerRow:Math.min(Math.max(0,tail.length-1),hints.length+(frameBox?1:0)+(index-first));
   return {w,h,contentWidth,compact:false,top,history,stableHistoryRows,hints,footer,tail,
-    cursorInTail,column:Math.min(w,picker?pickerColumn:col),suggestions,hasWelcome,frameBox};
+    cursorInTail,column:Math.min(w,picker?pickerColumn:col),suggestions,suggestionStart:nextSuggestionStart,suggestionPageSize,hasWelcome,frameBox};
 }
 
 // Returns the text plane, style metadata, and cursor without control sequences.
@@ -620,7 +941,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   const views=new Map();
   let activeView='main',agentNav=-1;
   function getView(id){
-    if(!views.has(id))views.set(id,{entries:[],entryLength:0,stream:null,streamText:'',streamCR:false,offset:0,history:[],activity:null,dirty:false});
+    if(!views.has(id))views.set(id,{entries:[],entryLength:0,stream:null,streamText:'',streamCR:false,offset:0,history:[],activity:null,steps:[],stepsActivity:'',stepsSince:undefined,dirty:false});
     return views.get(id);
   }
   const main=getView('main');
@@ -631,7 +952,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   const wasRaw=Boolean(input.isRaw), wasFlowing=input.readableFlowing===true, decoder=new StringDecoder('utf8');
   const interrupts=new Set(),eofs=new Set(),cycles=new Set(),steers=new Set(),selectAgents=new Set();
   let suggestionsHidden=false,showDetails=false;
-  let menu=null,suggestionIndex=0,menuDraft,menuCaret;
+  let menu=null,suggestionIndex=0,suggestionStart=0,suggestionPageSize=6,menuDraft,menuCaret;
   const inputKind=()=>pending?.kind??(main.entries.length||header.streaming===true||header.modelPending===true||header.thinking===true||
     /^(?:Running|Working|运行中|处理中|思考中)/i.test(header.state)?'busy':undefined);
   function refreshMenu(){
@@ -640,7 +961,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     menuDraft=text;menuCaret=caret;
     const next=text?completions(draft.slice(0,caret).join(''),draft.slice(caret).join(''),commands,files):null;
     if(next?.matches.length!==menu?.matches.length||Boolean(next?.replace)!==Boolean(menu?.replace)||
-      next?.matches.some(({name},i)=>name!==menu.matches[i].name))suggestionIndex=0;
+      next?.matches.some(({name},i)=>name!==menu.matches[i].name)){suggestionIndex=0;suggestionStart=0;}
     menu=next;
   }
   function styleRow(spec,contentWidth){
@@ -664,7 +985,9 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
         }
         if(!part)continue;
         const sgr=seg.kind==='outer'?'':seg.kind==='heading'?ansiStyle.heading:seg.kind==='bold'?(style==='heading'?ansiStyle.heading:'1m'):
-          seg.kind==='code'?ansiStyle.code:seg.kind==='link'?ansiStyle.link:seg.kind==='strike'?'9m':
+          seg.kind==='boldWarn'?'1;'+ansiStyle.warn:seg.kind==='added'?ansiStyle.added:seg.kind==='danger'?ansiStyle.danger:
+          seg.kind==='warn'?ansiStyle.warn:seg.kind==='activity'?ansiStyle.activity:seg.kind==='accent'?ansiStyle.accent:
+          seg.kind==='rule'?ansiStyle.rule:seg.kind==='code'?ansiStyle.code:seg.kind==='link'?ansiStyle.link:seg.kind==='strike'?'9m':
           seg.kind==='table'?ansiStyle.table:seg.kind==='muted'?ansiStyle.muted:base;
         if(sgr!==runSgr){flush();runSgr=sgr;}
         runText+=part;
@@ -725,7 +1048,8 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(active)activitySince??=Date.now();
     else activitySince=undefined;
     const runningAgent=Array.isArray(header.agents)&&header.agents.some(agent=>agent.status==='running');
-    if(active||runningAgent||[...views.values()].some(view=>view.activity?.status==='running'||view.entries.some(entry=>entry.tool?.status==='running'))){
+    const runningStep=[...views.values()].some(view=>view.steps?.some(step=>step.status==='in_progress'));
+    if(active||runningAgent||runningStep||[...views.values()].some(view=>view.activity?.status==='running'||view.entries.some(entry=>entry.tool?.status==='running'))){
       spinnerTimer??=setInterval(paint,spinnerMs).unref();
     }else if(spinnerTimer){clearInterval(spinnerTimer);spinnerTimer=undefined;}
     refreshMenu();
@@ -733,8 +1057,11 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     const view=getView(shownViewId);
     const layout=buildDarwinLayout({columns:output.columns,rows:output.rows,
       header:shownViewId===activeView?header:{...header,activeAgentId:shownViewId},entries:view.entries,showDetails,
-      kind:inputKind(),draft,caret,menu,suggestionIndex,activitySince,agentNav,activity:view.activity,
+      kind:inputKind(),draft,caret,menu,suggestionIndex,suggestionStart,activitySince,agentNav,activity:view.activity,
+      steps:view.steps,stepsActivity:view.stepsActivity,stepsSince:view.stepsSince,
       picker:pending?.kind==='pick'?pending:undefined,stream:view.stream});
+    if(layout.suggestionStart!==undefined)suggestionStart=layout.suggestionStart;
+    if(layout.suggestionPageSize!==undefined)suggestionPageSize=layout.suggestionPageSize;
     const {w,h,contentWidth,compact,top,history,stableHistoryRows,tail,cursorInTail,column}=layout;
     const hasEntries=!compact&&view.entries.length>0;
     const allHistory=hasEntries?[...top,...history]:[];
@@ -829,11 +1156,11 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     mounted=true;renderedViewId=shownViewId;renderedColumns=w;renderedRows=h;renderedShowDetails=showDetails;
     renderedOffsetMode=false;renderedTop=topText;liveRows=newLiveRendered;cursorRow=targetRow;cursorCol=column;
   }
-  function append(text,{tone='notice',details=[],view='main'}={},tool,{deferPaint=false}={}){
+  function append(text,{tone='notice',details=[],view='main',meta,attachments}={},tool,{deferPaint=false}={}){
     const transcript=getView(view), {entries}=transcript;
     const body=scrub(text);
     const display=body.length>displayLimit?body.slice(0,displayLimit)+truncation:body;
-    const entry={text:display,tone,tool,details:Array.isArray(details)?details.slice(0,12).map(text=>scrub(text).slice(0,1500)):[]};
+    const entry={text:display,tone,tool,meta,attachments,details:Array.isArray(details)?details.slice(0,12).map(text=>scrub(text).slice(0,1500)):[]};
     entry.weight=display.length+entry.details.reduce((total,detail)=>total+detail.length,0);
     const previous=tool&&entries.find(entry=>entry.tool&&entry.tool.id===tool.id);
     if(previous){
@@ -868,7 +1195,46 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
   }
   function upsertTool(id,{status='running',label,summary='',preview='',details=[],view='main'}){
     const now=Date.now();
-    append(line(label)+(summary?'  '+line(summary):''),{tone:'tool',details,view},{id,status,preview:line(preview),startedAt:now,finishedAt:now});
+    const cleanLabel=line(label), cleanSummary=line(summary);
+    append(cleanLabel+(cleanSummary?'  '+cleanSummary:''),{tone:'tool',details,view},{id,status,label:cleanLabel,summary:cleanSummary,preview:line(preview),startedAt:now,finishedAt:now});
+  }
+  function appendThinking({durationMs,tokens,text='',view='main'}={}){
+    const body=scrub(text).trim();
+    const details=body?body.split('\n').reduce((acc,row)=>{
+      if(!acc.length||acc.at(-1).length+row.length>1400)acc.push(row);
+      else acc[acc.length-1]+='\n'+row;
+      return acc;
+    },[]):[];
+    return append('',{tone:'thinking',meta:{durationMs,tokens},details,view});
+  }
+  function appendAttachments(attachments,{view='main'}={}){
+    const list=Array.isArray(attachments)?attachments.filter(Boolean):[];
+    if(!list.length)return null;
+    const details=list.map((item,i)=>{
+      const name=line(typeof item==='string'?item:item.name||item.path||'附件');
+      const info=typeof item==='string'?'':[item.mimeType,item.bytes!=null?formatBytes(item.bytes):''].filter(Boolean).join(' · ');
+      return `${i+1}. ${name}${info?`  (${info})`:''}`;
+    });
+    return append('',{tone:'attachment',attachments:list,details,view});
+  }
+  function setSteps(steps,{view='main',activity}={}){
+    const target=getView(view);
+    const normalized=Array.isArray(steps)?steps.filter(s=>s&&typeof s.title==='string'&&s.title.trim()).slice(0,12).map(s=>({
+      title:line(s.title).trim(),
+      status:['pending','in_progress','done','skipped','failed'].includes(s.status)?s.status:'pending',
+    })):[];
+    target.steps=normalized;
+    if(activity!==undefined)target.stepsActivity=line(activity);
+    if(normalized.some(s=>s.status==='in_progress'))target.stepsSince??=Date.now();
+    else target.stepsSince=undefined;
+    paint();
+  }
+  function setStepsActivity(activity,{view='main'}={}){
+    const target=getView(view);
+    const next=line(activity);
+    if(target.stepsActivity===next)return;
+    target.stepsActivity=next;
+    if(target.steps.length)paint();
   }
   function setActivity(activity,{view='main'}={}){
     getView(view).activity=activity;
@@ -881,6 +1247,10 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       view.entryLength-=entry.weight;
       if(entry===view.stream)view.stream=null;
       if(mounted&&views.get(renderedViewId)===view&&committedRows>1){
+        if(!renderedShowDetails&&(entry.tone==='tool'||entry.tone==='thinking'||entry.tone==='attachment')){
+          view.dirty=true;
+          continue;
+        }
         const width=Math.min(360,Math.max(2,renderedColumns||output.columns||80))-1;
         let removed=rowsFor(entry,width).length;
         if(renderedShowDetails&&entry.details?.length)for(const detail of entry.details)
@@ -1011,8 +1381,21 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       settle(null);
       return;
     }
-    if(token===CSI+'5~'){view.offset=Math.min(frame.maxOffset,view.offset+Math.max(1,(output.rows||24)-9));return;}
-    if(token===CSI+'6~'){view.offset=Math.max(0,view.offset-Math.max(1,(output.rows||24)-9));return;}
+    if(token===CSI+'5~'||token===CSI+'6~'){
+      if(composing){
+        refreshMenu();
+        if(menu&&menu.matches.length>1){
+          const step=Math.max(1,suggestionPageSize);
+          const dir=token===CSI+'5~'?-1:1;
+          suggestionIndex=Math.max(0,Math.min(suggestionIndex+dir*step,menu.matches.length-1));
+          suggestionStart=Math.max(0,Math.min(suggestionStart+dir*step,Math.max(0,menu.matches.length-step)));
+          return;
+        }
+      }
+      const delta=Math.max(1,(output.rows||24)-9);
+      view.offset=token===CSI+'5~'?Math.min(frame.maxOffset,view.offset+delta):Math.max(0,view.offset-delta);
+      return;
+    }
     const wheel=/^\x1b\[<(64|65);\d+;\d+M$/.exec(token);
     if(wheel){view.offset=Math.max(0,Math.min(frame.maxOffset,view.offset+(wheel[1]==='64'?3:-3)));return;}
     if(!pending&&!busy)return;
@@ -1055,10 +1438,14 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
           for(const select of selectAgents)select(target.id);
           return;
         }
-      }else if(!arrowBurst&&token===CSI+'B'&&activeView==='main'&&!menu&&!draft.length&&historyIndex<0&&visibleAgents(header,-1).length>1){
-        agentNav=1;
-        suggestionsHidden=true;
-        return;
+      }else if(!arrowBurst&&token===CSI+'B'&&activeView==='main'&&!menu&&!draft.length&&historyIndex<0){
+        const shown=visibleAgents(header,-1);
+        if(shown.length>1){
+          const targetIndex=header.agents.findIndex(agent=>agent.id===shown[1].id);
+          agentNav=targetIndex>=0?targetIndex:1;
+          suggestionsHidden=true;
+          return;
+        }
       }
       if(menu&&(token===CSI+'A'||token===CSI+'B')){
         suggestionIndex=Math.max(0,Math.min(suggestionIndex+(token===CSI+'A'?-1:1),menu.matches.length-1));return;
@@ -1195,7 +1582,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       }
       paint();
     },
-    append,upsertTool,setActivity,toggleDetails,streamStart,streamDelta,streamEnd,
+    append,upsertTool,appendThinking,appendAttachments,setSteps,setStepsActivity,setActivity,toggleDetails,streamStart,streamDelta,streamEnd,
     setActiveView,
     removeView(viewId){
       if(viewId==='main'||!views.delete(viewId))return;
@@ -1205,7 +1592,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     clear({view='main'}={}){
       const transcript=getView(view);
       transcript.entries.length=0;transcript.entryLength=0;transcript.offset=0;transcript.stream=null;
-      transcript.activity=null;transcript.dirty=true;
+      transcript.activity=null;transcript.steps=[];transcript.stepsActivity='';transcript.stepsSince=undefined;transcript.dirty=true;
       if(view===activeView)showDetails=false;
       streamEnd({view,redraw:view===activeView});
     },

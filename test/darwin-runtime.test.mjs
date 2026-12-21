@@ -11,11 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { parse } from '../bin/darwin.mjs';
 import { buildDarwinSystemPrompt, commands, createDarwinSession, createPermissionGuard, extractPromptImages, formatApprovalPreview, formatResumeSession, formatSessionTime,
-  isSlashCommand, listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveServiceTier, runDarwinCli, summarizeToolResult } from '../src/darwin-runtime.mjs';
+  isSlashCommand, listProjectFiles, loadRuntimeConfig, parseCliArgs, registerDarwinProviders, resolveResumeSession, resolveServiceTier, runDarwinCli, shortSessionId, summarizeToolResult } from '../src/darwin-runtime.mjs';
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
 import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
-import { clarifyPrompt, execPrompt, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from '../src/darwin-workflows.mjs';
+import { clarifyPrompt, execPrompt, parsePlanSteps, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from '../src/darwin-workflows.mjs';
 
 const bin = fileURLToPath(new URL('../bin/darwin.mjs', import.meta.url));
 
@@ -69,7 +69,24 @@ test('marks only argument-taking slash commands for composer completion', () => 
   assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
     ['/clarify', '/split', '/spec', '/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
-    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/resume', '/clear', '/exit']);
+    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/session', '/resume', '/clear', '/exit']);
+});
+
+test('resolveResumeSession supports exact IDs, unique prefixes and UUIDv7 short suffixes', () => {
+  const sessions = [
+    { id: '01a29726-29e3-7724-aba1-42ee556a56cb' },
+    { id: '01a29726-2a6b-7724-aba1-42f00a251792' },
+    { id: 'bb445566-3333-4333-8333-333333333333' },
+  ];
+  assert.equal(shortSessionId(sessions[0].id), '556a56cb');
+  assert.equal(shortSessionId(sessions[2].id), 'bb445566');
+  assert.equal(resolveResumeSession(sessions, sessions[0].id).id, sessions[0].id);
+  assert.equal(resolveResumeSession(sessions, '556A56CB').id, sessions[0].id);
+  assert.equal(resolveResumeSession(sessions, '01a29726-2a6b').id, sessions[1].id);
+  assert.equal(resolveResumeSession(sessions, 'bb44').id, sessions[2].id);
+  assert.throws(() => resolveResumeSession(sessions, '01a29726'), /匹配到多个会话（01a29726-29e3-7724-aba1-42ee556a56cb、01a29726-2a6b-7724-aba1-42f00a251792）/);
+  assert.throws(() => resolveResumeSession(sessions, 'deadbeef'), /当前目录找不到会话 deadbeef/);
+  assert.throws(() => resolveResumeSession(sessions, '   '), /请指定要恢复的会话 ID 或简写/);
 });
 
 test('native workflow prompts carry their input and core contracts', () => {
@@ -233,6 +250,7 @@ test('subagent permissions use resolved modes for both spawns and connections', 
       assert.equal(await guard({ toolName: 'darwin_subagent', input: { action, mode: 'write' } }), undefined);
     }
     assert.equal(await guard({ toolName: 'notify_main', input: { message: 'Ready' } }), undefined);
+  assert.equal(await guard({ toolName: 'darwin_steps', input: { steps: [{ title: 'Step 1', status: 'in_progress' }] } }), undefined);
     assert.equal(confirm.mock.callCount(), 0);
     for (const input of writes) {
       const decision = await guard({ toolName: 'darwin_subagent', input });
@@ -974,7 +992,7 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   input.write('/resume\r');
   const menu = await resumeMenu;
   assert.match(menu, /今天 \d{2}:\d{2} · \d+ 条/);
-  assert.ok(menu.includes(sessions[0].id.slice(0, 8)));
+  assert.ok(menu.includes(shortSessionId(sessions[0].id)));
   let replayLog = '';
   const capture = chunk => { replayLog += chunk.toString(); };
   output.on('data', capture);
@@ -1000,14 +1018,24 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   await answer;
   await compose;
   assert.equal(existsSync(join(cwd, 'needs-approval.txt')), false);
-  const repaint = visible(output, /✗ bash  touch needs-approval\.txt/);
+  const repaint = visible(output, /✗ 运行了 1 条命令 \(touch needs-approval\.txt/);
   output.rows++;
   output.emit('resize');
   const finalFrame = await repaint;
-  assert.equal([...finalFrame.matchAll(/bash  touch needs-approval\.txt/g)].length, 1);
-  assert.match(finalFrame, /✓ read  DARWIN\.md/);
-  assert.match(finalFrame, /└ 用户取消了该操作。/);
+  assert.equal([...finalFrame.matchAll(/touch needs-approval\.txt/g)].length, 1);
+  assert.match(finalFrame, /● 查阅了 1 个文件 \(DARWIN\.md\)/);
+  assert.match(finalFrame, /用户取消了该操作。/);
+  assert.match(finalFrame, /▸ 思考了 /);
   assert.doesNotMatch(finalFrame, /思考中…|Fixture private reasoning/);
+  const expandedReasoning = visible(output, /Fixture private reasoning/);
+  input.write('\x0f');
+  const expandedFrame = await expandedReasoning;
+  assert.match(expandedFrame, /✓ read  DARWIN\.md/);
+  assert.match(expandedFrame, /✗ bash  touch needs-approval\.txt[\s\S]*└ 用户取消了该操作。/);
+  assert.match(expandedFrame, /▾ 思考了 [\s\S]*│ Fixture private reasoning/);
+  const foldedBack = visible(output, /▸ 思考了 /);
+  input.write('\x0f');
+  await foldedBack;
 
   const cleared = visible(output, /已开启新会话/);
   const clearedIdle = visible(output, /Shift\+Tab 模式/);
@@ -1057,11 +1085,12 @@ test('real Pi streams and resumes piped sessions, and uses TUI pickers, thinking
   const outputFrame = await outputRepaint;
   assert.ok(outputFrame.includes(outputCommand));
   assert.match(outputFrame, /✓ \[\d{2}:\d{2}:\d{2}\] printf [^\x1b]*→ +compile complete（共 3 行） +\d+\.\ds/);
-  assert.match(outputFrame, /└ compile complete（共 3 行）/);
+  assert.match(outputFrame, /● 运行了 1 条命令 \(printf /);
   const expanded = visible(output, / {8}warning detail\x1b\[K/);
   input.write('\x0f');
   const details = await expanded;
   assert.ok(details.includes(`$ ${outputCommand}`));
+  assert.match(details, /└ compile complete（共 3 行）/);
   assert.match(details, / {6}compile started[\s\S]* {8}warning detail[\s\S]* {6}compile complete/);
   assert.doesNotMatch(details, /"content"|"type": "text"/);
   input.write('\x04');
@@ -1961,11 +1990,15 @@ test('isSlashCommand and extractPromptImages separate file paths from commands a
   const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir } });
   try {
     await ready;
-    const attached = visible(output, /已附带 1 张图片：paste\.png/);
+    const attached = visible(output, /▸ 📎 已附带 1 个附件  \(Ctrl\+O 展开\)/);
     const reply = visible(output, /我看到图片了/);
     input.write(`${plainImg} 啥意思呢？我看不懂\r`);
     await attached;
     await reply;
+    const expandedAttach = visible(output, /1\. paste\.png  \(image\/png/);
+    input.write('\x0f');
+    await expandedAttach;
+    input.write('\x0f');
     assert.equal(seenBodies.length, 1);
     const userMsg = seenBodies[0].messages.findLast(m => m.role === 'user');
     assert.ok(Array.isArray(userMsg.content), 'multimodal prompt should send content blocks');
@@ -2247,6 +2280,163 @@ test('switching sessions via /clear discards delayed old-room sync responses and
     input.write('/room status room-old\r');
     await blocked;
     output.off('data', capture);
+  } finally {
+    input.end();
+    await done;
+  }
+});
+
+test('TUI /session prints full session details and /resume + --resume accept unique short prefixes', { timeout: 10000 }, async t => {
+  const { cwd, configPath, stateDir, config } = fixture(t);
+  const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' };
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'Session fixture ok' }, finish_reason: null }] }) + '\n\n');
+    res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+
+  const first = await createDarwinSession({ cwd, config, stateDir, env });
+  const firstId = first.session.sessionId;
+  const firstShort = shortSessionId(firstId);
+  const firstFile = first.session.sessionFile;
+  try {
+    await first.session.prompt('First saved session message');
+  } finally { await first.dispose(); }
+
+  // CLI resumeId accepts a unique short ID (including UUIDv7 suffix) directly.
+  const resumedByShort = await createDarwinSession({ cwd, config, stateDir, env, resumeId: firstShort });
+  try {
+    assert.equal(resumedByShort.session.sessionId, firstId);
+  } finally { await resumedByShort.dispose(); }
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 220;
+  output.rows = 32;
+  let transcript = '';
+  output.on('data', chunk => { transcript += chunk.toString(); });
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env });
+  try {
+    await ready;
+    // /session displays full UUID, short resume hint, and session file path.
+    const sessionInfo = visible(output, /恢复命令：darwin --resume /);
+    const afterSession = visible(output, /Shift\+Tab 模式/);
+    input.write('/session\r');
+    const infoFrame = await sessionInfo;
+    await afterSession;
+    assert.match(infoFrame, /当前会话：[0-9a-f-]{36}/);
+    assert.match(infoFrame, /会话文件：.*cli-sessions/);
+
+    // /resume <shortId> switches to the first saved session even when both UUIDv7s share the same minute prefix.
+    const resumed = visible(output, new RegExp(`已恢复会话 ${firstId}`));
+    const afterResume = visible(output, /Shift\+Tab 模式/);
+    input.write(`/resume ${firstShort}\r`);
+    await resumed;
+    await afterResume;
+    assert.match(transcript, /First saved session message/);
+    assert.ok(transcript.includes(`会话 ${firstId}`));
+
+    // /session now reports the resumed session's exact ID and file.
+    const secondInfo = visible(output, new RegExp(`当前会话：${firstId}`));
+    const afterSecondInfo = visible(output, /Shift\+Tab 模式/);
+    input.write('/session\r');
+    const secondFrame = await secondInfo;
+    await afterSecondInfo;
+    assert.ok(secondFrame.includes(firstFile));
+
+    // /resume with the current session's short ID tells the user they are already in it.
+    const alreadyHere = visible(output, new RegExp(`当前已在会话 ${firstId}`));
+    input.write(`/resume ${firstShort}\r`);
+    await alreadyHere;
+  } finally {
+    input.end();
+    await done;
+  }
+});
+
+test('parsePlanSteps extracts vertical slices and checkboxes, and darwin_steps updates live TUI checklist', { timeout: 10000 }, async t => {
+  assert.deepEqual(parsePlanSteps([
+    '## 切片列表',
+    '### P-001 复现并定位问题',
+    '- status: done',
+    '### P-002 修复核心逻辑',
+    '- status: in_progress',
+    '### P-003 补充回归测试',
+    '- status: blocked',
+    '```md',
+    '### P-999 代码块里应忽略',
+    '- status: pending',
+    '```',
+  ].join('\n')), [
+    { title: 'P-001 复现并定位问题', status: 'done' },
+    { title: 'P-002 修复核心逻辑', status: 'in_progress' },
+    { title: 'P-003 补充回归测试', status: 'failed' },
+  ]);
+  assert.deepEqual(parsePlanSteps('- [x] 完成\n- [~] 进行中\n- [ ] 待办\n- [-] 跳过\n- [!] 失败'), [
+    { title: '完成', status: 'done' },
+    { title: '进行中', status: 'in_progress' },
+    { title: '待办', status: 'pending' },
+    { title: '跳过', status: 'skipped' },
+    { title: '失败', status: 'failed' },
+  ]);
+
+  const { cwd, configPath, config } = fixture(t);
+  let turnIndex = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    const step = turnIndex++;
+    const delta = step === 0
+      ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_steps_1', type: 'function',
+        function: { name: 'darwin_steps', arguments: JSON.stringify({ steps: [
+          { title: '检查端口连通性', status: 'done' },
+          { title: '排查服务日志', status: 'in_progress' },
+          { title: '验证修复结果', status: 'pending' },
+        ] }) } }] }
+      : { role: 'assistant', content: '步骤已更新。' };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ id: 'f', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+      choices: [{ index: 0, delta, finish_reason: null }] }) + '\n\n');
+    res.write('data: ' + JSON.stringify({ id: 'f', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+      choices: [{ index: 0, delta: {}, finish_reason: step === 0 ? 'tool_calls' : 'stop' }] }) + '\n\n');
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  config.defaultModel = 'fixture/fixture';
+  config.defaultMode = 'plan';
+  config.modelProviders = { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKeyEnv: 'FIXTURE_KEY',
+    models: [{ id: 'fixture' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 140;
+  output.rows = 32;
+  const ready = visible(output, /Shift\+Tab 模式/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env: { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic' } });
+  try {
+    await ready;
+    const checklist = visible(output, /1\/3 步[\s\S]*└ ✓ 检查端口连通性[\s\S]*● 排查服务日志[\s\S]*○ 验证修复结果/);
+    const reply = visible(output, /步骤已更新。/);
+    input.write('按步骤排查\r');
+    const frame = await checklist;
+    await reply;
+    assert.doesNotMatch(frame, /darwin_steps/);
   } finally {
     input.end();
     await done;

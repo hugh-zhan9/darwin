@@ -40,27 +40,28 @@ test('TTY capability uses existing terminal geometry and explicitly rejects dumb
 
 function terminal(output){
   const height=output.rows||24;
-  const rows=Array(height).fill('');
+  const rows=Array.from({length:height},()=>[]);
   const scrollback=[];
   let row=0,col=0;
   const writeText=text=>{
     for(const ch of text){
       if(ch==='\r'){col=0;continue;}
       if(ch==='\n'){
-        if(row>=height-1){scrollback.push(rows.shift());rows.push('');}
+        if(row>=height-1){scrollback.push(rows.shift().join(''));rows.push([]);}
         else row++;
         continue;
       }
       if(row>=0&&row<rows.length){
         const cur=rows[row];
-        rows[row]=(col>cur.length?cur+' '.repeat(col-cur.length):cur).slice(0,col)+ch+cur.slice(col+1);
+        while(cur.length<col)cur.push(' ');
+        cur[col]=ch;
         col++;
       }
     }
   };
   for(const part of output.writes.join('').split(/(\x1b\[[0-?]*[ -/]*[@-~])/u)){
     if(!part)continue;
-    if(part==='\x1b[2J'){rows.fill('');continue;}
+    if(part==='\x1b[2J'){for(let i=0;i<rows.length;i++)rows[i]=[];continue;}
     if(part==='\x1b[3J'){scrollback.length=0;continue;}
     if(part==='\x1b[H'){row=0;col=0;continue;}
     const position=/^\x1b\[(\d+);(\d+)H$/.exec(part);
@@ -81,14 +82,15 @@ function terminal(output){
     if(part==='\x1b[J'||part==='\x1b[0J'){
       if(row>=0&&row<rows.length){
         rows[row]=rows[row].slice(0,col);
-        for(let i=row+1;i<rows.length;i++)rows[i]='';
+        for(let i=row+1;i<rows.length;i++)rows[i]=[];
       }
       continue;
     }
     if(part.startsWith('\x1b'))continue;
     writeText(part);
   }
-  return {rows,scrollback,all:[...scrollback,...rows],row,col};
+  const rendered=rows.map(cells=>cells.join(''));
+  return {rows:rendered,scrollback,all:[...scrollback,...rendered],row,col};
 }
 function screen(output){
   const rows=terminal(output).rows;
@@ -184,8 +186,8 @@ test('command menu and grapheme-width-aware cursor share the active footer',asyn
   const commands=[{name:'/model',description:'选择模型'},['/mcp','查看工具'],'/plan','/tea','/deliver','/fix','/help'];
   assert.deepEqual(renderDarwinFrame({draft:['/','m'],commands}).suggestions,['/model','/mcp']);
   const panel=renderDarwinFrame({draft:'/',commands});
-  assert.deepEqual(panel.suggestions,['/model','/mcp','/plan','/tea','/deliver','/fix']);
-  const hint='  ↑↓ 选择 · Tab 补全 · Esc 收起';
+  assert.deepEqual(panel.suggestions,['/model','/mcp','/plan','/tea','/deliver','/fix','/help']);
+  const hint='  1–6/7 · ↑↓ 选择 · Tab 补全 · Esc 收起';
   const menu=panel.lines.slice(panel.lines.indexOf(hint)-6,panel.lines.indexOf(hint));
   assert.equal(menu[0].indexOf('选择模型'),menu[1].indexOf('查看工具'));
   assert.match(menu[2],/开关 Plan 只读规划模式/);
@@ -194,7 +196,7 @@ test('command menu and grapheme-width-aware cursor share the active footer',asyn
   const minimal=renderDarwinFrame({rows:12,columns:48,header:{model:'local',mode:'Plan'},draft:'/',commands});
   assert.equal(minimal.lines.length,12);
   assert.equal(minimal.lines[minimal.row-1],'❯ /');
-  assert.ok(minimal.lines.includes(hint));
+  assert.ok(minimal.lines.includes('  1–1/7 · ↑↓ 选择 · Tab 补全 · Esc 收起'));
   const narrow=renderDarwinFrame({rows:8,draft:'/m',commands});
   assert.deepEqual(narrow.lines.filter(row=>row.includes('Tab')),['❯ /model  ·  1/2  ·  ↑↓ · Tab · Esc']);
   const unicode=renderDarwinFrame({columns:20,draft:['你','e\u0301','🐦'],caret:3});
@@ -206,6 +208,55 @@ test('command menu and grapheme-width-aware cursor share the active footer',asyn
   input.send('\t');
   input.send('\r');
   assert.equal(await answer,'/model ');
+});
+
+test('slash and @file completion menus scroll past six items with arrows and PageDown/PageUp',async t=>{
+  const commands=Array.from({length:15},(_,i)=>({name:`/cmd${String(i+1).padStart(2,'0')}`,description:`命令 ${i+1}`}));
+  const files=Array.from({length:10},(_,i)=>`src/file-${String(i+1).padStart(2,'0')}.mjs`);
+  const {input,output,tui}=fixture(t,{},commands,()=>files);
+  const first=tui.question('');
+  input.send('/');
+  let visible=screen(output).join('\n');
+  assert.match(visible,/1–6\/15 · ↑↓ 选择 · Tab 补全 · Esc 收起/);
+  assert.match(visible,/^❯ \/cmd01/m);
+  assert.doesNotMatch(visible,/\/cmd07/);
+
+  // Down arrow scrolls past the 6th item onto /cmd07 and /cmd08.
+  input.send('\x1b[B'.repeat(6));
+  visible=screen(output).join('\n');
+  assert.match(visible,/2–7\/15 · ↑↓ 选择 · Tab 补全 · Esc 收起/);
+  assert.match(visible,/^❯ \/cmd07 +命令 7$/m);
+  assert.doesNotMatch(visible,/\/cmd01/);
+
+  // Up arrow moves smoothly within the visible window before shifting upward.
+  input.send('\x1b[A');
+  visible=screen(output).join('\n');
+  assert.match(visible,/2–7\/15 · ↑↓ 选择 · Tab 补全 · Esc 收起/);
+  assert.match(visible,/^❯ \/cmd06 +命令 6$/m);
+
+  // PageDown flips to a later page and PageUp flips back cleanly.
+  input.send('\x1b[6~');
+  visible=screen(output).join('\n');
+  assert.match(visible,/8–13\/15 · ↑↓ 选择 · Tab 补全 · Esc 收起/);
+  assert.match(visible,/^❯ \/cmd12 +命令 12$/m);
+  input.send('\x1b[6~');
+  visible=screen(output).join('\n');
+  assert.match(visible,/10–15\/15 · ↑↓ 选择 · Tab 补全 · Esc 收起/);
+  assert.match(visible,/^❯ \/cmd15 +命令 15$/m);
+  input.send('\x1b[5~');
+  visible=screen(output).join('\n');
+  assert.match(visible,/4–9\/15 · ↑↓ 选择 · Tab 补全 · Esc 收起/);
+  assert.match(visible,/^❯ \/cmd09 +命令 9$/m);
+  input.send('\r');
+  assert.equal(await first,'/cmd09');
+
+  // @file mention completion also scrolls beyond six matches.
+  const second=tui.question('');
+  input.send('@file-');
+  assert.match(screen(output).join('\n'),/1–6\/10 · ↑↓ 选择/);
+  input.send('\x1b[6~\r');
+  input.send('\r');
+  assert.equal(await second,'@src/file-07.mjs ');
 });
 
 test('slash menu arrows select without recalling history and Enter respects takesArg',async t=>{
@@ -523,14 +574,27 @@ test('elevated scope and active confirmation still have a contextual permission 
   assert.equal(await approval,'no');
 });
 
-test('footer omits the session UUID and drops shortcuts before compacting the directory on narrow screens',()=>{
+test('footer shows full session UUID when wide, short session ID on medium/narrow screens, and stays clean when ultra-narrow',()=>{
   const sessionId='de189fb2-bae6-45b7-b907-651b9bc52202';
+  const shortId=sessionId.slice(0,8);
   const header={mode:'Plan',model:'fixture/local',context:'ctx 18%',cwd:'/Users/demo/workspace/projects/demo',canCyclePermission:true,sessionId};
-  const wide=renderDarwinFrame({columns:132,rows:30,header});
-  assert.match(wide.lines.at(-1),/^● Plan  ·  fixture\/local  ·  ctx 18%  ·  ~\/workspace\/projects\/demo  +Shift\+Tab 模式  ·  Ctrl\+O 详情$/);
-  assert.ok(!wide.lines.join('\n').includes(sessionId));
-  assert.equal(renderDarwinFrame({columns:55,rows:25,header}).lines.at(-1),'● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/…/demo');
-  assert.ok(!renderDarwinFrame({columns:26,rows:14,header}).lines.at(-1).includes(sessionId.slice(0,8)));
+  const wide=renderDarwinFrame({columns:160,rows:30,header});
+  assert.match(wide.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/workspace/projects/demo  ·  会话 ${sessionId}  +Shift\\+Tab 模式  ·  Ctrl\\+O 详情$`));
+  assert.ok(wide.lines.slice(1,6).join('\n').includes(`会话 ${sessionId}`));
+  const compactWide=renderDarwinFrame({columns:132,rows:30,header});
+  assert.match(compactWide.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/…/demo  ·  会话 ${sessionId}  +Shift\\+Tab 模式  ·  Ctrl\\+O 详情$`));
+  const longModelHeader={...header,model:'magpie/jarvisai/gpt-6.1-sol (high)',cwd:'/Users/demo/project/trs'};
+  const medium=renderDarwinFrame({columns:140,rows:30,header:longModelHeader});
+  assert.match(medium.lines.at(-1),new RegExp(`^● Plan  ·  magpie/jarvisai/gpt-6\\.1-sol \\(high\\)  ·  ctx 18%  ·  ~/project/trs  ·  会话 ${shortId}  +Shift\\+Tab 模式  ·  Ctrl\\+O 详情$`));
+  const narrow=renderDarwinFrame({columns:55,rows:25,header});
+  assert.equal(narrow.lines.at(-1),`● Plan  ·  fixture/local  ·  ctx 18%  ·  会话 ${shortId}`);
+  const ultraNarrow=renderDarwinFrame({columns:26,rows:14,header});
+  assert.ok(!ultraNarrow.lines.at(-1).includes(shortId));
+  const withEntry=renderDarwinFrame({columns:132,rows:24,header,entries:[{text:'hello',tone:'user'}]});
+  assert.equal(withEntry.lines[0],`◆ Darwin · ~/workspace/projects/demo · 会话 ${sessionId}`);
+  const v7='01a29726-29e3-7724-aba1-42ee556a56cb';
+  const v7Medium=renderDarwinFrame({columns:140,rows:30,header:{...longModelHeader,sessionId:v7}});
+  assert.match(v7Medium.lines.at(-1),/会话 556a56cb  +Shift\+Tab 模式  ·  Ctrl\+O 详情$/);
 });
 
 test('transcript visually separates user, model, tools and non-persistent pending state',t=>{
@@ -735,9 +799,11 @@ test('activity renders under the composer with elapsed status and stays isolated
   assert.doesNotMatch(renderDarwinFrame({rows:8,activity:running}).lines.join('\n'),/git status/);
 
   tui.upsertTool('bash',{status:'done',label:'bash',summary:'git status',preview:'worktree clean'});
-  assert.match(screen(output).join('\n'),/✓ bash  git status[^\n]*\n    └ worktree clean/);
+  assert.match(screen(output).join('\n'),/● 运行了 1 条命令 \(git status\)  \(Ctrl\+O 展开\)/);
   tui.upsertTool('bash',{status:'done',label:'bash',summary:'git status',preview:'updated preview'});
-  assert.match(screen(output).join('\n'),/└ updated preview/);
+  tui.toggleDetails();
+  assert.match(screen(output).join('\n'),/✓ bash  git status[^\n]*\n    └ updated preview/);
+  tui.toggleDetails();
   tui.setActivity({...running,status:'done',finishedAt:Date.now(),preview:'worktree clean'});
   bar=screen(output).at(-3);
   assert.ok(bar.startsWith(`  ✓ [08:05:06] ${command}  →  worktree clean`));
@@ -794,6 +860,59 @@ test('command views share agent navigation and show only one footer row for the 
   const frame=renderDarwinFrame({header:{agents:[main,...others,run]},activity});
   assert.equal(frame.lines.filter(row=>row.includes(label)).length,1);
   assert.match(frame.lines.find(row=>row.includes(label)),/● .*运行中/);
+});
+
+test('finished bash commands including errors collapse from main footer but remain inspectable via Ctrl+G',async t=>{
+  const {input,output,tui}=fixture(t);
+  const selected=[];
+  tui.onSelectAgent(id=>{selected.push(id);tui.setActiveView(id);});
+  tui.append('Main chat');
+  tui.append('$ tailscale ssh',{tone:'user',view:'cmd:1'});
+  tui.append('Command exited with code 2',{tone:'plain',view:'cmd:1'});
+  tui.append('Room board',{view:'room:r1'});
+  const main={id:'main',label:'主会话',status:'idle'};
+  const failedCmd={id:'cmd:1',kind:'command',label:'[20:40:02] tailscale ssh',status:'error',meta:'Command exited with code 2'};
+  const doneCmd={id:'cmd:2',kind:'command',label:'[20:40:02] for scheme',status:'done',meta:'timed out'};
+  const runningCmd={id:'cmd:3',kind:'command',label:'[20:43:05] sleep 10',status:'running',meta:'运行中'};
+  const room={id:'room:r1',kind:'room',label:'[小黑屋] 排查',status:'idle',meta:'进行中 · 1 成员'};
+
+  tui.setHeader({mode:'全自动',agents:[main,failedCmd,doneCmd],activeAgentId:'main'});
+  const prompt=tui.question('');
+  // Finished commands (even with non-zero exit / error status) must not clutter under 主会话.
+  let text=screen(output).join('\n');
+  assert.doesNotMatch(text,/主会话|tailscale ssh|for scheme|Ctrl\+G 子代理/);
+
+  // Ctrl+G still opens the full switcher so recent finished commands can be inspected on demand.
+  input.send('\x07');
+  text=screen(output).join('\n');
+  assert.match(text,/❯ ● 主会话[\s\S]*✗ \[20:40:02\] tailscale ssh[\s\S]*✓ \[20:40:02\] for scheme/);
+  input.send('\x1b[B\r');
+  assert.deepEqual(selected,['cmd:1']);
+  assert.match(screen(output).join('\n'),/Darwin · 命令：\[20:40:02\] tailscale ssh[\s\S]*Command exited with code 2/);
+
+  // Returning to main collapses finished commands again.
+  input.send('\x1b');await wait(60);
+  input.send('\x1b[A\r');
+  assert.deepEqual(selected,['cmd:1','main']);
+  assert.doesNotMatch(screen(output).join('\n'),/主会话|tailscale ssh|for scheme/);
+
+  // When a room or running command is active, finished commands stay hidden in passive main footer,
+  // and pressing Down from main focuses the active view rather than a hidden finished command.
+  tui.setHeader({agents:[main,failedCmd,doneCmd,room]});
+  text=screen(output).join('\n');
+  assert.match(text,/● 主会话[\s\S]*\[小黑屋\] 排查/);
+  assert.doesNotMatch(text,/tailscale ssh|for scheme/);
+  input.send('\x1b[B');
+  assert.match(screen(output).join('\n'),/❯ ● \[小黑屋\] 排查/);
+  input.send('\x1b');await wait(60);
+
+  tui.setHeader({agents:[main,runningCmd,failedCmd,doneCmd]});
+  text=screen(output).join('\n');
+  assert.match(text,/● 主会话[\s\S]*sleep 10/);
+  assert.doesNotMatch(text,/tailscale ssh|for scheme/);
+
+  tui.close();
+  assert.equal(await prompt,null);
 });
 
 test('Up and Down keep at most 100 distinct adjacent submissions and restore the draft and caret',async t=>{
@@ -1281,4 +1400,85 @@ test('renders Markdown headings, links, tables, blockquotes, lists and rules cle
   assert.doesNotMatch(rendered,/\| --- \|/);
   const ansi=output.writes.join('');
   assert.match(ansi,/\x1b\[4;38;5;117msrc\/darwin-runtime\.mjs:1050\x1b\[0m/);
+});
+
+test('folds bash and explore tool bursts, thinking, and attachments by default and expands them on Ctrl+O',t=>{
+  const {input,output,tui}=fixture(t,{COLORFGBG:'15;0'});
+  output.columns=130;output.rows=32;output.emit('resize');
+  tui.append('排查 3300 端口',{tone:'user'});
+  tui.appendAttachments([
+    {name:'shot1.png',mimeType:'image/png',bytes:24_576},
+    {name:'shot2.jpg',mimeType:'image/jpeg',bytes:145_408},
+  ]);
+  tui.upsertTool('r1',{status:'done',label:'read',summary:'src/darwin-tui.mjs',details:['read src/darwin-tui.mjs']});
+  tui.upsertTool('r2',{status:'done',label:'read',summary:'docs/SKILL.md',details:['read docs/SKILL.md']});
+  tui.upsertTool('b1',{status:'done',label:'bash',summary:'tailscale ping -c 3 100.90.43.8',preview:'pong',details:['$ tailscale ping -c 3 100.90.43.8','pong']});
+  tui.upsertTool('b2',{status:'error',label:'bash',summary:'ssh -o BatchMode=yes mark-45 true',preview:'Command exited with code 255',details:['$ ssh -o BatchMode=yes mark-45 true','Command exited with code 255']});
+  tui.upsertTool('r3',{status:'done',label:'read',summary:'src/darwin-runtime.mjs',details:['read src/darwin-runtime.mjs']});
+  tui.upsertTool('b3',{status:'done',label:'bash',summary:'git show bdfa832',preview:'ok',details:['$ git show bdfa832']});
+  tui.upsertTool('b4',{status:'done',label:'bash',summary:'git show f6fc38e',preview:'ok',details:['$ git show f6fc38e']});
+  tui.upsertTool('b5',{status:'done',label:'bash',summary:'git log -n 10',preview:'ok',details:['$ git log -n 10']});
+  tui.appendThinking({durationMs:37_000,tokens:4300,text:'先查 3300 监听，再核对 Tailscale 路由。'});
+  tui.append('排查结论如下。',{tone:'assistant'});
+
+  const collapsed=screen(output).join('\n');
+  assert.match(collapsed,/▸ 📎 已附带 2 个附件  \(Ctrl\+O 展开\)/);
+  assert.doesNotMatch(collapsed,/shot1\.png|shot2\.jpg/);
+  assert.match(collapsed,/● 查阅了 2 个文件 \(darwin-tui\.mjs, SKILL\.md\)/);
+  assert.match(collapsed,/… 省略了 2 个操作（2 条命令）/);
+  assert.match(collapsed,/● 查阅了 1 个文件 \(darwin-runtime\.mjs\)/);
+  assert.match(collapsed,/● 运行了 3 条命令 \(git show ×2 · git log\)  \(Ctrl\+O 展开\)/);
+  assert.match(collapsed,/▸ 思考了 37s，4\.3k tokens  \(Ctrl\+O 展开\)/);
+  assert.doesNotMatch(collapsed,/先查 3300 监听|tailscale ping|Command exited with code 255/);
+
+  // Ctrl+O expands attachments, every individual tool row + details, and thinking text.
+  input.send('\x0f');
+  const expanded=terminal(output).all.join('\n');
+  assert.match(expanded,/▾ 📎 已附带 2 个附件[\s\S]*1\. shot1\.png  \(image\/png · 24\.0 KB\)[\s\S]*2\. shot2\.jpg  \(image\/jpeg · 142\.0 KB\)/);
+  assert.match(expanded,/✗ bash  ssh -o BatchMode=yes mark-45 true[\s\S]*└ Command exited with code 255/);
+  assert.match(expanded,/✓ bash  git log -n 10/);
+  assert.match(expanded,/▾ 思考了 37s，4\.3k tokens[\s\S]*│ 先查 3300 监听，再核对 Tailscale 路由。/);
+
+  // Second Ctrl+O folds cleanly back.
+  input.send('\x0f');
+  const refolded=screen(output).join('\n');
+  assert.match(refolded,/▸ 📎 已附带 2 个附件  \(Ctrl\+O 展开\)/);
+  assert.match(refolded,/● 运行了 3 条命令 \(git show ×2 · git log\)/);
+  assert.doesNotMatch(refolded,/先查 3300 监听|shot1\.png/);
+});
+
+test('live steps checklist renders tree states, activity subtitle, animation and compact fallback',t=>{
+  t.mock.timers.enable({apis:['setInterval','Date'],now:1000});
+  const {output,tui}=fixture(t,{COLORFGBG:'15;0'});
+  output.columns=100;output.rows=24;output.emit('resize');
+  tui.append('主对话开始',{tone:'assistant'});
+  tui.setSteps([
+    {title:'Reproduce all three UI bugs',status:'in_progress'},
+    {title:'Fix slash menu pagination',status:'pending'},
+    {title:'Add regression tests',status:'pending'},
+  ],{activity:'读取文件…'});
+  let text=screen(output).join('\n');
+  assert.match(text,/  ⠋ 0\/3 步 · 读取文件…\n  └ ● Reproduce all three UI bugs\n    ○ Fix slash menu pagination\n    ○ Add regression tests/);
+  assert.match(output.writes.at(-1),/\x1b\[38;5;214m●\x1b\[0m \x1b\[38;5;214mReproduce all three UI bugs\x1b\[0m/);
+  t.mock.timers.tick(80);
+  assert.match(screen(output).join('\n'),/  ⠙ 0\/3 步 · 读取文件…/);
+
+  tui.setStepsActivity('执行命令…');
+  assert.match(screen(output).join('\n'),/  ⠙ 0\/3 步 · 执行命令…/);
+
+  tui.setSteps([
+    {title:'Reproduce all three UI bugs',status:'done'},
+    {title:'Fix slash menu pagination',status:'failed'},
+    {title:'Add regression tests',status:'skipped'},
+  ],{activity:''});
+  text=screen(output).join('\n');
+  assert.match(text,/  ✗ 1\/3 步 · 存在失败步骤\n  └ ✓ Reproduce all three UI bugs\n    ✗ Fix slash menu pagination\n    – Add regression tests/);
+
+  // Compact single-line fallback on short terminals.
+  const compact=renderDarwinFrame({columns:80,rows:10,entries:[{text:'hi',tone:'assistant'}],
+    steps:[{title:'Step one',status:'done'},{title:'Step two',status:'in_progress'}],stepsActivity:'检索代码…'});
+  assert.match(compact.lines.join('\n'),/1\/2 步 · Step two/);
+
+  tui.setSteps([]);
+  assert.doesNotMatch(screen(output).join('\n'),/1\/3 步|Reproduce all three/);
 });

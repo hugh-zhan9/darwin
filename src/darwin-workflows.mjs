@@ -50,3 +50,62 @@ export function execPrompt({ targetPath, note = '' }) {
 每片完成后由主线程检查实际 diff 是否符合 writes 和验收标准，并运行 verify。通过后才在计划文件中标记为 done，再推进下一批前沿。
 全部切片完成后重跑最终集成验证，依据实测结果汇报改动文件、验证输出和剩余风险。除非用户明确要求，不要自行 git commit 或 git push。${note ? `\n\n用户补充说明：${note}` : ''}`;
 }
+
+const planStatusMap = {
+  pending: 'pending',
+  in_progress: 'in_progress',
+  done: 'done',
+  blocked: 'failed',
+  failed: 'failed',
+  skipped: 'skipped',
+};
+
+export function parsePlanSteps(markdown) {
+  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const slices = [];
+  const checkboxes = [];
+  let inFence = false;
+  let current = null;
+  for (const raw of lines) {
+    if (/^\s*(?:`{3,}|~{3,})/.test(raw)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const sliceHeader = /^\s*(?:#{1,6}\s+|[-*+]\s+|\|\s*)?(?:\*\*)?(P-\d{2,4})(?:\*\*)?\s*(?:[:：|—–-]\s*|\s+)(.+?)\s*\|?\s*$/.exec(raw);
+    if (sliceHeader) {
+      let title = sliceHeader[2].replace(/\*\*/g, '').trim();
+      let status = 'pending';
+      const inlineStatus = /\bstatus\s*[:：=]\s*(pending|in_progress|done|blocked|failed|skipped)\b/i.exec(title);
+      if (inlineStatus) {
+        status = planStatusMap[inlineStatus[1].toLowerCase()] ?? 'pending';
+        title = title.replace(/\s*[（(]?\s*\bstatus\s*[:：=]\s*(?:pending|in_progress|done|blocked|failed|skipped)\b\s*[)）]?\s*/gi, ' ').trim();
+      } else if (raw.trimStart().startsWith('|')) {
+        const cols = raw.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+        const statusCol = cols.find(c => Object.hasOwn(planStatusMap, c.toLowerCase()));
+        if (statusCol) status = planStatusMap[statusCol.toLowerCase()];
+        title = (cols[1] ?? title).replace(/\*\*/g, '').trim();
+      }
+      title = title.replace(/^[—–:\-：|]+\s*/, '').replace(/\s*[—–:\-：|]+$/, '').trim();
+      current = { id: sliceHeader[1], title: title || sliceHeader[1], status };
+      slices.push(current);
+      continue;
+    }
+    if (current) {
+      if (/^\s*#{1,6}\s+/.test(raw)) {
+        current = null;
+      } else {
+        const statusLine = /\bstatus\s*[:：=]\s*`?(pending|in_progress|done|blocked|failed|skipped)`?/i.exec(raw);
+        if (statusLine) current.status = planStatusMap[statusLine[1].toLowerCase()] ?? current.status;
+      }
+    }
+    const checkbox = /^\s*[-*+]\s+\[([ xX~!>-])\]\s+(.+?)\s*$/.exec(raw);
+    if (checkbox) {
+      const mark = checkbox[1].toLowerCase();
+      const status = mark === 'x' ? 'done' : mark === '~' || mark === '>' ? 'in_progress' : mark === '!' ? 'failed' : mark === '-' ? 'skipped' : 'pending';
+      checkboxes.push({ title: checkbox[2].replace(/\*\*/g, '').trim(), status });
+    }
+  }
+  const list = slices.length ? slices.map(({ id, title, status }) => ({ title: `${id} ${title}`.trim(), status })) : checkboxes;
+  return list.slice(0, 12);
+}
