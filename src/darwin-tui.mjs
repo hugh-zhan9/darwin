@@ -1,7 +1,7 @@
 // Darwin's terminal presentation only. No filesystem, model, or permission actions.
 import { homedir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
-import { DEFAULT_LANGUAGE, normalizeLanguage, uiText } from './darwin-i18n.mjs';
+import { DEFAULT_LANGUAGE, DEFAULT_STATUS_LINE_ITEMS, normalizeLanguage, uiText } from './darwin-i18n.mjs';
 
 const CSI='\x1b[';
 const resetStyle=CSI+'0m';
@@ -378,32 +378,45 @@ const visibleAgents=(header,agentNav=-1)=>{
 const uuidV7Re=/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const shortSessionId=id=>id.length>8?(uuidV7Re.test(id)?id.slice(-8):id.slice(0,8)):id;
 
-function buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth,t=uiText()}){
+function buildStatusLine({left,extras=[],cwd,sessionId,baseRight,navLabel,contentWidth}){
   const fullRight=navLabel?[baseRight,navLabel].filter(Boolean).join(sep):baseRight;
-  const fullSession=sessionId?t.sessionPrefix+sessionId:'';
-  const shortSession=sessionId?t.sessionPrefix+shortSessionId(sessionId):'';
+  const fullSession=sessionId||'';
+  const shortSession=sessionId?shortSessionId(sessionId):'';
   const minCwd=cwd?Math.min(4,cells(cwd)):0;
-  const tryFit=(sessionTag,rightText,{requireFullCwd=false,cwdMin=0}={})=>{
+  const tryFit=(sessionTag,rightText,{requireFullCwd=false,cwdMin=0,extraCount=extras.length}={})=>{
     const rightWidth=rightText?cells(rightText):0;
-    if(rightWidth&&cells(left)+rightWidth+(left?2:0)>contentWidth)return null;
-    const avail=contentWidth-cells(left)-(rightWidth?rightWidth+2:0);
-    const needSession=sessionTag?cells(sessionTag)+(left?sep.length:0):0;
+    const baseParts=left?[left]:[];
+    for(let i=0;i<extraCount;i++)baseParts.push(extras[i]);
+    const baseText=baseParts.join(sep);
+    if(rightWidth&&cells(baseText)+rightWidth+(baseText?2:0)>contentWidth)return null;
+    const avail=contentWidth-cells(baseText)-(rightWidth?rightWidth+2:0);
+    if(avail<0)return null;
+    const needSession=sessionTag?cells(sessionTag)+(baseText?sep.length:0):0;
     if(sessionTag&&avail<needSession)return null;
-    const parts=left?[left]:[];
+    const parts=[...baseParts];
     if(cwd){
-      const cwdBudget=avail-needSession-(parts.length||sessionTag?sep.length:0);
+      const sepBeforeCwd=parts.length?sep.length:0;
+      const sepBetweenCwdAndSession=sessionTag&&!baseText?sep.length:0;
+      const cwdBudget=avail-needSession-sepBeforeCwd-sepBetweenCwdAndSession;
       const needed=requireFullCwd?cells(cwd):Math.min(cwdMin,cells(cwd));
       if(cwdBudget>=needed&&cwdBudget>=minCwd)parts.push(clipPath(cwd,cwdBudget));
       else if(requireFullCwd||cwdMin>0)return null;
     }
     if(sessionTag)parts.push(sessionTag);
     const text=parts.join(sep);
-    return rightWidth?text+' '.repeat(contentWidth-cells(text)-rightWidth)+rightText:text;
+    return rightWidth?text+' '.repeat(Math.max(0,contentWidth-cells(text)-rightWidth))+rightText:text;
+  };
+  const tryWithExtras=(sessionTag,rightText,opts={})=>{
+    for(let extraCount=extras.length;extraCount>=0;extraCount--){
+      const fitted=tryFit(sessionTag,rightText,{...opts,extraCount});
+      if(fitted!==null)return fitted;
+    }
+    return null;
   };
   if(!sessionId){
     const rightText=fullRight&&cells(left)+cells(fullRight)+(left?2:0)<=contentWidth?fullRight:
       baseRight&&cells(left)+cells(baseRight)+(left?2:0)<=contentWidth?baseRight:'';
-    return tryFit('',rightText)??left;
+    return tryWithExtras('',rightText)??tryFit('',rightText,{extraCount:0})??left;
   }
   const compactMin=cwd?Math.min(8,cells(cwd)):0;
   return (
@@ -411,14 +424,20 @@ function buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth,t=u
     tryFit(fullSession,fullRight,{cwdMin:compactMin})??
     tryFit(shortSession,fullRight,{requireFullCwd:true})??
     tryFit(shortSession,fullRight)??
-    tryFit(fullSession,baseRight,{requireFullCwd:true})??
-    tryFit(fullSession,baseRight,{cwdMin:compactMin})??
-    tryFit(shortSession,baseRight,{requireFullCwd:true})??
-    tryFit(shortSession,baseRight)??
-    tryFit(fullSession,'')??
-    tryFit(shortSession,'')??
-    tryFit('',baseRight)??
-    tryFit('','')??
+    (extras.length?(
+      tryWithExtras(fullSession,fullRight,{requireFullCwd:true})??
+      tryWithExtras(fullSession,fullRight,{cwdMin:compactMin})??
+      tryWithExtras(shortSession,fullRight,{requireFullCwd:true})??
+      tryWithExtras(shortSession,fullRight)
+    ):null)??
+    tryWithExtras(fullSession,baseRight,{requireFullCwd:true})??
+    tryWithExtras(fullSession,baseRight,{cwdMin:compactMin})??
+    tryWithExtras(shortSession,baseRight,{requireFullCwd:true})??
+    tryWithExtras(shortSession,baseRight)??
+    tryWithExtras(fullSession,'')??
+    tryWithExtras(shortSession,'')??
+    tryWithExtras('',baseRight)??
+    tryWithExtras('','')??
     left
   );
 }
@@ -695,18 +714,35 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   const state=line(header.state), access=line(header.mode), model=line(header.model), cwd=compactHome(header.cwd), sessionId=line(header.sessionId);
   const agentMode=Object.hasOwn(modeTones,access);
   const accessLabel=kind==='approval'||!agentMode?line(header.permissions)||access:access;
-  const modeLabel=accessLabel?'● '+accessLabel:'';
-  const context=line(header.context), fixed=[modeLabel,context].filter(Boolean);
+  const enabledStatus=new Set(Array.isArray(header.statusLine)?header.statusLine:DEFAULT_STATUS_LINE_ITEMS);
+  const showMode=enabledStatus.has('mode')||kind==='approval'||(!agentMode&&Boolean(line(header.permissions)));
+  const modeLabel=showMode&&accessLabel?'● '+accessLabel:'';
+  const shownModel=enabledStatus.has('model')?model:'';
+  const context=enabledStatus.has('context')?line(header.context):'';
+  const fixed=[modeLabel,context].filter(Boolean);
   const modelWidth=contentWidth-cells(fixed.join(sep))-(fixed.length?sep.length:0);
-  const left=clip([modeLabel,clipPath(model,Math.max(0,modelWidth)),context].filter(Boolean).join(sep),contentWidth);
+  const left=clip([modeLabel,shownModel?clipPath(shownModel,Math.max(0,modelWidth)):'',context].filter(Boolean).join(sep),contentWidth);
+  const extras=[];
+  if(enabledStatus.has('git-branch')&&line(header.gitBranch))extras.push('git:'+line(header.gitBranch));
+  if(enabledStatus.has('vision-model')&&line(header.visionModel))extras.push('eye:'+line(header.visionModel));
+  if(enabledStatus.has('speed-tier')&&line(header.speedTier))extras.push('speed:'+line(header.speedTier));
+  if(enabledStatus.has('context-used')&&line(header.contextUsed))extras.push(line(header.contextUsed));
+  if(enabledStatus.has('total-input-tokens')&&line(header.totalInputTokens))extras.push('in '+line(header.totalInputTokens));
+  if(enabledStatus.has('total-output-tokens')&&line(header.totalOutputTokens))extras.push('out '+line(header.totalOutputTokens));
+  if(enabledStatus.has('darwin-version')&&line(header.version))extras.push('v'+line(header.version));
   const streaming=header.streaming===true, thinking=header.thinking===true||header.modelPending===true;
   const elapsed=Math.max(0,now-activitySince);
   const baseRight=streaming||thinking?`${spinnerAt(elapsed)} ${(elapsed/1000).toFixed(1)}s`:
-    composing?[...(normal&&header.canCyclePermission===true?[t.modeShiftTab]:[]),t.detailsShortcut].join(sep):'';
+    composing&&enabledStatus.has('shortcuts')?[...(normal&&header.canCyclePermission===true?[t.modeShiftTab]:[]),t.detailsShortcut].join(sep):'';
   const navLabel=agents.length&&agentNav<0&&composing&&!streaming&&!thinking?
     (subagent?(activeAgent?.kind==='room'?t.navEscRoom:t.navEscAgent):(agents.some(agent=>agent.kind==='room')?t.navRoom:t.navAgents)):'';
-  const status=buildStatusLine({left,cwd,sessionId,baseRight,navLabel,contentWidth,t});
-  const statusRow=[status,agentMode?modeTones[access]:'muted',modeLabel.length];
+  const status=buildStatusLine({
+    left,extras,
+    cwd:enabledStatus.has('cwd')?cwd:'',
+    sessionId:enabledStatus.has('session-id')?sessionId:'',
+    baseRight,navLabel,contentWidth,
+  });
+  const statusRow=[status,modeLabel&&agentMode?modeTones[access]:'muted',modeLabel.length];
   const {attempt,maxRetries}=header.modelRetry??{};
   const retry=Number.isSafeInteger(attempt)&&Number.isSafeInteger(maxRetries)&&attempt>=1&&attempt<=maxRetries&&maxRetries<=10;
   const runtime=streaming?t.streaming:thinking?(retry?t.retrying(attempt,maxRetries):t.thinking):
@@ -723,8 +759,8 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   const frameBox=h>=6, rule=['─'.repeat(contentWidth),'rule'];
   const viewPrefix=activeAgent?.kind==='command'?t.viewCommand:activeAgent?.kind==='room'?t.viewRoom:t.viewSubagent;
   const topSession=sessionId&&!subagent?(
-    cells([brand,cwd,t.sessionPrefix+sessionId].filter(Boolean).join(' · '))<=contentWidth?t.sessionPrefix+sessionId:
-      sessionId.length>8&&cells([brand,cwd,t.sessionPrefix+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=contentWidth?t.sessionPrefix+shortSessionId(sessionId):''
+    cells([brand,cwd,sessionId].filter(Boolean).join(' · '))<=contentWidth?sessionId:
+      sessionId.length>8&&cells([brand,cwd,shortSessionId(sessionId)].filter(Boolean).join(' · '))<=contentWidth?shortSessionId(sessionId):''
   ):'';
   const location=subagent?viewPrefix+line(activeAgent?.label??activeAgentId)+
     (agentNav<0?t.escSwitchHint:''):[cwd,topSession].filter(Boolean).join(' · ');
@@ -780,8 +816,8 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
     h>=logo.length+1+footer.length+hintRows){
     const infoWidth=contentWidth-logoGutter;
     const welcomeCwd=sessionId?(
-      cells([cwd,t.sessionPrefix+sessionId].filter(Boolean).join(' · '))<=infoWidth?[cwd,t.sessionPrefix+sessionId].filter(Boolean).join(' · '):
-        cells([cwd,t.sessionPrefix+shortSessionId(sessionId)].filter(Boolean).join(' · '))<=infoWidth?[cwd,t.sessionPrefix+shortSessionId(sessionId)].filter(Boolean).join(' · '):cwd
+      cells([cwd,sessionId].filter(Boolean).join(' · '))<=infoWidth?[cwd,sessionId].filter(Boolean).join(' · '):
+        cells([cwd,shortSessionId(sessionId)].filter(Boolean).join(' · '))<=infoWidth?[cwd,shortSessionId(sessionId)].filter(Boolean).join(' · '):cwd
     ):cwd;
     const welcome=[`Darwin CLI ${line(header.version)||'0.1.0'}`,
       [model||t.welcomeNoModel,line(header.metaSummary)].filter(Boolean).join(' · '),welcomeCwd,
@@ -795,20 +831,21 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
   let nextSuggestionStart=0, suggestionPageSize=1;
   if(picker){
     const room=h-top.length-footer.length-(h>=8?1:0);
-    const divider=frameBox&&room>=5, title=room>=2, filter=picker.searchable&&room>=3, help=room>=4;
-    const base=Number(divider)+Number(title)+Number(filter)+Number(help);
+    const hasSub=Boolean(picker.subtitle);
+    const divider=frameBox&&room>=5, title=room>=2, subtitle=hasSub&&room>=6, filter=picker.searchable&&room>=3, help=room>=4;
+    const base=Number(divider)+Number(title)+Number(subtitle)+Number(filter)+Number(help);
     const preview=picker.preview.slice(0,Math.min(6,Math.max(0,room-base-1)));
     const desiredChoices=Math.min(8,Math.max(1,picker.choices.length));
     let slack=Math.max(0,room-base-preview.length-desiredChoices);
     const bottomDivider=frameBox&&slack>=1;
     slack-=Number(bottomDivider);
-    const gapTop=slack>=1&&(title||filter||preview.length>0);
+    const gapTop=slack>=1&&(title||subtitle||filter||preview.length>0);
     slack-=Number(gapTop);
     const gapBottom=help&&slack>=1;
     const limit=Math.min(8,Math.max(1,room-base-preview.length-Number(bottomDivider)-Number(gapTop)-Number(gapBottom)));
     const start=Math.max(0,picker.selected-limit+1);
     const visible=picker.choices.slice(start,start+limit);
-    const rawLabels=visible.map(({label})=>line(label));
+    const rawLabels=visible.map(item=>(picker.multi?(picker.checked?.has(item.value)?'[x] ':'[ ] '):'')+line(item.label));
     const badges=visible.map(({badge})=>badge?'  ['+line(badge)+']':'');
     const descs=visible.map(({description})=>line(description));
     const maxDesc=Math.max(0,...descs.map(cells));
@@ -822,18 +859,21 @@ function buildDarwinLayout({columns=80,rows=24,header={},entries=[],showDetails=
       const desc=descs[i]?' '.repeat(Math.max(2,labelWidth+4-cells(label)))+descs[i]:'';
       return [label+desc,selected?'accent':'plain',desc?label.length:undefined];
     });
-    const keys=picker.searchable?'':picker.items.map(item=>item.key).filter(key=>key&&clusters(key).length===1).join('/');
+    const keys=picker.searchable||picker.multi?'':picker.items.map(item=>item.key).filter(key=>key&&clusters(key).length===1).join('/');
     const range=picker.choices.length>visible.length?`${start+1}–${start+visible.length}/${picker.choices.length} · `:'';
-    const filterText=t.pickerFilter+picker.query;
+    const filterEmpty=picker.multi&&!picker.query;
+    const filterText=filterEmpty?t.pickerSearchPlaceholder:t.pickerFilter+picker.query;
+    const helpLine=picker.multi?t.pickerMultiHelp:(keys?t.pickerDirect(keys):'')+t.pickerHelp;
     hints=[...(divider?[rule]:[]),...(title?[[line(picker.title),'accent']]:[]),
-      ...preview.map(text=>['  '+text,diffTone(text)]),...(filter?[[filterText,'plain']]:[]),
+      ...(subtitle?[[line(picker.subtitle),'muted']]:[]),
+      ...preview.map(text=>['  '+text,diffTone(text)]),...(filter?[[filterText,filterEmpty?'muted':'plain']]:[]),
       ...(gapTop?[['','plain']]:[]),
       ...(choices.length?choices:[[t.pickerEmpty,'muted']]),
       ...(gapBottom?[['','plain']]:[]),
-      ...(help?[['  '+range+(keys?t.pickerDirect(keys):'')+t.pickerHelp,'muted']]:[]),
+      ...(help?[['  '+range+helpLine,'muted']]:[]),
       ...(bottomDivider?[rule]:[])];
-    pickerRow=Number(divider)+Number(title)+preview.length+(filter?0:Number(gapTop)+picker.selected-start);
-    if(filter)pickerColumn=cells(clip(filterText,contentWidth))+1;
+    pickerRow=Number(divider)+Number(title)+Number(subtitle)+preview.length+(filter?0:Number(gapTop)+picker.selected-start);
+    if(filter)pickerColumn=filterEmpty?1:cells(clip(filterText,contentWidth))+1;
   }else if(suggestions.length){
     const selected=Math.min(suggestionIndex,matches.length-1);
     const room=h-top.length-footer.length-(entries.length?2:1);
@@ -1390,6 +1430,11 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       return;
     }
     if(token===CSI+'5~'||token===CSI+'6~'){
+      if(kind==='pick'){
+        const dir=token===CSI+'5~'?-1:1;
+        pending.selected=Math.max(0,Math.min(pending.selected+dir*8,Math.max(0,pending.choices.length-1)));
+        return;
+      }
       if(composing){
         refreshMenu();
         if(menu&&menu.matches.length>1){
@@ -1409,17 +1454,42 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     if(!pending&&!busy)return;
     if(kind==='pick'){
       if(token===CSI+'A')pending.selected=Math.max(0,pending.selected-1);
-      else if(token===CSI+'B')pending.selected=Math.max(0,Math.min(pending.selected+1,pending.choices.length-1));
-      else if(token==='\r'){
+      else if(token===CSI+'B')pending.selected=Math.max(0,Math.min(pending.selected+1,Math.max(0,pending.choices.length-1)));
+      else if(pending.multi&&token===' '){
         const item=pending.choices[pending.selected];
-        if(item)settle(item.value);
+        if(item){
+          if(pending.checked.has(item.value))pending.checked.delete(item.value);
+          else pending.checked.add(item.value);
+          pending.onChange?.(pending.items.filter(it=>pending.checked.has(it.value)).map(it=>it.value));
+        }
+      }else if(token==='\r'){
+        if(pending.multi){
+          settle(pending.items.filter(it=>pending.checked.has(it.value)).map(it=>it.value));
+        }else{
+          const item=pending.choices[pending.selected];
+          if(item)settle(item.value);
+        }
       }else if(pending.searchable){
         if(token==='\x7f'||token==='\b')pending.query=clusters(pending.query).slice(0,-1).join('');
         else if(!/[\u0000-\u001f\u007f-\u009f]/u.test(token))pending.query=(pending.query+scrub(token)).slice(0,10000);
         else return;
-        pending.choices=pending.items.filter(({label,description,searchText})=>fuzzy(pending.query,`${label} ${description??''} ${searchText??''}`));
+        const q=pending.query.trim().toLowerCase();
+        pending.choices=pending.items
+          .filter(({label,description,searchText})=>fuzzy(pending.query,`${label} ${description??''} ${searchText??''}`))
+          .sort((a,b)=>{
+            if(!q)return 0;
+            const rank=it=>{
+              const lbl=String(it.label??'').toLowerCase();
+              const extra=`${it.description??''} ${it.searchText??''}`.toLowerCase();
+              if(lbl.includes(q))return 0;
+              if(fuzzy(q,lbl))return 1;
+              if(extra.includes(q))return 2;
+              return 3;
+            };
+            return rank(a)-rank(b);
+          });
         pending.selected=0;
-      }else if(clusters(token).length===1){
+      }else if(!pending.multi&&clusters(token).length===1){
         const item=pending.items.find(({key})=>key?.toLowerCase()===token.toLowerCase());
         if(item)settle(item.value);
       }
@@ -1642,13 +1712,14 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
         else paint();
       });
     },
-    pick({title,items,searchable=true,preview,signal}){
+    pick({title,subtitle,items,searchable=true,multi=false,selectedValues,onChange,preview,signal}){
       if(closed||signal?.aborted)return Promise.resolve(null);
       if(pending)throw new Error('Darwin TUI is already waiting for input.');
       return new Promise(resolve=>{
         const abort=()=>settle(null);
         const previewText=Array.isArray(preview)?preview.join('\n'):preview;
-        pending={kind:'pick',title,items,choices:items,searchable,query:'',selected:0,
+        pending={kind:'pick',title,subtitle:subtitle?line(subtitle):'',items,choices:items,searchable,multi:Boolean(multi),
+          checked:multi?new Set(selectedValues??[]):null,onChange:typeof onChange==='function'?onChange:null,query:'',selected:0,
           preview:previewText?scrub(previewText).split('\n').slice(0,6):[],signal,resolve,abort,savedDraft:[draft,caret]};
         draft=[];caret=0;agentNav=-1;views.get(activeView).offset=0;
         signal?.addEventListener('abort',abort,{once:true});

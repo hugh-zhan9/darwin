@@ -17,7 +17,7 @@ import { createExternalAgentSession, EXTERNAL_AGENTS, resolveSubagentProfile } f
 import { runTea } from './darwin-tea.mjs';
 import { clipTrace, createTraceLogger, formatTraceDisplay, hasUnverifiedActionClaim } from './darwin-trace.mjs';
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
-import { DEFAULT_LANGUAGE, LANGUAGES, normalizeLanguage, uiText } from './darwin-i18n.mjs';
+import { DEFAULT_LANGUAGE, DEFAULT_STATUS_LINE_ITEMS, LANGUAGES, normalizeLanguage, normalizeStatusLine, STATUS_LINE_ITEMS, uiText } from './darwin-i18n.mjs';
 import { DEFAULT_VISION_MODE, describeImagesWithVision, formatVisionContextBlock, isImageUnsupportedError, matchAvailableModel, normalizeNonVisionModels, normalizeVisionMode, normalizeVisionModel, shouldProxyVision, shortModelName, stripImageBlocksFromMessages } from './darwin-vision.mjs';
 import { createDarwinTools, createWorkbenchClient, expandSkillPrompt, formatRoomMessage, formatRoomStatus, formatSkillsForDisplay, formatSkillsSystemPrompt, isRoomFailureMessage, loadDarwinSkills, mentionsRoomUser, openDarwinMcp, roomStateLabel } from './darwin-workflow-bridge.mjs';
 import { clarifyPrompt, execPrompt, parsePlanSteps, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from './darwin-workflows.mjs';
@@ -61,6 +61,7 @@ const commandSpecs = [
   { name: '/compact', takesArg: false },
   { name: '/session', takesArg: false },
   { name: '/setting', takesArg: false },
+  { name: '/statusline', takesArg: false },
   { name: '/resume', takesArg: false },
   { name: '/clear', takesArg: false },
   { name: '/exit', takesArg: false },
@@ -96,7 +97,12 @@ export function loadCliSettings(stateDir, config = {}) {
     ...(Array.isArray(config?.nonVisionModels) ? config.nonVisionModels : []),
     ...(Array.isArray(saved.nonVisionModels) ? saved.nonVisionModels : []),
   ]);
-  return { ...saved, language, visionModel, visionMode, nonVisionModels };
+  const statusLine = Object.hasOwn(saved, 'statusLine') && Array.isArray(saved.statusLine)
+    ? normalizeStatusLine(saved.statusLine)
+    : Array.isArray(config?.statusLine)
+      ? normalizeStatusLine(config.statusLine)
+      : [...DEFAULT_STATUS_LINE_ITEMS];
+  return { ...saved, language, visionModel, visionMode, nonVisionModels, statusLine };
 }
 
 export function saveCliSettings(stateDir, patch) {
@@ -1083,6 +1089,8 @@ export async function runDarwinCli({
   let visionModel = initialSettings.visionModel;
   let visionMode = initialSettings.visionMode;
   let nonVisionModels = initialSettings.nonVisionModels;
+  let statusLine = initialSettings.statusLine;
+  let gitBranchCache = { value: '', expiresAt: 0 };
   const getVisionConfig = () => ({ visionModel, visionMode, nonVisionModels });
   const t = () => uiText(language);
   const inputEnded = new AbortController();
@@ -1130,18 +1138,63 @@ export async function runDarwinCli({
     return Boolean(active?.subagents?.list().length || commandRuns.size || mountedRooms.size);
   }
 
+  function formatCompactTokens(value) {
+    if (!Number.isFinite(value) || value < 0) return '';
+    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+    if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+    return String(Math.round(value));
+  }
+
+  function currentGitBranch() {
+    const now = Date.now();
+    if (now < gitBranchCache.expiresAt) return gitBranchCache.value;
+    let branch = '';
+    try {
+      const res = spawnSync('git', ['--no-optional-locks', '-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+        encoding: 'utf8',
+        timeout: 500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (res.status === 0) branch = String(res.stdout ?? '').trim();
+      if (branch === 'HEAD') {
+        const sha = spawnSync('git', ['--no-optional-locks', '-C', cwd, 'rev-parse', '--short', 'HEAD'], {
+          encoding: 'utf8',
+          timeout: 500,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        if (sha.status === 0) branch = String(sha.stdout ?? '').trim();
+      }
+    } catch { /* Not a Git repo or git unavailable. */ }
+    gitBranchCache = { value: branch, expiresAt: now + 5_000 };
+    return branch;
+  }
+
   function updateHeader() {
     if (!ui) return;
     const tr = t();
     const { session } = active;
     const { provider, id } = session.model;
-    const percent = session.getContextUsage()?.percent;
+    const usage = session.getContextUsage?.();
+    const percent = usage?.percent;
+    const stats = typeof session.getSessionStats === 'function' ? session.getSessionStats() : null;
     const tags = [session.thinkingLevel && session.thinkingLevel !== 'off' ? session.thinkingLevel : '',
       active.getSpeed() !== 'default' ? active.getSpeed() : ''].filter(Boolean);
-    ui.setHeader({ version: darwinVersion, cwd, sessionId: session.sessionId, language,
+    const contextUsed = Number.isFinite(usage?.tokens) && Number.isFinite(usage?.contextWindow) && usage.contextWindow > 0
+      ? `${formatCompactTokens(usage.tokens)}/${formatCompactTokens(usage.contextWindow)}` : '';
+    const totalInputTokens = stats?.tokens ? formatCompactTokens(stats.tokens.input ?? 0) : '0';
+    const totalOutputTokens = stats?.tokens ? formatCompactTokens(stats.tokens.output ?? 0) : '0';
+    ui.setHeader({
+      version: darwinVersion, cwd, sessionId: session.sessionId, language, statusLine,
       model: `${provider}/${id}${tags.length ? ` (${tags.join(' · ')})` : ''}`, mode: tr.modes[active.getMode()],
       canCyclePermission: true, context: percent == null ? '' : tr.context(Math.round(percent)),
-      metaSummary: tr.metaSummary(active.skillCount, active.mcp.tools.length) });
+      gitBranch: statusLine.includes('git-branch') ? currentGitBranch() : '',
+      visionModel: visionModel ? shortModelName(visionModel) : '',
+      speedTier: active.getSpeed(),
+      contextUsed,
+      totalInputTokens,
+      totalOutputTokens,
+      metaSummary: tr.metaSummary(active.skillCount, active.mcp.tools.length),
+    });
   }
 
   function syncAgents(background = []) {
@@ -2417,6 +2470,7 @@ export async function runDarwinCli({
                 { value: 'language', label: tr.settingLanguageLabel, description: tr.settingLanguageDesc(tr.langName) },
                 { value: 'vision', label: tr.settingVisionLabel, description: tr.settingVisionDesc(visionModel, visionMode) },
                 ...(visionModel ? [{ value: 'vision-mode', label: tr.settingVisionModeLabel, description: tr.settingVisionModeDesc(visionMode) }] : []),
+                { value: 'statusline', label: tr.settingStatusLineLabel, description: tr.settingStatusLineDesc(statusLine.length) },
               ],
             });
             if (settingKey === 'language') {
@@ -2430,6 +2484,9 @@ export async function runDarwinCli({
             } else if (settingKey === 'vision-mode') {
               nextVisionMode = await pickVisionMode();
               if (nextVisionMode === null) break;
+            } else if (settingKey === 'statusline') {
+              await runCommand('/statusline', { busy });
+              break;
             } else break;
           } else {
             const [first, second, extra] = parts;
@@ -2493,12 +2550,83 @@ export async function runDarwinCli({
           if (updateVision) {
             const { path: settingsPath } = saveCliSettings(options.stateDir, { visionModel: nextVision });
             visionModel = nextVision;
+            updateHeader();
             show(t().settingVisionSaved(visionModel, visionMode, settingsPath));
           }
           if (nextVisionMode) {
             const { path: settingsPath } = saveCliSettings(options.stateDir, { visionMode: nextVisionMode });
             visionMode = nextVisionMode;
             show(t().settingVisionModeSaved(visionMode, settingsPath));
+          }
+          break;
+        }
+        case '/statusline': {
+          const arg = value.trim();
+          let nextItems = null;
+          if (!arg) {
+            if (!ui) {
+              show([
+                `${tr.settingStatusLineLabel}: ${statusLine.join(', ') || '(none)'}`,
+                `Available: ${STATUS_LINE_ITEMS.join(', ')}`,
+                tr.statusLineUsage,
+              ].join('\n'));
+              break;
+            }
+            const previous = [...statusLine];
+            const picked = await pick({
+              title: tr.statusLineTitle,
+              subtitle: tr.statusLineSubtitle,
+              searchable: true,
+              multi: true,
+              selectedValues: statusLine,
+              signal,
+              items: STATUS_LINE_ITEMS.map(id => ({
+                value: id,
+                label: id,
+                description: tr.statusLineItems[id] ?? '',
+              })),
+              onChange: previewItems => {
+                statusLine = previewItems;
+                updateHeader();
+              },
+            });
+            if (picked === null) {
+              statusLine = previous;
+              updateHeader();
+              break;
+            }
+            nextItems = picked;
+          } else if (['reset', 'default', '默认', '重置'].includes(arg.toLowerCase())) {
+            nextItems = [...DEFAULT_STATUS_LINE_ITEMS];
+          } else if (['none', 'off', 'clear', '清空', '关闭'].includes(arg.toLowerCase())) {
+            nextItems = [];
+          } else {
+            const tokens = arg.split(/[\s,]+/).filter(Boolean);
+            const incremental = tokens.every(tok => tok.startsWith('+') || tok.startsWith('-'));
+            if (incremental) {
+              const set = new Set(statusLine);
+              const bad = [];
+              for (const tok of tokens) {
+                const op = tok[0];
+                const id = tok.slice(1).toLowerCase();
+                if (!STATUS_LINE_ITEMS.includes(id)) bad.push(tok);
+                else if (op === '+') set.add(id);
+                else set.delete(id);
+              }
+              if (bad.length) throw new Error(tr.statusLineUnknown(bad));
+              nextItems = STATUS_LINE_ITEMS.filter(id => set.has(id));
+            } else {
+              const normalized = tokens.map(tok => tok.toLowerCase());
+              const bad = normalized.filter(id => !STATUS_LINE_ITEMS.includes(id));
+              if (bad.length) throw new Error(tr.statusLineUnknown(bad));
+              nextItems = normalizeStatusLine(normalized);
+            }
+          }
+          if (nextItems !== null) {
+            const { path: settingsPath } = saveCliSettings(options.stateDir, { statusLine: nextItems });
+            statusLine = nextItems;
+            updateHeader();
+            show(t().statusLineSaved(statusLine, settingsPath));
           }
           break;
         }

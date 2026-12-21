@@ -579,24 +579,25 @@ test('footer shows full session UUID when wide, short session ID on medium/narro
   const shortId=sessionId.slice(0,8);
   const header={mode:'Plan',model:'fixture/local',context:'ctx 18%',cwd:'/Users/demo/workspace/projects/demo',canCyclePermission:true,sessionId};
   const wide=renderDarwinFrame({columns:160,rows:30,header});
-  assert.match(wide.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/workspace/projects/demo  ·  session ${sessionId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
-  assert.ok(wide.lines.slice(1,6).join('\n').includes(`session ${sessionId}`));
-  const compactWide=renderDarwinFrame({columns:140,rows:30,header});
-  assert.match(compactWide.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/…/demo  ·  session ${sessionId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
-  const mediumShort=renderDarwinFrame({columns:132,rows:30,header});
-  assert.match(mediumShort.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/workspace/projects/demo  ·  session ${shortId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
+  assert.match(wide.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/workspace/projects/demo  ·  ${sessionId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
+  assert.ok(wide.lines.slice(1,6).join('\n').includes(`· ${sessionId}`));
+  assert.ok(!wide.lines.at(-1).includes('session '));
+  const compactWide=renderDarwinFrame({columns:132,rows:30,header});
+  assert.match(compactWide.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/…/demo  ·  ${sessionId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
+  const mediumShort=renderDarwinFrame({columns:124,rows:30,header});
+  assert.match(mediumShort.lines.at(-1),new RegExp(`^● Plan  ·  fixture/local  ·  ctx 18%  ·  ~/workspace/projects/demo  ·  ${shortId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
   const longModelHeader={...header,model:'magpie/jarvisai/gpt-6.1-sol (high)',cwd:'/Users/demo/project/trs'};
   const medium=renderDarwinFrame({columns:140,rows:30,header:longModelHeader});
-  assert.match(medium.lines.at(-1),new RegExp(`^● Plan  ·  magpie/jarvisai/gpt-6\\.1-sol \\(high\\)  ·  ctx 18%  ·  ~/project/trs  ·  session ${shortId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
-  const narrow=renderDarwinFrame({columns:60,rows:25,header});
-  assert.equal(narrow.lines.at(-1),`● Plan  ·  fixture/local  ·  ctx 18%  ·  session ${shortId}`);
+  assert.match(medium.lines.at(-1),new RegExp(`^● Plan  ·  magpie/jarvisai/gpt-6\\.1-sol \\(high\\)  ·  ctx 18%  ·  ~/project/trs  ·  ${shortId}  +Shift\\+Tab mode  ·  Ctrl\\+O details$`));
+  const narrow=renderDarwinFrame({columns:52,rows:25,header});
+  assert.equal(narrow.lines.at(-1),`● Plan  ·  fixture/local  ·  ctx 18%  ·  ${shortId}`);
   const ultraNarrow=renderDarwinFrame({columns:26,rows:14,header});
   assert.ok(!ultraNarrow.lines.at(-1).includes(shortId));
   const withEntry=renderDarwinFrame({columns:132,rows:24,header,entries:[{text:'hello',tone:'user'}]});
-  assert.equal(withEntry.lines[0],`◆ Darwin · ~/workspace/projects/demo · session ${sessionId}`);
+  assert.equal(withEntry.lines[0],`◆ Darwin · ~/workspace/projects/demo · ${sessionId}`);
   const v7='01a29726-29e3-7724-aba1-42ee556a56cb';
   const v7Medium=renderDarwinFrame({columns:140,rows:30,header:{...longModelHeader,sessionId:v7}});
-  assert.match(v7Medium.lines.at(-1),/session 556a56cb  +Shift\+Tab mode  ·  Ctrl\+O details$/);
+  assert.match(v7Medium.lines.at(-1),/·  556a56cb  +Shift\+Tab mode  ·  Ctrl\+O details$/);
 });
 
 test('transcript visually separates user, model, tools and non-persistent pending state',t=>{
@@ -1491,4 +1492,71 @@ test('live steps checklist renders tree states, activity subtitle, animation and
 
   tui.setSteps([]);
   assert.doesNotMatch(screen(output).join('\n'),/1\/3 steps|Reproduce all three/);
+});
+
+test('multi-select checkbox picker filters, toggles with Space, notifies onChange, and supports Enter/Esc',async t=>{
+  const {input,output,tui}=fixture(t);
+  output.columns=100;output.rows=24;output.emit('resize');
+  const changes=[];
+  const items=[
+    {value:'mode',label:'mode',description:'Permission mode'},
+    {value:'model',label:'model',description:'Active model'},
+    {value:'git-branch',label:'git-branch',description:'Current Git branch'},
+    {value:'total-output-tokens',label:'total-output-tokens',description:'Total output tokens'},
+  ];
+  const answer=tui.pick({
+    title:'Configure Status Line',
+    subtitle:'Select which items to display in the status line.',
+    items,searchable:true,multi:true,selectedValues:['mode','model'],
+    onChange:values=>changes.push(values),
+  });
+  let text=screen(output).join('\n');
+  assert.match(text,/Configure Status Line\nSelect which items to display in the status line\.\nType to search/);
+  assert.match(text,/❯ \[x\] mode\s+Permission mode/);
+  assert.match(text,/  \[ \] git-branch\s+Current Git branch/);
+  assert.match(text,/Space toggle · ↑↓ select · Enter save · Esc cancel/);
+
+  // Space unchecks `mode` and triggers live onChange.
+  input.send(' ');
+  assert.deepEqual(changes.at(-1),['model']);
+  assert.match(screen(output).join('\n'),/❯ \[ \] mode/);
+
+  // Typing filters list while preserving checked state; Space toggles filtered item.
+  input.send('output');
+  text=screen(output).join('\n');
+  assert.match(text,/Filter: output/);
+  assert.match(text,/❯ \[ \] total-output-tokens/);
+  input.send(' ');
+  assert.deepEqual(changes.at(-1),['model','total-output-tokens']);
+  assert.match(screen(output).join('\n'),/❯ \[x\] total-output-tokens/);
+
+  input.send('\r');
+  assert.deepEqual(await answer,['model','total-output-tokens']);
+
+  // Esc cancels and returns null.
+  const cancelled=tui.pick({title:'Configure Status Line',items,searchable:true,multi:true,selectedValues:['mode']});
+  input.send(' ');
+  input.send('\x1b');
+  await wait(60);
+  assert.equal(await cancelled,null);
+});
+
+test('status line renders only selected items including optional git, vision, token, and version metrics',()=>{
+  const base={
+    mode:'Auto-edit',model:'fixture/sol',context:'ctx 20%',cwd:'/Users/demo/project/darwin',
+    sessionId:'01a29726-29e3-7724-aba1-42ee556a56cb',canCyclePermission:true,
+    gitBranch:'main',visionModel:'grok-4.7',speedTier:'ultrafast',contextUsed:'24.0k/128k',
+    totalInputTokens:'12.4k',totalOutputTokens:'3.1k',version:'0.1.0',
+  };
+  const minimal=renderDarwinFrame({columns:140,rows:24,header:{...base,statusLine:['model','session-id']}});
+  assert.equal(minimal.lines.at(-1),'fixture/sol  ·  01a29726-29e3-7724-aba1-42ee556a56cb');
+
+  const rich=renderDarwinFrame({
+    columns:180,rows:24,
+    header:{...base,statusLine:['mode','model','git-branch','vision-model','total-input-tokens','total-output-tokens','darwin-version']},
+  });
+  assert.equal(rich.lines.at(-1),'● Auto-edit  ·  fixture/sol  ·  git:main  ·  eye:grok-4.7  ·  in 12.4k  ·  out 3.1k  ·  v0.1.0');
+
+  const empty=renderDarwinFrame({columns:120,rows:24,header:{...base,statusLine:[]}});
+  assert.equal(empty.lines.at(-1),'');
 });

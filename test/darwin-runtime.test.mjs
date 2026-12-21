@@ -15,6 +15,7 @@ import { buildDarwinSystemPrompt, cliSettingsPath, commands, createDarwinSession
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
 import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
+import { DEFAULT_STATUS_LINE_ITEMS } from '../src/darwin-i18n.mjs';
 import { formatVisionContextBlock, isImageUnsupportedError, matchAvailableModel, normalizeVisionModel, shouldProxyVision, stripImageBlocksFromMessages } from '../src/darwin-vision.mjs';
 import { clarifyPrompt, execPrompt, parsePlanSteps, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from '../src/darwin-workflows.mjs';
 
@@ -76,7 +77,7 @@ test('marks only argument-taking slash commands for composer completion', () => 
   assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
     ['/clarify', '/split', '/spec', '/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
-    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/session', '/setting', '/resume', '/clear', '/exit']);
+    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/session', '/setting', '/statusline', '/resume', '/clear', '/exit']);
 });
 
 test('resolveResumeSession supports exact IDs, unique prefixes and UUIDv7 short suffixes', () => {
@@ -2359,7 +2360,7 @@ test('TUI /session prints full session details and /resume + --resume accept uni
     await resumed;
     await afterResume;
     assert.match(transcript, /First saved session message/);
-    assert.ok(transcript.includes(`session ${firstId}`));
+    assert.ok(transcript.includes(`·  ${firstId}`));
 
     // /session now reports the resumed session's exact ID and file.
     const secondInfo = visible(output, new RegExp(`Session: ${firstId}`));
@@ -2455,33 +2456,41 @@ test('parsePlanSteps extracts vertical slices and checkboxes, and darwin_steps u
   }
 });
 
-test('loadCliSettings and saveCliSettings default to English, honor config fallback, and persist language and vision settings with 0600 mode', t => {
+test('loadCliSettings and saveCliSettings default to English, honor config fallback, and persist language, vision, and statusLine with 0600 mode', t => {
   const { stateDir } = fixture(t);
-  assert.deepEqual(loadCliSettings(stateDir), { language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [] });
-  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always' }), {
-    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', nonVisionModels: [],
+  assert.deepEqual(loadCliSettings(stateDir), {
+    language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [], statusLine: DEFAULT_STATUS_LINE_ITEMS,
+  });
+  assert.deepEqual(loadCliSettings(stateDir, {
+    uiLanguage: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', statusLine: ['model', 'session-id'],
+  }), {
+    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', nonVisionModels: [], statusLine: ['model', 'session-id'],
   });
   assert.deepEqual(loadCliSettings(stateDir, { language: 'zh-CN', visionModel: { provider: 'magpie', id: 'grok-4.7' } }), {
-    language: 'zh', visionModel: 'magpie/grok-4.7', visionMode: 'auto', nonVisionModels: [],
+    language: 'zh', visionModel: 'magpie/grok-4.7', visionMode: 'auto', nonVisionModels: [], statusLine: DEFAULT_STATUS_LINE_ITEMS,
   });
 
-  const saved = saveCliSettings(stateDir, { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7' });
+  const saved = saveCliSettings(stateDir, { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', statusLine: ['model', 'darwin-version'] });
   const file = cliSettingsPath(stateDir);
-  assert.deepEqual(saved, { path: file, settings: { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7' } });
+  assert.deepEqual(saved, {
+    path: file, settings: { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', statusLine: ['model', 'darwin-version'] },
+  });
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).language, 'zh');
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
-  // Persisted setting overrides config fallback, including explicitly disabling visionModel.
-  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision' }), {
-    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'auto', nonVisionModels: [],
+  // Persisted setting overrides config fallback, including explicitly disabling visionModel or clearing statusLine.
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision', statusLine: ['mode'] }), {
+    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'auto', nonVisionModels: [], statusLine: ['model', 'darwin-version'],
   });
-  saveCliSettings(stateDir, { visionModel: null });
-  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision' }), {
-    language: 'zh', visionModel: null, visionMode: 'auto', nonVisionModels: [],
+  saveCliSettings(stateDir, { visionModel: null, statusLine: [] });
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision', statusLine: ['mode'] }), {
+    language: 'zh', visionModel: null, visionMode: 'auto', nonVisionModels: [], statusLine: [],
   });
 
   // Corrupted file falls back safely.
   writeFileSync(file, '{not json');
-  assert.deepEqual(loadCliSettings(stateDir), { language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [] });
+  assert.deepEqual(loadCliSettings(stateDir), {
+    language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [], statusLine: DEFAULT_STATUS_LINE_ITEMS,
+  });
   assert.equal(localizedCommands('en').find(c => c.name === '/setting')?.description, 'Configure Darwin CLI settings (UI language, vision model, etc.)');
   assert.equal(localizedCommands('zh').find(c => c.name === '/setting')?.description, '配置 Darwin CLI 设置（界面语言、视觉模型等）');
 
@@ -2768,5 +2777,86 @@ test('vision proxy assists non-vision models, skips vision-capable main models, 
   } finally {
     input.end();
     await done;
+  }
+});
+
+test('TUI /statusline configures bottom status bar interactively with live preview, supports direct args, and persists across restarts', { timeout: 10_000 }, async t => {
+  const { cwd, dir, configPath, stateDir, config } = fixture(t);
+  config.defaultModel = 'fixture/chat';
+  config.modelProviders = { fixture: { baseUrl: 'https://example.invalid/v1', apiKeyEnv: 'FIXTURE_KEY', models: [{ id: 'chat' }] } };
+  writeFileSync(configPath, JSON.stringify(config));
+  const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir, PI_CODING_AGENT_DIR: join(dir, 'pi') };
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 160;
+  output.rows = 34;
+  const ready = visible(output, /Auto-edit\s+·\s+fixture\/chat[\s\S]*Shift\+Tab mode/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env });
+  try {
+    await ready;
+    // 1. Open interactive `/statusline` picker, toggle `mode` off (live preview updates), then Esc reverts without saving.
+    const menu = visible(output, /Configure Status Line[\s\S]*Select which items to display[\s\S]*\[x\] mode[\s\S]*\[x\] session-id/);
+    input.write('/statusline\r');
+    await menu;
+    const previewOff = visible(output, /❯ \[ \] mode/);
+    input.write(' ');
+    await previewOff;
+    const reverted = visible(output, /● Auto-edit\s+·\s+fixture\/chat[\s\S]*Shift\+Tab mode/);
+    input.write('\x1b');
+    await reverted;
+    assert.deepEqual(loadCliSettings(stateDir).statusLine, DEFAULT_STATUS_LINE_ITEMS);
+
+    // 2. Open `/statusline` again, search `output`, toggle `total-output-tokens` ON with Space, Enter to save.
+    const menu2 = visible(output, /Configure Status Line[\s\S]*Type to search/);
+    input.write('/statusline\r');
+    await menu2;
+    const filtered = visible(output, /Filter: output[\s\S]*\[ \] total-output-tokens/);
+    input.write('output');
+    await filtered;
+    const checked = visible(output, /\[x\] total-output-tokens/);
+    input.write(' ');
+    await checked;
+    const saved = visible(output, /Status line updated:[\s\S]*total-output-tokens/);
+    const barWithOut = visible(output, /out 0[\s\S]*Shift\+Tab mode/);
+    input.write('\r');
+    await saved;
+    await barWithOut;
+    assert.ok(loadCliSettings(stateDir).statusLine.includes('total-output-tokens'));
+
+    // 3. Direct replacement & incremental +/- arguments + reset.
+    const direct = visible(output, /Status line updated: model, session-id/);
+    input.write('/statusline model session-id\r');
+    await direct;
+    assert.deepEqual(loadCliSettings(stateDir).statusLine, ['model', 'session-id']);
+
+    const inc = visible(output, /Status line updated: model, darwin-version/);
+    const barWithVer = visible(output, /fixture\/chat\s+·\s+v0\.1\.0/);
+    input.write('/statusline +darwin-version -session-id\r');
+    await inc;
+    await barWithVer;
+    assert.deepEqual(loadCliSettings(stateDir).statusLine, ['model', 'darwin-version']);
+  } finally {
+    input.end();
+    await done;
+  }
+
+  // 4. Restart in the same stateDir -> boots directly with saved statusLine (`model`, `darwin-version`).
+  const input2 = new PassThrough();
+  const output2 = new PassThrough();
+  input2.isTTY = output2.isTTY = true;
+  input2.setRawMode = value => { input2.isRaw = value; };
+  output2.columns = 160;
+  output2.rows = 34;
+  const bootedCustom = visible(output2, /fixture\/chat\s+·\s+v0\.1\.0/);
+  const done2 = runDarwinCli({ cwd, configPath, input: input2, output: output2, env });
+  try {
+    const frame = await bootedCustom;
+    assert.doesNotMatch(frame, /Shift\+Tab mode/);
+  } finally {
+    input2.end();
+    await done2;
   }
 });

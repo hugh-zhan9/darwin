@@ -3,6 +3,45 @@
 export const LANGUAGES = ['en', 'zh'];
 export const DEFAULT_LANGUAGE = 'en';
 
+export const STATUS_LINE_ITEMS = [
+  'mode',
+  'model',
+  'context',
+  'cwd',
+  'session-id',
+  'shortcuts',
+  'git-branch',
+  'vision-model',
+  'speed-tier',
+  'context-used',
+  'total-input-tokens',
+  'total-output-tokens',
+  'darwin-version',
+];
+
+export const DEFAULT_STATUS_LINE_ITEMS = [
+  'mode',
+  'model',
+  'context',
+  'cwd',
+  'session-id',
+  'shortcuts',
+];
+
+export function normalizeStatusLine(value) {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set();
+  const items = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string') continue;
+    const key = raw.trim().toLowerCase();
+    if (!STATUS_LINE_ITEMS.includes(key) || seen.has(key)) continue;
+    seen.add(key);
+    items.push(key);
+  }
+  return items;
+}
+
 export function normalizeLanguage(value) {
   if (typeof value !== 'string') return null;
   const key = value.trim().toLowerCase();
@@ -43,15 +82,16 @@ const strings = {
     welcomeShiftTab: 'Shift+Tab switch mode',
     welcomeQuick: '/tea · /deliver · /fix · /setting · /help',
     pickerFilter: 'Filter: ',
+    pickerSearchPlaceholder: 'Type to search',
     pickerEmpty: '  No matching options',
     pickerDirect: keys => `${keys} direct · `,
     pickerHelp: '↑↓ select · Enter confirm · Esc cancel',
+    pickerMultiHelp: 'Space toggle · ↑↓ select · Enter save · Esc cancel',
     menuHint: '↑↓ select · Tab complete · Esc close',
     queuedSingle: '  (Enter to steer now)',
     queuedMany: n => `  (${n} queued · Enter to steer now)`,
     scrollbackHint: 'History · PgDn latest',
     expandHint: '  (Ctrl+O to expand)',
-    sessionPrefix: 'session ',
     ranVerb: 'Ran',
     ranSubject: n => ` ${n} ${n === 1 ? 'command' : 'commands'}`,
     exploredVerb: allReads => allReads ? 'Explored' : 'Explored',
@@ -161,6 +201,30 @@ const strings = {
     settingPickLanguage: 'Select default UI language',
     settingVisionLabel: 'Vision model',
     settingVisionDesc: (cur, mode) => `Multimodal eye for non-vision models (current: ${cur ? `${cur} · ${mode}` : 'Off'})`,
+    settingStatusLineLabel: 'Status line',
+    settingStatusLineDesc: count => `Choose items shown in bottom status bar (${count} enabled)`,
+    statusLineTitle: 'Configure Status Line',
+    statusLineSubtitle: 'Select which items to display in the status line.',
+    statusLineSaved: (items, path) => items.length
+      ? `Status line updated: ${items.join(', ')} (saved to ${path}).`
+      : `Status line cleared (saved to ${path}).`,
+    statusLineUnknown: bad => `Unknown status line item: ${bad.join(', ')}. Available: ${STATUS_LINE_ITEMS.join(', ')}`,
+    statusLineUsage: 'Usage: /statusline [reset|none|<item...>|+<item>|-<item>]',
+    statusLineItems: {
+      mode: 'Current permission mode (Plan / Auto-edit / Full-auto)',
+      model: 'Active model name with thinking and speed tags',
+      context: 'Context window usage percentage (ctx %)',
+      cwd: 'Current working directory path',
+      'session-id': 'Current session UUID (auto-shortened on narrow screens)',
+      shortcuts: 'Right-side shortcut hints (Shift+Tab mode · Ctrl+O details)',
+      'git-branch': 'Current Git branch name (omitted outside Git repositories)',
+      'vision-model': 'Configured multimodal vision eye model (omitted when off)',
+      'speed-tier': 'Effective processing speed tier for the current model',
+      'context-used': 'Estimated context tokens used out of context window',
+      'total-input-tokens': 'Total input tokens used in session',
+      'total-output-tokens': 'Total output tokens used in session',
+      'darwin-version': 'Darwin CLI application version',
+    },
     settingVisionModeLabel: 'Vision mode',
     settingVisionModeDesc: mode => `When to use vision model (current: ${mode === 'always' ? 'Always' : 'Auto'})`,
     settingPickVisionMode: 'When should the vision model assist?',
@@ -246,6 +310,7 @@ const strings = {
       '/compact': 'Compact current session context',
       '/session': 'Show current session ID and file paths',
       '/setting': 'Configure Darwin CLI settings (UI language, vision model, etc.)',
+      '/statusline': 'Configure which items appear in the bottom status line',
       '/resume': 'List or resume a saved session',
       '/clear': 'Clear screen and start a new session',
       '/exit': 'Exit Darwin',
@@ -286,15 +351,16 @@ const strings = {
     welcomeShiftTab: 'Shift+Tab 切换权限',
     welcomeQuick: '/tea 茶话 · /deliver 交付 · /fix 快修 · /setting 设置 · /help 命令',
     pickerFilter: '筛选: ',
+    pickerSearchPlaceholder: '输入关键词筛选',
     pickerEmpty: '  无匹配选项',
     pickerDirect: keys => `${keys} 直选 · `,
     pickerHelp: '↑↓ 选择 · Enter 确认 · Esc 取消',
+    pickerMultiHelp: 'Space 勾选 · ↑↓ 选择 · Enter 保存 · Esc 取消',
     menuHint: '↑↓ 选择 · Tab 补全 · Esc 收起',
     queuedSingle: '  (再按回车立即插队)',
     queuedMany: n => `  (共 ${n} 条排队 · 再按回车立即插队)`,
     scrollbackHint: '历史记录 · PgDn 返回最新',
     expandHint: '  (Ctrl+O 展开)',
-    sessionPrefix: '会话 ',
     ranVerb: '运行了',
     ranSubject: n => ` ${n} 条命令`,
     exploredVerb: allReads => allReads ? '查阅了' : '探索了',
@@ -404,6 +470,30 @@ const strings = {
     settingPickLanguage: '选择默认界面语言',
     settingVisionLabel: '视觉模型（眼睛）',
     settingVisionDesc: (cur, mode) => `主模型不支持看图时代读转文字（当前：${cur ? `${cur} · ${mode}` : '关闭'}）`,
+    settingStatusLineLabel: '状态栏',
+    settingStatusLineDesc: count => `自定义底部状态栏展示项（已开启 ${count} 项）`,
+    statusLineTitle: '配置状态栏',
+    statusLineSubtitle: '选择要在底部状态栏展示的内容项。',
+    statusLineSaved: (items, path) => items.length
+      ? `状态栏已更新：${items.join(', ')}（已保存到 ${path}）。`
+      : `已清空状态栏展示项（已保存到 ${path}）。`,
+    statusLineUnknown: bad => `未知的状态栏项：${bad.join('、')}。可选项：${STATUS_LINE_ITEMS.join(', ')}`,
+    statusLineUsage: '用法：/statusline [reset|none|<项名...>|+<项名>|-<项名>]',
+    statusLineItems: {
+      mode: '当前权限模式（规划只读 / 自动编辑 / 全自动）',
+      model: '当前模型名称及思考/速度标记',
+      context: '上下文窗口占用百分比',
+      cwd: '当前工作目录路径',
+      'session-id': '当前会话 ID（窄屏自动简写）',
+      shortcuts: '右侧快捷键提示（Shift+Tab 模式 · Ctrl+O 详情）',
+      'git-branch': '当前 Git 分支名（非 Git 仓库自动隐藏）',
+      'vision-model': '已配置的视觉代理模型（关闭时自动隐藏）',
+      'speed-tier': '当前生效的速度档位',
+      'context-used': '已用上下文 token / 窗口上限',
+      'total-input-tokens': '当前会话累计输入 token 数',
+      'total-output-tokens': '当前会话累计输出 token 数',
+      'darwin-version': 'Darwin CLI 应用版本号',
+    },
     settingVisionModeLabel: '视觉触发模式',
     settingVisionModeDesc: mode => `何时调用视觉模型（当前：${mode === 'always' ? '始终启用' : '自动按需'}）`,
     settingPickVisionMode: '选择视觉模型触发模式',
@@ -489,6 +579,7 @@ const strings = {
       '/compact': '压缩当前会话上下文',
       '/session': '查看当前会话 ID 与文件路径',
       '/setting': '配置 Darwin CLI 设置（界面语言、视觉模型等）',
+      '/statusline': '自定义底部状态栏展示哪些内容',
       '/resume': '查看或恢复历史会话',
       '/clear': '清空画面并开启新会话',
       '/exit': '退出 Darwin',
