@@ -18,6 +18,7 @@ import { runTea } from './darwin-tea.mjs';
 import { clipTrace, createTraceLogger, formatTraceDisplay, hasUnverifiedActionClaim } from './darwin-trace.mjs';
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
 import { DEFAULT_LANGUAGE, LANGUAGES, normalizeLanguage, uiText } from './darwin-i18n.mjs';
+import { DEFAULT_VISION_MODE, describeImagesWithVision, formatVisionContextBlock, isImageUnsupportedError, matchAvailableModel, normalizeNonVisionModels, normalizeVisionMode, normalizeVisionModel, shouldProxyVision, shortModelName, stripImageBlocksFromMessages } from './darwin-vision.mjs';
 import { createDarwinTools, createWorkbenchClient, expandSkillPrompt, formatRoomMessage, formatRoomStatus, formatSkillsForDisplay, formatSkillsSystemPrompt, isRoomFailureMessage, loadDarwinSkills, mentionsRoomUser, openDarwinMcp, roomStateLabel } from './darwin-workflow-bridge.mjs';
 import { clarifyPrompt, execPrompt, parsePlanSteps, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from './darwin-workflows.mjs';
 
@@ -85,7 +86,17 @@ export function loadCliSettings(stateDir, config = {}) {
   const language = normalizeLanguage(saved.language)
     ?? normalizeLanguage(config?.uiLanguage ?? config?.language)
     ?? DEFAULT_LANGUAGE;
-  return { ...saved, language };
+  const visionModel = Object.hasOwn(saved, 'visionModel')
+    ? (normalizeVisionModel(saved.visionModel) ?? null)
+    : (normalizeVisionModel(config?.visionModel) ?? null);
+  const visionMode = normalizeVisionMode(saved.visionMode)
+    ?? normalizeVisionMode(config?.visionMode)
+    ?? DEFAULT_VISION_MODE;
+  const nonVisionModels = normalizeNonVisionModels([
+    ...(Array.isArray(config?.nonVisionModels) ? config.nonVisionModels : []),
+    ...(Array.isArray(saved.nonVisionModels) ? saved.nonVisionModels : []),
+  ]);
+  return { ...saved, language, visionModel, visionMode, nonVisionModels };
 }
 
 export function saveCliSettings(stateDir, patch) {
@@ -462,7 +473,7 @@ export async function createDarwinSession({
   sessionDir: customSessionDir, sessionFile,
   readOnly = false, allowSubagents = !readOnly, confirm = async () => 'n', onEvent, env = process.env, systemPrompt,
   notifyMain, onStepsUpdate, onSubagentEvent, onSubagentChange, onSubagentComplete, onSubagentNotifyMain, getSessionRooms,
-  getAllowedRoomIds, onRoomStarted,
+  getAllowedRoomIds, onRoomStarted, getVisionConfig,
   externalAgentFactory = createExternalAgentSession,
 }) {
   mode = mode ?? config?.defaultMode ?? 'auto-edit';
@@ -510,6 +521,44 @@ export async function createDarwinSession({
             argsPreview: clipTrace(event.input, 200, traceSecrets) });
           return decision;
         });
+        pi.on('context', ({ messages }) => {
+          const visionCfg = getVisionConfig?.() ?? null;
+          if (!shouldProxyVision(session?.model, visionCfg)) return;
+          const { messages: sanitized, changed } = stripImageBlocksFromMessages(messages);
+          return changed ? { messages: sanitized } : undefined;
+        });
+        pi.on('tool_result', async (event, ctx) => {
+          if (event.isError || !Array.isArray(event.content)) return;
+          const imageBlocks = event.content.filter(part => part?.type === 'image' && part.data && part.mimeType);
+          if (!imageBlocks.length) return;
+          const visionCfg = getVisionConfig?.() ?? null;
+          if (!shouldProxyVision(session?.model, visionCfg)) return;
+          const visionSpec = visionCfg.visionModel;
+          const textParts = event.content
+            .filter(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim())
+            .map(part => part.text.trim())
+            .join('\n');
+          const name = typeof event.input?.path === 'string' && event.input.path.trim() ? basename(event.input.path.trim()) : 'image';
+          try {
+            const { description } = await describeImagesWithVision({
+              modelRegistry,
+              visionModelSpec: visionSpec,
+              images: imageBlocks,
+              names: [name],
+              userPrompt: `Describe this image file (${name}) read by the assistant in full factual detail.`,
+              signal: ctx?.signal,
+              trace,
+            });
+            const block = formatVisionContextBlock({ visionModelSpec: visionSpec, names: [name], description });
+            return { content: [{ type: 'text', text: [textParts, block].filter(Boolean).join('\n\n') }] };
+          } catch (error) {
+            if (error?.name === 'AbortError' || ctx?.signal?.aborted) throw error;
+            return {
+              content: [{ type: 'text', text: [textParts, `[Vision model ${visionSpec} failed: ${error.message}]`].filter(Boolean).join('\n\n') }],
+              isError: true,
+            };
+          }
+        });
         pi.on('before_provider_request', event => {
           const tier = resolveServiceTier({ speed: currentSpeed, model: session?.model, config });
           const payload = tier && event.payload && Object.getPrototypeOf(event.payload) === Object.prototype
@@ -532,6 +581,10 @@ export async function createDarwinSession({
             extra.push(planModeGuidance(planPath));
           } else if (planPath && existsSync(planPath)) {
             extra.push(`本会话已有计划文件：${planPath}（可直接 read 核对或使用 /exec 按计划执行）。`);
+          }
+          const visionCfg = getVisionConfig?.() ?? null;
+          if (shouldProxyVision(session?.model, visionCfg)) {
+            extra.push(`视觉代理模型（眼睛）：${visionCfg.visionModel}（用户附带的图片或 read 工具读取的图片会自动交由该模型转为文字描述供你分析）。`);
           }
           const sessionRooms = getSessionRooms?.() ?? [];
           if (sessionRooms.length) {
@@ -609,7 +662,7 @@ export async function createDarwinSession({
       const child = await createDarwinSession({ cwd, config, stateDir, projectId, env, readOnly,
         mode: readOnly ? 'plan' : 'full-auto', modelSpec: modelSpec ?? currentModel, allowSubagents: false, systemPrompt,
         thinkingLevel: reasoningEffort ?? session.thinkingLevel, speed: serviceTier ?? currentSpeed, onEvent, notifyMain,
-        sessionDir: join(stateDir, 'cli-subagents', session.sessionId), sessionFile });
+        getVisionConfig, sessionDir: join(stateDir, 'cli-subagents', session.sessionId), sessionFile });
       return {
         prompt: text => child.session.prompt(text, { expandPromptTemplates: false }),
         steer: text => child.session.prompt(text, { streamingBehavior: 'steer', expandPromptTemplates: false }),
@@ -712,6 +765,7 @@ export async function createDarwinSession({
     return {
       session, modelRegistry, mcp, subagents, workbenchClient, skillCount: skills.length, getMode, setMode, getSpeed, setSpeed, guard, runTea,
       tracePath: trace?.path, trace, planPath, diagnostics,
+      describeImages: args => describeImagesWithVision({ modelRegistry, visionModelSpec: getVisionConfig?.()?.visionModel, trace, ...args }),
       async dispose() {
         disposing = true;
         try { await subagents?.disposeAll(); }
@@ -1024,7 +1078,12 @@ export async function runDarwinCli({
 
   const options = { cwd, env, modelSpec, externalAgentFactory, ...loadRuntimeConfig(configPath, cwd) };
   const sessionDir = join(options.stateDir, 'cli-sessions');
-  let language = loadCliSettings(options.stateDir, options.config).language;
+  const initialSettings = loadCliSettings(options.stateDir, options.config);
+  let language = initialSettings.language;
+  let visionModel = initialSettings.visionModel;
+  let visionMode = initialSettings.visionMode;
+  let nonVisionModels = initialSettings.nonVisionModels;
+  const getVisionConfig = () => ({ visionModel, visionMode, nonVisionModels });
   const t = () => uiText(language);
   const inputEnded = new AbortController();
   const toolSummaries = new Map();
@@ -1614,6 +1673,7 @@ export async function runDarwinCli({
   };
   const start = selection => createDarwinSession({ ...options, confirm, onEvent, onSubagentEvent,
     onSubagentChange: syncAgents, onSubagentComplete, onSubagentNotifyMain,
+    getVisionConfig,
     onStepsUpdate: steps => applySteps(steps, { view: 'main' }),
     getSessionRooms: () => [...mountedRooms.values()].map(({ deliveryId, title, state }) => ({ deliveryId, title, state })),
     onRoomStarted: info => {
@@ -1676,25 +1736,98 @@ export async function runDarwinCli({
     } else { eof(); rl?.close(); }
   }
 
-  async function sendPrompt(text) {
+  async function proxyImagesToText({ rawText, images, names, attachments, signal }) {
     const tr = t();
-    const { images, names, attachments, warnings } = extractPromptImages(text, { cwd, homeDir: env.HOME || homedir() });
+    const shortVision = shortModelName(visionModel);
+    const startedAt = Date.now();
+    ui?.setHeader({ modelPending: false, thinking: false, streaming: false, state: tr.visionReading(shortVision) });
+    ui?.setActivity({ status: 'running', label: 'vision', command: names.join(', '), preview: visionModel, ts: startedAt, startedAt }, { view: 'main' });
+    let result;
+    try {
+      result = await active.describeImages({ images, names, userPrompt: rawText, signal });
+    } finally {
+      ui?.setActivity(null, { view: 'main' });
+    }
     if (interactive) {
-      for (const warning of warnings) show(warning, { view: 'main', tone: 'warn' });
-      if (images.length) {
-        if (ui) ui.appendAttachments(attachments, { view: 'main' });
-        else show(tr.attachedPlain(images.length, names), { view: 'main' });
+      if (ui) {
+        ui.appendAttachments(attachments, {
+          view: 'main',
+          visionModel: shortVision,
+          extraDetails: [`[${visionModel}]\n${result.description}`],
+        });
+      } else {
+        show(tr.visionPlainDone(images.length, names, visionModel), { view: 'main' });
       }
     }
+    return `${rawText}\n\n${formatVisionContextBlock({ visionModelSpec: visionModel, names, description: result.description })}`;
+  }
+
+  async function preparePromptPayload(rawText, { signal } = {}) {
+    const tr = t();
+    const { images, names, attachments, warnings } = extractPromptImages(rawText, { cwd, homeDir: env.HOME || homedir() });
+    if (interactive) {
+      for (const warning of warnings) show(warning, { view: 'main', tone: 'warn' });
+    }
+    if (!images.length) return { promptText: rawText, images: [], names: [], attachments: [] };
+
+    if (shouldProxyVision(active.session.model, getVisionConfig())) {
+      const promptText = await proxyImagesToText({ rawText, images, names, attachments, signal });
+      return { promptText, images: [], names, attachments };
+    }
+
+    if (interactive) {
+      if (ui) ui.appendAttachments(attachments, { view: 'main' });
+      else show(tr.attachedPlain(images.length, names), { view: 'main' });
+    }
+    return { promptText: rawText, images, names, attachments };
+  }
+
+  async function sendPrompt(text) {
+    const tr = t();
+    const { promptText, images, names, attachments } = await preparePromptPayload(text, { signal: turn?.signal });
     if (currentSteps.length && currentSteps.every(step => step.status === 'done' || step.status === 'skipped')) {
       applySteps([], { view: 'main' });
     }
-    ui?.setActivity(null, { view: 'main' });
-    ui?.setHeader({ modelPending: true, thinking: false, streaming: false, state: tr.stateWorking });
-    const startCount = active.session.messages.length;
-    await active.session.prompt(text, { expandPromptTemplates: false, ...(images.length ? { images } : {}) });
-    const turnMessages = active.session.messages.slice(startCount);
-    const last = turnMessages.findLast(message => message.role === 'assistant');
+    const runTurn = async (body, attachImages) => {
+      ui?.setActivity(null, { view: 'main' });
+      ui?.setHeader({ modelPending: true, thinking: false, streaming: false, state: tr.stateWorking });
+      const startCount = active.session.messages.length;
+      await active.session.prompt(body, { expandPromptTemplates: false, ...(attachImages.length ? { images: attachImages } : {}) });
+      const turnMessages = active.session.messages.slice(startCount);
+      const last = turnMessages.findLast(message => message.role === 'assistant');
+      return { turnMessages, last };
+    };
+    let turnMessages = [];
+    let last;
+    let promptError = null;
+    try {
+      ({ turnMessages, last } = await runTurn(promptText, images));
+    } catch (error) {
+      promptError = error;
+    }
+
+    const activeSpec = active.session.model ? `${active.session.model.provider}/${active.session.model.id}` : '';
+    const errText = promptError ? promptError.message : (last?.stopReason === 'error' ? last.errorMessage : '');
+    const canFallbackToVision = Boolean(
+      images.length
+      && !turn.signal.aborted
+      && visionModel
+      && activeSpec
+      && activeSpec !== visionModel
+      && isImageUnsupportedError(errText),
+    );
+    if (canFallbackToVision) {
+      if (!nonVisionModels.includes(activeSpec)) {
+        nonVisionModels = [...nonVisionModels, activeSpec];
+        saveCliSettings(options.stateDir, { nonVisionModels });
+      }
+      if (interactive) show(tr.visionFallbackNotice(activeSpec, visionModel), { view: 'main', tone: 'notice' });
+      const retryPromptText = await proxyImagesToText({ rawText: text, images, names, attachments, signal: turn?.signal });
+      ({ turnMessages, last } = await runTurn(retryPromptText, []));
+      promptError = null;
+    }
+
+    if (promptError) throw promptError;
     if (!turn.signal.aborted && last?.stopReason === 'error') {
       throw new Error(last.errorMessage === interruptedSse ? tr.streamInterruptedError : last.errorMessage);
     }
@@ -1751,17 +1884,16 @@ export async function runDarwinCli({
           const items = queuedPrompts.splice(0);
           syncQueued();
           if (toolSummaries.size > 0 && active.session.isStreaming) {
-            for (const item of items) {
-              show(item.display, { tone: 'user', view: 'main' });
-              if (item.notice) show(item.notice, { view: 'main' });
-              const { images, names, attachments, warnings } = extractPromptImages(item.prompt, { cwd, homeDir: env.HOME || homedir() });
-              for (const warning of warnings) show(warning, { view: 'main', tone: 'warn' });
-              if (images.length) {
-                if (ui) ui.appendAttachments(attachments, { view: 'main' });
-                else show(t().attachedPlain(images.length, names), { view: 'main' });
+            void (async () => {
+              for (const item of items) {
+                show(item.display, { tone: 'user', view: 'main' });
+                if (item.notice) show(item.notice, { view: 'main' });
+                const { promptText, images } = await preparePromptPayload(item.prompt, { signal: turn?.signal });
+                await active.session.prompt(promptText, { streamingBehavior: 'steer', expandPromptTemplates: false, ...(images.length ? { images } : {}) });
               }
-              void active.session.prompt(item.prompt, { streamingBehavior: 'steer', expandPromptTemplates: false, ...(images.length ? { images } : {}) }).catch(showError);
-            }
+            })().catch(error => {
+              if (error?.name !== 'AbortError' && !turn?.signal?.aborted) showError(error);
+            });
             return;
           }
           if (pendingAfterTurn?.promotedItems) {
@@ -2196,6 +2328,8 @@ export async function runDarwinCli({
             shortId: shortSessionId(session.sessionId),
             file: session.sessionFile,
             cwd,
+            visionModel,
+            visionMode,
             planPath,
             tracePath,
           }));
@@ -2205,41 +2339,140 @@ export async function runDarwinCli({
         case '/settings': {
           const parts = value.trim() ? value.trim().split(/\s+/) : [];
           let nextLang = null;
-          if (!parts.length) {
-            if (!ui) {
-              show(`${tr.settingLanguageLabel}: ${tr.langName}\n${tr.settingUsage}`);
-              break;
-            }
-            const settingKey = await pick({ title: tr.settingTitle, searchable: false, signal, items: [
-              { value: 'language', label: tr.settingLanguageLabel, description: tr.settingLanguageDesc(tr.langName) },
-            ] });
-            if (settingKey !== 'language') break;
-            nextLang = await pick({ title: tr.settingPickLanguage, searchable: false, signal, items: LANGUAGES.map(code => ({
+          let updateVision = false;
+          let nextVision = null;
+          let nextVisionMode = null;
+
+          const pickLanguage = async () => pick({
+            title: tr.settingPickLanguage,
+            searchable: false,
+            signal,
+            items: LANGUAGES.map(code => ({
               value: code,
               label: uiText(code).langName,
               description: code === 'en' ? 'English UI (default)' : '中文界面',
               badge: code === language ? tr.settingCurrentBadge : undefined,
-            })) });
-            if (nextLang === null) break;
+            })),
+          });
+
+          const pickVisionModel = async () => {
+            const available = active.modelRegistry.getAvailable();
+            const activeSpec = active.session.model ? `${active.session.model.provider}/${active.session.model.id}` : '';
+            const sorted = [...available].sort((a, b) => {
+              const aCur = Number(`${a.provider}/${a.id}` === visionModel);
+              const bCur = Number(`${b.provider}/${b.id}` === visionModel);
+              if (aCur !== bCur) return bCur - aCur;
+              return Number(Boolean(b.input?.includes('image'))) - Number(Boolean(a.input?.includes('image')));
+            });
+            const picked = await pick({
+              title: tr.settingPickVision,
+              searchable: true,
+              signal,
+              items: [
+                {
+                  value: '__off__',
+                  label: tr.settingVisionOff,
+                  description: tr.settingVisionOffDesc,
+                  badge: !visionModel ? tr.settingCurrentBadge : undefined,
+                },
+                ...sorted.map(model => {
+                  const spec = `${model.provider}/${model.id}`;
+                  return {
+                    value: spec,
+                    label: spec,
+                    description: model.input?.includes('image') ? 'image' : undefined,
+                    badge: spec === visionModel ? tr.settingCurrentBadge : spec === activeSpec ? tr.settingActiveBadge : undefined,
+                  };
+                }),
+              ],
+            });
+            if (picked === null) return undefined;
+            return picked === '__off__' ? null : picked;
+          };
+
+          const pickVisionMode = async () => pick({
+            title: tr.settingPickVisionMode,
+            searchable: false,
+            signal,
+            items: [
+              { value: 'auto', label: tr.settingVisionModeAuto, description: tr.settingVisionModeAutoDesc, badge: visionMode === 'auto' ? tr.settingCurrentBadge : undefined },
+              { value: 'always', label: tr.settingVisionModeAlways, description: tr.settingVisionModeAlwaysDesc, badge: visionMode === 'always' ? tr.settingCurrentBadge : undefined },
+            ],
+          });
+
+          if (!parts.length) {
+            if (!ui) {
+              show([
+                `${tr.settingLanguageLabel}: ${tr.langName}`,
+                `${tr.settingVisionLabel}: ${visionModel ? `${visionModel} (${visionMode})` : tr.settingVisionOff}`,
+                tr.settingUsage,
+              ].join('\n'));
+              break;
+            }
+            const settingKey = await pick({
+              title: tr.settingTitle,
+              searchable: false,
+              signal,
+              items: [
+                { value: 'language', label: tr.settingLanguageLabel, description: tr.settingLanguageDesc(tr.langName) },
+                { value: 'vision', label: tr.settingVisionLabel, description: tr.settingVisionDesc(visionModel, visionMode) },
+                ...(visionModel ? [{ value: 'vision-mode', label: tr.settingVisionModeLabel, description: tr.settingVisionModeDesc(visionMode) }] : []),
+              ],
+            });
+            if (settingKey === 'language') {
+              nextLang = await pickLanguage();
+              if (nextLang === null) break;
+            } else if (settingKey === 'vision') {
+              const picked = await pickVisionModel();
+              if (picked === undefined) break;
+              updateVision = true;
+              nextVision = picked;
+            } else if (settingKey === 'vision-mode') {
+              nextVisionMode = await pickVisionMode();
+              if (nextVisionMode === null) break;
+            } else break;
           } else {
             const [first, second, extra] = parts;
             if (extra) throw new Error(tr.settingUsage);
-            if (['lang', 'language', '语言'].includes(first.toLowerCase())) {
+            const key = first.toLowerCase();
+            if (['lang', 'language', '语言'].includes(key)) {
               if (!second) {
                 if (!ui) {
                   show(`${tr.settingLanguageLabel}: ${tr.langName}\n${tr.settingUsage}`);
                   break;
                 }
-                nextLang = await pick({ title: tr.settingPickLanguage, searchable: false, signal, items: LANGUAGES.map(code => ({
-                  value: code,
-                  label: uiText(code).langName,
-                  description: code === 'en' ? 'English UI (default)' : '中文界面',
-                  badge: code === language ? tr.settingCurrentBadge : undefined,
-                })) });
+                nextLang = await pickLanguage();
                 if (nextLang === null) break;
               } else {
                 nextLang = normalizeLanguage(second);
                 if (!nextLang) throw new Error(tr.settingUnknownLang(second));
+              }
+            } else if (['vision', 'eye', 'eyes', '视觉', '视觉模型', '眼睛'].includes(key)) {
+              if (!second) {
+                if (!ui) {
+                  show(`${tr.settingVisionLabel}: ${visionModel ? `${visionModel} (${visionMode})` : tr.settingVisionOff}\n${tr.settingUsage}`);
+                  break;
+                }
+                const picked = await pickVisionModel();
+                if (picked === undefined) break;
+                updateVision = true;
+                nextVision = picked;
+              } else if (normalizeVisionMode(second)) {
+                nextVisionMode = normalizeVisionMode(second);
+              } else if (normalizeVisionModel(second) === null) {
+                updateVision = true;
+                nextVision = null;
+              } else {
+                const available = active.modelRegistry.getAvailable();
+                const { model: matched, matches } = matchAvailableModel(available, second);
+                if (matched) {
+                  updateVision = true;
+                  nextVision = `${matched.provider}/${matched.id}`;
+                } else if (matches.length > 1) {
+                  throw new Error(tr.settingVisionAmbiguous(second, matches.slice(0, 5).map(m => `${m.provider}/${m.id}`)));
+                } else {
+                  throw new Error(tr.settingVisionNotFound(second));
+                }
               }
             } else if (!second) {
               nextLang = normalizeLanguage(first);
@@ -2256,6 +2489,16 @@ export async function runDarwinCli({
             syncAgents();
             const updated = t();
             show(updated.settingSaved(updated.langName, settingsPath));
+          }
+          if (updateVision) {
+            const { path: settingsPath } = saveCliSettings(options.stateDir, { visionModel: nextVision });
+            visionModel = nextVision;
+            show(t().settingVisionSaved(visionModel, visionMode, settingsPath));
+          }
+          if (nextVisionMode) {
+            const { path: settingsPath } = saveCliSettings(options.stateDir, { visionMode: nextVisionMode });
+            visionMode = nextVisionMode;
+            show(t().settingVisionModeSaved(visionMode, settingsPath));
           }
           break;
         }

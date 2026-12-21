@@ -78,6 +78,9 @@ export function formatTraceDisplay(path, { limit = 20 } = {}) {
       case 'diagnostic':
         lines.push(`${time}  [诊断/${event.level}] ${event.message}${view}`);
         break;
+      case 'vision_proxy':
+        lines.push(`${time}  [视觉 ${event.durationMs}ms] ${event.visionModel} · ${event.imageCount}图 (${(event.names ?? []).join(', ') || 'image'}) · 输出=${event.outputChars}字${view}`);
+        break;
       case 'turn_aborted':
         lines.push(`${time}  [中断] 本轮已中止${view}`);
         break;

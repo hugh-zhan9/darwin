@@ -15,6 +15,7 @@ import { buildDarwinSystemPrompt, cliSettingsPath, commands, createDarwinSession
 import { defaultHistoryPath, recordAlternative } from '../src/darwin-history.mjs';
 import { PRIVATE_INLINE_AUTH } from '../src/darwin-native-config.mjs';
 import { formatTraceDisplay, hasUnverifiedActionClaim } from '../src/darwin-trace.mjs';
+import { formatVisionContextBlock, isImageUnsupportedError, matchAvailableModel, normalizeVisionModel, shouldProxyVision, stripImageBlocksFromMessages } from '../src/darwin-vision.mjs';
 import { clarifyPrompt, execPrompt, parsePlanSteps, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from '../src/darwin-workflows.mjs';
 
 const bin = fileURLToPath(new URL('../bin/darwin.mjs', import.meta.url));
@@ -2454,25 +2455,60 @@ test('parsePlanSteps extracts vertical slices and checkboxes, and darwin_steps u
   }
 });
 
-test('loadCliSettings and saveCliSettings default to English, honor config fallback, and persist language with 0600 mode', t => {
+test('loadCliSettings and saveCliSettings default to English, honor config fallback, and persist language and vision settings with 0600 mode', t => {
   const { stateDir } = fixture(t);
-  assert.deepEqual(loadCliSettings(stateDir), { language: 'en' });
-  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'zh' }), { language: 'zh' });
-  assert.deepEqual(loadCliSettings(stateDir, { language: 'zh-CN' }), { language: 'zh' });
+  assert.deepEqual(loadCliSettings(stateDir), { language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [] });
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always' }), {
+    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', nonVisionModels: [],
+  });
+  assert.deepEqual(loadCliSettings(stateDir, { language: 'zh-CN', visionModel: { provider: 'magpie', id: 'grok-4.7' } }), {
+    language: 'zh', visionModel: 'magpie/grok-4.7', visionMode: 'auto', nonVisionModels: [],
+  });
 
-  const saved = saveCliSettings(stateDir, { language: 'zh' });
+  const saved = saveCliSettings(stateDir, { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7' });
   const file = cliSettingsPath(stateDir);
-  assert.deepEqual(saved, { path: file, settings: { language: 'zh' } });
+  assert.deepEqual(saved, { path: file, settings: { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7' } });
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).language, 'zh');
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
-  // Persisted setting overrides config fallback.
-  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en' }), { language: 'zh' });
+  // Persisted setting overrides config fallback, including explicitly disabling visionModel.
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision' }), {
+    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'auto', nonVisionModels: [],
+  });
+  saveCliSettings(stateDir, { visionModel: null });
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision' }), {
+    language: 'zh', visionModel: null, visionMode: 'auto', nonVisionModels: [],
+  });
 
   // Corrupted file falls back safely.
   writeFileSync(file, '{not json');
-  assert.deepEqual(loadCliSettings(stateDir), { language: 'en' });
-  assert.equal(localizedCommands('en').find(c => c.name === '/setting')?.description, 'Configure Darwin CLI settings (default language, etc.)');
-  assert.equal(localizedCommands('zh').find(c => c.name === '/setting')?.description, '配置 Darwin CLI 设置（默认语言等）');
+  assert.deepEqual(loadCliSettings(stateDir), { language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [] });
+  assert.equal(localizedCommands('en').find(c => c.name === '/setting')?.description, 'Configure Darwin CLI settings (UI language, vision model, etc.)');
+  assert.equal(localizedCommands('zh').find(c => c.name === '/setting')?.description, '配置 Darwin CLI 设置（界面语言、视觉模型等）');
+
+  // Vision helper edge cases: in auto mode, skip vision proxy when primary model supports images!
+  assert.equal(normalizeVisionModel('off'), null);
+  assert.equal(normalizeVisionModel('关闭'), null);
+  assert.equal(normalizeVisionModel('magpie/dgb-grok/grok-4.7'), 'magpie/dgb-grok/grok-4.7');
+  assert.equal(normalizeVisionModel('not-a-model'), undefined);
+  assert.equal(shouldProxyVision({ provider: 'fixture', id: 'sol', input: ['text'] }, { visionModel: 'fixture/grok', visionMode: 'auto' }), true);
+  assert.equal(shouldProxyVision({ provider: 'fixture', id: 'claude', input: ['text', 'image'] }, { visionModel: 'fixture/grok', visionMode: 'auto' }), false);
+  assert.equal(shouldProxyVision({ provider: 'fixture', id: 'sol', input: ['text', 'image'] }, { visionModel: 'fixture/grok', visionMode: 'auto', nonVisionModels: ['fixture/sol'] }), true);
+  assert.equal(shouldProxyVision({ provider: 'fixture', id: 'claude', input: ['text', 'image'] }, { visionModel: 'fixture/grok', visionMode: 'always' }), true);
+  assert.equal(shouldProxyVision({ provider: 'fixture', id: 'grok', input: ['text'] }, { visionModel: 'fixture/grok', visionMode: 'always' }), false);
+  assert.equal(shouldProxyVision({ provider: 'fixture', id: 'sol', input: ['text'] }, { visionModel: null, visionMode: 'auto' }), false);
+  assert.equal(isImageUnsupportedError('400 Model does not support image input'), true);
+  assert.equal(isImageUnsupportedError('当前模型不支持图片识别'), true);
+  assert.equal(isImageUnsupportedError('Rate limit exceeded'), false);
+  const stripped = stripImageBlocksFromMessages([{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'image', data: 'abc', mimeType: 'image/png' }] }]);
+  assert.equal(stripped.changed, true);
+  assert.deepEqual(stripped.messages[0].content, [{ type: 'text', text: 'hi' }]);
+  assert.equal(stripImageBlocksFromMessages([{ role: 'user', content: 'plain' }]).changed, false);
+  const avail = [{ provider: 'magpie', id: 'jarvisai/gpt-6.1-sol' }, { provider: 'magpie', id: 'dgb-grok/grok-4.7' }];
+  assert.equal(matchAvailableModel(avail, 'grok').model?.id, 'dgb-grok/grok-4.7');
+  assert.equal(matchAvailableModel(avail, 'magpie').model, null);
+  assert.equal(matchAvailableModel(avail, 'magpie').matches.length, 2);
+  assert.match(formatVisionContextBlock({ visionModelSpec: 'fixture/grok', names: ['a.png'], description: 'Error 502' }),
+    /\[Image content extracted by vision model fixture\/grok \(a\.png\)\][\s\S]*Error 502/);
 });
 
 test('TUI defaults to English, switches language live via /setting, and persists preference across restarts', { timeout: 10000 }, async t => {
@@ -2534,5 +2570,203 @@ test('TUI defaults to English, switches language live via /setting, and persists
   } finally {
     input2.end();
     await done2;
+  }
+});
+
+test('vision proxy assists non-vision models, skips vision-capable main models, and auto-learns on image rejection', { timeout: 15_000 }, async t => {
+  const { cwd, dir, configPath, stateDir, config } = fixture(t);
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const shotPath = join(cwd, 'shot.png');
+  writeFileSync(shotPath, pngBytes);
+
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    seen.push(body);
+    const hasImg = body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url'));
+    if (body.model === 'sol-mislabelled' && hasImg) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Model sol-mislabelled does not support image input' } }));
+      return;
+    }
+    let delta;
+    let finish = 'stop';
+    if (body.model === 'grok') {
+      const isReadTool = body.messages.some(m => JSON.stringify(m.content).includes('read by the assistant'));
+      const text = isReadTool
+        ? 'Read-tool vision text: status=503 Service Unavailable'
+        : hasImg
+          ? 'Screenshot shows HTTP 502 Bad Gateway on /api/login'
+          : 'NO_IMAGE_RECEIVED';
+      delta = { role: 'assistant', content: text };
+    } else if (body.model === 'claude') {
+      delta = { role: 'assistant', content: hasImg ? 'Claude saw the image directly' : 'CLAUDE_MISSED_IMAGE' };
+    } else if (body.model === 'sol-mislabelled') {
+      delta = { role: 'assistant', content: 'Mislabelled-sol recovered via grok text' };
+    } else if (body.model === 'sol') {
+      const last = body.messages.at(-1);
+      const raw = JSON.stringify(last.content);
+      if (last.role === 'user' && raw.includes('Read local screenshot')) {
+        delta = { role: 'assistant', tool_calls: [{ index: 0, id: 'call_read_img', type: 'function',
+          function: { name: 'read', arguments: JSON.stringify({ path: 'shot.png' }) } }] };
+        finish = 'tool_calls';
+      } else if (last.role === 'tool') {
+        delta = { role: 'assistant', content: 'Sol read-tool conclusion: upstream returned 503' };
+      } else {
+        delta = { role: 'assistant', content: 'Sol diagnosis: check /api/login gateway for 502' };
+      }
+    } else {
+      delta = { role: 'assistant', content: 'unexpected model' };
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: body.model,
+      choices: [{ index: 0, delta, finish_reason: null }] }) + '\n\n');
+    res.write('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: body.model,
+      choices: [{ index: 0, delta: {}, finish_reason: finish }] }) + '\n\n');
+    res.end('data: [DONE]\n\n');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  config.defaultModel = 'fixture/sol';
+  config.modelProviders = {
+    fixture: {
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+      apiKeyEnv: 'FIXTURE_KEY',
+      models: [
+        { id: 'sol', input: ['text'] },
+        { id: 'claude', input: ['text', 'image'] },
+        { id: 'sol-mislabelled', input: ['text', 'image'] },
+        { id: 'grok' }, // intentionally omits 'image' to verify resolveVisionModel enables image input
+      ],
+    },
+  };
+  writeFileSync(configPath, JSON.stringify(config));
+  const env = { TERM: 'xterm', NO_COLOR: '1', FIXTURE_KEY: 'synthetic', HOME: dir, PI_CODING_AGENT_DIR: join(dir, 'pi') };
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  input.setRawMode = value => { input.isRaw = value; };
+  output.columns = 160;
+  output.rows = 34;
+  const ready = visible(output, /Auto-edit\s+·\s+fixture\/sol[\s\S]*Shift\+Tab mode/);
+  const done = runDarwinCli({ cwd, configPath, input, output, env });
+  try {
+    await ready;
+    // 1. Configure grok as vision model using shorthand `/setting vision grok` (defaults to auto mode).
+    const configured = visible(output, /Vision model set to fixture\/grok \(mode: auto/);
+    const afterConfig = visible(output, /Shift\+Tab mode/);
+    input.write('/setting vision grok\r');
+    await configured;
+    await afterConfig;
+    assert.equal(loadCliSettings(stateDir).visionModel, 'fixture/grok');
+    assert.equal(loadCliSettings(stateDir).visionMode, 'auto');
+
+    // /session surfaces the active vision model and mode.
+    const sessInfo = visible(output, /Vision:  fixture\/grok \(auto\)/);
+    const afterSess = visible(output, /Shift\+Tab mode/);
+    input.write('/session\r');
+    await sessInfo;
+    await afterSess;
+
+    // 2. Primary model is text-only `sol` -> grok reads image first, sol gets pure text only!
+    const attachedVia = visible(output, /▸ 📎 1 attached · via grok  \(Ctrl\+O to expand\)/);
+    const solReply = visible(output, /Sol diagnosis: check \/api\/login gateway for 502/);
+    const afterTurn1 = visible(output, /Shift\+Tab mode/);
+    input.write(`${shotPath} 帮我看看这个报错\r`);
+    await attachedVia;
+    await solReply;
+    await afterTurn1;
+
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].model, 'grok');
+    assert.ok(seen[0].messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url' && p.image_url?.url?.startsWith('data:image/png;base64,'))));
+    assert.equal(seen[1].model, 'sol');
+    assert.doesNotMatch(JSON.stringify(seen[1].messages), /"image_url"/, 'non-vision primary model must receive pure text only');
+    const solUserText = JSON.stringify(seen[1].messages.at(-1).content);
+    assert.match(solUserText, /Image content extracted by vision model fixture\/grok \(shot\.png\)/);
+    assert.match(solUserText, /Screenshot shows HTTP 502 Bad Gateway on \/api\/login/);
+
+    // Ctrl+O expands the attachment to show grok's extracted visual description.
+    const expanded = visible(output, /Screenshot shows HTTP 502 Bad Gateway on \/api\/login/);
+    input.write('\x0f');
+    await expanded;
+    input.write('\x0f');
+
+    // 3. When text-only `sol` calls `read` on shot.png, tool_result proxies it through grok into text!
+    const readDone = visible(output, /Sol read-tool conclusion: upstream returned 503/);
+    const afterTurn2 = visible(output, /Shift\+Tab mode/);
+    input.write('Read local screenshot\r');
+    await readDone;
+    await afterTurn2;
+    assert.equal(seen.length, 5); // sol(tool_call) -> grok(read proxy) -> sol(final)
+    assert.equal(seen[2].model, 'sol');
+    assert.equal(seen[3].model, 'grok');
+    assert.ok(seen[3].messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url')));
+    assert.equal(seen[4].model, 'sol');
+    assert.doesNotMatch(JSON.stringify(seen[4].messages), /"image_url"/);
+    assert.match(JSON.stringify(seen[4].messages.at(-1)), /Read-tool vision text: status=503 Service Unavailable/);
+
+    // 4. Switch to vision-capable `claude` -> grok is NOT called; claude receives image_url directly!
+    const switchedClaude = visible(output, /fixture\/claude[^\n]*Shift\+Tab mode/);
+    input.write('/model fixture/claude\r');
+    await switchedClaude;
+    const beforeClaude = seen.length;
+    const claudeReply = visible(output, /Claude saw the image directly/);
+    const afterClaude = visible(output, /Shift\+Tab mode/);
+    input.write(`${shotPath} direct check\r`);
+    await claudeReply;
+    await afterClaude;
+    assert.equal(seen.length, beforeClaude + 1);
+    assert.equal(seen.at(-1).model, 'claude');
+    assert.ok(seen.at(-1).messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url')));
+
+    // 5. Switch to `sol-mislabelled` (falsely declares image support, rejects image_url with 400):
+    //    auto-learns nonVisionModels, strips old images from context, retries via grok, and succeeds!
+    const switchedMislabelled = visible(output, /fixture\/sol-mislabelled[^\n]*Shift\+Tab mode/);
+    input.write('/model fixture/sol-mislabelled\r');
+    await switchedMislabelled;
+    const beforeFallback = seen.length;
+    const fallbackReply = visible(output, /Mislabelled-sol recovered via grok text/);
+    const afterFallback = visible(output, /Shift\+Tab mode/);
+    input.write(`${shotPath} test fallback\r`);
+    await fallbackReply;
+    await afterFallback;
+    // Direct try (400) -> grok (vision) -> sol-mislabelled (pure text retry)
+    assert.equal(seen.length, beforeFallback + 3);
+    assert.equal(seen[beforeFallback].model, 'sol-mislabelled');
+    assert.equal(seen[beforeFallback + 1].model, 'grok');
+    assert.equal(seen[beforeFallback + 2].model, 'sol-mislabelled');
+    assert.doesNotMatch(JSON.stringify(seen[beforeFallback + 2].messages), /"image_url"/);
+    assert.deepEqual(loadCliSettings(stateDir).nonVisionModels, ['fixture/sol-mislabelled']);
+
+    // Next image turn on `sol-mislabelled` goes straight to grok -> sol-mislabelled (no 400 wasted!).
+    const beforeLearned = seen.length;
+    const learnedReply = visible(output, /Mislabelled-sol recovered via grok text/);
+    const afterLearned = visible(output, /Shift\+Tab mode/);
+    input.write(`${shotPath} second image\r`);
+    await learnedReply;
+    await afterLearned;
+    assert.equal(seen.length, beforeLearned + 2);
+    assert.equal(seen[beforeLearned].model, 'grok');
+    assert.equal(seen[beforeLearned + 1].model, 'sol-mislabelled');
+
+    // 6. Interactive `/setting` -> Vision model -> Off disables vision proxy and persists null.
+    const settingsPicker = visible(output, /Settings[\s\S]*Vision model[\s\S]*fixture\/grok · auto[\s\S]*Vision mode/);
+    input.write('/setting\r');
+    await settingsPicker;
+    const visionPicker = visible(output, /Select vision model[\s\S]*Off[\s\S]*fixture\/grok  \[current\]/);
+    input.write('\x1b[B\r');
+    await visionPicker;
+    const turnedOff = visible(output, /Vision model disabled/);
+    input.write('\r');
+    await turnedOff;
+    assert.equal(loadCliSettings(stateDir).visionModel, null);
+  } finally {
+    input.end();
+    await done;
   }
 });

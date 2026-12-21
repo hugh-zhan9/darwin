@@ -584,7 +584,8 @@ function renderCollapsibleEntry(entry,showDetails,contentWidth,t=uiText()){
     const count=list.length||entry.details?.length||1;
     const hasDetails=Boolean(entry.details?.length);
     const arrow=showDetails&&hasDetails?'▾':'▸';
-    const label=t.attached(count);
+    const note=entry.meta?.visionModel?` · ${t.visionVia(entry.meta.visionModel)}`:(entry.meta?.note?` · ${line(entry.meta.note)}`:'');
+    const label=`${t.attached(count)}${note}`;
     const hint=!showDetails&&hasDetails?t.expandHint:'';
     const rows=[spanRow([
       {text:`  ${arrow} ${label}`,kind:'muted'},
@@ -1208,7 +1209,7 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
     },[]):[];
     return append('',{tone:'thinking',meta:{durationMs,tokens},details,view});
   }
-  function appendAttachments(attachments,{view='main'}={}){
+  function appendAttachments(attachments,{view='main',visionModel,note,extraDetails}={}){
     const list=Array.isArray(attachments)?attachments.filter(Boolean):[];
     if(!list.length)return null;
     const details=list.map((item,i)=>{
@@ -1216,7 +1217,13 @@ export function createDarwinTui({input=process.stdin,output=process.stdout,comma
       const info=typeof item==='string'?'':[item.mimeType,item.bytes!=null?formatBytes(item.bytes):''].filter(Boolean).join(' · ');
       return `${i+1}. ${name}${info?`  (${info})`:''}`;
     });
-    return append('',{tone:'attachment',attachments:list,details,view});
+    if(Array.isArray(extraDetails)){
+      for(const extra of extraDetails){
+        if(typeof extra==='string'&&extra.trim())details.push(extra.trim());
+      }
+    }
+    const meta=visionModel||note?{...(visionModel?{visionModel}:{}),...(note?{note}:{})}:undefined;
+    return append('',{tone:'attachment',attachments:list,details,meta,view});
   }
   function setSteps(steps,{view='main',activity}={}){
     const target=getView(view);
