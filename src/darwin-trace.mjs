@@ -1,6 +1,53 @@
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createRearviewLedger, mapToolToWaypoint } from './rearview.mjs';
+import { createCrystalObserver, normalizeCandidateTerm } from './skill-crystal.mjs';
+
+const UNSAFE_CRYSTAL_TAG_RE = /(?:[\\/@:=]|https?:|Bearer\b|\bsk-[\w.-]+|\bgh[pousr]_\w+|\bgithub_pat_\w+|\bxox[baprs]-[\w-]+|\beyJ[\w-]+\.|[\p{Cc}\u2028\u2029])/iu;
+const MAX_WORKFLOW_STEPS = 4;
+const MAX_EXPLICIT_CRYSTAL_TAGS = 8;
+
+export function sanitizeCrystalTag(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 48 || UNSAFE_CRYSTAL_TAG_RE.test(trimmed)) return null;
+  return normalizeCandidateTerm(trimmed);
+}
+
+function normalizeCrystalToolStep(rawToolName) {
+  const waypoint = mapToolToWaypoint(rawToolName);
+  return waypoint.startsWith('tool_') ? waypoint.slice(5) : waypoint;
+}
+
+export function extractCrystalTermsFromTurn(rawTools = [], explicitTags = []) {
+  const terms = [];
+  const orderedSteps = [];
+  if (Array.isArray(rawTools)) {
+    for (const rawTool of rawTools) {
+      if (typeof rawTool !== 'string' || !rawTool.trim()) continue;
+      const step = normalizeCrystalToolStep(rawTool);
+      if (step && !orderedSteps.includes(step)) {
+        orderedSteps.push(step);
+        if (orderedSteps.length >= MAX_WORKFLOW_STEPS) break;
+      }
+    }
+  }
+  if (orderedSteps.length >= 2) {
+    const pattern = normalizeCandidateTerm(`flow:${orderedSteps.join('-')}`);
+    if (pattern) terms.push(pattern);
+  }
+  if (Array.isArray(explicitTags)) {
+    let added = 0;
+    for (const tag of explicitTags) {
+      const normalized = sanitizeCrystalTag(tag);
+      if (!normalized) continue;
+      terms.push(normalized);
+      added += 1;
+      if (added >= MAX_EXPLICIT_CRYSTAL_TAGS) break;
+    }
+  }
+  return [...new Set(terms)];
+}
 
 export function traceLogPath(stateDir, sessionId) {
   return join(stateDir, 'cli-logs', `${sessionId}.jsonl`);
@@ -122,12 +169,78 @@ function createTraceRearviewBridge({ stateDir, sessionId, rearviewOptions }) {
   return { ledger, recordEvent };
 }
 
-export function createTraceLogger({ stateDir, sessionId, rearview: enableRearview = true, rearviewOptions } = {}) {
+function createTraceCrystalBridge({ stateDir, sessionId, crystalOptions }) {
+  if (!stateDir || !sessionId) return null;
+  // Strictly passive observer-only handle: never creates drafts or installs skills.
+  const observer = createCrystalObserver({ stateDir, ...crystalOptions });
+  const views = new Map();
+
+  const viewState = view => {
+    let state = views.get(view);
+    if (!state) {
+      state = { seq: 0, tools: [] };
+      views.set(view, state);
+    }
+    return state;
+  };
+
+  const recordEvent = event => {
+    if (!event || typeof event !== 'object') return;
+    const view = typeof event.view === 'string' && event.view && event.view !== 'main' ? event.view : 'main';
+    const state = viewState(view);
+
+    switch (event.type) {
+      case 'tool_end':
+        if (!event.isError && typeof event.toolName === 'string' && event.toolName.trim()) {
+          state.tools.push(mapToolToWaypoint(event.toolName));
+        }
+        break;
+      case 'vision_proxy':
+        if (!event.isError) state.tools.push('vision');
+        break;
+      case 'turn_aborted':
+        state.tools = [];
+        break;
+      case 'assistant_turn': {
+        if (event.stopReason === 'toolUse') break;
+        const tools = state.tools;
+        state.tools = [];
+        const stop = event.stopReason;
+        const completed = !event.errorMessage && (stop === 'stop' || stop === 'endTurn' || stop === 'end_turn');
+        if (!completed) break;
+        const explicitTags = Array.isArray(event.crystalTags)
+          ? event.crystalTags
+          : (Array.isArray(event.candidateTerms) ? event.candidateTerms : []);
+        const terms = extractCrystalTermsFromTurn(tools, explicitTags);
+        if (!terms.length) break;
+        const uniqueTools = [...new Set(tools.map(normalizeCrystalToolStep))].slice(0, 8);
+        const turnId = typeof event.turnId === 'string' && event.turnId.trim()
+          ? event.turnId.trim().slice(0, 64)
+          : `${view}-turn-${++state.seq}`;
+        observer.recordTurn(terms, { sessionId, turnId, tools: uniqueTools });
+        break;
+      }
+    }
+  };
+
+  return { observer, recordEvent };
+}
+
+export function createTraceLogger({
+  stateDir,
+  sessionId,
+  rearview: enableRearview = true,
+  rearviewOptions,
+  crystal: enableCrystal = true,
+  crystalOptions,
+} = {}) {
   const path = traceLogPath(stateDir, sessionId);
   const bridge = enableRearview ? createTraceRearviewBridge({ stateDir, sessionId, rearviewOptions }) : null;
+  const crystalBridge = enableCrystal ? createTraceCrystalBridge({ stateDir, sessionId, crystalOptions }) : null;
   return {
     path,
     rearview: bridge?.ledger ?? null,
+    crystal: crystalBridge?.observer ?? null,
     record(event) {
       try {
         const line = JSON.stringify({ ts: new Date().toISOString(), ...event });
@@ -137,6 +250,10 @@ export function createTraceLogger({ stateDir, sessionId, rearview: enableRearvie
       if (bridge) {
         try { bridge.recordEvent(event); }
         catch { /* Rearview writes must not affect the conversation. */ }
+      }
+      if (crystalBridge) {
+        try { crystalBridge.recordEvent(event); }
+        catch { /* Passive crystal observation must not affect the conversation. */ }
       }
     },
   };

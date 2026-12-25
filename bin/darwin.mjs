@@ -31,6 +31,9 @@ const help = `Darwin（达尔文）— 本机研发 Agent 与飞书网关
   tea QUESTION 双视角只读茶话
   alt          未发生的历史：list | add | reopen | adopt
   fix TARGET   快修 Issue 编号或描述
+  rearview     脱敏执行轨迹：show | last | stats | filter | diff | freeze
+  crystal      技能结晶草稿：list | contours | nuclei | drafts | show | confirm | dismiss
+  postmortem-check  按 docs/postmortem 静态检查 Git diff（支持 --staged/--json/--strict）
 
 网关：
   install      安装命令，启用 macOS 登录自启并立即启动
@@ -92,6 +95,15 @@ export async function main(args = process.argv.slice(2), service) {
   if (command === 'setup' || command === 'agent' && rest[0] === 'setup') {
     const { runAgentSetup } = await import('../src/darwin-agent-setup.mjs');
     return runAgentSetup(command === 'setup' ? rest : rest.slice(1), configPath);
+  }
+  if (['rearview', 'crystal', 'postmortem-check'].includes(command)) {
+    const { runEvolutionCli } = await import('../src/evolution-cli.mjs');
+    const exitCode = await runEvolutionCli(command, rest, {
+      defaultConfigPath: service?.root ? join(service.root, 'config.json') : configPath,
+      cwd: process.cwd(),
+    });
+    if (exitCode) process.exitCode = exitCode;
+    return;
   }
   if (['tea', 'alt', 'fix'].includes(command)) {
     const { fixPrompt, parseCliArgs, runDarwinCli, runStandaloneAltCli, runStandaloneTeaCli } = await import('../src/darwin-runtime.mjs');

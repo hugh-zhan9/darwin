@@ -1,4 +1,4 @@
-import { evolutionSettings, policyDigest, fingerprint, grantEvolutionWorkspace, revokeEvolutionWorkspace } from './evolution-policy.mjs';
+import { evolutionSettings, policyDigest, fingerprint, grantEvolutionWorkspace, revokeEvolutionWorkspace, evaluateEvolutionPostmortems } from './evolution-policy.mjs';
 import { createEvolutionWorkspace, validateEvolutionWorkspace, assertEvolutionVersion, evolutionChanges, assertInstallationCoverage, commitEvolution, artifactManifest, assertInstalledBaseline, createEvolutionBuild, validateEvolutionBuild, evolutionGit, assertCanonicalSource } from './evolution-repository.mjs';
 import { evolutionWorkspaces, evolutionBuilds, evolutionReleases, installerAlive, releasePaths, releaseObservation, launchEvolutionInstaller, inspectEvolutionInstallation, readReleaseJson, writeReleaseJson } from './evolution-release.mjs';
 import { runEvolutionCommand } from './evolution-command.mjs';
@@ -188,6 +188,12 @@ export class Evolution {
     }, () => !this.closed && !this.paused());
     return job.done;
   }
+  postmortemDocsRoot(row) {
+    const recipe = this.settings.targets[row.kind];
+    if (recipe?.root && existsSync(join(recipe.root, 'docs', 'postmortem'))) return join(recipe.root, 'docs');
+    if (row.workspace && existsSync(join(row.workspace, 'docs', 'postmortem'))) return join(row.workspace, 'docs');
+    return undefined;
+  }
   async executed(id) {
     let row = this.row(id); this.assertPolicy(row);
     if (this.hold(id, 'verify')) return;
@@ -197,9 +203,25 @@ export class Evolution {
       const checks = await this.localChecks(row, this.settings.targets[row.kind].verify, 'verify');
       assertEvolutionVersion(row.workspace, row.base, before.id);
       assertInstallationCoverage(this.settings.targets[row.kind], evolutionChanges(row.workspace, row.base));
+      const postmortem = evaluateEvolutionPostmortems({
+        workspace: row.workspace,
+        baseCommit: row.base,
+        docsRoot: this.postmortemDocsRoot(row),
+      });
+      if (!postmortem.ok) {
+        throw Object.assign(new Error(postmortem.reason), { postmortemViolations: postmortem.blockingViolations });
+      }
       if (this.hold(id, 'verify')) return;
-      row = this.change(id, { state: 'reviewing', checks, phaseAt: Date.now() });
-      this.g.collaborations.change(row.collaborationId, { frameworkVerification: checks, executionFeedback: null });
+      const reviewVerification = postmortem.reviewNotes.length
+        ? [...checks, {
+            kind: 'postmortem_review_notes',
+            postmortemsLoaded: postmortem.postmortemsLoaded,
+            filesScanned: postmortem.filesScanned,
+            notes: postmortem.reviewNotes,
+          }]
+        : checks;
+      row = this.change(id, { state: 'reviewing', checks, postmortemReviewNotes: postmortem.reviewNotes, phaseAt: Date.now() });
+      this.g.collaborations.change(row.collaborationId, { frameworkVerification: reviewVerification, executionFeedback: null });
       this.g.collaborations.review(row.collaborationId);
     } catch (error) {
       if (!this.closed && !error.uncertain && this.hold(id, 'verify')) return;
@@ -220,6 +242,14 @@ export class Evolution {
       this.register(row);
       const collab = this.store.collaboration(row.collaborationId), recipe = this.settings.targets[row.kind];
       assertInstallationCoverage(recipe, evolutionChanges(row.workspace, row.base));
+      const postmortem = evaluateEvolutionPostmortems({
+        workspace: row.workspace,
+        baseCommit: row.base,
+        docsRoot: this.postmortemDocsRoot(row),
+      });
+      if (!postmortem.ok) {
+        throw Object.assign(new Error(postmortem.reason), { postmortemViolations: postmortem.blockingViolations });
+      }
       const commit = commitEvolution(row.workspace, row.base, collab.reviewSnapshot.id, row.title, row.commitChecks);
       row = this.change(id, { commit, snapshotId: workspaceSnapshot(row.workspace).id, state: 'preparing', phaseAt: Date.now() });
       await this.prepare(row);
@@ -243,7 +273,11 @@ export class Evolution {
     } catch (error) { if (!this.closed && !error.uncertain && this.hold(row.id, 'prepare')) return; throw error; }
   }
   async fail(id, error) {
-    const row = this.change(id, { state: error.uncertain ? 'unknown' : 'blocked', error: this.g.safeError(error) });
+    const row = this.change(id, {
+      state: error.uncertain ? 'unknown' : 'blocked',
+      error: this.g.safeError(error),
+      ...(error.postmortemViolations ? { postmortemViolations: error.postmortemViolations } : {}),
+    });
     if (row.collaborationId) this.g.collaborations.change(row.collaborationId, { state: error.uncertain ? 'unknown' : 'paused', ...(error.uncertain ? {} : { projectTicket: null }), error: row.error });
     this.g.runs.drain();
     await this.notify(row);

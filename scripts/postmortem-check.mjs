@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 
@@ -200,6 +200,11 @@ export function checkDiffAgainstPostmortems(diffText, postmortems, { ignorePrefi
   };
 }
 
+function cleanGitEnv() {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  return { ...env, GIT_TERMINAL_PROMPT: '0' };
+}
+
 export function getGitDiff({ cwd = process.cwd(), staged = false, baseRef, headRef } = {}) {
   const args = ['diff', '--unified=0', '--no-color'];
   let mode;
@@ -222,6 +227,7 @@ export function getGitDiff({ cwd = process.cwd(), staged = false, baseRef, headR
     cwd,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
+    env: cleanGitEnv(),
   });
   const resolvedHeadRef = staged ? null : (headRef ?? (baseRef && !baseRef.includes('..') ? 'HEAD' : null));
   return { mode, baseRef: baseRef ?? null, headRef: resolvedHeadRef, diffText };
@@ -256,9 +262,30 @@ export function parseCliArgs(argv) {
   return options;
 }
 
+function resolveDefaultPostmortemDir(cwd) {
+  const localDir = resolve(cwd, 'docs/postmortem');
+  if (existsSync(localDir)) return localDir;
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd,
+      encoding: 'utf8',
+      env: cleanGitEnv(),
+    }).trim();
+    if (top) {
+      const repoDir = resolve(top, 'docs/postmortem');
+      if (existsSync(repoDir)) return repoDir;
+    }
+  } catch {
+    // Let getGitDiff report git errors consistently.
+  }
+  return localDir;
+}
+
 export function runPostmortemCheck(options = {}) {
   const cwd = resolve(options.cwd ?? process.cwd());
-  const postmortemDir = resolve(cwd, options.postmortemDir ?? 'docs/postmortem');
+  const postmortemDir = options.postmortemDir
+    ? resolve(cwd, options.postmortemDir)
+    : resolveDefaultPostmortemDir(cwd);
   const postmortems = loadPostmortems(postmortemDir);
   const { mode, baseRef, headRef, diffText } = getGitDiff({
     cwd,
@@ -273,7 +300,7 @@ export function runPostmortemCheck(options = {}) {
   return { ...result, ok, mode, baseRef, headRef };
 }
 
-function formatTextReport(report) {
+export function formatTextReport(report) {
   const rangeLabel = report.baseRef
     ? (report.headRef ? ` ${report.baseRef}..${report.headRef}` : ` ${report.baseRef}`)
     : '';
@@ -329,7 +356,14 @@ function main() {
   process.exit(report.ok ? 0 : 1);
 }
 
-const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isBundled = typeof GOD_BUNDLED !== 'undefined' && GOD_BUNDLED;
+const isEntrypoint = !isBundled
+  && Boolean(process.argv[1])
+  && basename(fileURLToPath(import.meta.url)) === 'postmortem-check.mjs'
+  && (() => {
+    try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+    catch { return resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+  })();
 if (isEntrypoint) {
   try {
     main();

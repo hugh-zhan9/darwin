@@ -20,12 +20,15 @@ import { createSourceProviders } from './sources/index.mjs';
 import { logEvent } from './diagnostics.mjs';
 
 const usage = `飞书 ↔ 本地 Codex / Claude / pi / AGY 网关
-用法：node src/cli.mjs <start|check|doctor> [--config config.json] [--json]
-  start       启动 agent 适配器和飞书长连接
-  check       校验配置与 Codex 协议连接，不连接飞书、不调用模型
-  doctor      检查依赖、目录、后端及飞书认证，支持 --json，不调用模型
-  --help      显示帮助
-  --version   显示版本
+用法：node src/cli.mjs <start|check|doctor|rearview|crystal|postmortem-check> [--config config.json] [--json]
+  start             启动 agent 适配器和飞书长连接
+  check             校验配置与 Codex 协议连接，不连接飞书、不调用模型
+  doctor            检查依赖、目录、后端及飞书认证，支持 --json，不调用模型
+  rearview          查看或冻结脱敏执行轨迹（show|last|stats|filter|diff|freeze）
+  crystal           查看或人工确认技能结晶草稿（list|contours|nuclei|drafts|show|confirm|dismiss）
+  postmortem-check  按 docs/postmortem 静态检查 Git diff（支持 --staged/--json/--strict）
+  --help            显示帮助
+  --version         显示版本
 密钥：FEISHU_APP_SECRET；配置见 config.example.json。
 首次先运行：codex app-server daemon start
 终端连接：codex --remote unix://
@@ -63,6 +66,20 @@ async function main(args) {
   if (args.length === 1 && args[0] === '--help') { console.log(usage); return; }
   if (args.length === 1 && args[0] === '--version') { console.log('0.1.0'); return; }
   const command = args.shift();
+  if (['rearview', 'crystal', 'postmortem-check'].includes(command)) {
+    try {
+      const { runEvolutionCli } = await import('./evolution-cli.mjs');
+      const exitCode = await runEvolutionCli(command, args, {
+        defaultConfigPath: resolve('config.json'),
+        cwd: process.cwd(),
+      });
+      if (exitCode) process.exitCode = exitCode;
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+    return;
+  }
   if (!['start', 'check', 'doctor'].includes(command)) throw new Error(usage);
   const json = command === 'doctor' && args.includes('--json');
   if (json) args.splice(args.indexOf('--json'), 1);
