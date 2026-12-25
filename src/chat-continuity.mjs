@@ -2,16 +2,17 @@ import {assertSegmentExecutionEnded,continuityCheckpoint as checkpoint,matchesCo
 import {backendOf} from './agents/identity.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {contextTriggers,continuationMaterial} from '../packages/god-core/continuity.mjs';
+import {continuationMaterial} from '../packages/god-core/continuity.mjs';
 import {assertAgentExecutionEnded} from '../packages/god-core/agent-execution.mjs';
 import {contextInstanceId} from './agents/context-health.mjs';
+import {evaluateContinuityGuard,markContinuityThrashVerify,seedContinuityGuardModel} from './continuity-management.mjs';
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const terminal=new Set(['completed','failed','interrupted','cancelled']);
 
 // Gateway's continuation owner. Store owns durable state, Inputs owns all user
 // messages and Runs alone schedules native turns. This class has no task queue.
 export class ChatContinuity {
-  constructor(gateway){this.g=gateway;this.inFlight=new Map();for(const op of this.store.continuations())if(this.store.continuityLogical(op.logicalId)?.ownerKind==='chat'&&['creating','starting'].includes(op.state))this.store.transitionContinuation(op.id,op.revision,'unknown',{failureCode:'continuation_restart_unknown'});}
+  constructor(gateway){this.g=gateway;this.inFlight=new Map();this.preparing=new Set();for(const op of this.store.continuations())if(this.store.continuityLogical(op.logicalId)?.ownerKind==='chat'&&['creating','starting'].includes(op.state))this.store.transitionContinuation(op.id,op.revision,'unknown',{failureCode:'continuation_restart_unknown'});}
   get store(){return this.g.store;}
   created(thread,target){
     const project=Object.keys(this.g.config.projects).find(p=>this.g.config.projects[p]===thread.cwd);
@@ -37,16 +38,31 @@ export class ChatContinuity {
     this.store.setSessionModel(thread.id,model);
     const sourceTarget=this.store.target(target),id=randomUUID();
     const logical=this.store.createLogical({id,ownerKind:'chat',ownerKey:JSON.stringify([this.store.targetKey(target),thread.id]),project,accountScope:JSON.stringify([sourceTarget.channel,sourceTarget.accountId]),backend:agent.id,model,sourceTarget,policy:policy??intent?.policy??this.store.continuityPolicyFor(project,{historical})},{instanceId,nativeSessionId:thread.id,mode:this.store.threadMode(thread.id),cwd:thread.cwd},{ended:true});
+    seedContinuityGuardModel(this.store,logical.id,model);
     return {logical,segment:this.store.continuitySegment(logical.id,0)};
   }
   runBinding(native){const binding=this.store.continuityForSession(native);if(!binding||binding.segment.epoch!==binding.logical.currentEpoch)return {};return {logicalSessionId:binding.logical.id,segmentEpoch:binding.segment.epoch,instanceId:binding.segment.instanceId,model:binding.logical.model};}
   basis(logical,segment){const native=segment.nativeSessionId;return {target:this.store.route(native),bindingRevision:this.store.sessionMetadata(native)?.binding_revision,modelRevision:this.store.sessionMetadata(native)?.model_revision,model:this.store.sessionModel(native),mode:this.store.threadMode(native),cwd:segment.cwd,project:logical.project,configuredCwd:this.g.config.projects[logical.project],toolPolicy:this.g.agentFor(native).toolPolicy?.(segment.cwd,segment.mode,native)??null,instanceId:contextInstanceId(logical.backend,this.g.agentFor(native)?.discoveryIdentity?.())};}
   sameBasis(operation){const logical=this.store.continuityLogical(operation.logicalId),segment=this.store.continuitySegment(logical.id,operation.sourceEpoch);return !['cancelled','blocked'].includes(this.store.continuation(operation.id)?.state)&&!this.g.stopped&&this.g.agentFor(segment.nativeSessionId)?.available&&this.g.isActive(segment.nativeSessionId)&&this.store.binding(operation.sourceTarget)===segment.nativeSessionId&&logical.currentEpoch===operation.sourceEpoch&&digest(this.basis(logical,segment))===operation.basisDigest;}
-  observe(record){
-    if(record?.source!=='chat'||!record.logicalSessionId)return;
+  observe(record,guardHints){
+    if(record?.source!=='chat'||record.purpose==='continuity-summary'||!record.logicalSessionId)return null;
     const logical=this.store.continuityLogical(record.logicalSessionId);
-    if(!logical||logical.automaticSuspended||!contextTriggers(logical.policy,record.contextHealth))return;
-    this.track(this.prepare(logical.id,{expectedRunId:record.id,expectedSequence:record.contextHealth.sequence}),logical.sourceTarget);
+    if(!logical||logical.automaticSuspended)return null;
+    const segment=this.store.continuitySegment(logical.id,logical.currentEpoch);
+    if(segment&&record.sessionId&&segment.nativeSessionId!==record.sessionId)return null;
+    if(record.sessionId&&(this.preparing.has(record.sessionId)||this.store.continuationForSource(record.sessionId)))return null;
+    const decision=evaluateContinuityGuard(this.store,logical,record.contextHealth,guardHints);
+    if(!decision.shouldTrigger)return decision;
+    if(record.sessionId)this.preparing.add(record.sessionId);
+    let work;
+    try{
+      work=Promise.resolve(this.prepare(logical.id,{expectedRunId:record.id,expectedSequence:record.contextHealth?.sequence}));
+    }catch(error){
+      if(record.sessionId)this.preparing.delete(record.sessionId);
+      throw error;
+    }
+    this.track(work.finally(()=>{if(record.sessionId)this.preparing.delete(record.sessionId);}),logical.sourceTarget);
+    return decision;
   }
   track(promise,target){this.g.outputs.set(promise,this.store.targetKey(target));void promise.catch(()=>{}).finally(()=>this.g.outputs.delete(promise));return promise;}
   async prepare(logicalId,{expectedRunId,expectedSequence}={}){
@@ -196,6 +212,7 @@ export class ChatContinuity {
           const summaryRun=this.store.runRecord(op.summaryRunId);await this.assertSourceEnded(agent,source.nativeSessionId,summaryRun?.turnId);
           const fresh=this.store.continuityLogical(logical.id);
           op=this.store.adoptContinuation(id,op.revision,{logicalRevision:fresh.revision,ownerRevision:op.expectedOwnerRevision,basisDigest:op.basisDigest,target:op.targetIdentity,owner:{verify:()=>this.sameBasis(op),project:(next,previous,operation)=>this.store.projectChatContinuation(next,previous,operation)}});
+          markContinuityThrashVerify(this.store,logical.id,logical.model);
           for(const job of [...this.g.runs.queue])if(job.row.sessionId===source.nativeSessionId)this.g.runs.cancel(job.row.id,{continuationHeld:true});
         }catch(error){op=this.store.continuation(id);if(op.state==='creating')op=this.store.transitionContinuation(id,op.revision,'unknown',{failureCode:'continuation_create_unknown'});throw error;}
       }
@@ -237,6 +254,7 @@ export class ChatContinuity {
     op=this.store.reconcileContinuationCreation(id,op.revision,()=>this.sameBasis(op));
     const fresh=this.store.continuityLogical(logical.id);
     op=this.store.adoptContinuation(id,op.revision,{logicalRevision:fresh.revision,ownerRevision:op.expectedOwnerRevision,basisDigest:op.basisDigest,target:op.targetIdentity,owner:{verify:()=>this.sameBasis(op),project:(next,previous,operation)=>this.store.projectChatContinuation(next,previous,operation)}});
+    markContinuityThrashVerify(this.store,logical.id,logical.model);
     for(const job of [...this.g.runs.queue])if(job.row.sessionId===source.nativeSessionId)this.g.runs.cancel(job.row.id,{continuationHeld:true});
     return op;
   }

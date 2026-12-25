@@ -19,6 +19,24 @@ import { clipTrace, createTraceLogger, formatTraceDisplay, hasUnverifiedActionCl
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
 import { DEFAULT_LANGUAGE, DEFAULT_STATUS_LINE_ITEMS, LANGUAGES, normalizeLanguage, normalizeStatusLine, STATUS_LINE_ITEMS, uiText } from './darwin-i18n.mjs';
 import { applyToolOutputsCleared, clearOldToolOutputs, TOOL_OUTPUTS_CLEARED_KEY, toolOutputProtectTokens } from './darwin-tool-clearing.mjs';
+import {
+  applyGoalDecision,
+  buildGoalEvaluatorPrompt,
+  buildGoalTranscript,
+  clearGoal,
+  createGoal,
+  decideNextGoalAction,
+  evalRetryDelayMs,
+  goalStatus,
+  isGoalActive,
+  isGoalRunning,
+  MAX_EVAL_RETRIES,
+  MAX_GOAL_TURNS,
+  pauseGoal,
+  persistGoalEntry,
+  restoreGoalFromSessionManager,
+  resumeGoal,
+} from './darwin-goal.mjs';
 import { evaluateWithToolModel, isPreferredToolModel, normalizeToolModel, resolveEffectiveToolModel, runToolModelTask, TOOL_MODEL_OFF } from './darwin-tool-model.mjs';
 import { DEFAULT_VISION_MODE, describeImagesWithVision, formatVisionContextBlock, isImageUnsupportedError, matchAvailableModel, normalizeNonVisionModels, normalizeVisionMode, normalizeVisionModel, shouldProxyVision, shortModelName, stripImageBlocksFromMessages } from './darwin-vision.mjs';
 import { createDarwinTools, createWorkbenchClient, expandSkillPrompt, formatRoomMessage, formatRoomStatus, formatSkillsForDisplay, formatSkillsSystemPrompt, isRoomFailureMessage, loadDarwinSkills, mentionsRoomUser, openDarwinMcp, roomStateLabel } from './darwin-workflow-bridge.mjs';
@@ -49,6 +67,7 @@ const commandSpecs = [
   { name: '/deliver', takesArg: true },
   { name: '/room', takesArg: true },
   { name: '/fix', takesArg: true },
+  { name: '/goal', takesArg: false },
   { name: '/agents', takesArg: false },
   { name: '/connect', takesArg: false },
   { name: '/skills', takesArg: false },
@@ -702,6 +721,14 @@ export async function createDarwinSession({
       toolOutputsArchivePath = typeof entry.data.archivePath === 'string' ? entry.data.archivePath : null;
     }
   }
+  let currentGoal = restoreGoalFromSessionManager(sessionManager);
+  const getGoal = () => currentGoal ? { ...currentGoal } : null;
+  const setGoal = nextGoal => {
+    currentGoal = nextGoal ? { ...nextGoal } : null;
+    persistGoalEntry(sessionManager, currentGoal);
+    onEvent?.({ type: 'goal_change', goal: currentGoal });
+    return currentGoal ? { ...currentGoal } : null;
+  };
   const runTea = readOnly ? undefined : args => runDarwinTea({ cwd, config, stateDir, projectId, env,
     modelSpec: `${session.model.provider}/${session.model.id}` }, args);
   const persistSubagents = () => {
@@ -836,6 +863,8 @@ export async function createDarwinSession({
       runToolTask: args => runToolModelTask({ modelRegistry, toolModelSpec: getToolModel?.(), trace, ...args }),
       evaluateToolVerdict: args => evaluateWithToolModel({ modelRegistry, toolModelSpec: getToolModel?.(), trace, ...args }),
       getToolClearingState: () => ({ through: toolOutputsClearedThrough, archivePath: toolOutputsArchivePath }),
+      getGoal,
+      setGoal,
       async dispose() {
         disposing = true;
         try { await subagents?.disposeAll(); }
@@ -1137,6 +1166,7 @@ export function extractReplayEntries(messages = [], { language = DEFAULT_LANGUAG
 export async function runDarwinCli({
   configPath, cwd = process.cwd(), mode, modelSpec, prompt, resumeId, continueLast, plain, thinkingLevel, speed,
   input = process.stdin, output = process.stdout, env = process.env, externalAgentFactory,
+  goalEvalRetryDelay = evalRetryDelayMs,
 } = {}) {
   const interactive = prompt === undefined && input.isTTY === true;
   if (!interactive && prompt === undefined) {
@@ -1172,7 +1202,30 @@ export async function runDarwinCli({
   let activeView = 'main', wakeMain, roomSubscription = null;
   let sessionGen = 0, roomAbort = new AbortController();
   let pendingAfterTurn;
+  let goalRetryTimer = null;
+  let goalGeneration = 0;
   let thinkingTrack = null;
+  const clearGoalRetryTimer = () => {
+    if (goalRetryTimer) {
+      clearTimeout(goalRetryTimer);
+      goalRetryTimer = null;
+    }
+  };
+  const formatRetryDelay = ms => {
+    if (!Number.isFinite(ms) || ms <= 0) return '0s';
+    if (ms >= 60_000 && ms % 60_000 === 0) return `${ms / 60_000}m`;
+    if (ms >= 1000) return `${Math.round(ms / 1000)}s`;
+    return `${Math.round(ms)}ms`;
+  };
+  const countTurnOutputTokens = messages => {
+    let total = 0;
+    for (const msg of messages ?? []) {
+      if (msg?.role !== 'assistant' || !msg.usage) continue;
+      const out = msg.usage.output ?? msg.usage.outputTokens ?? 0;
+      if (Number.isFinite(out) && out > 0) total += out;
+    }
+    return total;
+  };
   let currentSteps = [];
   let pickQueue = Promise.resolve();
   const pick = opts => (pickQueue = pickQueue.catch(() => {}).then(() => ui.pick(opts)));
@@ -1813,6 +1866,8 @@ export async function runDarwinCli({
 
   async function switchSession(next) {
     const previousAgents = active.subagents?.list() ?? [];
+    goalGeneration++;
+    clearGoalRetryTimer();
     stopRoomSubscription();
     await active.dispose();
     active = next;
@@ -1844,11 +1899,13 @@ export async function runDarwinCli({
 
   function eof() {
     closed = true;
+    clearGoalRetryTimer();
     inputEnded.abort();
     if (turn) abortTurn();
   }
 
   function interrupt() {
+    clearGoalRetryTimer();
     if (turn) {
       if (pendingAfterTurn?.preserveQueue) pendingAfterTurn = undefined;
       abortTurn();
@@ -1901,7 +1958,7 @@ export async function runDarwinCli({
     return { promptText: rawText, images, names, attachments };
   }
 
-  async function sendPrompt(text) {
+  async function sendPromptSingle(text) {
     const tr = t();
     const { promptText, images, names, attachments } = await preparePromptPayload(text, { signal: turn?.signal });
     if (currentSteps.length && currentSteps.every(step => step.status === 'done' || step.status === 'skipped')) {
@@ -1953,6 +2010,110 @@ export async function runDarwinCli({
     if (interactive && !turn.signal.aborted && hasUnverifiedActionClaim(turnMessages)) {
       show(tr.noToolCalledWarning, { view: 'main' });
     }
+    return { turnMessages, last, turnTokens: countTurnOutputTokens(turnMessages) };
+  }
+
+  function scheduleGoalRetry(delayMs) {
+    clearGoalRetryTimer();
+    const retrySessionId = active?.session?.sessionId;
+    if (!retrySessionId || closed) return;
+    const waitMs = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : evalRetryDelayMs(1);
+    goalRetryTimer = setTimeout(() => {
+      goalRetryTimer = null;
+      if (closed || turn || pendingAfterTurn || active?.session?.sessionId !== retrySessionId) return;
+      if (!isGoalRunning(active.getGoal?.())) return;
+      pendingAfterTurn = {
+        preserveQueue: true,
+        run: async () => {
+          const decision = await evaluateGoalOnce({ tokensThisTurn: 0 });
+          if (decision.action === 'continue' && !closed && !turn?.signal?.aborted && !pendingAfterTurn && queuedPrompts.length === 0) {
+            await sendPrompt(decision.nextTurnGuidance);
+          }
+        },
+      };
+      wakeMain?.();
+    }, waitMs);
+    goalRetryTimer.unref?.();
+  }
+
+  async function evaluateGoalOnce({ tokensThisTurn = 0 } = {}) {
+    const goal = active.getGoal?.();
+    if (!isGoalRunning(goal) || closed || turn?.signal?.aborted) return { action: 'none' };
+    const evalGoalGen = goalGeneration;
+    clearGoalRetryTimer();
+    const tr = t();
+    const transcript = buildGoalTranscript(active.session.messages);
+    const evalPrompt = buildGoalEvaluatorPrompt(goal, transcript);
+    ui?.setHeader({ modelPending: true, thinking: false, streaming: false, state: tr.goalEvaluating });
+    let verdict;
+    try {
+      verdict = await active.evaluateToolVerdict({
+        prompt: evalPrompt,
+        signal: turn.signal,
+        taskName: 'goal_evaluate',
+      });
+    } catch (error) {
+      if (error?.name === 'AbortError' || turn?.signal?.aborted || closed) return { action: 'none' };
+      verdict = {
+        met: false,
+        unavailable: true,
+        reason: error?.message || 'Tool model evaluator unavailable.',
+      };
+    }
+
+    const latestGoal = active.getGoal?.();
+    if (
+      evalGoalGen !== goalGeneration
+      || !isGoalRunning(latestGoal)
+      || latestGoal.setAt !== goal.setAt
+      || latestGoal.condition !== goal.condition
+      || closed
+      || turn?.signal?.aborted
+      || pendingAfterTurn
+      || queuedPrompts.length > 0
+    ) {
+      return { action: 'none' };
+    }
+
+    const decision = decideNextGoalAction(latestGoal, verdict);
+    const updatedGoal = applyGoalDecision(latestGoal, decision, { tokensThisTurn });
+    active.setGoal(updatedGoal);
+
+    switch (decision.action) {
+      case 'achieved':
+        show(tr.goalAchieved(updatedGoal, decision.reason), { view: 'main', tone: 'notice' });
+        break;
+      case 'exhausted':
+        show(tr.goalExhausted(updatedGoal, decision.reason), { view: 'main', tone: 'warn' });
+        break;
+      case 'paused':
+        show(tr.goalAutoPaused(decision.reason), { view: 'main', tone: 'warn' });
+        break;
+      case 'retry': {
+        const delayMs = goalEvalRetryDelay(decision.attempt);
+        show(tr.goalEvalRetry(decision.attempt, MAX_EVAL_RETRIES, formatRetryDelay(delayMs), decision.reason), { view: 'main', tone: 'warn' });
+        scheduleGoalRetry(delayMs);
+        break;
+      }
+      case 'continue':
+        show(tr.goalContinue(updatedGoal, MAX_GOAL_TURNS, decision.reason), { view: 'main', tone: 'notice' });
+        break;
+    }
+    return decision;
+  }
+
+  async function sendPrompt(text) {
+    let nextText = text;
+    while (!closed && !turn?.signal?.aborted) {
+      clearGoalRetryTimer();
+      const { turnTokens } = await sendPromptSingle(nextText);
+      if (!interactive || closed || turn?.signal?.aborted || pendingAfterTurn || queuedPrompts.length > 0) return;
+      if (!isGoalRunning(active.getGoal?.())) return;
+      const decision = await evaluateGoalOnce({ tokensThisTurn: turnTokens });
+      if (decision.action !== 'continue') return;
+      if (closed || turn?.signal?.aborted || pendingAfterTurn || queuedPrompts.length > 0) return;
+      nextText = decision.nextTurnGuidance;
+    }
   }
 
   try {
@@ -1977,7 +2138,7 @@ export async function runDarwinCli({
       turn = new AbortController();
       process.once('SIGINT', abortTurn);
       const expanded = expandSkillPrompt(loadedSkills, prompt, reservedCommands);
-      await sendPrompt(expanded ? expanded.prompt : prompt);
+      await sendPromptSingle(expanded ? expanded.prompt : prompt);
       return;
     }
 
@@ -2107,11 +2268,16 @@ export async function runDarwinCli({
       replaySubagents();
       replayRooms();
       syncStepsFromPlanFile(active.planPath);
+      const restoredGoal = active.getGoal?.();
+      if (isGoalActive(restoredGoal)) {
+        const statusKey = goalStatus(restoredGoal);
+        show(t().goalRestored(t().goalStatusLabels[statusKey] ?? statusKey, restoredGoal), { view: 'main', tone: 'notice' });
+      }
       return entries.length;
     };
     if (resumeId || continueLast) {
       replayHistory();
-      if (active.session.messages.length || active.subagents?.list().length) show(t().resumedSession(active.session.sessionId));
+      if (active.session.messages.length || active.subagents?.list().length || active.getGoal?.()) show(t().resumedSession(active.session.sessionId));
     }
     showDiagnostics();
 
@@ -2122,7 +2288,7 @@ export async function runDarwinCli({
       switch (command) {
         case '/help': {
           const lines = localizedCommands(language).map(({ name, description }) => `- ${name} — ${description}`);
-          show([tr.helpCore, ...lines.slice(0, 11), '', tr.helpSystem, ...lines.slice(11), '', tr.helpKeys].join('\n'));
+          show([tr.helpCore, ...lines.slice(0, 12), '', tr.helpSystem, ...lines.slice(12), '', tr.helpKeys].join('\n'));
           break;
         }
         case '/clarify':
@@ -2410,6 +2576,71 @@ export async function runDarwinCli({
           if (busy) await active.session.prompt(fixPrompt(value), { streamingBehavior: 'steer', expandPromptTemplates: false });
           else await sendPrompt(fixPrompt(value));
           break;
+        case '/goal': {
+          const trimmed = value.trim();
+          const lower = trimmed.toLowerCase();
+          if (!trimmed || lower === 'status' || trimmed === '状态') {
+            const current = active.getGoal?.();
+            if (!current) {
+              show(tr.goalNone);
+            } else {
+              const statusKey = goalStatus(current);
+              show(tr.goalStatus({
+                status: tr.goalStatusLabels[statusKey] ?? statusKey,
+                goal: current,
+                maxTurns: MAX_GOAL_TURNS,
+                maxRetries: MAX_EVAL_RETRIES,
+                resolvedTool: active.resolveToolModel?.(),
+              }));
+            }
+            break;
+          }
+          if (lower === 'pause' || trimmed === '暂停') {
+            clearGoalRetryTimer();
+            const current = active.getGoal?.();
+            if (!current) { show(tr.goalNone); break; }
+            if (!isGoalActive(current)) {
+              const statusKey = goalStatus(current);
+              show(tr.goalAlreadyEnded(tr.goalStatusLabels[statusKey] ?? statusKey));
+              break;
+            }
+            if (current.pausedAt) { show(tr.goalAlreadyPaused(current)); break; }
+            const paused = active.setGoal(pauseGoal(current));
+            show(tr.goalPaused(paused));
+            break;
+          }
+          if (lower === 'resume' || trimmed === '继续' || trimmed === '恢复') {
+            clearGoalRetryTimer();
+            const current = active.getGoal?.();
+            if (!current) { show(tr.goalNone); break; }
+            if (!isGoalActive(current)) {
+              const statusKey = goalStatus(current);
+              show(tr.goalAlreadyEnded(tr.goalStatusLabels[statusKey] ?? statusKey));
+              break;
+            }
+            if (!current.pausedAt) { show(tr.goalAlreadyRunning(current)); break; }
+            const resumed = active.setGoal(resumeGoal(current));
+            show(tr.goalResumed(resumed));
+            break;
+          }
+          if (lower === 'clear' || trimmed === '清除') {
+            goalGeneration++;
+            clearGoalRetryTimer();
+            const current = active.getGoal?.();
+            active.setGoal(clearGoal());
+            show(current ? tr.goalCleared : tr.goalNone);
+            break;
+          }
+          goalGeneration++;
+          clearGoalRetryTimer();
+          const created = active.setGoal(createGoal(trimmed));
+          show(tr.goalSet(created));
+          const resolvedTool = active.resolveToolModel?.();
+          if (resolvedTool && resolvedTool.status !== 'ready') {
+            show(tr.goalToolModelWarning(resolvedTool.reason), { tone: 'warn' });
+          }
+          break;
+        }
         case '/skills': {
           const skills = loadDarwinSkills({ cwd });
           if (ui && !value && skills.length) {
@@ -2452,6 +2683,7 @@ export async function runDarwinCli({
             visionMode,
             toolModel,
             resolvedToolModel: resolvedTool?.status === 'ready' ? resolvedTool.spec : null,
+            goal: active.getGoal?.(),
             planPath,
             tracePath,
           }));
@@ -2906,6 +3138,7 @@ export async function runDarwinCli({
       }
     }
   } finally {
+    clearGoalRetryTimer();
     stopRoomSubscription();
     process.off('SIGINT', abortTurn);
     rl?.close();

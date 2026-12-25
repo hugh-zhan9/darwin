@@ -72,12 +72,12 @@ test('formats resume items with compact display metadata and a full searchable I
 });
 
 test('marks only argument-taking slash commands for composer completion', () => {
-  assert.deepEqual(commands.slice(0, 11).map(command => command.name),
-    ['/help', '/clarify', '/split', '/spec', '/plan', '/exec', '/tea', '/alt', '/deliver', '/room', '/fix']);
+  assert.deepEqual(commands.slice(0, 12).map(command => command.name),
+    ['/help', '/clarify', '/split', '/spec', '/plan', '/exec', '/tea', '/alt', '/deliver', '/room', '/fix', '/goal']);
   assert.deepEqual(commands.filter(command => command.takesArg === true).map(command => command.name),
     ['/clarify', '/split', '/spec', '/tea', '/alt', '/deliver', '/room', '/fix']);
   assert.deepEqual(commands.filter(command => command.takesArg === false).map(command => command.name),
-    ['/help', '/plan', '/exec', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/session', '/setting', '/statusline', '/resume', '/clear', '/exit']);
+    ['/help', '/plan', '/exec', '/goal', '/agents', '/connect', '/skills', '/diff', '/mcp', '/trace', '/model', '/thinking', '/fast', '/ultrafast', '/speed', '/compact', '/session', '/setting', '/statusline', '/resume', '/clear', '/exit']);
 });
 
 test('resolveResumeSession supports exact IDs, unique prefixes and UUIDv7 short suffixes', () => {

@@ -7,15 +7,16 @@ import {businessDecisions} from './task-prompt.mjs';
 import {isNativeExecution} from '../god-core/agent-execution.mjs';
 import {hash} from './store.mjs';
 import {requireValue} from '../god-core/errors.mjs';
-import {contextTriggers,continuationMaterial} from '../god-core/continuity.mjs';
+import {continuationMaterial} from '../god-core/continuity.mjs';
 import {assertSegmentExecutionEnded,continuityCheckpoint,matchesContinuityAgent} from '../god-core/continuity-execution.mjs';
 import {contextInstanceId} from '../../src/agents/context-health.mjs';
 import {backendOf} from '../../src/agents/identity.mjs';
+import {evaluateContinuityGuard,markContinuityThrashVerify,seedContinuityGuardModel} from '../../src/continuity-management.mjs';
 
 // Workflow owns every stage, attempt and Runs reservation. This helper owns no
 // queue and never interprets a checkpoint or model summary as a stage result.
 export class WorkflowContinuity {
-  constructor(w){this.w=w;this.g=w.g;this.store=w.g.store;this.inFlight=new Map();for(const op of this.store.continuations())if(this.store.continuityLogical(op.logicalId)?.ownerKind==='workflow'&&['creating','starting'].includes(op.state))this.store.transitionContinuation(op.id,op.revision,'unknown',{failureCode:'continuation_restart_unknown'});}
+  constructor(w){this.w=w;this.g=w.g;this.store=w.g.store;this.inFlight=new Map();this.preparing=new Set();for(const op of this.store.continuations())if(this.store.continuityLogical(op.logicalId)?.ownerKind==='workflow'&&['creating','starting'].includes(op.state))this.store.transitionContinuation(op.id,op.revision,'unknown',{failureCode:'continuation_restart_unknown'});}
   managed(id){
     const member=this.w.db.session(id),a=member&&this.w.db.get('attempt',member.attempt_id),agent=a&&this.g.agents.get(a.backend);
     if(!a||!['claude','pi','agy'].includes(a.backend)||!this.w.row(a.deliveryId).sessionContinuity&&!this.binding(id)&&!this.g.continuityOwners?.hasHistoricalIntent(id))return undefined;
@@ -41,12 +42,30 @@ export class WorkflowContinuity {
     if(prior)await assertSegmentExecutionEnded(this.store,agent,thread.id,prior.turnId);
     requireValue(!verify||verify(),'stale_action','历史启用的原owner依据已变化。');
     this.store.setSessionModel(thread.id,model);
-    this.store.atomic(()=>{this.store.createLogical({id:randomUUID(),ownerKind:'workflow',ownerKey:JSON.stringify([d.id,a.stage,a.parentAttemptId??null,a.axis??null,...(a.parentAttemptId?[a.id]:[])]),deliveryId:d.id,stage:a.stage,parentAttemptId:a.parentAttemptId??null,axis:a.axis??null,project:d.project,accountScope:JSON.stringify(this.store.target(this.g.config.ownerOpenId)),backend:a.backend,model,policy:policy??this.store.continuityPolicyFor(d.project)},{nativeSessionId:thread.id,instanceId,mode:a.mode,cwd:thread.cwd},{ended:true});if((this.w.row(d.id).minReader??0)<3)this.w.update(d.id,{minReader:3});});
+    const logicalId=randomUUID();
+    this.store.atomic(()=>{this.store.createLogical({id:logicalId,ownerKind:'workflow',ownerKey:JSON.stringify([d.id,a.stage,a.parentAttemptId??null,a.axis??null,...(a.parentAttemptId?[a.id]:[])]),deliveryId:d.id,stage:a.stage,parentAttemptId:a.parentAttemptId??null,axis:a.axis??null,project:d.project,accountScope:JSON.stringify(this.store.target(this.g.config.ownerOpenId)),backend:a.backend,model,policy:policy??this.store.continuityPolicyFor(d.project)},{nativeSessionId:thread.id,instanceId,mode:a.mode,cwd:thread.cwd},{ended:true});seedContinuityGuardModel(this.store,logicalId,model);if((this.w.row(d.id).minReader??0)<3)this.w.update(d.id,{minReader:3});});
     return this.runBinding(thread.id);
   }
   basis(a){const d=this.w.row(a.deliveryId);return {deliveryId:d.id,stage:a.stage,repoIndex:a.repoIndex,parentAttemptId:a.parentAttemptId??null,axis:a.axis??null,generation:d.ownershipGeneration,snapshotId:d.snapshotId,materialDigest:d.materialDigest??null,decisions:d.decisions??[],workspaces:d.workspaces??[],repositories:d.repositories,integrationSnapshot:d.integrationSnapshot??null,methodId:a.methodId??null,methodDigest:a.methodDigest??null,mode:a.mode,cwd:a.cwd,sessionCwd:a.sessionCwd??a.cwd,model:this.store.sessionModel(a.sessionId),modelRevision:this.store.sessionMetadata(a.sessionId)?.model_revision??0,nativeCwdFact:{cwd:this.store.continuityForSession(a.sessionId)?.segment.cwd??a.sessionCwd,revision:this.store.continuityForSession(a.sessionId)?.segment.cwdRevision??0},instanceId:contextInstanceId(a.backend,this.g.agents.get(a.backend)?.discoveryIdentity?.()),toolPolicy:policyFor(this.w,{workflowId:d.id,project:d.project,cwd:a.cwd,access:a.mode})};}
   same(op){const a=this.w.db.get('attempt',op.sourceAttemptId),b=a&&this.binding(a.sessionId);return !['cancelled','blocked'].includes(this.store.continuation(op.id)?.state)&&!!a&&this.w.valid(a.id)&&b?.logical.id===op.logicalId&&b.segment.epoch===op.sourceEpoch&&this.g.agents.get(a.backend)?.available&&contextInstanceId(a.backend,this.g.agents.get(a.backend).discoveryIdentity?.())===b.segment.instanceId&&this.store.runRecord(a.runId)?.model===b.logical.model&&this.store.runRecord(a.runId)?.instanceId===b.segment.instanceId&&this.store.runRecord(a.runId)?.access===a.mode&&this.store.sessionModel(a.sessionId)===b.logical.model&&this.store.threadMode(a.sessionId)===b.segment.mode&&hash(this.basis(a))===op.basisDigest;}
-  observe(record){if(record?.source!=='workflow'||record.purpose==='continuity-summary'||!record.logicalSessionId)return;const b=this.binding(record.sessionId);if(b&&!b.logical.automaticSuspended&&contextTriggers(b.logical.policy,record.contextHealth))this.w.track(this.prepare(b.logical.id,{expectedRunId:record.id,expectedSequence:record.contextHealth.sequence}));}
+  observe(record,guardHints){
+    if(record?.source!=='workflow'||record.purpose==='continuity-summary'||!record.logicalSessionId)return null;
+    const b=this.binding(record.sessionId);
+    if(!b||b.logical.automaticSuspended)return null;
+    if(record.sessionId&&(this.preparing.has(record.sessionId)||this.store.continuationForSource(record.sessionId)))return null;
+    const decision=evaluateContinuityGuard(this.store,b.logical,record.contextHealth,guardHints);
+    if(!decision.shouldTrigger)return decision;
+    if(record.sessionId)this.preparing.add(record.sessionId);
+    let work;
+    try{
+      work=Promise.resolve(this.prepare(b.logical.id,{expectedRunId:record.id,expectedSequence:record.contextHealth?.sequence}));
+    }catch(error){
+      if(record.sessionId)this.preparing.delete(record.sessionId);
+      throw error;
+    }
+    this.w.track(work.finally(()=>{if(record.sessionId)this.preparing.delete(record.sessionId);}));
+    return decision;
+  }
   async prepare(id,{expectedRunId,expectedSequence}={}){
     const logical=this.store.continuityLogical(id);requireValue(logical?.ownerKind==='workflow','invalid_continuity','不是普通交付连续性归属。');
     const source=this.store.continuitySegment(id,logical.currentEpoch),member=this.w.db.session(source.nativeSessionId),a=member&&this.w.db.get('attempt',member.attempt_id);
@@ -124,6 +143,7 @@ export class WorkflowContinuity {
         const native=await agent.create(source.cwd,source.mode,{model:logical.model,taskExecution:d.executionProtocol==='task/v1'&&a.stage==='develop',reserveCreated:thread=>{op=this.store.recordContinuationReceipt(id,op.revision,{nativeSessionId:thread.id,cwd:thread.cwd,model:thread.model});requireValue(!op.creationReceipt.collision&&thread.cwd===source.cwd&&backendOf(thread.id)===logical.backend&&(!thread.model||thread.model===logical.model)&&this.same(op),'continuity_identity_changed','新段身份不可采用，回执保留。');},validateCreated:thread=>{op=this.store.recordContinuationReceipt(id,op.revision,{nativeSessionId:thread.id,cwd:thread.cwd,model:thread.model});op=this.store.recordContinuationCandidate(id,op.revision,{nativeSessionId:thread.id,instanceId:source.instanceId,model:logical.model,mode:source.mode,cwd:thread.cwd});requireValue(this.same(op),'stale_action','创建期间依据已变化。');op=this.store.confirmContinuationCandidate(id,op.revision,thread.id);}});
         requireValue(native.id===op.targetSessionId,'continuity_identity_changed','创建回执不匹配。');await assertSegmentExecutionEnded(this.store,agent,source.nativeSessionId,this.store.runRecord(op.summaryRunId)?.turnId);await this.sourceIdentity(agent,source,logical);
         op=this.store.adoptContinuation(id,op.revision,{logicalRevision:this.store.continuityLogical(logical.id).revision,ownerRevision:op.expectedOwnerRevision,basisDigest:op.basisDigest,target:op.targetIdentity,owner:{verify:()=>this.same(op),project:(next,previous,operation)=>this.project(next,previous,operation)}});
+        markContinuityThrashVerify(this.store,logical.id,logical.model);
       }
       if(op.state==='bound')await this.sendBound(op);
     }catch(error){op=this.store.continuation(id);if(op.state==='cancelled')return op;if(['creating','starting'].includes(op.state))op=this.store.transitionContinuation(id,op.revision,'unknown',{failureCode:error.code??'continuation_unknown'});this.store.noteContinuation(id,op.revision,{failureCode:error.code??'continuation_requires_inspection'});}
@@ -223,6 +243,7 @@ export class WorkflowContinuity {
     await assertSegmentExecutionEnded(this.store,agent,source.nativeSessionId,summary?.turnId);await this.sourceIdentity(agent,source,logical);
     op=this.store.reconcileContinuationCreation(id,op.revision,()=>this.same(op));
     op=this.store.adoptContinuation(id,op.revision,{logicalRevision:this.store.continuityLogical(logical.id).revision,ownerRevision:op.expectedOwnerRevision,basisDigest:op.basisDigest,target:op.targetIdentity,owner:{verify:()=>this.same(op),project:(next,previous,operation)=>this.project(next,previous,operation)}});
+    markContinuityThrashVerify(this.store,logical.id,logical.model);
     return op;
   }
   project(next,previous,op){
