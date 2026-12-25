@@ -84,11 +84,12 @@ function fixture(t) {
   };
   rpc.respond = (id, result) => replies.push({ id, result });
   rpc.reject = id => replies.push({ id, error: true });
+  rpc.close = () => {};
   const messenger = { acknowledge: async messageId => acknowledgements.push(messageId.startsWith('message:') ? JSON.parse(messageId.slice(8))[2] : messageId), approval: async target => ({ messageId: 'card1', receiptTarget: store.target(target) }), send: async (chat, text) => output.push({ chat, text }), progress: async () => {}, finish: async () => {} };
   const store = new Store(dir, config);
   messenger.card = async (target, card) => { await messenger.send(target, card.body.elements.map(element => element.content).join('\n')); return { messageId: 'card1', receiptTarget: store.target(target) }; };
   const gateway = new Gateway({ config, rpc, store, messenger, log() {} });
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await gateway.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   return { gateway, store, config, thread, calls, replies, output, rpc, dir, acknowledgements };
 }
 
@@ -947,7 +948,7 @@ test('attachments use the shared text input contract across agents and associate
   for (const backend of ['codex', 'claude', 'pi']) await t.test(backend, async t => {
     const f = fixture(t), id = backend === 'codex' ? ID : `${backend}:${ID}`, inputs = [];
     const thread = { id, cwd: f.dir, status: { type: 'idle' }, turns: [] };
-    const agent = { id: backend, capabilities: { steer: true }, read: async () => thread,
+    const agent = { id: backend, capabilities: { steer: true }, read: async () => thread, close: async () => {},
       start: async (id, input, accepted) => { inputs.push(input); thread.status.type = 'active'; thread.turns = [{ id: 'run', status: 'inProgress' }]; accepted('run'); return thread.turns[0]; },
       steer: async (id, turn, input, accepted) => { inputs.push(input); accepted(turn); },
     };
