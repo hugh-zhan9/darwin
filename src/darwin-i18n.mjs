@@ -186,12 +186,13 @@ const strings = {
     resumedSession: id => `Resumed session ${id}`,
     alreadyInSession: id => `Already in session ${id}`,
     newSession: id => `Started new session ${id}`,
-    sessionInfo: ({ id, shortId, file, cwd, planPath, tracePath, visionModel, visionMode }) => [
+    sessionInfo: ({ id, shortId, file, cwd, planPath, tracePath, visionModel, visionMode, toolModel, resolvedToolModel }) => [
       `Session: ${id}`,
       `Resume:  darwin --resume ${id} (or ${shortId})`,
       `File:    ${file ?? 'in-memory'}`,
       `CWD:     ${cwd}`,
       ...(visionModel ? [`Vision:  ${visionModel} (${visionMode ?? 'auto'})`] : []),
+      ...(toolModel === 'off' ? ['Tool:    Off'] : toolModel ? [`Tool:    ${toolModel}`] : resolvedToolModel ? [`Tool:    ${resolvedToolModel} (auto)`] : []),
       ...(planPath ? [`Plan:    ${planPath}`] : []),
       ...(tracePath ? [`Trace:   ${tracePath}`] : []),
     ].join('\n'),
@@ -241,10 +242,26 @@ const strings = {
       : `Vision model disabled (saved to ${path}). Images will be sent directly to the active model.`,
     settingVisionAmbiguous: (query, matches) => `Multiple models match "${query}": ${matches.join(', ')}. Please specify provider/id.`,
     settingVisionNotFound: query => `Vision model not found: "${query}". Run /setting vision to choose from available models.`,
+    settingToolModelLabel: 'Tool model',
+    settingToolModelDesc: (cur, autoSpec) => `Fast/cheap model for lightweight side tasks (current: ${cur === 'off' ? 'Off' : cur ? cur : autoSpec ? `Auto · ${autoSpec}` : 'Auto'})`,
+    settingPickToolModel: 'Select tool model (fast/cheap model for lightweight side tasks)',
+    settingToolModelAuto: 'Auto (default)',
+    settingToolModelAutoDesc: autoSpec => autoSpec
+      ? `Auto-detect fast/cheap model (currently: ${autoSpec})`
+      : 'Auto-detect fast/cheap model from available providers',
+    settingToolModelOff: 'Off',
+    settingToolModelOffDesc: 'Disable tool model routing; report unavailable instead of invoking a side model',
+    settingToolModelSaved: (model, autoSpec, path) => model === 'off'
+      ? `Tool model disabled (saved to ${path}).`
+      : model
+        ? `Tool model set to ${model} (saved to ${path}).`
+        : `Tool model set to auto${autoSpec ? ` (${autoSpec})` : ''} (saved to ${path}).`,
+    settingToolModelAmbiguous: (query, matches) => `Multiple models match "${query}": ${matches.join(', ')}. Please specify provider/id.`,
+    settingToolModelNotFound: query => `Tool model not found: "${query}". Run /setting tool to choose from available models.`,
     settingCurrentBadge: 'current',
     settingActiveBadge: 'active',
     settingSaved: (label, path) => `Default language set to ${label} (saved to ${path}).`,
-    settingUsage: 'Usage: /setting [lang en|zh] | [vision <provider/id|off|auto|always>]',
+    settingUsage: 'Usage: /setting [lang en|zh] | [vision <provider/id|off|auto|always>] | [tool <provider/id|auto|off>]',
     settingUnknownLang: val => `Unsupported language "${val}". Use en or zh.`,
     visionReading: model => `Reading image via ${model}…`,
     visionFallbackNotice: (mainModel, visionModel) => `${mainModel} rejected images; remembering it as text-only and retrying via ${visionModel}…`,
@@ -455,12 +472,13 @@ const strings = {
     resumedSession: id => `已恢复会话 ${id}`,
     alreadyInSession: id => `当前已在会话 ${id}`,
     newSession: id => `已开启新会话 ${id}`,
-    sessionInfo: ({ id, shortId, file, cwd, planPath, tracePath, visionModel, visionMode }) => [
+    sessionInfo: ({ id, shortId, file, cwd, planPath, tracePath, visionModel, visionMode, toolModel, resolvedToolModel }) => [
       `当前会话：${id}`,
       `恢复命令：darwin --resume ${id}（或简写 ${shortId}）`,
       `会话文件：${file ?? '未落盘'}`,
       `工作目录：${cwd}`,
       ...(visionModel ? [`视觉模型：${visionModel}（${visionMode ?? 'auto'}）`] : []),
+      ...(toolModel === 'off' ? ['工具模型：关闭'] : toolModel ? [`工具模型：${toolModel}`] : resolvedToolModel ? [`工具模型：${resolvedToolModel}（自动）`] : []),
       ...(planPath ? [`计划文件：${planPath}`] : []),
       ...(tracePath ? [`排查日志：${tracePath}`] : []),
     ].join('\n'),
@@ -510,10 +528,26 @@ const strings = {
       : `已关闭视觉模型（已保存到 ${path}）。图片将直接传给当前主模型。`,
     settingVisionAmbiguous: (query, matches) => `「${query}」匹配到多个模型：${matches.join('、')}，请指定完整的 provider/id。`,
     settingVisionNotFound: query => `找不到可用视觉模型「${query}」，可输入 /setting vision 从列表中选择。`,
+    settingToolModelLabel: '工具模型',
+    settingToolModelDesc: (cur, autoSpec) => `轻量辅助任务使用的快速低价模型（当前：${cur === 'off' ? '关闭' : cur ? cur : autoSpec ? `自动 · ${autoSpec}` : '自动'}）`,
+    settingPickToolModel: '选择工具模型（轻量辅助任务使用的快速低价模型）',
+    settingToolModelAuto: '自动检测（默认）',
+    settingToolModelAutoDesc: autoSpec => autoSpec
+      ? `自动选择可用的快速低价模型（当前：${autoSpec}）`
+      : '从可用提供方中自动选择快速低价模型',
+    settingToolModelOff: '关闭',
+    settingToolModelOffDesc: '停用工具模型路由，显式返回不可用而非隐式回退',
+    settingToolModelSaved: (model, autoSpec, path) => model === 'off'
+      ? `已关闭工具模型（已保存到 ${path}）。`
+      : model
+        ? `工具模型已设为 ${model}（已保存到 ${path}）。`
+        : `工具模型已设为自动检测${autoSpec ? `（当前：${autoSpec}）` : ''}（已保存到 ${path}）。`,
+    settingToolModelAmbiguous: (query, matches) => `「${query}」匹配到多个模型：${matches.join('、')}，请指定完整的 provider/id。`,
+    settingToolModelNotFound: query => `找不到可用工具模型「${query}」，可输入 /setting tool 从列表中选择。`,
     settingCurrentBadge: '当前',
     settingActiveBadge: '主模型',
     settingSaved: (label, path) => `默认语言已切换为 ${label}（已保存到 ${path}）。`,
-    settingUsage: '用法：/setting [lang en|zh] | [vision <provider/id|off|auto|always>]',
+    settingUsage: '用法：/setting [lang en|zh] | [vision <provider/id|off|auto|always>] | [tool <provider/id|auto|off>]',
     settingUnknownLang: val => `不支持的语言「${val}」，请使用 en 或 zh。`,
     visionReading: model => `正在用 ${model} 识别图片…`,
     visionFallbackNotice: (mainModel, visionModel) => `${mainModel} 不支持图片输入，已记住为纯文本模型并改用 ${visionModel} 重试…`,

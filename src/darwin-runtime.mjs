@@ -18,6 +18,8 @@ import { runTea } from './darwin-tea.mjs';
 import { clipTrace, createTraceLogger, formatTraceDisplay, hasUnverifiedActionClaim } from './darwin-trace.mjs';
 import { canUseDarwinTui, createDarwinTui } from './darwin-tui.mjs';
 import { DEFAULT_LANGUAGE, DEFAULT_STATUS_LINE_ITEMS, LANGUAGES, normalizeLanguage, normalizeStatusLine, STATUS_LINE_ITEMS, uiText } from './darwin-i18n.mjs';
+import { applyToolOutputsCleared, clearOldToolOutputs, TOOL_OUTPUTS_CLEARED_KEY, toolOutputProtectTokens } from './darwin-tool-clearing.mjs';
+import { evaluateWithToolModel, isPreferredToolModel, normalizeToolModel, resolveEffectiveToolModel, runToolModelTask, TOOL_MODEL_OFF } from './darwin-tool-model.mjs';
 import { DEFAULT_VISION_MODE, describeImagesWithVision, formatVisionContextBlock, isImageUnsupportedError, matchAvailableModel, normalizeNonVisionModels, normalizeVisionMode, normalizeVisionModel, shouldProxyVision, shortModelName, stripImageBlocksFromMessages } from './darwin-vision.mjs';
 import { createDarwinTools, createWorkbenchClient, expandSkillPrompt, formatRoomMessage, formatRoomStatus, formatSkillsForDisplay, formatSkillsSystemPrompt, isRoomFailureMessage, loadDarwinSkills, mentionsRoomUser, openDarwinMcp, roomStateLabel } from './darwin-workflow-bridge.mjs';
 import { clarifyPrompt, execPrompt, parsePlanSteps, planModeGuidance, resolveExecTarget, splitPrompt, specPrompt } from './darwin-workflows.mjs';
@@ -97,12 +99,15 @@ export function loadCliSettings(stateDir, config = {}) {
     ...(Array.isArray(config?.nonVisionModels) ? config.nonVisionModels : []),
     ...(Array.isArray(saved.nonVisionModels) ? saved.nonVisionModels : []),
   ]);
+  const toolModel = Object.hasOwn(saved, 'toolModel')
+    ? (normalizeToolModel(saved.toolModel) ?? null)
+    : (normalizeToolModel(config?.toolModel) ?? null);
   const statusLine = Object.hasOwn(saved, 'statusLine') && Array.isArray(saved.statusLine)
     ? normalizeStatusLine(saved.statusLine)
     : Array.isArray(config?.statusLine)
       ? normalizeStatusLine(config.statusLine)
       : [...DEFAULT_STATUS_LINE_ITEMS];
-  return { ...saved, language, visionModel, visionMode, nonVisionModels, statusLine };
+  return { ...saved, language, visionModel, visionMode, nonVisionModels, toolModel, statusLine };
 }
 
 export function saveCliSettings(stateDir, patch) {
@@ -479,7 +484,7 @@ export async function createDarwinSession({
   sessionDir: customSessionDir, sessionFile,
   readOnly = false, allowSubagents = !readOnly, confirm = async () => 'n', onEvent, env = process.env, systemPrompt,
   notifyMain, onStepsUpdate, onSubagentEvent, onSubagentChange, onSubagentComplete, onSubagentNotifyMain, getSessionRooms,
-  getAllowedRoomIds, onRoomStarted, getVisionConfig,
+  getAllowedRoomIds, onRoomStarted, getVisionConfig, getToolModel,
   externalAgentFactory = createExternalAgentSession,
 }) {
   mode = mode ?? config?.defaultMode ?? 'auto-edit';
@@ -490,7 +495,9 @@ export async function createDarwinSession({
   const guard = createPermissionGuard({ getMode, confirm, config, getPlanPath: () => planPath, cwd });
   const skills = loadDarwinSkills({ cwd });
   const basePrompt = buildDarwinSystemPrompt({ cwd, stateDir, config, projectId, skills });
-  let session, trace, currentSpeed, disposing = false;
+  let session, sessionManager, trace, currentSpeed, disposing = false;
+  let toolOutputsClearedThrough = null;
+  let toolOutputsArchivePath = null;
   const traceSecrets = new Set();
   const toolStarts = new Map();
   function recordToolEvent(view, event) {
@@ -528,10 +535,57 @@ export async function createDarwinSession({
           return decision;
         });
         pi.on('context', ({ messages }) => {
+          let current = applyToolOutputsCleared(messages, toolOutputsClearedThrough);
+          let changed = current !== messages;
           const visionCfg = getVisionConfig?.() ?? null;
-          if (!shouldProxyVision(session?.model, visionCfg)) return;
-          const { messages: sanitized, changed } = stripImageBlocksFromMessages(messages);
-          return changed ? { messages: sanitized } : undefined;
+          if (shouldProxyVision(session?.model, visionCfg)) {
+            const stripped = stripImageBlocksFromMessages(current);
+            if (stripped.changed) {
+              current = stripped.messages;
+              changed = true;
+            }
+          }
+          return changed ? { messages: current } : undefined;
+        });
+        pi.on('session_compact', ({ compactionEntry }) => {
+          const contextWindow = session?.model?.contextWindow;
+          const reserveTokens = session?.settingsManager?.getCompactionSettings?.(session.model)?.reserveTokens ?? 0;
+          const targetLimit = Number.isFinite(contextWindow) && contextWindow > reserveTokens
+            ? contextWindow - reserveTokens
+            : contextWindow;
+          const protectTokens = toolOutputProtectTokens(targetLimit);
+          const cleared = clearOldToolOutputs(session?.messages ?? [], protectTokens, {
+            previousThrough: toolOutputsClearedThrough,
+          });
+          if (!cleared.through || cleared.through === toolOutputsClearedThrough) return;
+          let archivePath = null;
+          if (!readOnly && stateDir && session?.sessionId && cleared.originals.length) {
+            const safeId = String(compactionEntry?.id || randomUUID()).replace(/[^a-zA-Z0-9._-]/g, '_');
+            archivePath = join(stateDir, 'cli-tool-archives', session.sessionId, `${safeId}.json`);
+            mkdirSync(dirname(archivePath), { recursive: true, mode: 0o700 });
+            writeFileSync(archivePath, JSON.stringify({
+              through: cleared.through,
+              savedTokens: cleared.savedTokens,
+              archivedAt: new Date().toISOString(),
+              originals: cleared.originals,
+            }, null, 2) + '\n', { mode: 0o600 });
+          }
+          toolOutputsClearedThrough = cleared.through;
+          if (archivePath) toolOutputsArchivePath = archivePath;
+          sessionManager?.appendCustomEntry?.(TOOL_OUTPUTS_CLEARED_KEY, {
+            through: cleared.through,
+            savedTokens: cleared.savedTokens,
+            clearedCount: cleared.originals.length,
+            ...(archivePath ? { archivePath } : {}),
+          });
+          trace?.record?.({
+            type: 'tool_outputs_cleared',
+            view: 'main',
+            through: cleared.through,
+            savedTokens: cleared.savedTokens,
+            clearedCount: cleared.originals.length,
+            ...(archivePath ? { archivePath } : {}),
+          });
         });
         pi.on('tool_result', async (event, ctx) => {
           if (event.isError || !Array.isArray(event.content)) return;
@@ -638,10 +692,16 @@ export async function createDarwinSession({
   }
   const hasSessionFile = sessionFile && existsSync(sessionFile);
   const initialThinking = configuredThinking ?? (!previous && !hasSessionFile && !isMagpie && Object.hasOwn(config.modelProviders ?? {}, model.provider) ? 'off' : undefined);
-  const sessionManager = hasSessionFile ? SessionManager.open(sessionFile, customSessionDir ?? sessionDir)
+  sessionManager = hasSessionFile ? SessionManager.open(sessionFile, customSessionDir ?? sessionDir)
     : customSessionDir ? SessionManager.create(cwd, customSessionDir)
       : readOnly ? SessionManager.inMemory(cwd) : previous
         ? SessionManager.open(previous.path, sessionDir) : SessionManager.create(cwd, sessionDir);
+  for (const entry of sessionManager.getBranch?.() ?? []) {
+    if (entry?.type === 'custom' && entry.customType === TOOL_OUTPUTS_CLEARED_KEY && typeof entry.data?.through === 'string') {
+      toolOutputsClearedThrough = entry.data.through;
+      toolOutputsArchivePath = typeof entry.data.archivePath === 'string' ? entry.data.archivePath : null;
+    }
+  }
   const runTea = readOnly ? undefined : args => runDarwinTea({ cwd, config, stateDir, projectId, env,
     modelSpec: `${session.model.provider}/${session.model.id}` }, args);
   const persistSubagents = () => {
@@ -668,7 +728,7 @@ export async function createDarwinSession({
       const child = await createDarwinSession({ cwd, config, stateDir, projectId, env, readOnly,
         mode: readOnly ? 'plan' : 'full-auto', modelSpec: modelSpec ?? currentModel, allowSubagents: false, systemPrompt,
         thinkingLevel: reasoningEffort ?? session.thinkingLevel, speed: serviceTier ?? currentSpeed, onEvent, notifyMain,
-        getVisionConfig, sessionDir: join(stateDir, 'cli-subagents', session.sessionId), sessionFile });
+        getVisionConfig, getToolModel, sessionDir: join(stateDir, 'cli-subagents', session.sessionId), sessionFile });
       return {
         prompt: text => child.session.prompt(text, { expandPromptTemplates: false }),
         steer: text => child.session.prompt(text, { streamingBehavior: 'steer', expandPromptTemplates: false }),
@@ -772,6 +832,10 @@ export async function createDarwinSession({
       session, modelRegistry, mcp, subagents, workbenchClient, skillCount: skills.length, getMode, setMode, getSpeed, setSpeed, guard, runTea,
       tracePath: trace?.path, trace, planPath, diagnostics,
       describeImages: args => describeImagesWithVision({ modelRegistry, visionModelSpec: getVisionConfig?.()?.visionModel, trace, ...args }),
+      resolveToolModel: () => resolveEffectiveToolModel(modelRegistry, getToolModel?.()),
+      runToolTask: args => runToolModelTask({ modelRegistry, toolModelSpec: getToolModel?.(), trace, ...args }),
+      evaluateToolVerdict: args => evaluateWithToolModel({ modelRegistry, toolModelSpec: getToolModel?.(), trace, ...args }),
+      getToolClearingState: () => ({ through: toolOutputsClearedThrough, archivePath: toolOutputsArchivePath }),
       async dispose() {
         disposing = true;
         try { await subagents?.disposeAll(); }
@@ -1089,9 +1153,11 @@ export async function runDarwinCli({
   let visionModel = initialSettings.visionModel;
   let visionMode = initialSettings.visionMode;
   let nonVisionModels = initialSettings.nonVisionModels;
+  let toolModel = initialSettings.toolModel;
   let statusLine = initialSettings.statusLine;
   let gitBranchCache = { value: '', expiresAt: 0 };
   const getVisionConfig = () => ({ visionModel, visionMode, nonVisionModels });
+  const getToolModel = () => toolModel;
   const t = () => uiText(language);
   const inputEnded = new AbortController();
   const toolSummaries = new Map();
@@ -1726,7 +1792,7 @@ export async function runDarwinCli({
   };
   const start = selection => createDarwinSession({ ...options, confirm, onEvent, onSubagentEvent,
     onSubagentChange: syncAgents, onSubagentComplete, onSubagentNotifyMain,
-    getVisionConfig,
+    getVisionConfig, getToolModel,
     onStepsUpdate: steps => applySteps(steps, { view: 'main' }),
     getSessionRooms: () => [...mountedRooms.values()].map(({ deliveryId, title, state }) => ({ deliveryId, title, state })),
     onRoomStarted: info => {
@@ -2376,6 +2442,7 @@ export async function runDarwinCli({
         }
         case '/session': {
           const { session, planPath, tracePath } = active;
+          const resolvedTool = active.resolveToolModel?.();
           show(tr.sessionInfo({
             id: session.sessionId,
             shortId: shortSessionId(session.sessionId),
@@ -2383,6 +2450,8 @@ export async function runDarwinCli({
             cwd,
             visionModel,
             visionMode,
+            toolModel,
+            resolvedToolModel: resolvedTool?.status === 'ready' ? resolvedTool.spec : null,
             planPath,
             tracePath,
           }));
@@ -2395,6 +2464,12 @@ export async function runDarwinCli({
           let updateVision = false;
           let nextVision = null;
           let nextVisionMode = null;
+          let updateToolModel = false;
+          let nextToolModel = null;
+          const autoToolSpec = () => {
+            const resolved = resolveEffectiveToolModel(active.modelRegistry, null);
+            return resolved.status === 'ready' ? resolved.spec : null;
+          };
 
           const pickLanguage = async () => pick({
             title: tr.settingPickLanguage,
@@ -2453,11 +2528,63 @@ export async function runDarwinCli({
             ],
           });
 
+          const pickToolModel = async () => {
+            const available = active.modelRegistry.getAvailable();
+            const activeSpec = active.session.model ? `${active.session.model.provider}/${active.session.model.id}` : '';
+            const detected = autoToolSpec();
+            const sorted = [...available].sort((a, b) => {
+              const aCur = Number(`${a.provider}/${a.id}` === toolModel);
+              const bCur = Number(`${b.provider}/${b.id}` === toolModel);
+              if (aCur !== bCur) return bCur - aCur;
+              return Number(isPreferredToolModel(b)) - Number(isPreferredToolModel(a));
+            });
+            const picked = await pick({
+              title: tr.settingPickToolModel,
+              searchable: true,
+              signal,
+              items: [
+                {
+                  value: '__auto__',
+                  label: tr.settingToolModelAuto,
+                  description: tr.settingToolModelAutoDesc(detected),
+                  badge: toolModel === null ? tr.settingCurrentBadge : undefined,
+                },
+                {
+                  value: '__off__',
+                  label: tr.settingToolModelOff,
+                  description: tr.settingToolModelOffDesc,
+                  badge: toolModel === TOOL_MODEL_OFF ? tr.settingCurrentBadge : undefined,
+                },
+                ...sorted.map(model => {
+                  const spec = `${model.provider}/${model.id}`;
+                  return {
+                    value: spec,
+                    label: spec,
+                    description: isPreferredToolModel(model) ? 'fast' : undefined,
+                    badge: spec === toolModel ? tr.settingCurrentBadge : spec === activeSpec ? tr.settingActiveBadge : undefined,
+                  };
+                }),
+              ],
+            });
+            if (picked === null) return undefined;
+            if (picked === '__auto__') return null;
+            if (picked === '__off__') return TOOL_MODEL_OFF;
+            return picked;
+          };
+
+          const formatToolModelValue = () => {
+            if (toolModel === TOOL_MODEL_OFF) return tr.settingToolModelOff;
+            if (toolModel) return toolModel;
+            const detected = autoToolSpec();
+            return detected ? `auto (${detected})` : 'auto';
+          };
+
           if (!parts.length) {
             if (!ui) {
               show([
                 `${tr.settingLanguageLabel}: ${tr.langName}`,
                 `${tr.settingVisionLabel}: ${visionModel ? `${visionModel} (${visionMode})` : tr.settingVisionOff}`,
+                `${tr.settingToolModelLabel}: ${formatToolModelValue()}`,
                 tr.settingUsage,
               ].join('\n'));
               break;
@@ -2470,6 +2597,7 @@ export async function runDarwinCli({
                 { value: 'language', label: tr.settingLanguageLabel, description: tr.settingLanguageDesc(tr.langName) },
                 { value: 'vision', label: tr.settingVisionLabel, description: tr.settingVisionDesc(visionModel, visionMode) },
                 ...(visionModel ? [{ value: 'vision-mode', label: tr.settingVisionModeLabel, description: tr.settingVisionModeDesc(visionMode) }] : []),
+                { value: 'tool', label: tr.settingToolModelLabel, description: tr.settingToolModelDesc(toolModel, autoToolSpec()) },
                 { value: 'statusline', label: tr.settingStatusLineLabel, description: tr.settingStatusLineDesc(statusLine.length) },
               ],
             });
@@ -2484,6 +2612,11 @@ export async function runDarwinCli({
             } else if (settingKey === 'vision-mode') {
               nextVisionMode = await pickVisionMode();
               if (nextVisionMode === null) break;
+            } else if (settingKey === 'tool') {
+              const picked = await pickToolModel();
+              if (picked === undefined) break;
+              updateToolModel = true;
+              nextToolModel = picked;
             } else if (settingKey === 'statusline') {
               await runCommand('/statusline', { busy });
               break;
@@ -2531,6 +2664,34 @@ export async function runDarwinCli({
                   throw new Error(tr.settingVisionNotFound(second));
                 }
               }
+            } else if (['tool', 'tool-model', 'toolmodel', '工具', '工具模型'].includes(key)) {
+              if (!second) {
+                if (!ui) {
+                  show(`${tr.settingToolModelLabel}: ${formatToolModelValue()}\n${tr.settingUsage}`);
+                  break;
+                }
+                const picked = await pickToolModel();
+                if (picked === undefined) break;
+                updateToolModel = true;
+                nextToolModel = picked;
+              } else {
+                const normalized = normalizeToolModel(second);
+                if (normalized === null || normalized === TOOL_MODEL_OFF) {
+                  updateToolModel = true;
+                  nextToolModel = normalized;
+                } else {
+                  const available = active.modelRegistry.getAvailable();
+                  const { model: matched, matches } = matchAvailableModel(available, second);
+                  if (matched) {
+                    updateToolModel = true;
+                    nextToolModel = `${matched.provider}/${matched.id}`;
+                  } else if (matches.length > 1) {
+                    throw new Error(tr.settingToolModelAmbiguous(second, matches.slice(0, 5).map(m => `${m.provider}/${m.id}`)));
+                  } else {
+                    throw new Error(tr.settingToolModelNotFound(second));
+                  }
+                }
+              }
             } else if (!second) {
               nextLang = normalizeLanguage(first);
               if (!nextLang) throw new Error(tr.settingUsage);
@@ -2557,6 +2718,11 @@ export async function runDarwinCli({
             const { path: settingsPath } = saveCliSettings(options.stateDir, { visionMode: nextVisionMode });
             visionMode = nextVisionMode;
             show(t().settingVisionModeSaved(visionMode, settingsPath));
+          }
+          if (updateToolModel) {
+            const { path: settingsPath } = saveCliSettings(options.stateDir, { toolModel: nextToolModel });
+            toolModel = nextToolModel;
+            show(t().settingToolModelSaved(toolModel, autoToolSpec(), settingsPath));
           }
           break;
         }

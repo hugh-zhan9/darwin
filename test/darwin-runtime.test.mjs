@@ -2456,40 +2456,40 @@ test('parsePlanSteps extracts vertical slices and checkboxes, and darwin_steps u
   }
 });
 
-test('loadCliSettings and saveCliSettings default to English, honor config fallback, and persist language, vision, and statusLine with 0600 mode', t => {
+test('loadCliSettings and saveCliSettings default to English, honor config fallback, and persist language, vision, toolModel, and statusLine with 0600 mode', t => {
   const { stateDir } = fixture(t);
   assert.deepEqual(loadCliSettings(stateDir), {
-    language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [], statusLine: DEFAULT_STATUS_LINE_ITEMS,
+    language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [], toolModel: null, statusLine: DEFAULT_STATUS_LINE_ITEMS,
   });
   assert.deepEqual(loadCliSettings(stateDir, {
-    uiLanguage: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', statusLine: ['model', 'session-id'],
+    uiLanguage: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', toolModel: 'openai/gpt-4o-mini', statusLine: ['model', 'session-id'],
   }), {
-    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', nonVisionModels: [], statusLine: ['model', 'session-id'],
+    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'always', nonVisionModels: [], toolModel: 'openai/gpt-4o-mini', statusLine: ['model', 'session-id'],
   });
-  assert.deepEqual(loadCliSettings(stateDir, { language: 'zh-CN', visionModel: { provider: 'magpie', id: 'grok-4.7' } }), {
-    language: 'zh', visionModel: 'magpie/grok-4.7', visionMode: 'auto', nonVisionModels: [], statusLine: DEFAULT_STATUS_LINE_ITEMS,
+  assert.deepEqual(loadCliSettings(stateDir, { language: 'zh-CN', visionModel: { provider: 'magpie', id: 'grok-4.7' }, toolModel: 'off' }), {
+    language: 'zh', visionModel: 'magpie/grok-4.7', visionMode: 'auto', nonVisionModels: [], toolModel: 'off', statusLine: DEFAULT_STATUS_LINE_ITEMS,
   });
 
-  const saved = saveCliSettings(stateDir, { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', statusLine: ['model', 'darwin-version'] });
+  const saved = saveCliSettings(stateDir, { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', toolModel: 'anthropic/claude-haiku-4-5', statusLine: ['model', 'darwin-version'] });
   const file = cliSettingsPath(stateDir);
   assert.deepEqual(saved, {
-    path: file, settings: { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', statusLine: ['model', 'darwin-version'] },
+    path: file, settings: { language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', toolModel: 'anthropic/claude-haiku-4-5', statusLine: ['model', 'darwin-version'] },
   });
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).language, 'zh');
   if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
-  // Persisted setting overrides config fallback, including explicitly disabling visionModel or clearing statusLine.
-  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision', statusLine: ['mode'] }), {
-    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'auto', nonVisionModels: [], statusLine: ['model', 'darwin-version'],
+  // Persisted setting overrides config fallback, including explicitly disabling visionModel/toolModel or clearing statusLine.
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision', toolModel: 'other/tool', statusLine: ['mode'] }), {
+    language: 'zh', visionModel: 'magpie/dgb-grok/grok-4.7', visionMode: 'auto', nonVisionModels: [], toolModel: 'anthropic/claude-haiku-4-5', statusLine: ['model', 'darwin-version'],
   });
-  saveCliSettings(stateDir, { visionModel: null, statusLine: [] });
-  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision', statusLine: ['mode'] }), {
-    language: 'zh', visionModel: null, visionMode: 'auto', nonVisionModels: [], statusLine: [],
+  saveCliSettings(stateDir, { visionModel: null, toolModel: 'off', statusLine: [] });
+  assert.deepEqual(loadCliSettings(stateDir, { uiLanguage: 'en', visionModel: 'other/vision', toolModel: 'other/tool', statusLine: ['mode'] }), {
+    language: 'zh', visionModel: null, visionMode: 'auto', nonVisionModels: [], toolModel: 'off', statusLine: [],
   });
 
   // Corrupted file falls back safely.
   writeFileSync(file, '{not json');
   assert.deepEqual(loadCliSettings(stateDir), {
-    language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [], statusLine: DEFAULT_STATUS_LINE_ITEMS,
+    language: 'en', visionModel: null, visionMode: 'auto', nonVisionModels: [], toolModel: null, statusLine: DEFAULT_STATUS_LINE_ITEMS,
   });
   assert.equal(localizedCommands('en').find(c => c.name === '/setting')?.description, 'Configure Darwin CLI settings (UI language, vision model, etc.)');
   assert.equal(localizedCommands('zh').find(c => c.name === '/setting')?.description, '配置 Darwin CLI 设置（界面语言、视觉模型等）');
