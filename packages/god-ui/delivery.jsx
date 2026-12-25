@@ -85,7 +85,7 @@ function ReleaseDetails({row,perform,changed}){
 }
 export function Delivery(props){
  if(props.delivery?.executionMode==='room/v2'){
-  return <Room2Delivery delivery={props.delivery} liveActivities={props.liveActivities} refresh={props.refresh} back={props.back} perform={props.perform}/>;
+  return <Room2Delivery delivery={props.delivery} liveActivities={props.liveActivities} ledger={props.ledger} syncReason={props.syncReason} refresh={props.refresh} back={props.back} perform={props.perform}/>;
  }
  const original=props.delivery,d={...original,executionStage:original.stage,stage:original.displayStage??original.stage};
  return <DeliveryView key={d.executionMode==='room/v1'?d.id:JSON.stringify([d.id,d.snapshotId,d.materialDigest,d.stage,d.questions])} {...props} delivery={d}/>;

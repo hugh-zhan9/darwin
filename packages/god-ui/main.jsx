@@ -1,6 +1,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {api, connect} from './api.mjs';
+import {api, apiWithMeta, connect} from './api.mjs';
+import {createThreadLedger, isTurnTransition} from './thread-ledger.mjs';
 import {AgentCapabilitiesContext} from './agent-select.jsx';
 import {RequirementsHub} from './requirements-hub.jsx';
 import {RoomsPage} from './rooms.jsx';
@@ -153,6 +154,7 @@ export function App() {
   const [agentCaps, setAgentCaps] = useState({backends: null, defaultAgent: 'codex'});
   const [defaultRoot, setDefaultRoot] = useState('');
   const [detail, setDetail] = useState(null), [epoch, setEpoch] = useState(0);
+  const [syncReason, setSyncReason] = useState('initial');
   const [notifications, setNotifications] = useState(false), [loaded, setLoaded] = useState(false);
   const [connected, setConnected] = useState(false);
   const [theme, setTheme] = useState(() => {
@@ -163,6 +165,30 @@ export function App() {
   const reconnected = useRef(false);
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  const ledgersRef = useRef(new Map());
+  const refreshEventRef = useRef({type: 'initial', reason: 'reset'});
+  const deliveriesEventRef = useRef({type: 'initial', reason: 'reset'});
+  const getLedger = id => {
+    if (!id) return null;
+    let ledger = ledgersRef.current.get(id);
+    if (!ledger) {
+      ledger = createThreadLedger({
+        onVanishGuard: violation => {
+          console.error('[darwin:vanish-guard] healed unexpected live message drop', {
+            deliveryId: id,
+            lostKeys: violation.lostKeys,
+            context: violation.context,
+          });
+        },
+      });
+      ledgersRef.current.set(id, ledger);
+      if (ledgersRef.current.size > 50) {
+        const oldest = ledgersRef.current.keys().next().value;
+        if (oldest !== id) ledgersRef.current.delete(oldest);
+      }
+    }
+    return ledger;
+  };
   const desktopBridge = globalThis.webkit?.messageHandlers?.godNotifications;
   const workbenchBridge = globalThis.webkit?.messageHandlers?.godWorkbench;
   const requestDesktopReconnect = () => {
@@ -170,7 +196,13 @@ export function App() {
     reconnected.current = true;
     workbenchBridge.postMessage({kind: 'reconnect', ...(selectedRef.current ? {deliveryId: selectedRef.current} : {})});
   };
-  const refresh = () => setEpoch(value => value + 1);
+  const triggerRefresh = (reason = 'change') => {
+    const normalized = reason === 'reset' ? 'reset' : 'change';
+    refreshEventRef.current = {type: normalized, reason: normalized};
+    setSyncReason(normalized);
+    setEpoch(value => value + 1);
+  };
+  const refresh = () => triggerRefresh('change');
   const perform = async (fn, label = '正在处理，结果会保留在原任务中…') => {
     if (pending.current) return;
     pending.current = true;
@@ -196,16 +228,29 @@ export function App() {
   useEffect(() => {
     if (!session) return;
     let live = true;
+    const fetchEvent = refreshEventRef.current;
     Promise.all([
       api('/projects'),
       api('/deliveries'),
       api('/agents').catch(() => null)
     ]).then(([p, d, a]) => {
       if (live) {
+        deliveriesEventRef.current = fetchEvent;
         setProjects(p.projects);
         setDefaultRoot(p.defaultRoot ?? '');
         setSources(p.sources);
-        setDeliveries(d.deliveries);
+        setDeliveries(prev => {
+          const incoming = d.deliveries ?? [];
+          if (!prev.length) return incoming;
+          const prevById = new Map(prev.map(item => [item.id, item]));
+          return incoming.map(item => {
+            const old = prevById.get(item.id);
+            if (old && typeof old.revision === 'number' && typeof item.revision === 'number' && item.revision < old.revision) {
+              return old;
+            }
+            return item;
+          });
+        });
         if (a?.backends) setAgentCaps({backends: a.backends, defaultAgent: a.defaultAgent ?? 'codex'});
         setLoaded(true);
       }
@@ -214,21 +259,44 @@ export function App() {
   }, [session, epoch]);
   useEffect(() => {
     if (!session || !selected) return;
+    let live = true;
     const token = ++seq.current;
-    api('/deliveries/' + selected).then(d => { if (token === seq.current) setDetail(d); })
-      .catch(e => { if (token === seq.current) setError(e); });
-    return () => { seq.current++; };
+    const reason = refreshEventRef.current?.reason ?? 'snapshot';
+    const ledger = getLedger(selected);
+    apiWithMeta('/deliveries/' + selected).then(({data: d, requestedAt}) => {
+      if (!live || token !== seq.current) return;
+      setDetail(prev => ledger.reconcileDeliverySnapshot(prev, d, {requestedAt, reason}));
+    }).catch(e => { if (live && token === seq.current) setError(e); });
+    return () => { live = false; seq.current++; };
   }, [session, selected, epoch]);
   useEffect(() => {
     if (!session) return;
     let live = true;
     const events = new EventSource('/api/events?after=' + session.eventCursor);
     const connectionError = {code: 'connection_lost', message: '实时连接中断；已保存的工作保留。可以只刷新查询，或通过本机入口重新连接。'};
-    let timer;
-    const changed = () => { clearTimeout(timer); timer = setTimeout(refresh, 100); };
+    let timer = null;
+    let pendingReason = 'change';
+    const scheduleRefresh = (reason = 'change') => {
+      pendingReason = (timer && pendingReason === 'reset') || reason === 'reset' ? 'reset' : 'change';
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const batchReason = pendingReason;
+        timer = null;
+        pendingReason = 'change';
+        triggerRefresh(batchReason);
+      }, 100);
+    };
+    const changed = event => {
+      let reason = 'change';
+      try {
+        const parsed = JSON.parse(event?.data || '{}');
+        if (parsed?.reason === 'reset') reason = 'reset';
+      } catch { /* ignore non-JSON change frame */ }
+      scheduleRefresh(reason);
+    };
     const onReset = () => {
       setRoomActivities({});
-      changed();
+      scheduleRefresh('reset');
     };
     const onRoomActivity = event => {
       try {
@@ -284,7 +352,8 @@ export function App() {
   useEffect(() => {
     if (!desktopBridge || !notifications || !loaded) return;
     const current = new Map(deliveries.map(d => [d.id, JSON.stringify([d.stage, d.state, d.error, d.summary])]));
-    if (notices.current) for (const d of deliveries) {
+    const allowNotify = isTurnTransition(deliveriesEventRef.current);
+    if (notices.current && allowNotify) for (const d of deliveries) {
       if ([...attentionStates, 'completed'].includes(d.state) && notices.current.get(d.id) !== current.get(d.id)) {
         desktopBridge.postMessage({kind: 'notify', deliveryId: d.id, title: d.title, message: d.error ?? d.summary ?? '有一项交付需要你处理。'});
       }
@@ -363,7 +432,7 @@ export function App() {
             {page === 'rooms' && <RoomsPage deliveries={deliveries} projects={projects} open={open} navigate={navigate} autoCreateToken={roomsAutoCreate}/>}
             {page === 'automation' && <AutomationPage refreshKey={epoch}/>}
             {page === 'settings' && <SettingsPage activeTab={settingsTab} onTabChange={setSettingsTab} initialProject={settingsProject} projects={projects} defaultRoot={defaultRoot} sources={sources} perform={perform} reload={refresh} onCatalogChanged={() => setCatalogRevision(v => v + 1)} refreshKey={epoch}/>}
-            {page === 'delivery' && (detail ? <Delivery busy={busy} error={error} delivery={detail} liveActivities={roomActivities[detail.id]} project={projects.find(p => p.id === detail.project)}
+            {page === 'delivery' && (detail ? <Delivery busy={busy} error={error} delivery={detail} ledger={getLedger(detail.id)} syncReason={syncReason} liveActivities={roomActivities[detail.id]} project={projects.find(p => p.id === detail.project)}
               perform={perform} refresh={refresh} back={() => navigate('home')}/> : <p>正在读取交付记录…</p>)}
           </fieldset>}
           {busy && <BusyNotice label={busy} refresh={refresh}/>}

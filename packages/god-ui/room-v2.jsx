@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { api, requestKey } from './api.mjs';
+import { api, apiWithMeta, requestKey } from './api.mjs';
 import { AgentSelect, pickPreferredAgent, useAgentCapabilities } from './agent-select.jsx';
 import { Dialog, Markdown } from './components.jsx';
 import { MemoryRecallChip } from './memory-chip.jsx';
+import { createThreadLedger, sendKey } from './thread-ledger.mjs';
 
 const BACKEND_LABELS = { codex: 'Codex', claude: 'Claude', agy: 'AGY' };
 const ROLE_LABELS = { coordinator: '协调员', worker: '协作者', verifier: '验收员' };
@@ -95,14 +96,6 @@ function formatTime(value) {
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
   return date.toLocaleString([], { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-}
-
-function mergeMessages(existing, incoming) {
-  if (!incoming?.length) return existing;
-  const map = new Map();
-  for (const msg of existing) map.set(msg.id ?? `seq:${msg.seq}`, msg);
-  for (const msg of incoming) map.set(msg.id ?? `seq:${msg.seq}`, msg);
-  return [...map.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
 }
 
 function pickDefaultBackend(project, ctxBackends) {
@@ -586,9 +579,39 @@ function Room2ReceiptCard({ receipt }) {
   );
 }
 
-export function Room2Delivery({ delivery: d, liveActivities = null, refresh, back, perform }) {
+export function Room2Delivery({
+  delivery: d,
+  liveActivities = null,
+  ledger: externalLedger = null,
+  syncReason = 'snapshot',
+  refresh,
+  back,
+  perform,
+}) {
+  const internalLedgersRef = useRef(new Map());
+  const ledger = useMemo(() => {
+    if (externalLedger) return externalLedger;
+    const key = d.id || '__default__';
+    let instance = internalLedgersRef.current.get(key);
+    if (!instance) {
+      instance = createThreadLedger({
+        onVanishGuard: violation => {
+          console.error('[darwin:room2:vanish-guard] healed unexpected live message drop', {
+            roomId: d.id,
+            lostKeys: violation.lostKeys,
+            context: violation.context,
+          });
+        },
+      });
+      internalLedgersRef.current.set(key, instance);
+    }
+    return instance;
+  }, [externalLedger, d.id]);
+
   const [roomSnapshot, setRoomSnapshot] = useState(null);
-  const [messages, setMessages] = useState(() => d.messages ?? []);
+  const [messages, setMessages] = useState(() =>
+    ledger.reconcileMessages([], d.messages ?? [], { requestedAt: Date.now(), reason: 'initial' }).messages
+  );
   const [syncing, setSyncing] = useState(false);
   const [msgError, setMsgError] = useState(null);
   const [boardEpoch, setBoardEpoch] = useState(0);
@@ -615,20 +638,24 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
   const [nearBottom, setNearBottom] = useState(true);
   const [hasNewBelow, setHasNewBelow] = useState(false);
 
+  const prevDeliveryIdRef = useRef(d.id);
   const syncedSeqRef = useRef(0);
   const fetchGenRef = useRef(0);
   const boardRef = useRef(null);
   const composerRef = useRef(null);
   const postKeyRef = useRef(null);
-  const prevMsgCountRef = useRef(0);
+  const prevMsgCountRef = useRef((d.messages ?? []).length);
 
   useEffect(() => {
+    if (prevDeliveryIdRef.current === d.id) return;
+    prevDeliveryIdRef.current = d.id;
     syncedSeqRef.current = 0;
     fetchGenRef.current += 1;
     postKeyRef.current = null;
-    prevMsgCountRef.current = (d.messages ?? []).length;
+    const initial = ledger.reconcileMessages([], d.messages ?? [], { requestedAt: Date.now(), reason: 'initial' }).messages;
+    prevMsgCountRef.current = initial.length;
     setRoomSnapshot(null);
-    setMessages(d.messages ?? []);
+    setMessages(initial);
     setMsgError(null);
     setComposerText('');
     setSendError(null);
@@ -641,12 +668,20 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
     setKillTarget(null);
     setNearBottom(true);
     setHasNewBelow(false);
-  }, [d.id]);
+  }, [d.id, ledger]);
 
   useEffect(() => {
     if (!d.messages?.length) return;
-    setMessages(prev => mergeMessages(prev, d.messages));
-  }, [d.messages]);
+    const requestedAt = ledger.getSnapshotRequestedAt?.(d) ?? ledger.getSnapshotRequestedAt?.(d.messages);
+    setMessages(prev => {
+      const { messages: next } = ledger.reconcileMessages(prev, d.messages, {
+        requestedAt,
+        reason: syncReason,
+        authoritative: false,
+      });
+      return ledger.checkVanishGuard(prev, next, { source: 'delivery-prop', roomId: d.id }).messages;
+    });
+  }, [d.messages, d.id, ledger, syncReason]);
 
   useEffect(() => {
     if (!d.id) return;
@@ -656,9 +691,11 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
 
     async function syncAll() {
       setSyncing(true);
+      const requestedAt = Date.now();
       try {
-        const roomPromise = api(`/deliveries/${id}/room2`).catch(() => null);
+        const roomPromise = apiWithMeta(`/deliveries/${id}/room2`).catch(() => null);
         const startSeq = syncedSeqRef.current;
+        const isFullFetch = startSeq === 0;
         let cursor = startSeq;
         const collected = [];
         let pages = 0;
@@ -674,17 +711,42 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
           cursor = next;
         }
 
-        const roomRes = await roomPromise;
-        if (!live || gen !== fetchGenRef.current) return;
-
-        if (roomRes && (roomRes.room || roomRes.roomId || roomRes.members)) {
-          setRoomSnapshot(roomRes);
-        }
-
-        if (collected.length) {
+        if (collected.length || isFullFetch) {
           const maxSeq = collected.reduce((m, item) => Math.max(m, item.seq ?? 0), startSeq);
           if (maxSeq > syncedSeqRef.current) syncedSeqRef.current = maxSeq;
-          setMessages(prev => mergeMessages(prev, collected));
+          if (!isFullFetch) {
+            const arrivedAt = Date.now();
+            for (const item of collected) {
+              const k = ledger.sendKey(item);
+              if (k && !ledger.isSnapshotLatched(k)) ledger.noteEntryEvent(k, arrivedAt);
+              ledger.markLiveWrite(item, arrivedAt);
+            }
+          }
+          setMessages(prev => {
+            const { messages: next } = ledger.reconcileMessages(prev, collected, {
+              requestedAt,
+              reason: isFullFetch ? syncReason : 'incremental',
+              authoritative: isFullFetch,
+            });
+            return ledger.checkVanishGuard(prev, next, {
+              source: isFullFetch ? 'room2-full-sync' : 'room2-incremental-sync',
+              roomId: d.id,
+              requestedAt,
+            }).messages;
+          });
+        }
+
+        const roomResult = await roomPromise;
+        if (!live || gen !== fetchGenRef.current) return;
+
+        const roomRes = roomResult?.data;
+        if (roomRes && (roomRes.room || roomRes.roomId || roomRes.members)) {
+          setRoomSnapshot(prev =>
+            ledger.reconcileDeliverySnapshot(prev, roomRes, {
+              requestedAt: roomResult.requestedAt ?? requestedAt,
+              reason: syncReason,
+            })
+          );
         }
         setMsgError(null);
       } catch (e) {
@@ -696,7 +758,7 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
 
     void syncAll();
     return () => { live = false; };
-  }, [d.id, d.revision, d.room?.revision, d.room?.lastSeq, d.members, boardEpoch]);
+  }, [d.id, d.revision, d.room?.revision, d.room?.lastSeq, d.members, boardEpoch, ledger, syncReason]);
 
   useEffect(() => {
     const count = messages.length;
@@ -870,6 +932,29 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
       };
     })();
 
+    const optimisticId = `optimistic-${payload.requestKey}`;
+    const sentAt = Date.now();
+    const optimisticMsg = {
+      id: optimisticId,
+      requestKey: payload.requestKey,
+      optimisticId,
+      optimistic: true,
+      pending: true,
+      senderKind: 'user',
+      senderName: 'user',
+      kind: payload.kind,
+      body: payload.text,
+      mentions: payload.mentions,
+      createdAt: sentAt,
+    };
+
+    ledger.clearTombstone(optimisticId);
+    ledger.clearTombstone(payload.requestKey);
+    ledger.markLiveWrite(optimisticMsg, sentAt);
+    ledger.noteEntryEvent(optimisticMsg, sentAt);
+    setMessages(prev => ledger.mergeLiveMessage(prev, optimisticMsg, { at: sentAt, markWrite: false, noteEntry: false }));
+    setNearBottom(true);
+
     setSending(true);
     setSendError(null);
     setSendStatus(null);
@@ -878,6 +963,26 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
       postKeyRef.current = null;
       setUnconfirmedPost(null);
       setComposerText('');
+      const confirmedAt = Date.now();
+      const confirmedMsg = {
+        id: result.id ?? optimisticId,
+        seq: result.seq,
+        requestKey: payload.requestKey,
+        optimisticId,
+        optimistic: false,
+        pending: false,
+        senderKind: 'user',
+        senderName: 'user',
+        kind: payload.kind,
+        body: payload.text,
+        mentions: payload.mentions,
+        createdAt: optimisticMsg.createdAt,
+      };
+      if (result.id) {
+        ledger.bindSendKey(result.id, payload.requestKey);
+      }
+      ledger.markLiveWrite(confirmedMsg, confirmedAt);
+      setMessages(prev => ledger.mergeLiveMessage(prev, confirmedMsg, { at: confirmedAt, markWrite: false, noteEntry: false }));
       setSendStatus({
         seq: result.seq,
         woken: result.woken ?? [],
@@ -893,6 +998,9 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
         setUnconfirmedPost(payload);
       } else {
         postKeyRef.current = null;
+        ledger.addTombstone(optimisticId);
+        ledger.addTombstone(payload.requestKey);
+        setMessages(prev => prev.filter(m => m.id !== optimisticId && ledger.sendKey(m) !== payload.requestKey));
       }
     } finally {
       setSending(false);
@@ -900,10 +1008,16 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
   }
 
   function discardUnconfirmed() {
+    const discarded = unconfirmedPost;
     postKeyRef.current = null;
     setUnconfirmedPost(null);
     setSendError(null);
     setComposerText('');
+    if (discarded?.requestKey) {
+      const optId = `optimistic-${discarded.requestKey}`;
+      ledger.addTombstone(optId);
+      setMessages(prev => prev.filter(m => m.id !== optId));
+    }
   }
 
   function openCompleteDialog() {
@@ -1283,6 +1397,8 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
             <p className="subtle room2-empty-board">尚无消息，协调员就位后会在此同步计划与交接。</p>
           ) : (
             messages.map(msg => {
+              const rowKey = ledger.sendKey(msg) || sendKey(msg) || `seq-${msg.seq}`;
+              const isPending = Boolean(msg.pending || msg.optimistic);
               const kind = msg.kind || 'chat';
               const senderMember = msg.senderKind === 'member' ? memberMap.get(msg.senderName) : null;
               const backendKey = senderMember?.backend || '';
@@ -1298,7 +1414,9 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
                     : `@${msg.senderName}`;
               return (
                 <article
-                  key={msg.id ?? `seq-${msg.seq}`}
+                  key={rowKey}
+                  data-send-key={rowKey}
+                  data-pending={isPending ? 'true' : undefined}
                   className={[
                     'room2-msg',
                     `room2-msg-${kind}`,
@@ -1306,11 +1424,12 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
                     backendKey ? `room2-backend-${backendKey}` : '',
                     isSystemNotice ? 'is-system-notice' : '',
                     isSystemError ? 'is-system-error' : '',
+                    isPending ? 'is-pending' : '',
                   ].filter(Boolean).join(' ')}
                 >
                   <header className="room2-msg-head">
                     <div className="row room2-msg-who">
-                      <span className="room2-msg-seq">#{msg.seq}</span>
+                      <span className="room2-msg-seq">{msg.seq != null ? `#${msg.seq}` : '发送中'}</span>
                       <span
                         className={`room2-msg-avatar is-${msg.senderKind}${backendKey ? ` is-${backendKey}` : ''}`}
                         aria-hidden="true"
