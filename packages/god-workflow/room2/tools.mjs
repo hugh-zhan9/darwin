@@ -24,7 +24,7 @@ export function buildRoom2Tools(allowedBackends = DEFAULT_ROOM2_BACKENDS) {
       afterSeq: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 }
     }),
     tool('member_add', `邀请成员并交给对方一项任务。可选后端仅限：${backends.join('、')}。`, {
-      name: string, role: choice('worker', 'verifier'), backend: choice(...backends),
+      name: string, role: choice('worker', 'verifier', 'scout'), backend: choice(...backends),
       model: string, workspaceMode: choice('inherit', 'worktree'), brief: string
     }, ['name', 'brief']),
     tool('member_kill', '移除成员并清理其私有工作区。', { name: string, reason: string, force: { type: 'boolean' } }, ['name']),

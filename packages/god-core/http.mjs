@@ -1,6 +1,7 @@
 import { frozenSummary,targetView,previewView,autoView,projectFlux,queryTargets } from '../god-workflow/integration-view.mjs';
 import { repository, discoverRepositories, projectDirectory } from './workspaces.mjs';
 import { listPlaybooks } from '../god-workflow/room2/playbooks.mjs';
+import { listInbox, decideInboxItem } from '../god-workflow/inbox.mjs';
 import { roomTasks, roomSummary } from '../god-workflow/room/view.mjs';
 import { hash } from '../god-workflow/store.mjs';
 import { agentCapabilities } from './agent-capabilities.mjs';
@@ -20,7 +21,7 @@ const equal=(a,b)=>{if(typeof a!=='string'||typeof b!=='string')return false;con
 const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(value));};
 const select=(row,keys)=>Object.fromEntries(keys.filter(k=>row?.[k]!==undefined).map(k=>[k,row[k]]));
 export const releaseView=row=>({...select(row,['id','kind','revision','deliveryId','state','payloadHash','error','createdAt','verifiedAt','message','push','automatic','acceptanceState','providerId']),steps:(row.steps??[]).map(s=>({...select(s,['environmentId','repoIndex','repository','head','snapshotId','commit','branch','remote','state','error','reason','rollback','verification','healthCommands','changeContent','verificationMode']),target:s.target&&targetView(s.target),approval:s.approval&&{canExecute:s.approval.canExecute,status:s.approval.request?.status,requestId:s.approval.request?.requestId}}))});
-export const deliveryView=row=>({...frozenSummary(row),...select(row,['id','revision','executionMode','roomId','frozen','taskCounts','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','requirementRef','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','canChangeTestBranch','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions','memoryRecall']),...(row.executionMode==='room/v1'?{repairGroups:row.repairGroups,members:row.members?.map(m=>({...select(m,['memberId','name','roleLabel','responsibilities','profile','backend','model']),execution:m.execution,questions:m.questions}))}:{}),...(row.executionMode==='room/v2'?{room:row.room,members:row.members,messages:row.messages,asks:row.asks,conflicts:row.conflicts,lessons:row.lessons,budget:row.budget,usage:row.usage,budgetState:row.budgetState,coordinatorPolicy:row.coordinatorPolicy,playbookId:row.playbookId,completionPolicy:row.completionPolicy,receipt:row.receipt}:{}),autoRelease:autoView(row.autoRelease),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
+export const deliveryView=row=>({...frozenSummary(row),...select(row,['id','revision','executionMode','roomId','frozen','taskCounts','title','project','stage','phaseLabel','state','summary','queueReason','error','sourceChanged','sourceIssue','sourcePin','sourcePinned','canKeepSource','newSnapshotId','snapshotId','questions','nativeQuestion','availableActions','permissionNote','requirement','requirementRef','incomingRequirement','attempt','sessions','notifyFeishu','referenceDocuments','materialDigest','directoryMode','directory','branchName','repositories','autoRelease','workflowContractVersion','canChangeTestBranch','acceptanceEvidence','verificationNotes','approvalReady','checkEvidence','decisions','memoryRecall']),...(row.executionMode==='room/v1'?{repairGroups:row.repairGroups,members:row.members?.map(m=>({...select(m,['memberId','name','roleLabel','responsibilities','profile','backend','model']),execution:m.execution,questions:m.questions}))}:{}),...(row.executionMode==='room/v2'?{room:row.room,members:row.members,messages:row.messages,asks:row.asks,conflicts:row.conflicts,lessons:row.lessons,budget:row.budget,usage:row.usage,budgetState:row.budgetState,coordinatorPolicy:row.coordinatorPolicy,confirmBriefing:row.confirmBriefing,briefingState:row.briefingState,briefingAskId:row.briefingAskId,pr:row.pr,playbookId:row.playbookId,completionPolicy:row.completionPolicy,receipt:row.receipt}:{}),autoRelease:autoView(row.autoRelease),artifacts:row.artifacts?.map(a=>select(a,['id','stage','axis','repoIndex','summary','text','valid','snapshotId','codeSnapshot','verdict','createdAt'])),releases:row.releases?.map(releaseView)});
 export class WorkbenchServer {
   constructor({gateway,assets,port=0,now=Date.now,heartbeatMs=15000}){this.g=gateway;this.w=gateway.workflow;this.assets=assets;this.port=port;this.now=now;this.heartbeatMs=heartbeatMs;this.bootstrap=secret();this.instance=secret();this.tickets=new Map();this.sessions=new Map();this.streams=new Set();this.onChange=()=>this.publish();this.onRoomActivity=payload=>this.publishActivity(payload);this.server=createServer((req,res)=>void this.handle(req,res));this.server.requestTimeout=30000;this.server.headersTimeout=10000;this.server.on('clientError',(_e,socket)=>socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));}
   async start(){await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(this.port,'127.0.0.1',resolve);});this.port=this.server.address().port;this.origin=`http://127.0.0.1:${this.port}`;this.host=`127.0.0.1:${this.port}`;this.file=join(this.g.config.stateDir,'workbench.json');mkdirSync(this.g.config.stateDir,{recursive:true,mode:0o700});const temp=this.file+'.'+this.instance+'.tmp';writeFileSync(temp,JSON.stringify({version:1,pid:process.pid,origin:this.origin,bootstrap:this.bootstrap,instance:this.instance}),{mode:0o600,flag:'wx'});renameSync(temp,this.file);this.w.on('changed',this.onChange);this.w.on('room_activity',this.onRoomActivity);this.g.bugWatch?.on('changed',this.onChange);return this.origin;}
@@ -83,8 +84,13 @@ export class WorkbenchServer {
       const roomDetail=/^\/api\/deliveries\/([\w-]+)\/room$/.exec(path);if(roomDetail)return json(res,200,roomSummary(this.w.roomRunner.view(roomDetail[1])));
       const tasks=/^\/api\/deliveries\/([\w-]+)\/room\/tasks$/.exec(path);if(tasks){requireValue([...url.searchParams.keys()].every(k=>['afterId','limit'].includes(k)),'invalid_request','未知分页参数。',400);return json(res,200,roomTasks(this.w.roomRunner,tasks[1],{afterId:url.searchParams.get('afterId')??undefined,limit:url.searchParams.has('limit')?Number(url.searchParams.get('limit')):50}));}
       const roomMessages=/^\/api\/deliveries\/([\w-]+)\/room\/messages$/.exec(path);if(roomMessages){requireValue([...url.searchParams.keys()].every(k=>['afterSeq','limit'].includes(k)),'invalid_request','未知分页参数。',400);return json(res,200,this.w.roomRunner.inputs.list(roomMessages[1],{afterSeq:url.searchParams.has('afterSeq')?Number(url.searchParams.get('afterSeq')):0,limit:url.searchParams.has('limit')?Number(url.searchParams.get('limit')):50}));}
+      if(path==='/api/inbox'){
+        requireValue([...url.searchParams.keys()].every(k=>k==='status'),'invalid_request','未知收件箱筛选参数。',400);
+        return json(res,200,listInbox(this.w,{status:url.searchParams.get('status')??'open'}));
+      }
       if(path==='/api/rooms/v2/playbooks')return json(res,200,{playbooks:listPlaybooks()});
       const room2Detail=/^\/api\/deliveries\/([\w-]+)\/room2$/.exec(path);if(room2Detail)return json(res,200,this.w.room2.status(room2Detail[1]));
+      const room2Pr=/^\/api\/deliveries\/([\w-]+)\/room2\/pr$/.exec(path);if(room2Pr)return json(res,200,{pr:this.w.room2.getPrStatus(room2Pr[1])});
       const room2Asks=/^\/api\/deliveries\/([\w-]+)\/room2\/asks$/.exec(path);
       if(room2Asks){
         requireValue([...url.searchParams.keys()].every(k=>['status','kind'].includes(k)),'invalid_request','未知 Ask 筛选参数。',400);
@@ -183,9 +189,38 @@ export class WorkbenchServer {
     if(path==='/api/room-templates')throw new WorkbenchError('room_v1_retired','旧版团队模板已停用，请改用新版 Swarm 小黑屋。',410);
     if(path==='/api/rooms/start' && typeof b?.requestKey==='string' && this.w.db.get('operation',hash(['room-start',b.requestKey])))return this.w.rooms.start(b);
     if(path==='/api/rooms/prepare'||path==='/api/rooms/start')throw new WorkbenchError('room_v1_retired','旧版团队小黑屋已停用，请改用新版 Swarm 小黑屋发起协作。',410);
+    const inboxDecide=/^\/api\/inbox\/([^/]+)\/decide$/.exec(path);
+    if(inboxDecide){
+      requireValue(Object.keys(b).every(k=>['expectedVersion','expectedRevision','choice','text','note','answers','approveImplementation','reviseDesign','autoRelease','payloadHash','raiseTo','budgetPatch','requestKey'].includes(k)),'invalid_request','收件箱决策请求含未知字段。',400);
+      let decodedId;
+      try { decodedId = decodeURIComponent(inboxDecide[1]); }
+      catch { throw new WorkbenchError('invalid_inbox_id', '收件箱条目 ID 编码无效。', 400); }
+      const outcome=await decideInboxItem(this.w,decodedId,b,{actorKind:'user'});
+      return {
+        ...outcome,
+        ...(outcome.delivery?{delivery:deliveryView(outcome.delivery)}:{}),
+        ...(outcome.release?{release:releaseView(outcome.release)}:{})
+      };
+    }
     if(path==='/api/rooms/v2/start'){
-      requireValue(Object.keys(b).every(k=>['projectId','title','goal','directory','playbookId','coordinatorBackend','coordinatorModel','sourceKey','requirementRef','notifyFeishu','budget','coordinatorMode','allowGitMerge','requestKey'].includes(k)),'invalid_request','启动请求含未知字段。',400);
+      requireValue(Object.keys(b).every(k=>['projectId','title','goal','directory','playbookId','coordinatorBackend','coordinatorModel','sourceKey','requirementRef','notifyFeishu','budget','coordinatorMode','allowGitMerge','confirmBriefing','requestKey'].includes(k)),'invalid_request','启动请求含未知字段。',400);
       return this.w.room2.start(b);
+    }
+    const room2BriefingConfirm=/^\/api\/deliveries\/([\w-]+)\/room2\/briefing\/confirm$/.exec(path);
+    if(room2BriefingConfirm){
+      requireValue(Object.keys(b).every(k=>['expectedVersion','expectedRevision','choice','text'].includes(k)),'invalid_request','Briefing 确认请求含未知字段。',400);
+      const {ask,view}=await this.w.room2.confirmBriefing(room2BriefingConfirm[1],{
+        expectedVersion:b.expectedVersion??b.expectedRevision,
+        choice:b.choice,
+        text:b.text
+      },{actorKind:'user'});
+      return {ask,delivery:deliveryView(view)};
+    }
+    const room2PrSync=/^\/api\/deliveries\/([\w-]+)\/room2\/pr\/sync$/.exec(path);
+    if(room2PrSync){
+      requireValue(Object.keys(b).every(k=>['maxCiRetries'].includes(k)),'invalid_request','PR 同步请求含未知字段。',400);
+      const {pr,retried,asksOpened,view}=await this.w.room2.syncPrStatus(room2PrSync[1],{maxCiRetries:b.maxCiRetries});
+      return {pr,retried,asksOpened,delivery:deliveryView(view)};
     }
     const room2AskAnswer=/^\/api\/deliveries\/([\w-]+)\/room2\/asks\/([\w-]+)\/answer$/.exec(path);
     if(room2AskAnswer){

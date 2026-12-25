@@ -11,6 +11,21 @@ function formatLessonsSection(lessons) {
   ].join('\n');
 }
 
+function formatRecalledLessonsSection(recalledLessons) {
+  if (!Array.isArray(recalledLessons) || !recalledLessons.length) return '';
+  const items = recalledLessons
+    .map(item => (typeof item === 'string' ? item : item?.text ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 8);
+  if (!items.length) return '';
+  return [
+    '',
+    '跨房间历史返工经验（Past Room2 Lessons，只读参考，务必避免重犯）',
+    ...items.map(text => `- ${text.slice(0, 500)}`),
+    ''
+  ].join('\n');
+}
+
 function formatConflictsSection(conflicts) {
   const resolved = Array.isArray(conflicts) ? conflicts.filter(c => c.choice) : [];
   if (!resolved.length) return '';
@@ -24,7 +39,7 @@ function formatConflictsSection(conflicts) {
 
 export function buildInitialPrompt({
   room, member, members, messages, playbook, memoryContext,
-  availableBackends = ['codex', 'agy'], coordinatorPolicy, lessons, conflicts
+  availableBackends = ['codex', 'agy'], coordinatorPolicy, lessons, recalledLessons, conflicts
 }) {
   const backendsLine = availableBackends.length ? availableBackends.join('、') : 'codex、agy';
   const playbookSection = playbook ? [
@@ -42,8 +57,22 @@ export function buildInitialPrompt({
       : '- 仅允许房间协作工具与只读查阅（读文件、搜索、`git status/diff/log`），不允许直接改动文件或执行写入类命令。',
     ''
   ].join('\n') : '';
+  const scoutGuardSection = member.role === 'scout' ? [
+    '',
+    '斥候执行边界（Scout Read-Only）',
+    '- 你当前处于只读调研角色（scout）：只能查阅代码、分析架构、在公开板汇报发现并声明潜在冲突（conflict_declare），禁止编辑文件或执行会改写代码/状态的命令。',
+    ''
+  ].join('\n') : '';
+  const briefingSection = room.briefingState === 'briefing' ? [
+    '',
+    'Briefing 确认门禁（当前处于 briefing 阶段）',
+    '- 在用户确认 `confirm_briefing` Ask 之前，仅 coordinator 与只读 scout 成员可以工作和声明路径冲突；非 scout 执行成员（worker/verifier）的召集与派发会被系统拦截。',
+    '- 请先完成代码调研、形成明确分工方案并声明共享路径冲突，待用户确认后再启动实施。',
+    ''
+  ].join('\n') : '';
   const conflictsSection = formatConflictsSection(conflicts);
   const lessonsSection = formatLessonsSection(lessons);
+  const recalledLessonsSection = formatRecalledLessonsSection(recalledLessons);
 
   return `你在小黑屋「${room.title}」中，与其它成员共同完成下列目标。
 房间目标：${room.goal}
@@ -53,7 +82,7 @@ export function buildInitialPrompt({
 交付目录：${room.directory}
 仓库：${room.repoRoots.join('、') || '无'}
 可用 Agent 后端：${backendsLine}（仅使用以上后端召集成员，不要选择未启用的后端）
-${playbookSection}${coordinatorGuardSection}${conflictsSection}${lessonsSection}
+${playbookSection}${coordinatorGuardSection}${scoutGuardSection}${briefingSection}${conflictsSection}${lessonsSection}${recalledLessonsSection}
 成员状态
 ${memberStatus(members)}
 

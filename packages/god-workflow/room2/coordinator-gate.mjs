@@ -38,6 +38,14 @@ const ROOM2_TOOL_NAMES = new Set([
   'lesson_record'
 ]);
 
+const SCOUT_ROOM2_TOOL_NAMES = new Set([
+  'board_post',
+  'board_read',
+  'room_status',
+  'ask_create',
+  'conflict_declare'
+]);
+
 const READONLY_TOOLS = new Set([
   // Claude Code
   'Read',
@@ -462,16 +470,19 @@ export function evaluateCoordinatorTool(payload, { role = 'coordinator', policy 
   const tool = normalizeToolName(obj.tool_name ?? obj.toolName ?? obj.tool ?? obj.name ?? '');
   const toolInput = obj.tool_input ?? obj.toolInput ?? obj.arguments ?? obj.input ?? {};
 
-  if (role !== 'coordinator' || effectivePolicy.mode !== 'orchestrate_only') {
+  const isScout = role === 'scout';
+  if (!isScout && (role !== 'coordinator' || effectivePolicy.mode !== 'orchestrate_only')) {
     return { decision: 'allow', reason: 'gate inactive for this role/mode', tool, role, mode: effectivePolicy.mode };
   }
+  const activeMode = isScout ? 'read_only' : effectivePolicy.mode;
+  const shellPolicy = isScout ? { mode: 'orchestrate_only', allowGitMerge: false } : effectivePolicy;
   if (!tool) {
     return {
       decision: 'deny',
-      reason: 'missing tool name (fail-closed in coordinator orchestrate_only mode)',
+      reason: `missing tool name (fail-closed in ${role} ${activeMode} mode)`,
       tool: '',
       role,
-      mode: effectivePolicy.mode
+      mode: activeMode
     };
   }
   if (tool === 'ask_answer' || tool === 'mcp__room2__ask_answer') {
@@ -480,22 +491,23 @@ export function evaluateCoordinatorTool(payload, { role = 'coordinator', policy 
       reason: 'agents are forbidden from answering human asks',
       tool,
       role,
-      mode: effectivePolicy.mode
+      mode: activeMode
     };
   }
-  if (ROOM2_TOOL_NAMES.has(tool) || (tool.startsWith('mcp__room2__') && ROOM2_TOOL_NAMES.has(tool.slice('mcp__room2__'.length)))) {
-    return { decision: 'allow', reason: 'room2 coordination tool allowed', tool, role, mode: effectivePolicy.mode };
+  const allowedRoom2Tools = isScout ? SCOUT_ROOM2_TOOL_NAMES : ROOM2_TOOL_NAMES;
+  if (allowedRoom2Tools.has(tool) || (tool.startsWith('mcp__room2__') && allowedRoom2Tools.has(tool.slice('mcp__room2__'.length)))) {
+    return { decision: 'allow', reason: 'room2 coordination tool allowed', tool, role, mode: activeMode };
   }
   if (READONLY_TOOLS.has(tool)) {
-    return { decision: 'allow', reason: 'read-only inspection tool allowed', tool, role, mode: effectivePolicy.mode };
+    return { decision: 'allow', reason: 'read-only inspection tool allowed', tool, role, mode: activeMode };
   }
   if (SHELL_TOOLS.has(tool)) {
     const command = extractShellCommand(toolInput);
-    const refusal = evaluateCoordinatorShell(command, effectivePolicy);
+    const refusal = evaluateCoordinatorShell(command, shellPolicy);
     if (refusal) {
-      return { decision: 'deny', reason: refusal, tool, role, mode: effectivePolicy.mode };
+      return { decision: 'deny', reason: refusal, tool, role, mode: activeMode };
     }
-    return { decision: 'allow', reason: 'read-only shell command allowed', tool, role, mode: effectivePolicy.mode };
+    return { decision: 'allow', reason: 'read-only shell command allowed', tool, role, mode: activeMode };
   }
   if (tool === 'AskUserQuestion') {
     return {
@@ -503,15 +515,17 @@ export function evaluateCoordinatorTool(payload, { role = 'coordinator', policy 
       reason: 'use room2 `ask_create` instead of AskUserQuestion so the Ask is versioned in the room inbox',
       tool,
       role,
-      mode: effectivePolicy.mode
+      mode: activeMode
     };
   }
   return {
     decision: 'deny',
-    reason: `tool \`${tool}\` is not allowed for a coordinator in orchestrate_only mode; delegate file edits and execution to a worktree worker`,
+    reason: isScout
+      ? `tool \`${tool}\` is not allowed for a read-only scout member`
+      : `tool \`${tool}\` is not allowed for a coordinator in orchestrate_only mode; delegate file edits and execution to a worktree worker`,
     tool,
     role,
-    mode: effectivePolicy.mode
+    mode: activeMode
   };
 }
 

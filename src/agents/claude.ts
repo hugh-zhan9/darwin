@@ -16,9 +16,12 @@ import { logEvent } from '../diagnostics.mjs';
 import { isAllowedCwd } from '../config.mjs';
 import { usageSnapshot } from '../usage.ts';
 
+type PreToolUseDecision = boolean | { decision?: string; behavior?: string; reason?: string; message?: string };
+type PreToolUseHook = (payload: { tool_name: string; tool_input: unknown; tool_use_id?: string; session_id?: string }) => PreToolUseDecision | Promise<PreToolUseDecision>;
+type ExtendedAgentContext = ReturnType<Agent['context']> & { preToolUse?: PreToolUseHook };
 type Row = { id: string; cwd: string; materialized: number; state: string; run_id: string | null; run_status: string; pid: number | null; last_text: string; last_model: string | null; error: string | null; updated_at: number };
 type SessionStore = { markInspectThread(id: string): void; threadMode(id: string): string; configureClaude(identity: unknown): boolean; claudeSession(id: string): Row | undefined; saveClaude(row: Partial<Row> & { id: string }): Row; claudeSessions(cwd: string): Row[] };
-type Run = { inputClosed?:boolean; wakeInput?:()=>void; queuedInput?:SDKUserMessage[]; checkpoint?:{uuid:string;consumed:boolean;resolve:()=>void;reject:(error:Error)=>void}; contextQueries?: Promise<void>[]; sessionId: string; runId: string; query?: Query; child?: ChildProcess; exited?: Promise<void>; done?: Promise<void>; interrupting?: Promise<void>; interrupted: boolean; managed?: ManagedExecution; evidence?: AgentExecutionGroup; evidenceFailed?: boolean; taskSnapshot?: string[]; taskEdges?: Set<string> };
+type Run = { inputClosed?:boolean; wakeInput?:()=>void; queuedInput?:SDKUserMessage[]; checkpoint?:{uuid:string;consumed:boolean;resolve:()=>void;reject:(error:Error)=>void}; contextQueries?: Promise<void>[]; sessionId: string; runId: string; query?: Query; child?: ChildProcess; exited?: Promise<void>; done?: Promise<void>; interrupting?: Promise<void>; interrupted: boolean; managed?: ManagedExecution; evidence?: AgentExecutionGroup; evidenceFailed?: boolean; taskSnapshot?: string[]; taskEdges?: Set<string>; preToolUse?: PreToolUseHook };
 const joinHome = (home: string | undefined) => resolve(home ?? '.', '.claude');
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
 const deny = (message = '会话已失效或请求不受支持。'): PermissionResult => ({ behavior: 'deny', message });
@@ -200,8 +203,29 @@ export class ClaudeAgent implements Agent {
     const ctxExtra = id ? this.context(id).extraTools : undefined;
     return (TOOLS.includes(name) || toolMatches(this.extraTools, name) || toolMatches(ctxExtra ?? [], name)) && !!input && typeof input === 'object' && !Array.isArray(input);
   }
+  async evaluatePreToolUse(run: Run, toolName: string, toolInput: unknown, toolUseId?: string): Promise<{ allowed: boolean; reason?: string }> {
+    const ctx = this.context(run.sessionId) as ExtendedAgentContext;
+    const hooks = [run.preToolUse, ctx.preToolUse].filter((fn, idx, arr): fn is PreToolUseHook => typeof fn === 'function' && arr.indexOf(fn) === idx);
+    for (const hook of hooks) {
+      let verdict: PreToolUseDecision;
+      try {
+        verdict = await hook({ tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId, session_id: run.sessionId });
+      } catch {
+        return { allowed: false, reason: '工具前置策略检查失败（fail-closed）。' };
+      }
+      if (verdict === true) continue;
+      if (verdict && typeof verdict === 'object' && (verdict.decision === 'allow' || verdict.behavior === 'allow')) continue;
+      const reason = verdict && typeof verdict === 'object'
+        ? (typeof verdict.reason === 'string' && verdict.reason.trim() ? verdict.reason.trim() : typeof verdict.message === 'string' && verdict.message.trim() ? verdict.message.trim() : undefined)
+        : undefined;
+      return { allowed: false, reason: reason ?? '工具调用被前置策略拒绝。' };
+    }
+    return { allowed: true };
+  }
   async permission(run: Run, name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<PermissionResult> {
     if (!this.allowedInput(name, input, run.sessionId) || !this.context(run.sessionId).active || this.runs.get(run.sessionId) !== run || signal.aborted) return deny();
+    const gate = await this.evaluatePreToolUse(run, name, input);
+    if (!gate.allowed) return deny(gate.reason);
     if (name !== 'AskUserQuestion') return { behavior: 'allow', updatedInput: input };
     const questions = Array.isArray(input.questions) ? input.questions as { question: string }[] : [];
     if (!questions.length || questions.some(q => typeof q.question !== 'string' || !q.question) || new Set(questions.map(q => q.question)).size !== questions.length) return deny('问题格式无法完整展示。');
@@ -221,16 +245,17 @@ export class ClaudeAgent implements Agent {
     } catch { return deny('问题发送失败，未获得回答。'); }
     finally { signal.removeEventListener('abort', abort); this.requests.delete(id); }
   }
-  async start(id: string, input: AgentInput[], onAccepted: NonNullable<Parameters<Agent['start']>[2]> = () => {}, model?: string) {
+  async start(id: string, input: AgentInput[], onAccepted: NonNullable<Parameters<Agent['start']>[2]> = () => {}, model?: string, startOptions?: { preToolUse?: PreToolUseHook }) {
     if (model !== undefined) modelName(model);
     if (!this.available) throw new Error('Claude 适配器已关闭。');
     const row = this.row(id);
     if (!input.length || input.some(part => part.type !== 'text' && (part.type !== 'image' || !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(part.url)))) throw new Error('无效 Claude 输入。');
     if (row.state !== 'idle' || this.runs.has(id)) throw new Error('Claude 会话仍在执行或状态未知。');
-    const ctx = this.context(id);
+    const ctx = this.context(id) as ExtendedAgentContext;
     const managed = ctx.managedExecution;
     if (managed && process.platform === 'win32') throw new Error('当前平台不能核实独立执行进程组。');
-    const run: Run = { sessionId: id, runId: randomUUID(), interrupted: false, ...(managed ? {managed, evidence:{turnId:'',processGroupId:null,pendingTaskIds:[],pendingToolUseIds:[]}} : {}) };
+    const preToolUse = typeof startOptions?.preToolUse === 'function' ? startOptions.preToolUse : undefined;
+    const run: Run = { sessionId: id, runId: randomUUID(), interrupted: false, ...(preToolUse ? { preToolUse } : {}), ...(managed ? {managed, evidence:{turnId:'',processGroupId:null,pendingTaskIds:[],pendingToolUseIds:[]}} : {}) };
     if (run.evidence) this.persistExecution(run, {turnId:run.runId});
     onAccepted(run.runId, 'reserved');
     this.store.saveClaude({ id: row.id, state: 'active', run_id: run.runId, run_status: 'inProgress', pid: null, last_text: '', error: null });
@@ -271,11 +296,19 @@ export class ClaudeAgent implements Agent {
       hooks: { PreToolUse: [{ hooks: [async event => {
         if (event.hook_event_name !== 'PreToolUse') return {};
         let allowed = this.allowedInput(event.tool_name, event.tool_input as Record<string, unknown>, id) && this.context(id).active && this.runs.get(id) === run;
+        let denyReason = '会话已失效或工具不受支持。';
+        if (allowed) {
+          const gate = await this.evaluatePreToolUse(run, event.tool_name, event.tool_input, event.tool_use_id);
+          if (!gate.allowed) {
+            allowed = false;
+            denyReason = gate.reason ?? denyReason;
+          }
+        }
         if (allowed && run.managed) {
           try { this.recordToolExecution(run, event.session_id, event.tool_use_id, true); }
           catch { allowed = false; }
         }
-        return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: !allowed ? 'deny' : event.tool_name === 'AskUserQuestion' ? 'ask' : 'allow', permissionDecisionReason: allowed ? '本人 /new 会话使用 full access；澄清问题仍交给用户。' : '会话已失效或工具不受支持。' } };
+        return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: !allowed ? 'deny' : event.tool_name === 'AskUserQuestion' ? 'ask' : 'allow', permissionDecisionReason: allowed ? '本人 /new 会话使用 full access；澄清问题仍交给用户。' : denyReason } };
       }] }], ...(run.managed ? {
         PostToolUse: [{ hooks: [async event => {
           if (event.hook_event_name === 'PostToolUse') {
