@@ -1,10 +1,12 @@
 import {readSync,closeSync,fstatSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {openMetadata,unchanged} from './history-metadata.mjs';
+import {readAgyHistoryPage,readAgyHistoryFragment} from './agy-history.mjs';
 import {requireValue,WorkbenchError} from '../../packages/god-core/errors.mjs';
 const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 // Selected record only. Byte ranges are stable in one observed file version.
 export function readHistoryPage(record,{offset=0,end,maxBytes=256*1024}={}){
+ if(record?.backend==='agy'||record?.instance?.backend==='agy')return readAgyHistoryPage(record,{offset,end,maxBytes});
  let opened;try{opened=openMetadata(record.root,record.path);}catch{throw new WorkbenchError('history_changed','原历史文件身份已变化。');}
  const {fd,before}=opened;try{
   const version=hash([before.dev,before.ino,before.size,before.mtimeMs,before.ctimeMs]);requireValue(version===record.fileVersion,'history_changed','历史正文已变化，请重新选择。');
@@ -25,6 +27,7 @@ export function readHistoryPage(record,{offset=0,end,maxBytes=256*1024}={}){
  }finally{closeSync(fd);}
 }
 export function readHistoryFragment(record,{start,end}){
+ if(record?.backend==='agy'||record?.instance?.backend==='agy')return readAgyHistoryFragment(record,{start,end});
  requireValue(Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&start>=0&&end>start&&end-start<=32*1024,'invalid_request','片段须为不超过32KiB的准确字节范围。',400);
  let opened;try{opened=openMetadata(record.root,record.path);}catch{throw new WorkbenchError('history_changed','原历史文件身份已变化。');}const {fd,before}=opened;try{const version=hash([before.dev,before.ino,before.size,before.mtimeMs,before.ctimeMs]);requireValue(version===record.fileVersion&&end<=before.size,'history_changed','正文版本或范围已变化。');const bytes=Buffer.alloc(end-start);requireValue(readSync(fd,bytes,0,bytes.length,start)===bytes.length,'history_changed','正文读取期间变化。');let text;try{text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch{throw new WorkbenchError('invalid_request','片段边界须位于完整UTF-8字符之间。',400);}unchanged(record.root,record.path,opened.binding);return {bodyVersion:version,messages:[{role:'unknown',type:'selected_fragment',text,sourceRef:`byte:${start}-${end}`}],coverage:{state:'partial',reason:'selected_fragment',start,end,totalBytes:before.size},nextCursor:null};}finally{closeSync(fd);}
 }

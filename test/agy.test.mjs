@@ -495,7 +495,7 @@ test('AGY usage at 80% drains naturally before summarizing and binding a success
   } finally { writeFileSync(trace + '.continue', ''); gateway.runs.close(); await gateway.close(); }
 });
 
-test('discovery exposes the AGY CLI and reports external history unsupported', async t => {
+test('discovery exposes the AGY CLI with supported metadata history reader and honest profile checks', async t => {
   const { config, dir, env, agent } = fixture(t);
   const discovery = new AgentDiscovery({ config, agents: new Map([['agy', agent]]), env, probe: async () => ({ stdout: '1.2.3' }) });
   const rows = (await discovery.refresh()).filter(row => row.backend === 'agy');
@@ -505,10 +505,10 @@ test('discovery exposes the AGY CLI and reports external history unsupported', a
     { kind: 'cli', source: 'configured', installed: 'installed', selected: true, connection: 'ready' });
   assert.equal(agent.discoveryIdentity().profileRoot, join(dir, '.gemini/antigravity-cli'));
   assert.equal(discovery.instances.get(row.id).profileRoot, agent.discoveryIdentity().profileRoot);
-  assert.deepEqual(row.capabilities.history, { status: 'unverified', reason: 'unsupported_history_format' });
+  assert.deepEqual(row.capabilities.history, { status: 'supported', reason: 'metadata_only_reader' });
   const history = await discovery.discover({ projectId: 'p', instanceId: row.id });
   assert.deepEqual(history.data, []);
-  assert.deepEqual(history.issues, ['metadata_unavailable']);
+  assert.deepEqual(history.issues, ['profile_unavailable']);
   mkdirSync(join(dir, '.gemini'));
   symlinkSync(join(dir, 'project'), agent.profileRoot);
   assert.equal(agent.discoveryIdentity(), null);
