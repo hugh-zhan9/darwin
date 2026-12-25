@@ -165,11 +165,13 @@ test('paired Workbench HTTP serves room/v2 detail, board pagination, notificatio
   const { playbooks } = await request('/api/rooms/v2/playbooks');
   assert.deepEqual(playbooks.map(p => [p.id, p.name, p.completionPolicy.requireVerifier]), [
     ['general', '通用协作', false], ['investigate', '只读排查', false],
-    ['feature-review', '开发 + 独立验收', true], ['compare-review', '双视角评审', false]
+    ['feature-review', '开发 + 独立验收', true], ['compare-review', '双视角评审', false],
+    ['race', '竞速择优（Race）', true]
   ]);
   assert.deepEqual(playbooks.map(p => p.suggestedRoster.map(m => [m.name, m.role, m.workspaceMode])), [
     [], [['analyst', 'worker', 'inherit']], [['dev', 'worker', 'worktree'], ['verifier', 'verifier', 'inherit']],
-    [['impl-a', 'worker', 'inherit'], ['impl-b', 'worker', 'inherit']]
+    [['impl-a', 'worker', 'inherit'], ['impl-b', 'worker', 'inherit']],
+    [['racer-a', 'worker', 'worktree'], ['racer-b', 'worker', 'worktree'], ['verifier', 'verifier', 'inherit']]
   ]);
   const input = { ...startInput(repo), playbookId: 'feature-review', requirementRef: { objectId: ' 42 ', title: ' 需求 ' } };
   const startPath = '/api/rooms/v2/start';

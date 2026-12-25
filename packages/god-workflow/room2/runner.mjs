@@ -10,6 +10,13 @@ import { memoryRecallRecord } from '../../god-integrations/hindsight.mjs';
 import { DEFAULT_ROOM2_BACKENDS, Room2McpBridge, buildRoom2Tools, createRoom2McpServer, createRoom2ToolExecutor, parseMentions } from './tools.mjs';
 import { getPlaybook } from './playbooks.mjs';
 import { buildInitialPrompt, buildWakeupPrompt } from './prompts.mjs';
+import { AGENT_ASK_KINDS, answerAsk, assertHumanAskActor, closeOpenAsks, createAsk, getAsk, listAsks } from './asks.mjs';
+import { applyConflictResolution, createConflictWithAsk, getConflict, insertLesson, isRejectionVerdict, listConflicts, listLessons, validateConflictChoice } from './conflicts.mjs';
+import {
+  BUDGET_METRIC_LABELS, budgetAskOptions, evaluateBudget, formatBudgetBreachDetail,
+  measureRoomUsage, normalizeBudget, parseStoredBudget, raiseBudgetForBreach, suggestedRaisedLimit
+} from './budget.mjs';
+import { buildCoordinatorGateHookScript, evaluateCoordinatorTool, normalizeCoordinatorPolicy, parseStoredCoordinatorPolicy } from './coordinator-gate.mjs';
 
 const supportedBackends = ['codex', 'claude', 'agy'];
 const kinds = ['chat', 'brief', 'handoff', 'verdict', 'notice'];
@@ -30,7 +37,7 @@ function sanitizeActivity(event) {
   const source = event.toolName ?? event.tool_name ?? event.tool?.name ?? event.tool ?? event.name ??
     event.item?.tool ?? event.item?.name ?? event.item?.type ?? event.text ?? '';
   const tool = String(source).replace(/^(?:正在处理：(?:mcpToolCall\s+)?|\w+ 正在执行：)/, '').trim();
-  if (/^(?:mcp__room2__)?(?:board_post|board_read|member_add|member_kill|room_status|room_complete)\b/i.test(tool))
+  if (/^(?:mcp__room2__)?(?:board_post|board_read|member_add|member_kill|ask_create|conflict_declare|lesson_record|room_status|room_complete)\b/i.test(tool))
     return { kind: 'room', label: '正在同步小黑屋', since };
   if (/^(?:read|search|grep|view)/i.test(tool)) return { kind: 'read', label: '正在查阅代码', since };
   if (/^(?:edit|write|fileChange|apply_patch)/i.test(tool)) return { kind: 'edit', label: '正在编辑文件', since };
@@ -93,7 +100,15 @@ export class Room2Runner {
     requireValue(delivery?.executionMode === 'room/v2', 'not_found', '房间不存在。', 404);
     assertExecutable(delivery);
     const room = this.sql.prepare('SELECT * FROM wb_room2_rooms WHERE id=?').get(id);
-    return { ...room, delivery, directory: delivery.directory, repoRoots: JSON.parse(room.repo_roots_json) };
+    return {
+      ...room,
+      delivery,
+      directory: delivery.directory,
+      repoRoots: JSON.parse(room.repo_roots_json),
+      budget: parseStoredBudget(room.budget_json, this.config),
+      budgetState: room.budget_state_json ? JSON.parse(room.budget_state_json) : null,
+      coordinatorPolicy: parseStoredCoordinatorPolicy(room.coordinator_policy_json)
+    };
   }
 
   members(id) { return this.sql.prepare('SELECT * FROM wb_room2_members WHERE room_id=? ORDER BY created_at, rowid').all(id); }
@@ -136,13 +151,18 @@ export class Room2Runner {
     this.w.track(this.schedule(id).catch(error => this.g.log?.('Room2 调度失败：' + safeError(error))));
   }
 
-  async start({ projectId, title, goal, directory, playbookId, coordinatorBackend, coordinatorModel, sourceKey = null, requirementRef, notifyFeishu = false, requestKey }) {
+  async start({
+    projectId, title, goal, directory, playbookId, coordinatorBackend, coordinatorModel,
+    sourceKey = null, requirementRef, notifyFeishu = false, budget, coordinatorMode, allowGitMerge, requestKey
+  }) {
     const project = this.w.project(projectId);
     requireValue(typeof title === 'string' && title.trim(), 'invalid_title', '请输入房间标题。', 400);
     validateText(goal);
     const playbook = getPlaybook(playbookId);
     requireValue(playbookId == null || playbookId === '' || playbook, 'invalid_playbook', '未知的小黑屋剧本。', 400);
     requirementRef = normalizeRequirementRef(requirementRef);
+    const effectiveBudget = budget !== undefined ? normalizeBudget(budget, this.config) : null;
+    const coordinatorPolicy = normalizeCoordinatorPolicy({ coordinatorMode, allowGitMerge });
     const dir = projectDirectory(this.config, projectId, directory);
     grantDirectory(this.config, projectId, dir);
     let root;
@@ -156,8 +176,12 @@ export class Room2Runner {
     const backend = coordinatorBackend ?? (enabled.includes(project.executor) && this.g.agents.get(project.executor)?.available ? project.executor : fallbackBackend);
     const model = await this.resolveModel(backend, dir, coordinatorModel);
     const repoBaselines = repoRoots.map(snapshotRepoBaseline);
-    const op = this.db.operation('room2-start:' + projectId, requestKey,
-      { title, goal, directory: dir, playbookId: playbook?.id, coordinatorBackend, coordinatorModel, sourceKey, requirementRef, notifyFeishu: !!notifyFeishu }, () => {
+    const op = this.db.operation('room2-start:' + projectId, requestKey, {
+      title, goal, directory: dir, playbookId: playbook?.id, coordinatorBackend, coordinatorModel,
+      sourceKey, requirementRef, notifyFeishu: !!notifyFeishu,
+      ...(effectiveBudget ? { budget: effectiveBudget } : {}),
+      ...(coordinatorMode !== undefined || allowGitMerge !== undefined ? { coordinatorPolicy } : {})
+    }, () => {
         const roomId = randomUUID(), now = Date.now();
         this.db.save('delivery', {
           id: roomId, executionMode: 'room/v2', minReader: 4, roomId, project: projectId, title, stage: 'room',
@@ -166,9 +190,9 @@ export class Room2Runner {
           summary: goal.slice(0, 200), sourceKey, ...(requirementRef ? { requirementRef } : {}), createdAt: now
         });
         this.sql.prepare(`INSERT INTO wb_room2_rooms
-          (id, source_key, title, goal, project, repo_roots_json, state, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`)
-          .run(roomId, sourceKey, title, goal, projectId, JSON.stringify(repoRoots), now, now);
+          (id, source_key, title, goal, project, repo_roots_json, state, budget_json, coordinator_policy_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`)
+          .run(roomId, sourceKey, title, goal, projectId, JSON.stringify(repoRoots), effectiveBudget ? JSON.stringify(effectiveBudget) : null, JSON.stringify(coordinatorPolicy), now, now);
         this.sql.prepare(`INSERT INTO wb_room2_members
           (room_id, name, role, backend, model, workspace_mode, workspace_path, branch, state, added_by, created_at, updated_at)
           VALUES (?, 'coordinator', 'coordinator', ?, ?, 'inherit', ?, ?, 'queued', 'user', ?, ?)`)
@@ -195,6 +219,305 @@ export class Room2Runner {
     return this.sql.prepare('SELECT * FROM wb_room2_messages WHERE room_id=? ORDER BY seq DESC LIMIT 1').get(roomId);
   }
 
+  roomUsage(roomId, hopCount) {
+    return measureRoomUsage(this.store, roomId, hopCount);
+  }
+
+  pauseForBudgetInTx(room, breach, usage, { patch = {}, noticeText, hops = room.hop_count } = {}) {
+    const existingOpen = listAsks(this.sql, room.id, { status: 'open', kind: 'budget' })[0];
+    const suggestedLimit = suggestedRaisedLimit(breach.metric, breach.limit, breach.observed);
+    const ask = existingOpen ?? createAsk(this.sql, room.id, {
+      kind: 'budget',
+      title: '房间预算已达上限',
+      detail: formatBudgetBreachDetail(breach, usage, suggestedLimit),
+      options: budgetAskOptions(breach, suggestedLimit),
+      allowCustom: false,
+      meta: { metric: breach.metric, limit: breach.limit, observed: breach.observed, suggestedLimit, usage },
+      fromMember: 'system'
+    });
+    const budgetState = { pausedByBudget: true, breach, askId: ask.askId, pausedAt: Date.now() };
+    this.sql.prepare('UPDATE wb_room2_rooms SET budget_state_json=?, updated_at=? WHERE id=?')
+      .run(JSON.stringify(budgetState), Date.now(), room.id);
+    this.setRoomState(room, 'paused', { ...patch, state: 'paused' }, hops);
+    if (!existingOpen) {
+      const seq = this.lastMessage(room.id).seq + 1;
+      const body = noticeText ?? `已触发房间预算熔断（${breach.label}：${breach.observed} / ${breach.limit}），房间暂停。请在待决 Ask 中选择提高预算或结束房间。`;
+      this.insertMessage(room.id, {
+        seq, senderKind: 'system', senderName: 'system', kind: 'notice', text: body, mentions: ['user']
+      });
+    }
+    return { ask, breach, usage };
+  }
+
+  hasInFlightMembers(roomId) {
+    const prefix = roomId + '/';
+    for (const key of this.dispatching.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return this.members(roomId).some(m => m.state === 'working');
+  }
+
+  checkBudgetSync(roomId, { phase = 'check' } = {}) {
+    return this.db.atomic(() => {
+      const room = this.room(roomId);
+      if (room.state !== 'active') return null;
+      const usage = this.roomUsage(roomId, room.hop_count);
+      const breach = evaluateBudget(room.budget, usage, { phase });
+      if (!breach) return null;
+      // When maxTurns is reached at dispatch while another admitted turn is still
+      // in flight, block launching the extra turn without cancelling the admitted
+      // turn; when the in-flight turn completes, the queued turn triggers the pause.
+      if (phase === 'dispatch' && breach.metric === 'maxTurns' && usage.turns <= breach.limit && this.hasInFlightMembers(roomId)) {
+        return { deferred: true, breach, usage };
+      }
+      return { deferred: false, ...this.pauseForBudgetInTx(room, breach, usage) };
+    });
+  }
+
+  async settleBudgetPause(roomId, tripped, { phase = 'check' } = {}) {
+    if (!tripped || tripped.deferred) return tripped;
+    const members = this.members(roomId);
+    this.stopQueued(roomId, members);
+    this.w.changed(roomId);
+    const interruptWorking = !(phase === 'dispatch' && tripped.breach.metric === 'maxTurns' && tripped.usage.turns <= tripped.breach.limit);
+    if (interruptWorking) {
+      await Promise.all(members.filter(m => m.state === 'working').map(m => this.stopMember(m, 'interrupted')));
+    }
+    return tripped;
+  }
+
+  async enforceBudget(roomId, { phase = 'check' } = {}) {
+    const tripped = this.checkBudgetSync(roomId, { phase });
+    return this.settleBudgetPause(roomId, tripped, { phase });
+  }
+
+  listAsks(roomId, filter = {}) {
+    this.room(roomId);
+    return listAsks(this.sql, roomId, filter);
+  }
+
+  createAskByMember(roomId, callerName, { kind, title, detail = '', options = [], allowCustom } = {}) {
+    requireValue(AGENT_ASK_KINDS.includes(kind), 'invalid_ask_kind', '成员仅可发起 question 或 approval 类型 Ask；路径冲突请用 conflict_declare。', 400);
+    const ask = this.db.atomic(() => {
+      const room = this.room(roomId);
+      requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+      const caller = this.member(roomId, callerName);
+      requireValue(caller && caller.state !== 'killed', 'member_inactive', '发件成员已失效。');
+      const created = createAsk(this.sql, roomId, { kind, title, detail, options, allowCustom, fromMember: callerName });
+      const seq = this.lastMessage(roomId).seq + 1;
+      const optionHint = created.options.length ? `\n选项：${created.options.map(o => `\`${o.id}\` (${o.label})`).join(' / ')}` : '';
+      this.insertMessage(roomId, {
+        seq, senderKind: 'system', senderName: 'system', kind: 'notice',
+        text: `成员 @${callerName} 发起人工决策（${created.kind} · v${created.version}）：${created.title}${created.detail ? '\n' + created.detail : ''}${optionHint}`,
+        mentions: ['user']
+      });
+      if (room.state === 'active') {
+        this.setRoomState(room, 'active', { state: 'waiting', summary: `${callerName}：${created.title}`.slice(0, 200) });
+      }
+      return created;
+    });
+    this.markPostedInTurn(roomId, callerName);
+    this.w.changed(roomId);
+    return ask;
+  }
+
+  async answerAsk(roomId, { askId, expectedVersion, choice, text, raiseTo, budgetPatch } = {}, { actorKind = 'user' } = {}) {
+    assertHumanAskActor(actorKind);
+    const outcome = this.db.atomic(() => {
+      const room = this.room(roomId);
+      requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+      const existing = getAsk(this.sql, roomId, askId);
+      if (existing?.kind === 'budget' && choice === 'raise' && existing.status === 'open' && existing.version === expectedVersion) {
+        raiseBudgetForBreach(room.budget, existing.meta, { raiseTo, budgetPatch });
+      }
+      const answered = answerAsk(this.sql, roomId, { askId, expectedVersion, actorKind, choice, text });
+      let shouldQueue = false;
+      let shouldCancelWorking = false;
+      const members = this.members(roomId);
+      const aliveNames = new Set(members.filter(m => m.state !== 'killed').map(m => m.name));
+
+      if (answered.kind === 'conflict') {
+        const conflict = applyConflictResolution(this.sql, roomId, answered.meta.conflictId, answered.answer.choice);
+        const mentions = [...new Set(['coordinator', ...conflict.members].filter(n => aliveNames.has(n)))];
+        const seq = this.lastMessage(roomId).seq + 1;
+        this.insertMessage(roomId, {
+          seq, senderKind: 'user', senderName: 'user', kind: 'chat',
+          text: `已裁决路径冲突 \`${conflict.path}\`：采用 \`${conflict.choice}\`（涉及 ${conflict.members.map(m => '@' + m).join('、')}）。`,
+          mentions
+        });
+        const remainingOpen = listAsks(this.sql, roomId, { status: 'open' }).length;
+        if (room.state === 'active') {
+          this.setRoomState(room, 'active', remainingOpen ? null : { state: 'running', active: true }, 0);
+          for (const name of mentions) {
+            const target = members.find(m => m.name === name);
+            if (target && ['idle', 'stopped'].includes(target.state)) this.setMemberState(roomId, name, 'queued');
+          }
+          shouldQueue = true;
+        }
+      } else if (answered.kind === 'budget') {
+        if (answered.answer.choice === 'raise') {
+          const nextBudget = raiseBudgetForBreach(room.budget, answered.meta, { raiseTo, budgetPatch });
+          const nextHops = answered.meta.metric === 'maxHops' ? 0 : room.hop_count;
+          this.sql.prepare('UPDATE wb_room2_rooms SET budget_json=?, budget_state_json=NULL, updated_at=? WHERE id=?')
+            .run(JSON.stringify(nextBudget), Date.now(), roomId);
+          this.setRoomState(room, 'active', { state: 'running', active: true }, nextHops);
+          this.queueUnread(roomId);
+          const anyQueued = this.members(roomId).some(m => m.state === 'queued');
+          const noticeMentions = anyQueued ? [] : ['coordinator'];
+          const seq = this.lastMessage(roomId).seq + 1;
+          this.insertMessage(roomId, {
+            seq, senderKind: 'system', senderName: 'system', kind: 'notice',
+            text: `用户已提高预算上限（${answered.meta.metric} → ${nextBudget[answered.meta.metric] ?? '不限'}），房间恢复执行。`,
+            mentions: noticeMentions
+          });
+          if (!anyQueued) {
+            const coord = this.member(roomId, 'coordinator');
+            if (coord && ['idle', 'stopped'].includes(coord.state)) this.setMemberState(roomId, 'coordinator', 'queued');
+          }
+          shouldQueue = true;
+        } else {
+          const budgetState = { endedByBudget: true, askId: answered.askId, endedAt: Date.now() };
+          this.sql.prepare('UPDATE wb_room2_rooms SET budget_state_json=?, updated_at=? WHERE id=?')
+            .run(JSON.stringify(budgetState), Date.now(), roomId);
+          closeOpenAsks(this.sql, roomId, { status: 'cancelled' });
+          this.setRoomState(room, 'cancelled', { state: 'cancelled', active: false, summary: '预算达到上限，用户已选择结束房间。' });
+          const seq = this.lastMessage(roomId).seq + 1;
+          this.insertMessage(roomId, {
+            seq, senderKind: 'system', senderName: 'system', kind: 'notice',
+            text: '预算达到上限，用户已选择结束房间。', mentions: []
+          });
+          shouldCancelWorking = true;
+        }
+      } else {
+        const chosenOpt = answered.answer.choice ? answered.options.find(o => o.id === answered.answer.choice) : null;
+        const summaryParts = [
+          chosenOpt ? `${chosenOpt.label} (\`${chosenOpt.id}\`)` : null,
+          answered.answer.text || null
+        ].filter(Boolean);
+        const primaryTarget = aliveNames.has(answered.from) ? answered.from : 'coordinator';
+        const mentions = aliveNames.has(primaryTarget) ? [primaryTarget] : [];
+        const seq = this.lastMessage(roomId).seq + 1;
+        this.insertMessage(roomId, {
+          seq, senderKind: 'user', senderName: 'user', kind: 'chat',
+          text: `已回答「${answered.title}」：${summaryParts.join(' — ')}`,
+          mentions
+        });
+        const remainingOpen = listAsks(this.sql, roomId, { status: 'open' }).length;
+        if (room.state === 'active') {
+          this.setRoomState(room, 'active', remainingOpen ? null : { state: 'running', active: true }, 0);
+          for (const name of mentions) {
+            const target = members.find(m => m.name === name);
+            if (target && ['idle', 'stopped'].includes(target.state)) this.setMemberState(roomId, name, 'queued');
+          }
+          shouldQueue = true;
+        }
+      }
+      return { ask: answered, shouldQueue, shouldCancelWorking };
+    });
+
+    if (outcome.shouldCancelWorking) {
+      const members = this.members(roomId);
+      this.stopQueued(roomId, members);
+      this.w.changed(roomId);
+      await Promise.all(members.filter(m => m.state === 'working').map(m => this.stopMember(m, 'cancelled')));
+    } else {
+      this.w.changed(roomId);
+      if (outcome.shouldQueue) this.queue(roomId);
+    }
+    return { ask: outcome.ask, view: this.view(roomId) };
+  }
+
+  declareConflict(roomId, callerName, { path, members, detail = '' } = {}) {
+    const result = this.db.atomic(() => {
+      const room = this.room(roomId);
+      requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+      if (callerName !== 'user') {
+        const caller = this.member(roomId, callerName);
+        requireValue(caller && caller.state !== 'killed', 'member_inactive', '发件成员已失效。');
+      }
+      const created = createConflictWithAsk(this.sql, roomId, { path, members, detail, declaredBy: callerName });
+      const seq = this.lastMessage(roomId).seq + 1;
+      this.insertMessage(roomId, {
+        seq, senderKind: 'system', senderName: 'system', kind: 'notice',
+        text: `检测到共享路径冲突 \`${created.conflict.path}\`（涉及 ${created.conflict.members.map(m => '@' + m).join('、')}），已发起冲突决策 Ask（v${created.ask.version}）。`,
+        mentions: ['user']
+      });
+      if (room.state === 'active') {
+        this.setRoomState(room, 'active', { state: 'waiting', summary: `路径冲突：${created.conflict.path}`.slice(0, 200) });
+      }
+      return created;
+    });
+    if (callerName !== 'user') this.markPostedInTurn(roomId, callerName);
+    this.w.changed(roomId);
+    return result;
+  }
+
+  async resolveConflict(roomId, { conflictId, choice, expectedVersion } = {}, { actorKind = 'user' } = {}) {
+    assertHumanAskActor(actorKind);
+    const room = this.room(roomId);
+    requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+    const conflict = getConflict(this.sql, roomId, conflictId);
+    requireValue(conflict, 'conflict_not_found', '冲突记录不存在。', 404);
+    validateConflictChoice(choice, conflict.members);
+    requireValue(conflict.choice === null, 'conflict_stale', '该冲突已完成决策，不能重复覆盖。', 409);
+    const linkedAsk = conflict.askId ? getAsk(this.sql, roomId, conflict.askId) : null;
+    requireValue(linkedAsk && linkedAsk.status === 'open', 'ask_stale', '冲突关联的 Ask 已关闭，请刷新。', 409);
+    const version = expectedVersion !== undefined ? expectedVersion : linkedAsk.version;
+    const answered = await this.answerAsk(roomId, { askId: linkedAsk.askId, expectedVersion: version, choice }, { actorKind });
+    return { conflict: getConflict(this.sql, roomId, conflictId), ask: answered.ask, view: answered.view };
+  }
+
+  recordLesson(roomId, callerName, { targetMember = '*', text, sourceSeq = null } = {}) {
+    const lesson = this.db.atomic(() => {
+      const room = this.room(roomId);
+      requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+      if (callerName !== 'user') {
+        const caller = this.member(roomId, callerName);
+        requireValue(caller && caller.state !== 'killed' && ['coordinator', 'verifier'].includes(caller.role),
+          'forbidden', '只有协调员或验收员可以记录返工经验。', 403);
+      }
+      if (targetMember !== '*') {
+        requireValue(this.member(roomId, targetMember), 'invalid_lesson', `目标成员不存在：${targetMember}`, 400);
+      }
+      return insertLesson(this.sql, roomId, { memberName: targetMember, authorName: callerName, sourceSeq, text });
+    });
+    this.w.changed(roomId);
+    return lesson;
+  }
+
+  updateBudget(roomId, budgetPatch) {
+    const nextBudget = this.db.atomic(() => {
+      const room = this.room(roomId);
+      requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+      const updated = normalizeBudget(budgetPatch, this.config, room.budget);
+      const usage = this.roomUsage(roomId, room.hop_count);
+      const stillBreached = evaluateBudget(updated, usage, { phase: 'dispatch' });
+      this.sql.prepare('UPDATE wb_room2_rooms SET budget_json=?, budget_state_json=?, revision=revision+1, updated_at=? WHERE id=?')
+        .run(JSON.stringify(updated), stillBreached ? room.budget_state_json : null, Date.now(), roomId);
+      if (!stillBreached) closeOpenAsks(this.sql, roomId, { kind: 'budget', status: 'expired' });
+      return updated;
+    });
+    this.w.changed(roomId);
+    return { budget: nextBudget, view: this.view(roomId) };
+  }
+
+  evaluateGate(roomId, memberName, payload) {
+    const room = this.room(roomId);
+    const member = this.member(roomId, memberName);
+    requireValue(member && member.state !== 'killed', 'member_inactive', '成员不存在或已移除。', 404);
+    return evaluateCoordinatorTool(payload, { role: member.role, policy: room.coordinatorPolicy });
+  }
+
+  async createCoordinatorHook(roomId, memberName = 'coordinator') {
+    this.room(roomId);
+    const member = this.member(roomId, memberName);
+    requireValue(member && member.state !== 'killed', 'member_inactive', '成员不存在或已移除。', 404);
+    await this.bridge.ensureStarted();
+    const registration = this.bridge.register(roomId, memberName);
+    const script = buildCoordinatorGateHookScript({ gateUrl: registration.gateUrl, token: registration.token });
+    return { gateUrl: registration.gateUrl, token: registration.token, script };
+  }
+
   postMessage(roomId, { senderKind, senderName, text, kind = 'chat', mentions, requestKey = randomUUID(), updateSummary = true }) {
     validateText(text);
     requireValue(kinds.includes(kind), 'invalid_kind', '公开板消息类型无效。', 400);
@@ -207,13 +530,29 @@ export class Room2Runner {
       if (old) return { ...old, duplicate: true, woken: [], queued: [] };
 
       const members = this.members(roomId);
-      if (senderKind === 'member') requireValue(members.some(m => m.name === senderName && m.state !== 'killed'),
-        'member_inactive', '发件成员已失效。');
+      const senderMember = senderKind === 'member' ? members.find(m => m.name === senderName && m.state !== 'killed') : null;
+      if (senderKind === 'member') requireValue(senderMember, 'member_inactive', '发件成员已失效。');
       const names = parseMentions(text, mentions, new Set(members.map(m => m.name)), senderName);
       const targets = members.filter(m => m.name !== senderName && m.state !== 'killed' && (names.includes('all') || names.includes(m.name)));
       const seq = this.lastMessage(roomId).seq + 1;
       const message = this.insertMessage(roomId, { seq, senderKind, senderName, text, kind, mentions: names, requestKey });
-      const resumed = senderKind === 'user' && ['paused', 'completed'].includes(room.state);
+
+      // Automatically record carry-forward lessons when an independent verifier rejects work.
+      if (senderKind === 'member' && kind === 'verdict' && senderMember.role === 'verifier' && isRejectionVerdict(text)) {
+        const lessonText = text.trim().slice(0, 1000);
+        const workerTargets = names.filter(n => !['coordinator', 'all', 'user'].includes(n) && members.some(m => m.name === n && m.role === 'worker'));
+        if (workerTargets.length) {
+          for (const targetName of workerTargets) {
+            insertLesson(this.sql, roomId, { memberName: targetName, authorName: senderName, sourceSeq: seq, text: lessonText });
+          }
+        } else {
+          insertLesson(this.sql, roomId, { memberName: '*', authorName: senderName, sourceSeq: seq, text: lessonText });
+        }
+      }
+
+      const blockedByNonHopBudget = senderKind === 'user' && room.state === 'paused' && room.budgetState?.pausedByBudget &&
+        evaluateBudget(room.budget, this.roomUsage(roomId, 0), { phase: 'dispatch' }) !== null;
+      const resumed = senderKind === 'user' && ['paused', 'completed'].includes(room.state) && !blockedByNonHopBudget;
       const answered = senderKind === 'user' && room.state === 'active' && room.delivery.state === 'waiting';
       const needsUser = senderKind === 'system' && kind === 'notice' && room.state === 'active' && names.includes('user');
       const state = resumed ? 'active' : room.state;
@@ -223,13 +562,16 @@ export class Room2Runner {
         ...(needsUser ? { state: 'waiting' } : {}),
         ...(updateSummary && ['verdict', 'handoff', 'notice'].includes(kind) ? { summary: text.slice(0, 200) } : {})
       };
-      if (state === 'active' && senderKind === 'member' && targets.length && hops > (this.config.room2MaxHops ?? 20)) {
-        this.setRoomState(room, 'paused', { ...patch, state: 'paused' }, hops);
-        this.insertMessage(roomId, {
-          seq: seq + 1, senderKind: 'system', senderName: 'system', kind: 'notice',
-          text: '已达到自动唤醒上限，房间暂停。请继续房间或在公开板发言。', mentions: ['user']
+      if (resumed && room.budgetState?.pausedByBudget) {
+        this.sql.prepare('UPDATE wb_room2_rooms SET budget_state_json=NULL, updated_at=? WHERE id=?').run(Date.now(), roomId);
+        closeOpenAsks(this.sql, roomId, { kind: 'budget', status: 'expired' });
+      }
+      if (state === 'active' && senderKind === 'member' && targets.length && room.budget.maxHops !== null && hops > room.budget.maxHops) {
+        const breach = { metric: 'maxHops', limit: room.budget.maxHops, observed: hops, label: BUDGET_METRIC_LABELS.maxHops };
+        const paused = this.pauseForBudgetInTx(room, breach, this.roomUsage(roomId, hops), {
+          patch, hops, noticeText: '已达到自动唤醒上限，房间暂停。请继续房间或在公开板发言。'
         });
-        return { ...message, pausedByHopLimit: true, woken: [], queued: [] };
+        return { ...message, pausedByHopLimit: true, pausedByBudget: true, budgetAskId: paused.ask.askId, woken: [], queued: [] };
       }
       this.setRoomState(room, state, Object.keys(patch).length ? patch : null, hops);
       const woken = [], queued = [];
@@ -336,6 +678,14 @@ export class Room2Runner {
   async dispatchMember(roomId, memberName) {
     const room = this.room(roomId), member = this.member(roomId, memberName), key = roomId + '/' + memberName;
     if (room.state !== 'active' || member.state !== 'queued' || this.dispatching.has(key)) return;
+    // Keep the allow path 100% synchronous through runs.create() + dispatching.set()
+    // so concurrent schedule() calls and parallel queued members cannot double-dispatch
+    // or overshoot maxTurns before the dispatch lock and run record are persisted.
+    const budgetCheck = this.checkBudgetSync(roomId, { phase: 'dispatch' });
+    if (budgetCheck) {
+      if (!budgetCheck.deferred) await this.settleBudgetPause(roomId, budgetCheck, { phase: 'dispatch' });
+      return;
+    }
     const agent = this.g.agents.get(member.backend);
     const explicitModel = member.model && member.model !== 'default' ? member.model : undefined;
     let run, turn, sessionId = member.session_id;
@@ -386,7 +736,10 @@ export class Room2Runner {
         }
         const prompt = (member.last_read_seq === 0 ? buildInitialPrompt : buildWakeupPrompt)({
           room, member, members: this.members(roomId), messages, availableBackends: schemaBackends, memoryContext,
-          playbook: member.role === 'coordinator' ? getPlaybook(room.delivery.playbookId) : undefined
+          playbook: member.role === 'coordinator' ? getPlaybook(room.delivery.playbookId) : undefined,
+          coordinatorPolicy: room.coordinatorPolicy,
+          conflicts: listConflicts(this.sql, roomId),
+          lessons: listLessons(this.sql, roomId, member.role === 'coordinator' ? {} : { memberName })
         });
         turn = { runId: run.id, turnId: null, posted: false, lastText: '', bridgeServer, activity: null, lastActivityEmitAt: 0 };
         this.store.updateRun(run.id, { sessionId });
@@ -492,11 +845,16 @@ export class Room2Runner {
       this.clearTurn(event.sessionId, roomId, name);
       this.bridge.revoke(roomId, name);
       const current = this.member(roomId, name);
-      const requeue = !!current && current.state !== 'killed' && this.room(roomId).state === 'active' && this.hasUnreadMention(current);
-      if (current && current.state !== 'killed') this.setMemberState(roomId, name, requeue ? 'queued' : 'idle');
+      if (current && current.state !== 'killed') this.setMemberState(roomId, name, 'idle');
       this.finishRun(turn.runId, event.status === 'unknown' ? 'failed' : event.status);
+      const budgetPaused = await this.enforceBudget(roomId, { phase: 'after_turn' });
+      const fresh = this.member(roomId, name);
+      const activeRoom = !budgetPaused && this.room(roomId).state === 'active';
+      const requeue = activeRoom && !!fresh && fresh.state !== 'killed' && this.hasUnreadMention(fresh);
+      if (requeue) this.setMemberState(roomId, name, 'queued');
+      const hasQueued = activeRoom && this.members(roomId).some(m => m.state === 'queued');
       this.w.changed(roomId);
-      if (requeue) this.queue(roomId);
+      if (requeue || hasQueued) this.queue(roomId);
     }
   }
 
@@ -549,7 +907,13 @@ export class Room2Runner {
   resume(roomId) {
     const room = this.room(roomId);
     requireValue(room.state !== 'cancelled', 'room_cancelled', '房间已取消。');
+    const breach = evaluateBudget(room.budget, this.roomUsage(roomId, 0), { phase: 'dispatch' });
+    requireValue(!breach, 'budget_exceeded', `房间预算仍超限（${breach?.label}：${breach?.observed}/${breach?.limit}），请先在待决 Ask 中选择提高预算或结束房间。`, 409);
     this.db.atomic(() => {
+      if (room.budgetState?.pausedByBudget) {
+        this.sql.prepare('UPDATE wb_room2_rooms SET budget_state_json=NULL, updated_at=? WHERE id=?').run(Date.now(), roomId);
+        closeOpenAsks(this.sql, roomId, { kind: 'budget', status: 'expired' });
+      }
       this.setRoomState(room, 'active', { state: 'running', active: true }, 0);
       this.queueUnread(roomId);
     });
@@ -622,7 +986,10 @@ export class Room2Runner {
   async cancel(roomId) {
     const room = this.room(roomId);
     requireValue(room.state !== 'completed', 'already_completed', '已完成的房间不能取消。');
-    if (room.state !== 'cancelled') this.db.atomic(() => this.setRoomState(room, 'cancelled', { state: 'cancelled', active: false }));
+    if (room.state !== 'cancelled') this.db.atomic(() => {
+      closeOpenAsks(this.sql, roomId, { status: 'cancelled' });
+      this.setRoomState(room, 'cancelled', { state: 'cancelled', active: false });
+    });
     const members = this.members(roomId);
     this.stopQueued(roomId, members);
     this.w.changed(roomId);
@@ -707,10 +1074,13 @@ export class Room2Runner {
   context(sessionId) {
     const member = this.store.room2MemberBySession(sessionId);
     const { room_id: roomId, name: memberName } = member;
+    const room = this.room(roomId);
     const turn = this.turns.get(sessionId);
     const active = !!turn && !turn.stopping && member.active_run_id === turn.runId;
     const context = {
       mode: 'write', active, runId: turn?.runId ?? null,
+      coordinatorPolicy: room.coordinatorPolicy,
+      coordinatorGate: payload => evaluateCoordinatorTool(payload, { role: member.role, policy: room.coordinatorPolicy }),
       acceptsRun: turnId => active && this.turns.get(sessionId) === turn && !turn.stopping && turn.turnId === turnId
     };
     if (!active) return context;
@@ -739,6 +1109,13 @@ export class Room2Runner {
     return {
       roomId, title: room.title, goal: room.goal, project: room.project, directory: room.directory, repoRoots: room.repoRoots,
       state: room.state, hopCount: room.hop_count, revision: room.revision, lastSeq: this.lastMessage(roomId).seq,
+      budget: room.budget,
+      usage: this.roomUsage(roomId, room.hop_count),
+      budgetState: room.budgetState,
+      coordinatorPolicy: room.coordinatorPolicy,
+      asks: listAsks(this.sql, roomId),
+      conflicts: listConflicts(this.sql, roomId),
+      lessons: listLessons(this.sql, roomId),
       members: this.members(roomId).map(m => ({
         name: m.name, role: m.role, backend: m.backend, model: m.model, workspaceMode: m.workspace_mode,
         workspacePath: m.workspace_path, branch: m.branch, baseCommit: m.base_commit, state: m.state, lastReadSeq: m.last_read_seq, addedBy: m.added_by,
@@ -755,6 +1132,8 @@ export class Room2Runner {
       id: m.name, sessionId: m.session_id, backend: m.backend, role: m.role, state: m.state
     }));
     return { ...delivery, phaseLabel: '小黑屋', room, members: room.members, sessions,
+      asks: room.asks, conflicts: room.conflicts, lessons: room.lessons,
+      budget: room.budget, usage: room.usage, budgetState: room.budgetState, coordinatorPolicy: room.coordinatorPolicy,
       messages: this.readMessages(roomId, Math.max(0, room.lastSeq - 100), 100),
       availableActions: actions.map(id => ({ id, label: labels[id], expectedRevision: delivery.revision })) };
   }

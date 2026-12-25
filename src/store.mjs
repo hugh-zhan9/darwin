@@ -151,6 +151,49 @@ export class Store {
           UNIQUE (room_id, seq),
           UNIQUE (room_id, request_key)
         );
+        CREATE TABLE IF NOT EXISTS wb_room2_asks (
+          id TEXT PRIMARY KEY,
+          room_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('question','conflict','budget','approval')),
+          title TEXT NOT NULL,
+          detail TEXT NOT NULL,
+          options_json TEXT NOT NULL,
+          meta_json TEXT NOT NULL DEFAULT '{}',
+          from_member TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('open','answered','expired','cancelled')),
+          version INTEGER NOT NULL DEFAULT 1,
+          answer_json TEXT,
+          answered_by TEXT,
+          answered_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS wb_room2_asks_room ON wb_room2_asks(room_id, status, created_at);
+        CREATE TABLE IF NOT EXISTS wb_room2_conflicts (
+          id TEXT PRIMARY KEY,
+          room_id TEXT NOT NULL,
+          path TEXT NOT NULL,
+          members_json TEXT NOT NULL,
+          detail TEXT NOT NULL DEFAULT '',
+          declared_by TEXT NOT NULL,
+          choice TEXT,
+          ask_id TEXT,
+          resolved_by TEXT,
+          resolved_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS wb_room2_conflicts_room ON wb_room2_conflicts(room_id, created_at);
+        CREATE TABLE IF NOT EXISTS wb_room2_lessons (
+          id TEXT PRIMARY KEY,
+          room_id TEXT NOT NULL,
+          member_name TEXT NOT NULL,
+          author_name TEXT NOT NULL,
+          source_seq INTEGER,
+          text TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS wb_room2_lessons_room ON wb_room2_lessons(room_id, member_name, created_at);
         INSERT OR IGNORE INTO metadata VALUES ('room_schema','2');
         UPDATE metadata SET value='2' WHERE key='room_schema';
         CREATE TABLE IF NOT EXISTS wb_catalog_details (cache_key TEXT PRIMARY KEY, data TEXT NOT NULL, synced_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0));
@@ -236,6 +279,9 @@ export class Store {
       if (!this.db.prepare('PRAGMA table_info(session_metadata)').all().some(row => row.name === 'model_revision')) this.db.exec('ALTER TABLE session_metadata ADD COLUMN model_revision INTEGER NOT NULL DEFAULT 0');
       if (!this.db.prepare('PRAGMA table_info(inbound)').all().some(row => row.name === 'legacy_suppressed')) this.db.exec('ALTER TABLE inbound ADD COLUMN legacy_suppressed INTEGER NOT NULL DEFAULT 0');
       if (!this.db.prepare('PRAGMA table_info(inbound)').all().some(row => row.name === 'input_data')) this.db.exec('ALTER TABLE inbound ADD COLUMN input_data TEXT');
+      if (!this.db.prepare('PRAGMA table_info(wb_room2_rooms)').all().some(row => row.name === 'budget_json')) this.db.exec('ALTER TABLE wb_room2_rooms ADD COLUMN budget_json TEXT');
+      if (!this.db.prepare('PRAGMA table_info(wb_room2_rooms)').all().some(row => row.name === 'budget_state_json')) this.db.exec('ALTER TABLE wb_room2_rooms ADD COLUMN budget_state_json TEXT');
+      if (!this.db.prepare('PRAGMA table_info(wb_room2_rooms)').all().some(row => row.name === 'coordinator_policy_json')) this.db.exec('ALTER TABLE wb_room2_rooms ADD COLUMN coordinator_policy_json TEXT');
       if (!targetVersion) this.migrateTargets(canonicalScope);
       if (!this.db.prepare("SELECT 1 FROM metadata WHERE key='topic_migration'").get()) {
         for (const row of this.db.prepare('SELECT * FROM bindings').all()) {

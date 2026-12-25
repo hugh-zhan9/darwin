@@ -11,7 +11,14 @@ const BUILTIN_PLAYBOOKS = [
   { id: 'investigate', name: '只读排查', description: '只读定位根因并输出文件路径、行号与调用链证据，不修改代码。', completionPolicy: { requireVerifier: false } },
   { id: 'feature-review', name: '开发 + 独立验收', description: '隔离 worktree 编写改动，合并后由独立验收员核验 diff 与测试。', completionPolicy: { requireVerifier: true } },
   { id: 'compare-review', name: '双视角评审', description: '并行从架构风险与最小实现两个视角独立审阅并汇总结论。', completionPolicy: { requireVerifier: false } },
+  { id: 'race', name: '竞速择优（Race）', description: '多位协作者在各自独立 worktree 并行实现同一目标，由独立验收员横向对比择优。', completionPolicy: { requireVerifier: true } },
 ];
+const ASK_KIND_LABELS = {
+  question: '待确认问题',
+  conflict: '路径冲突决策',
+  budget: '预算熔断',
+  approval: '人工审批',
+};
 const PLAYBOOK_NAMES = Object.fromEntries(BUILTIN_PLAYBOOKS.map(p => [p.id, p.name]));
 const MEMBER_STATE_LABELS = {
   working: '工作中',
@@ -601,6 +608,9 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
   const [cancelDialog, setCancelDialog] = useState(false);
   const [killTarget, setKillTarget] = useState(null);
   const [killingName, setKillingName] = useState(null);
+  const [answeringAskId, setAnsweringAskId] = useState(null);
+  const [askReplyText, setAskReplyText] = useState({});
+  const [askError, setAskError] = useState(null);
 
   const [nearBottom, setNearBottom] = useState(true);
   const [hasNewBelow, setHasNewBelow] = useState(false);
@@ -706,6 +716,13 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
 
   const room = roomSnapshot?.room ?? (roomSnapshot?.roomId ? roomSnapshot : null) ?? d.room ?? {};
   const members = roomSnapshot?.members ?? room.members ?? d.members ?? [];
+  const asks = roomSnapshot?.asks ?? room.asks ?? d.asks ?? [];
+  const openAsks = useMemo(() => asks.filter(a => a.status === 'open'), [asks]);
+  const conflicts = roomSnapshot?.conflicts ?? room.conflicts ?? d.conflicts ?? [];
+  const lessons = roomSnapshot?.lessons ?? room.lessons ?? d.lessons ?? [];
+  const budget = roomSnapshot?.budget ?? room.budget ?? d.budget ?? null;
+  const usage = roomSnapshot?.usage ?? room.usage ?? d.usage ?? null;
+  const coordinatorPolicy = roomSnapshot?.coordinatorPolicy ?? room.coordinatorPolicy ?? d.coordinatorPolicy ?? null;
   const roomState = room.state ?? d.state ?? 'active';
   const roomTitle = room.title || d.title;
   const roomProject = room.project || d.project;
@@ -781,6 +798,30 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
       afterSuccess?.();
       setBoardEpoch(v => v + 1);
     }, label);
+  }
+
+  async function submitAskAnswer(ask, { choice, text } = {}) {
+    setAskError(null);
+    setAnsweringAskId(ask.askId);
+    try {
+      await api(`/deliveries/${encodeURIComponent(d.id)}/room2/asks/${encodeURIComponent(ask.askId)}/answer`, {
+        expectedVersion: ask.version,
+        ...(choice !== undefined ? { choice } : {}),
+        ...(text !== undefined && String(text).trim() ? { text: String(text).trim() } : {}),
+      });
+      setAskReplyText(prev => {
+        const next = { ...prev };
+        delete next[ask.askId];
+        return next;
+      });
+      setBoardEpoch(v => v + 1);
+      refresh();
+    } catch (e) {
+      setAskError(e);
+      setBoardEpoch(v => v + 1);
+    } finally {
+      setAnsweringAskId(null);
+    }
   }
 
   async function killMember(member, force = false) {
@@ -930,6 +971,16 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
               </span>
             )}
             {room.hopCount > 0 && <span className="cap-chip">交接 {room.hopCount} 轮</span>}
+            {coordinatorPolicy?.mode === 'orchestrate_only' && (
+              <span className="cap-chip">协调员只编排</span>
+            )}
+            {budget && usage && (
+              <span className="cap-chip">
+                轮次 {usage.turns}{budget.maxTurns != null ? `/${budget.maxTurns}` : ''}
+                {usage.tokens > 0 || budget.maxTokens != null ? ` · Token ${usage.tokens}${budget.maxTokens != null ? `/${budget.maxTokens}` : ''}` : ''}
+                {usage.costUsd > 0 || budget.maxCostUsd != null ? ` · $${usage.costUsd}${budget.maxCostUsd != null ? `/$${budget.maxCostUsd}` : ''}` : ''}
+              </span>
+            )}
           </div>
           <h1>{roomTitle}</h1>
           {roomDirectory && (
@@ -976,7 +1027,97 @@ export function Room2Delivery({ delivery: d, liveActivities = null, refresh, bac
         </section>
       )}
 
-      {roomState === 'paused' && (room.hopCount ?? 0) > 0 && (
+      {openAsks.length > 0 && (
+        <section className="panel room2-asks" aria-label="待你决策">
+          <div className="row between">
+            <h2>待你决策（Needs You）</h2>
+            <span className="count-badge">{openAsks.length} 项待处理</span>
+          </div>
+          {askError && <p className="alert" role="alert">{askError.message}</p>}
+          {openAsks.map(ask => {
+            const busy = answeringAskId === ask.askId;
+            const draft = askReplyText[ask.askId] ?? '';
+            return (
+              <article key={ask.askId} className="room2-ask-card" data-ask-id={ask.askId} data-ask-version={ask.version}>
+                <div className="row between">
+                  <div className="row">
+                    <span className="cap-chip enabled">{ASK_KIND_LABELS[ask.kind] ?? ask.kind}</span>
+                    <strong>{ask.title}</strong>
+                    <span className="cap-chip">v{ask.version}</span>
+                  </div>
+                  <small className="subtle">来自 @{ask.from}</small>
+                </div>
+                {ask.detail && <p className="subtle">{ask.detail}</p>}
+                {ask.options?.length > 0 && (
+                  <div className="row room2-ask-options">
+                    {ask.options.map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={opt.id === 'end' ? 'danger' : opt.id === 'raise' ? 'primary' : ''}
+                        disabled={busy}
+                        title={opt.description || undefined}
+                        onClick={() => submitAskAnswer(ask, { choice: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {(ask.meta?.allowCustom || !ask.options?.length) && (
+                  <div className="row room2-ask-custom">
+                    <input
+                      value={draft}
+                      disabled={busy}
+                      placeholder="输入你的明确答复…"
+                      onChange={e => setAskReplyText(prev => ({ ...prev, [ask.askId]: e.target.value }))}
+                    />
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busy || !draft.trim()}
+                      onClick={() => submitAskAnswer(ask, { text: draft })}
+                    >
+                      {busy ? '提交中…' : '提交答复'}
+                    </button>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </section>
+      )}
+
+      {(conflicts.some(c => c.choice) || lessons.length > 0) && (
+        <section className="panel room2-governance-notes" aria-label="冲突裁决与返工经验">
+          {conflicts.some(c => c.choice) && (
+            <div>
+              <strong>已裁决路径冲突</strong>
+              <ul>
+                {conflicts.filter(c => c.choice).map(c => (
+                  <li key={c.conflictId}>
+                    <code>{c.path}</code>（{c.members.map(m => '@' + m).join('、')}）→ <code>{c.choice}</code>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {lessons.length > 0 && (
+            <div>
+              <strong>返工经验（Lessons · {lessons.length}）</strong>
+              <ul>
+                {lessons.slice(-5).map(item => (
+                  <li key={item.lessonId}>
+                    [{item.memberName === '*' ? '全员' : '@' + item.memberName}] {item.text}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
+
+      {roomState === 'paused' && (room.hopCount ?? 0) > 0 && !openAsks.some(a => a.kind === 'budget') && (
         <section className="alert room2-hop-alert" role="status">
           <div className="row between">
             <div>

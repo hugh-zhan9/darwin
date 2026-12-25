@@ -105,7 +105,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         assert.equal(hello.serverInfo.name, 'room2');
         assert.equal(hello.protocolVersion, '2025-03-26');
         const { tools } = await mcp('tools/list', {});
-        assert.deepEqual(tools.map(tool => tool.name).sort(), ['board_post', 'board_read', 'member_add', 'member_kill', 'room_complete', 'room_status']);
+        assert.deepEqual(tools.map(tool => tool.name).sort(), [
+          'ask_create', 'board_post', 'board_read', 'conflict_declare', 'lesson_record',
+          'member_add', 'member_kill', 'room_complete', 'room_status'
+        ]);
         result = { sessionId: 'native-verifier' };
         break;
       }

@@ -28,6 +28,30 @@ export function buildRoom2Tools(allowedBackends = DEFAULT_ROOM2_BACKENDS) {
       model: string, workspaceMode: choice('inherit', 'worktree'), brief: string
     }, ['name', 'brief']),
     tool('member_kill', '移除成员并清理其私有工作区。', { name: string, reason: string, force: { type: 'boolean' } }, ['name']),
+    tool('ask_create', '向用户发起带版本号的结构化决策请求（仅用户可回答，Agent 不可回答）。', {
+      kind: choice('question', 'approval'),
+      title: string,
+      detail: string,
+      options: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: string, label: string, description: string },
+          required: ['id', 'label'],
+          additionalProperties: false
+        }
+      },
+      allowCustom: { type: 'boolean' }
+    }, ['kind', 'title']),
+    tool('conflict_declare', '声明多个成员将同时修改的共享路径冲突，自动发起带版本号的人工冲突决策 Ask（owner:<member> | first:<member> | ignore）。', {
+      path: string,
+      members: { type: 'array', items: string },
+      detail: string
+    }, ['path', 'members']),
+    tool('lesson_record', '记录返工经验条目（仅 coordinator 或 verifier 可调用），后续派活/唤醒对应成员时自动带入。', {
+      targetMember: string,
+      text: string
+    }, ['text']),
     tool('room_complete', '目标已完成并收口时，将小黑屋标记为已完成并写入最终总结（仅 coordinator 可调用）。', { summary: string }, ['summary']),
     tool('room_status', '查看房间和当前成员状态。', {})
   ];
@@ -54,6 +78,11 @@ export function createRoom2ToolExecutor(runner, { roomId, memberName }) {
         case 'board_read': return runner.listMessages(roomId, args);
         case 'member_add': return runner.addMember(roomId, memberName, args);
         case 'member_kill': return runner.killMember(roomId, memberName, args);
+        case 'ask_create': return runner.createAskByMember(roomId, memberName, args);
+        case 'conflict_declare': return runner.declareConflict(roomId, memberName, args);
+        case 'lesson_record': return runner.recordLesson(roomId, memberName, args);
+        case 'ask_answer':
+          throw new WorkbenchError('ask_answer_forbidden', 'Agent 禁止回答人工 Ask，请等待用户在工作台或 API 确认。', 403);
         case 'room_complete': return runner.completeByMember(roomId, memberName, args);
         case 'room_status': return runner.status(roomId);
         default: throw new WorkbenchError('unknown_tool', '未知房间工具。', 400);
@@ -101,13 +130,17 @@ export class Room2McpBridge {
     const { port } = this.listener.address();
     const token = randomBytes(32).toString('base64url');
     this.tokens.set(roomId + '/' + memberName, { token: Buffer.from(token), roomId, memberName });
-    return { token, server: { type: 'http', name: 'room2', url: `http://127.0.0.1:${port}/mcp`, headers: [{ name: 'Authorization', value: `Bearer ${token}` }] } };
+    return {
+      token,
+      gateUrl: `http://127.0.0.1:${port}/gate`,
+      server: { type: 'http', name: 'room2', url: `http://127.0.0.1:${port}/mcp`, headers: [{ name: 'Authorization', value: `Bearer ${token}` }] }
+    };
   }
 
   revoke(roomId, memberName) { this.tokens.delete(roomId + '/' + memberName); }
 
   async handle(req, res) {
-    if (req.url !== '/mcp') return res.writeHead(404).end();
+    if (req.url !== '/mcp' && req.url !== '/gate') return res.writeHead(404).end();
     if (req.method !== 'POST') return res.writeHead(405, { Allow: 'POST' }).end();
     const authenticate = () => {
       const match = /^Bearer ([A-Za-z0-9_-]{43})$/i.exec(req.headers.authorization ?? '');
@@ -129,6 +162,30 @@ export class Room2McpBridge {
     }
     const identity = authenticate();
     if (!identity) return res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }).end();
+
+    if (req.url === '/gate') {
+      let payload;
+      try { payload = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      catch {
+        return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ decision: 'deny', reason: 'invalid gate JSON' }));
+      }
+      let result;
+      try {
+        result = this.runner.evaluateGate(identity.roomId, identity.memberName, payload);
+      } catch (error) {
+        const status = error instanceof WorkbenchError ? error.status : 500;
+        const reason = safeError(error);
+        if ((req.headers.accept ?? '').includes('text/plain')) {
+          return res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' }).end(`deny\n${reason}\n`);
+        }
+        return res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify({ decision: 'deny', reason }));
+      }
+      if ((req.headers.accept ?? '').includes('text/plain')) {
+        const body = result.decision === 'allow' ? 'allow\n' : `deny\n${result.reason}\n`;
+        return res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end(body);
+      }
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
+    }
 
     const reply = payload => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', ...payload }));
     let message;
