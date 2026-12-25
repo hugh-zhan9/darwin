@@ -1,20 +1,143 @@
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createRearviewLedger, mapToolToWaypoint } from './rearview.mjs';
 
 export function traceLogPath(stateDir, sessionId) {
   return join(stateDir, 'cli-logs', `${sessionId}.jsonl`);
 }
 
-export function createTraceLogger({ stateDir, sessionId }) {
+function createTraceRearviewBridge({ stateDir, sessionId, rearviewOptions }) {
+  if (!stateDir || !sessionId) return null;
+  const ledger = createRearviewLedger({ stateDir, ...rearviewOptions });
+  const pendingByView = new Map();
+
+  const viewState = view => {
+    let state = pendingByView.get(view);
+    if (!state) {
+      state = { pendingProvider: false, pendingTools: new Map() };
+      pendingByView.set(view, state);
+    }
+    return state;
+  };
+
+  const ensureChain = (chainKey, root, event) => {
+    if (!ledger.hasOpenChain(chainKey)) {
+      ledger.begin(chainKey, root, {
+        sessionId,
+        ...(typeof event?.runId === 'string' ? { runId: event.runId } : {}),
+      });
+    }
+  };
+
+  const flushPendingAsUnknown = (chainKey, view) => {
+    const state = pendingByView.get(view);
+    if (!state) return;
+    if (state.pendingProvider) {
+      ledger.visit(chainKey, 'provider', '?');
+      state.pendingProvider = false;
+    }
+    for (const [waypoint, count] of state.pendingTools) {
+      if (count > 0) ledger.visit(chainKey, waypoint, '?');
+    }
+    state.pendingTools.clear();
+  };
+
+  const recordEvent = event => {
+    if (!event || typeof event !== 'object') return;
+    const view = typeof event.view === 'string' && event.view && event.view !== 'main' ? event.view : 'main';
+    const chainKey = `${sessionId}:${view}`;
+    const root = view === 'main' ? 'turn' : 'agent';
+    const state = viewState(view);
+
+    switch (event.type) {
+      case 'provider_request':
+        ensureChain(chainKey, root, event);
+        state.pendingProvider = true;
+        break;
+      case 'provider_response': {
+        ensureChain(chainKey, root, event);
+        state.pendingProvider = false;
+        const status = Number(event.status);
+        const mark = Number.isFinite(status) && status >= 200 && status < 300 ? '✓'
+          : Number.isFinite(status) && status >= 400 ? '!' : '?';
+        ledger.visit(chainKey, 'provider', mark);
+        break;
+      }
+      case 'tool_guard':
+        ensureChain(chainKey, root, event);
+        ledger.visit(chainKey, 'guard', event.blocked ? '!' : '✓');
+        break;
+      case 'tool_start': {
+        ensureChain(chainKey, root, event);
+        const waypoint = mapToolToWaypoint(event.toolName);
+        state.pendingTools.set(waypoint, (state.pendingTools.get(waypoint) ?? 0) + 1);
+        break;
+      }
+      case 'tool_end': {
+        ensureChain(chainKey, root, event);
+        const waypoint = mapToolToWaypoint(event.toolName);
+        const remaining = (state.pendingTools.get(waypoint) ?? 0) - 1;
+        if (remaining > 0) state.pendingTools.set(waypoint, remaining);
+        else state.pendingTools.delete(waypoint);
+        ledger.visit(chainKey, waypoint, event.isError ? '!' : '✓');
+        break;
+      }
+      case 'vision_proxy':
+        ensureChain(chainKey, root, event);
+        ledger.visit(chainKey, 'vision', event.isError ? '!' : '✓');
+        break;
+      case 'diagnostic':
+        if (ledger.hasOpenChain(chainKey)) {
+          ledger.visit(chainKey, 'diagnostic', event.level === 'error' ? '!' : '?');
+        }
+        break;
+      case 'turn_aborted':
+        if (ledger.hasOpenChain(chainKey)) {
+          flushPendingAsUnknown(chainKey, view);
+          pendingByView.delete(view);
+          ledger.end(chainKey, '?');
+        }
+        break;
+      case 'assistant_turn': {
+        ensureChain(chainKey, root, event);
+        if (event.stopReason === 'toolUse') {
+          if (state.pendingProvider) {
+            ledger.visit(chainKey, 'provider', '?');
+            state.pendingProvider = false;
+          }
+          break;
+        }
+        flushPendingAsUnknown(chainKey, view);
+        pendingByView.delete(view);
+        const stop = event.stopReason;
+        const hasError = Boolean(event.errorMessage) || stop === 'error';
+        const finalMark = hasError ? '!'
+          : (stop === 'stop' || stop === 'endTurn' || stop === 'end_turn') ? '✓' : '?';
+        ledger.end(chainKey, finalMark);
+        break;
+      }
+    }
+  };
+
+  return { ledger, recordEvent };
+}
+
+export function createTraceLogger({ stateDir, sessionId, rearview: enableRearview = true, rearviewOptions } = {}) {
   const path = traceLogPath(stateDir, sessionId);
+  const bridge = enableRearview ? createTraceRearviewBridge({ stateDir, sessionId, rearviewOptions }) : null;
   return {
     path,
+    rearview: bridge?.ledger ?? null,
     record(event) {
       try {
         const line = JSON.stringify({ ts: new Date().toISOString(), ...event });
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
         appendFileSync(path, line + '\n', { mode: 0o600 });
       } catch { /* Trace writes must not affect the conversation. */ }
+      if (bridge) {
+        try { bridge.recordEvent(event); }
+        catch { /* Rearview writes must not affect the conversation. */ }
+      }
     },
   };
 }
