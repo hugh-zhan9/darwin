@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -44,6 +44,22 @@ function fixture(t, overrides = {}) {
 test('pi environment excludes bot secrets, node injection and arbitrary variables', () => {
   const env = piEnvironment({ HOME: '/home', USER: 'user', OPENAI_API_KEY: 'key', FEISHU_APP_SECRET: 'bot', NODE_OPTIONS: '--import malicious', UNKNOWN_SECRET: 'x' });
   assert.deepEqual(env, { HOME: '/home', USER: 'user', OPENAI_API_KEY: 'key', PI_OFFLINE: '1' });
+});
+
+test('pi task model defaults read current agent settings without changing them and honor gateway overrides', async t => {
+  const f = fixture(t), dir = join(f.dir, '.pi/agent'), path = join(dir, 'settings.json');
+  assert.deepEqual(f.agent.modelDefaults(), { provider: undefined, model: undefined });
+  mkdirSync(dir, { recursive: true });
+  const original = JSON.stringify({ defaultProvider: 'first', defaultModel: 'one', packages: ['never-load'] });
+  writeFileSync(path, original);
+  assert.deepEqual(f.agent.modelDefaults(), { provider: 'first', model: 'one' });
+  assert.equal(readFileSync(path, 'utf8'), original); assert.equal(f.clients.length, 0);
+  writeFileSync(path, JSON.stringify({ defaultProvider: 'second', defaultModel: 'two' }));
+  assert.deepEqual(f.agent.modelDefaults(), { provider: 'second', model: 'two' });
+  Object.assign(f.config, { piProvider: 'gateway', piModel: 'current' });
+  assert.deepEqual(f.agent.modelDefaults(), { provider: 'gateway', model: 'current' });
+  writeFileSync(path, '{ invalid private-setting');
+  assert.throws(() => f.agent.modelDefaults(), error => /settings.json/.test(error.message) && !error.message.includes('private-setting'));
 });
 
 test('pi MCP preparation failure is explicitly not submitted and never starts a worker', async t => {

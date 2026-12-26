@@ -5,7 +5,7 @@ import {validateCreatedSession} from './identity.mjs';
 import {captureAgentInstance,bundledAgentRoot,canonicalInstancePath} from './identity.mjs';
 import { policyFlux } from '../tool-policy.mjs';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +42,18 @@ export class PiAgent {
     this.sessionDir = resolve(store.dir, 'pi-sessions');
     mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
     this.available = store.configurePi({ version: '0.87.1', agentDir: this.agentDir, sessionDir: this.sessionDir });
+  }
+  modelDefaults() {
+    // Match the isolated worker's global settings, without loading extensions,
+    // fetching a model catalog or changing the user's saved defaults.
+    let settings = {};
+    try {
+      settings = JSON.parse(readFileSync(join(this.agentDir, 'settings.json'), 'utf8'));
+      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error();
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error('pi settings.json 无法读取。');
+    }
+    return { provider: this.config.piProvider ?? settings.defaultProvider, model: this.config.piModel ?? settings.defaultModel };
   }
   discoveryIdentity(){return canonicalInstancePath(this.agentDir)===this.discoveryInstance.profileRoot?this.discoveryInstance:null;}
   checkCwd(cwd) {

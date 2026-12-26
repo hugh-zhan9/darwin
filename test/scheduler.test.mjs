@@ -525,6 +525,78 @@ test('pi 任务在准备阶段失败时也能回退，且使用显式 primary �
   assert.equal(f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId).state, 'completed');
 });
 
+test('pi task models end with the current default, inherit partial overrides and avoid duplicate attempts', () => {
+  const { scheduler, config } = makeScheduler();
+  const task = { agent: 'pi', piProvider: 'custom', piModel: 'removed', piModelFallbacks: ['other/backup'] };
+  const defaults = { provider: 'default', model: 'current' };
+  assert.deepEqual(scheduler.modelCandidates(task, defaults), ['custom/removed', 'other/backup', 'default/current']);
+  assert.deepEqual(scheduler.modelCandidates({ ...task, piModelFallbacks: ['default/current'] }, defaults), ['custom/removed', 'default/current']);
+  assert.deepEqual(scheduler.modelCandidates({ agent: 'pi', piModel: 'alternate' }, defaults), ['default/alternate', 'default/current']);
+  assert.deepEqual(scheduler.modelCandidates({ agent: 'pi' }, defaults), ['default/current']);
+  assert.deepEqual(scheduler.modelCandidates({ agent: 'pi', piProvider: 'default', piModel: 'current' }, defaults), ['default/current']);
+  assert.deepEqual(scheduler.modelCandidates(task), ['custom/removed', 'other/backup', undefined]);
+  Object.assign(config, { piProvider: 'gateway', piModel: 'default' });
+  assert.deepEqual(scheduler.modelCandidates(task), ['custom/removed', 'other/backup', 'gateway/default']);
+  assert.deepEqual(scheduler.modelCandidates({ agent: 'claude' }, defaults), [undefined]);
+  scheduler.store.close();
+});
+
+test('pi missing primary automatically falls back to the effective default and boots each candidate independently', async () => {
+  const starts = [], creates = [], inputs = [], agent = fakeAgent();
+  agent.modelDefaults = () => ({ provider: 'default', model: 'current' });
+  const create = agent.create;
+  agent.create = async (cwd, mode, options) => { creates.push({ mode, ...options }); return create(cwd); };
+  agent.start = async (id, input, accepted, model) => {
+    starts.push(model); inputs.push(JSON.stringify(input));
+    if (starts.length === 1) throw Object.assign(new Error('model removed'), { status: 'failed', submitted: false, failureCode: 'preparation_failed' });
+    const turn = { id: randomUUID() };
+    setTimeout(() => agent.eventHandler({ type: 'completed', sessionId: id, runId: turn.id, status: 'completed' }), 1);
+    return turn;
+  };
+  const f = makeScheduler({ agent });
+  Object.assign(f.scheduler.tasks.get('demo'), { agent: 'pi', piProvider: 'custom', piModel: 'removed' });
+  await f.scheduler.runNow('demo');
+  assert.deepEqual(starts, ['custom/removed', 'default/current']);
+  assert.deepEqual(creates, [{ mode: 'write', model: 'custom/removed' }, { mode: 'write', model: 'default/current' }]);
+  assert.equal(inputs[0], inputs[1]);
+  const row = f.scheduler.store.runRecord(f.scheduler.state.demo.activeRunId);
+  assert.equal(row.state, 'completed'); assert.equal(row.model, 'default/current');
+  assert.equal(row.modelAttempts[0].model, 'custom/removed'); assert.equal(row.modelAttempts[0].turnId, null);
+  assert.equal(row.modelFallback.to, 'default/current');
+  await f.scheduler.close(); f.scheduler.store.close();
+});
+
+test('automatic default fallback never replays tools, unknown work, timeout or an unconfirmed failed start', async () => {
+  for (const failure of ['tool', 'unknown', 'timeout', 'unconfirmed']) {
+    let starts = 0;
+    const agent = fakeAgent(); agent.modelDefaults = () => ({ provider: 'default', model: 'current' });
+    agent.start = async id => {
+      starts++;
+      if (failure === 'unconfirmed') throw Object.assign(new Error('start failed without unsent proof'), { status: 'failed' });
+      const turn = { id: randomUUID() };
+      setTimeout(() => {
+        if (failure === 'tool') agent.eventHandler({ type: 'progress', sessionId: id, runId: turn.id, text: 'pi 正在执行：bash' });
+        agent.eventHandler({ type: 'completed', sessionId: id, runId: turn.id, status: failure === 'unknown' ? 'unknown' : 'failed',
+          error: { message: failure, ...(failure === 'timeout' ? { code: 'provider_timeout' } : {}) } });
+      }, 1);
+      return turn;
+    };
+    const f = makeScheduler({ agent });
+    Object.assign(f.scheduler.tasks.get('demo'), { agent: 'pi', piProvider: 'custom', piModel: 'primary' });
+    await f.scheduler.runNow('demo');
+    assert.equal(starts, 1, failure);
+    await f.scheduler.close(); f.scheduler.store.close();
+  }
+});
+
+test('pi task adapter keeps gateway defaults separate from per-attempt task overrides', async () => {
+  const f = makeScheduler();
+  Object.assign(f.config, { piProvider: 'gateway', piModel: 'current' });
+  const agent = await f.scheduler.defaultCreateAgent({ agent: 'pi', piProvider: 'custom', piModel: 'removed' });
+  assert.equal(agent.config.piProvider, 'gateway'); assert.equal(agent.config.piModel, 'current');
+  await agent.close(); f.scheduler.store.close();
+});
+
 test('pi 任务已产生工具调用后失败不回退', async () => {
   const starts = [];
   const agent = fakeAgent();

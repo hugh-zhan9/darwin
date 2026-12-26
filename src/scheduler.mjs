@@ -214,7 +214,9 @@ export class Scheduler {
       return new AgyAgent({ config: this.config, store: this.store, log: this.log });
     }
     const { PiAgent } = await import('./agents/pi.mjs');
-    return new PiAgent({ config: { ...this.config, piProvider: task.piProvider ?? this.config.piProvider, piModel: task.piModel ?? this.config.piModel }, store: this.store, mcpServers: task.mcpServers, extraTools: task.tools, requireMcpResult: task.requireMcpResult });
+    // Task overrides belong to individual attempts, never the adapter's defaults:
+    // a removed primary must not poison the bootstrap of every fallback worker.
+    return new PiAgent({ config: this.config, store: this.store, mcpServers: task.mcpServers, extraTools: task.tools, requireMcpResult: task.requireMcpResult });
   }
 
   async agentFor(task) {
@@ -444,17 +446,15 @@ export class Scheduler {
     } finally { this.running.delete(task.id); }
   }
 
-  /** Model sequence for a task: the configured/default model first, then declared pi fallbacks. */
-  modelCandidates(task) {
+  /** Snapshot the effective default once per run; try it last, at most once. */
+  modelCandidates(task, defaults = { provider: this.config.piProvider, model: this.config.piModel }) {
     if (task.agent !== 'pi') return [undefined];
-    const provider = task.piProvider ?? this.config.piProvider;
-    const model = task.piModel ?? this.config.piModel;
-    // No explicit override means "inherit the gateway/pi default", so keep an
-    // undefined first entry instead of letting a fallback replace the primary.
-    const list = [];
-    if (provider && model) list.push(`${provider}/${model}`);
-    else list.push(undefined);
+    const provider = task.piProvider ?? defaults.provider;
+    const model = task.piModel ?? defaults.model;
+    const defaultModel = defaults.provider && defaults.model ? `${defaults.provider}/${defaults.model}` : undefined;
+    const list = [provider && model ? `${provider}/${model}` : undefined];
     for (const fallback of task.piModelFallbacks ?? []) if (!list.includes(fallback)) list.push(fallback);
+    if (!list.includes(defaultModel)) list.push(defaultModel);
     return list;
   }
 
@@ -503,7 +503,9 @@ export class Scheduler {
       run.attempt = attempt; run.sessionId = null; run.turnId = null; run.submitted = false;
       run.settled = false; run.status = null; run.error = null; run.interruption = null; run.text = '';
       try {
-        const session = await agent.create(this.config.projects[task.project]);
+        const session = task.agent === 'pi'
+          ? await agent.create(this.config.projects[task.project], 'write', model ? { model } : {})
+          : await agent.create(this.config.projects[task.project]);
         attempt.sessionId = session.id; attempts.add(attempt); run.sessionId = session.id;
         this.active.add(session.id); this.owners.set(session.id, task.id);
         const history=this.store.runRecord(record.id).modelAttempts??[];
@@ -532,7 +534,7 @@ export class Scheduler {
     };
     const work = (async () => {
       agent = await this.agentFor(task); check();
-      const candidates = this.modelCandidates(task);
+      const candidates = this.modelCandidates(task, task.agent === 'pi' ? agent.modelDefaults?.() : undefined);
       for (let index = 0; index < candidates.length; index++) {
         check();
         const model = candidates[index];
@@ -549,7 +551,8 @@ export class Scheduler {
           // Only a run that never started a tool can be replayed safely: tools may
           // have written data (MCP push, bash side effects) and must not run twice.
           const retry = index + 1 < candidates.length && !run.cancelled
-            && !error.promptFailed && error.code !== 'provider_timeout' && error.status !== 'unknown' && error.status !== 'interrupted' && (attempt?.toolCalls ?? 0) === 0;
+            && !error.promptFailed && error.code !== 'provider_timeout' && error.status !== 'unknown' && error.status !== 'interrupted'
+            && (!attempt?.submitted || error.submitted === false || attempt.settled) && (attempt?.toolCalls ?? 0) === 0;
           await release(attempt);
           if (!retry) { error.attempts = run.failures; throw error; }
           this.log(`定时任务 ${task.id}：模型 ${model ?? '默认'} 失败（${reason}），未产生工具调用，改用 ${candidates[index + 1] ?? '默认'} 重试。`);
